@@ -24,8 +24,8 @@ The test creates temporary identities, exchanges messages, and checks that
 the peers can switch from the relay to direct UDP. Run all eight scenarios
 with `./target/debug/mesh-test --scenario all`.
 
-To connect two peers directly, follow the [peer guide](parts/mesh/bin/mesh-node/README.md).
-For a multi-hop setup, see [running two federated relays](parts/mesh/bin/mesh-relay/README.md#running-two-federated-relays).
+To connect two peers directly, follow the [peer guide](src/bin/mesh-node/README.md).
+For a multi-hop setup, see [running two federated relays](src/bin/mesh-relay/README.md#running-two-federated-relays).
 
 ## Use the Rust crate
 
@@ -34,7 +34,7 @@ next to this repository can use it as a local dependency.
 
 ```toml
 [dependencies]
-mesh = { path = "../mesh/parts/mesh/shared/mesh" }
+mesh = { path = "../mesh/src/shared/mesh" }
 ```
 
 Start an endpoint with `mesh::service::MeshService`. Use a separate state
@@ -46,11 +46,11 @@ streams, pass the service handle and event receiver to
 
 | Path | Contents |
 | --- | --- |
-| [parts/mesh/shared/mesh](parts/mesh/shared/mesh/) | Rust crate, C11 protocol core, tests and proof models |
-| [parts/mesh/bin](parts/mesh/bin/) | Peer, relay, end-to-end runner and benchmarks |
-| [parts/mesh/bindings](parts/mesh/bindings/) | Rust Node-API addon and JavaScript package with TypeScript declarations |
-| [parts/mesh/clients](parts/mesh/clients/) | Reserved directories for desktop, mobile and shared client code |
-| [parts/mesh/sim](parts/mesh/sim/) | Container lab for NAT, packet loss and route changes |
+| [src/shared/mesh](src/shared/mesh/) | Rust crate, C11 protocol core, tests and proof models |
+| [src/bin](src/bin/) | Peer, relay, end-to-end runner and benchmarks |
+| [src/bindings](src/bindings/) | Rust Node-API addon and JavaScript package with TypeScript declarations |
+| [src/clients](src/clients/) | Reserved directories for desktop, mobile and shared client code |
+| [src/sim](src/sim/) | Container lab for NAT, packet loss and route changes |
 | [protobufs/mesh](protobufs/mesh/) | Reserved for future schemas |
 
 ## Development
@@ -58,7 +58,7 @@ streams, pass the service handle and event receiver to
 `make build` builds the workspace. `make check` runs formatting, Clippy, Rust
 tests, the multi-process scenario, Node tests and the C sanitizer suite.
 See [Contributing](CONTRIBUTING.md) for prerequisites and focused checks.
-The [protocol guide](parts/mesh/shared/mesh/README.md) describes the wire
+The [protocol guide](src/shared/mesh/README.md) describes the wire
 formats, proof coverage and limitations.
 
 Licensed under the [MIT License](LICENSE).

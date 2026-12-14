@@ -30,7 +30,7 @@ function resolveNativeAddonPath(explicitPath) {
   }
 
   const names = candidateLibNames();
-  const repoRoot = path.resolve(__dirname, '..', '..', '..', '..');
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
   const searchDirs = [
     __dirname,
     typeof process.resourcesPath === 'string' ? process.resourcesPath : null,

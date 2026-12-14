@@ -247,7 +247,7 @@ across all 7 theories).
 
 ## Running the checks
 
-Run these commands from `parts/mesh/shared/mesh`. Run `make test` and
+Run these commands from `src/shared/mesh`. Run `make test` and
 `make smoke` before pushing a change to `src/` or `include/`, and
 `make symbolic` after a change to `proofs/`.
 

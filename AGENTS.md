@@ -3,13 +3,13 @@
 ## Ownership
 
 - Work from the Cargo workspace root. The reusable `mesh` crate lives in
-  `parts/mesh/shared/mesh`. Keep it usable as a path dependency without
+  `src/shared/mesh`. Keep it usable as a path dependency without
   sibling repositories, app runtimes or CLI dependencies.
 - The C11 core owns wire codecs and protocol state transitions. Rust owns
   sockets, persistence, async services and stream scheduling. Keep parsing
   rules in one place. A C ABI change also needs the Rust declarations in
   `rust/sys.rs`, layout checks in `rust/ffi_check.c` and wrapper tests.
-- Keep command-line tools under `parts/mesh/bin`, language adapters under
+- Keep command-line tools under `src/bin`, language adapters under
   `bindings` and apps under `clients`. Put client code in `clients/shared`
   once multiple apps use it. The app directories and `protobufs/mesh` are
   placeholders.

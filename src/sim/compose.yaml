@@ -1,8 +1,8 @@
 # Declarative multi-subnet 4-tier mesh simulation lab (`docker compose` / `podman compose`).
 # Before running `docker compose up --build`, stage binaries once via:
 #   cargo build --release -p mesh-node -p mesh-relay
-#   mkdir -p parts/mesh/sim/.bin && cp target/release/mesh-node target/release/mesh-relay parts/mesh/sim/.bin/
-# Or simply run `./parts/mesh/sim/run_sim.sh` for the full automated E2E verification suite.
+#   mkdir -p src/sim/.bin && cp target/release/mesh-node target/release/mesh-relay src/sim/.bin/
+# Or simply run `./src/sim/run_sim.sh` for the full automated E2E verification suite.
 
 name: mesh-sim
 

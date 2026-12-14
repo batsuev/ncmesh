@@ -17,13 +17,13 @@ tests start local UDP and TCP listeners on loopback.
 | `cargo test --locked -p mesh-relay --test relay_node` | Live relay routing, failover and transport policies |
 
 For a routing change, exercise the affected path with a real pair of peers.
-The [network simulator](parts/mesh/sim/README.md) covers separate subnets,
+The [network simulator](src/sim/README.md) covers separate subnets,
 NAT, UDP blocking and packet loss.
 
 For changes to C contracts or implementations, run
-`make -C parts/mesh/shared/mesh smoke` to check the Frama-C proofs and their
+`make -C src/shared/mesh smoke` to check the Frama-C proofs and their
 assumptions. For changes to the protocol models, run
-`make -C parts/mesh/shared/mesh symbolic`. The [core guide](parts/mesh/shared/mesh/README.md#running-the-checks)
+`make -C src/shared/mesh symbolic`. The [core guide](src/shared/mesh/README.md#running-the-checks)
 lists the proof tools and expected runtimes. These jobs run separately from
 `make check`.
 

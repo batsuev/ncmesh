@@ -1,4 +1,4 @@
-CORE := parts/mesh/shared/mesh
+CORE := src/shared/mesh
 
 .PHONY: build release fmt lint test test-c check
 
@@ -18,7 +18,7 @@ lint:
 test: build
 	cargo test --workspace --locked
 	cargo run --locked -p mesh-test -- --scenario subprocess-e2e
-	node --test parts/mesh/bindings/node/test.mjs
+	node --test src/bindings/node/test.mjs
 
 test-c:
 	cargo build --locked -p mesh

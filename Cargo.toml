@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-  "parts/mesh/bin/mesh-bench",
-  "parts/mesh/bin/mesh-node",
-  "parts/mesh/bin/mesh-relay",
-  "parts/mesh/bin/mesh-test",
-  "parts/mesh/bindings/mesh-napi",
-  "parts/mesh/shared/mesh",
+  "src/bin/mesh-bench",
+  "src/bin/mesh-node",
+  "src/bin/mesh-relay",
+  "src/bin/mesh-test",
+  "src/bindings/mesh-napi",
+  "src/shared/mesh",
 ]
 
 [workspace.package]
@@ -15,8 +15,8 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-mesh = { path = "parts/mesh/shared/mesh" }
-mesh-relay = { path = "parts/mesh/bin/mesh-relay" }
+mesh = { path = "src/shared/mesh" }
+mesh-relay = { path = "src/bin/mesh-relay" }
 # build.rs reads DEP_AWS_LC_0_47_0_INCLUDE from this exact release.
 aws-lc-sys = "=0.47.0"
 bytes = "1.11"

@@ -1,4 +1,4 @@
-# Multi-Subnet 4-Tier Container Network Simulation (`parts/mesh/sim`)
+# Multi-Subnet 4-Tier Container Network Simulation (`src/sim`)
 
 End-to-end Docker / Podman topology simulator verifying `mesh` + `mesh-relay` across **5 isolated Linux container subnets**, **real kernel `nftables` / `nf_conntrack` NAT gateways** (Cone NAT, Carrier-Grade Symmetric LTE NAT, and 100% UDP-blocked corporate firewalls), **WAN latency / jitter / packet loss** (`tc netem` with automatic user-space L4 fallback for unprivileged rootless user namespaces), and **open-relay token-bucket bandwidth/PPS throttling**.
 
@@ -47,7 +47,7 @@ flowchart LR
 Works out-of-the-box with **rootless Podman** or **Docker** (no `docker-compose` plugin required):
 
 ```bash
-./parts/mesh/sim/run_sim.sh
+./src/sim/run_sim.sh
 ```
 
 Useful flags:
@@ -72,9 +72,9 @@ If you use `docker compose` or `podman compose` and want an interactive lab:
 
 ```bash
 cargo build --locked --release -p mesh-node -p mesh-relay
-mkdir -p parts/mesh/sim/.bin
-cp target/release/mesh-node target/release/mesh-relay parts/mesh/sim/.bin/
+mkdir -p src/sim/.bin
+cp target/release/mesh-node target/release/mesh-relay src/sim/.bin/
 
-docker compose -f parts/mesh/sim/compose.yaml up --build -d
-docker compose -f parts/mesh/sim/compose.yaml logs
+docker compose -f src/sim/compose.yaml up --build -d
+docker compose -f src/sim/compose.yaml logs
 ```

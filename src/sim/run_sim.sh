@@ -11,7 +11,7 @@ set -euo pipefail
 #   msim_lan_corp (10.42.4.0/24) : peer-corp (.10) behind router-corp (.2 / WAN .5, 100% UDP-blocked FW)
 
 SIM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SIM_DIR}/../../.." && pwd)"
+REPO_ROOT="$(cd "${SIM_DIR}/../.." && pwd)"
 
 SKIP_CARGO_BUILD="${SKIP_CARGO_BUILD:-0}"
 KEEP_SIM="${KEEP_SIM:-0}"

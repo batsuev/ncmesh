@@ -32,7 +32,7 @@ Add `ncmesh` to `Cargo.toml`.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.0"
+ncmesh = "0.0.1"
 ```
 
 [MeshService](src/shared/mesh/rust/service.rs) manages connections and messages.

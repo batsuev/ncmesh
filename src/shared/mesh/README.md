@@ -17,7 +17,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.1"
+ncmesh = "0.0.2"
 ```
 
 ```rust
@@ -40,6 +40,17 @@ The [peer](https://github.com/norma-core/ncmesh/blob/main/src/bin/mesh-node/READ
 guides cover local use and deployment. The [test runner](https://github.com/norma-core/ncmesh/blob/main/src/bin/mesh-test/README.md)
 exercises direct links, relay upgrades and fallback. The [benchmarks](https://github.com/norma-core/ncmesh/blob/main/src/bin/mesh-bench/README.md)
 compare protocol costs and end-to-end throughput.
+
+## Ephemeral UDP ports
+
+Set the UDP listen port to `0` to let the OS choose an available port. Read
+the assigned port from `handle.local_addr().port()`. The same socket carries
+direct traffic and UDP relay traffic. A NAT may assign another external port.
+
+If both peers restart on new ports, give either peer a fresh reachable
+address with `handle.connect_address(address).await?` or use a common relay
+for discovery. A saved peer ID alone cannot locate a new address. The direct
+route is promoted in the peer store after the session authenticates it.
 
 ## Path selection
 

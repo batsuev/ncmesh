@@ -1507,6 +1507,14 @@ impl MeshService {
         }
 
         if let Some(&idx) = self.peer_by_id.get(&target_id) {
+            // On restart both UDP ports may have changed. Reuse enrollment to
+            // give the peer that initiates the handshake a temporary return path.
+            let refresh = !self.config.relay_only
+                && !self.hub.link_is_connected(idx)?
+                && addr
+                    .direct_addrs
+                    .iter()
+                    .any(|&d| is_valid_hint_addr(d, true));
             let p = &mut self.peers[idx];
             if p.raw_name.is_none() && addr.name.is_some() {
                 p.raw_name = addr.name.clone();
@@ -1541,10 +1549,10 @@ impl MeshService {
             for tr in tcp_to_open {
                 self.ensure_peer_tcp_connector(tr);
             }
-            return Ok(target_id);
-        }
-
-        if addr.invite.is_none() && !self.config.allowed_peer_ids.contains(&target_id) {
+            if !refresh {
+                return Ok(target_id);
+            }
+        } else if addr.invite.is_none() && !self.config.allowed_peer_ids.contains(&target_id) {
             self.config.allowed_peer_ids.push(target_id);
         }
 
@@ -1920,31 +1928,42 @@ impl MeshService {
         }
     }
 
-    fn seed_peer_inbound_path(&mut self, peer_idx: usize, in_path: &EncodedPath, now: u64) {
+    /// Return whether a newly authenticated direct route replaces a saved hint.
+    fn seed_peer_inbound_path(&mut self, peer_idx: usize, in_path: &EncodedPath, now: u64) -> bool {
+        let peer = &mut self.peers[peer_idx];
+        let bootstrap = peer.enroll_bootstrap_path.take();
         let Ok(dec) = in_path.decode() else {
-            return;
+            return false;
         };
-        let is_tcp = dec.socket_id == self.tcp_socket_id;
-        let unspec = match dec.remote {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
+        let remote = canonicalize_socket_addr(dec.remote);
         if let Some(cid) = dec.relay_circuit() {
             let relay_ep = RelayEndpointKey {
-                addr: canonicalize_socket_addr(dec.remote),
-                is_tcp,
+                addr: remote,
+                is_tcp: dec.socket_id == self.tcp_socket_id,
             };
-            let _ = self.peers[peer_idx].upsert_candidate(relay_ep, cid, unspec, now);
-        } else if is_valid_hint_addr(dec.remote, true) {
-            push_capped_sock(
-                &mut self.peers[peer_idx].lan_candidates,
-                dec.remote,
-                MAX_PEER_LAN_HINTS,
-            );
-            if self.peers[peer_idx].static_direct.is_none() {
-                self.peers[peer_idx].static_direct = Some(canonicalize_socket_addr(dec.remote));
-            }
+            let unspec = match remote {
+                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            };
+            peer.upsert_candidate(relay_ep, cid, unspec, now);
+            return false;
         }
+        if self.config.relay_only || !is_valid_hint_addr(remote, true) {
+            return false;
+        }
+        push_capped_sock(&mut peer.lan_candidates, remote, MAX_PEER_LAN_HINTS);
+        if bootstrap.is_some_and(|(path, _)| path == *in_path) {
+            // Reload picks the first direct address. Only promote a hint once
+            // the session handshake has finished on that exact path.
+            let changed = peer.static_direct != Some(remote);
+            peer.static_direct = Some(remote);
+            if let Some(index) = peer.lan_candidates.iter().position(|&addr| addr == remote) {
+                peer.lan_candidates.swap(0, index);
+            }
+            return changed;
+        }
+        peer.static_direct.get_or_insert(remote);
+        false
     }
 
     fn remove_peer_slot(&mut self, idx: usize) -> Option<PeerRuntime> {
@@ -2362,6 +2381,12 @@ impl MeshService {
                     else {
                         return;
                     };
+                    if let Some(&idx) = self.peer_by_id.get(&sender_id) {
+                        if !self.hub.link_is_connected(idx).unwrap_or(false) {
+                            self.peers[idx].enroll_bootstrap_path = Some((*in_path, now));
+                        }
+                        return;
+                    }
                     // P1-2: Outbound enrollment REPLY only proves public-key hash (`SHA-384`), not
                     // private-key possession. Keep the peer provisional (`durable_committed = false`)
                     // and `in_path` temporary until 4-flight R1 `LinkEvent::Connected` succeeds.
@@ -3020,10 +3045,10 @@ impl MeshService {
         }
 
         let auth_route = self.hub.route(idx).ok().flatten().unwrap_or(*in_path);
-        self.peers[idx].enroll_bootstrap_path = None;
-        self.seed_peer_inbound_path(idx, &auth_route, now);
+        self.outbound_enrolls.remove(&self.peers[idx].peer_id);
+        let refreshed = self.seed_peer_inbound_path(idx, &auth_route, now);
 
-        if !self.peers[idx].durable_committed {
+        if !self.peers[idx].durable_committed || refreshed {
             let pk = self.peers[idx].peer_pk;
             let name = self.peers[idx].raw_name.clone();
             let relays = self.peers[idx].extra_relays.clone();

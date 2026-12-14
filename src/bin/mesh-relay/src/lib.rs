@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
+use ncmesh::dns::{Dns, Hosts};
 use ncmesh::store::DurableStore;
 use ncmesh::{
     EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT,
@@ -57,6 +58,8 @@ pub struct RelayConfig {
     pub advertise_tcp_addrs: Vec<SocketAddr>,
     /// Seed neighbor relays dialed over UDP trunks (with automatic TCP fallback if also listed).
     pub peer_relays: Vec<SocketAddr>,
+    /// Named federation seeds. Refreshed while this server is running.
+    pub peer_hosts: Hosts,
     /// Seed neighbor relays dialed over Tier-3 TCP trunks (supports NATed/UDP-blocked edge relays).
     pub peer_tcp_relays: Vec<SocketAddr>,
     /// Optional operator allowlist of trusted relay `NodeId`s (empty = open `/24` & `/48` diverse mesh).
@@ -80,6 +83,7 @@ impl Default for RelayConfig {
             advertise_udp_addrs: Vec::new(),
             advertise_tcp_addrs: Vec::new(),
             peer_relays: Vec::new(),
+            peer_hosts: Hosts::default(),
             peer_tcp_relays: Vec::new(),
             allowed_relay_ids: Vec::new(),
             enable_gossip: true,
@@ -254,6 +258,7 @@ enum ListenerRef {
 }
 
 pub struct RelayServer {
+    dns: Dns,
     config: RelayConfig,
     _identity_store: Option<DurableStore>,
     sockets: Vec<BoundUdpSocket>,
@@ -622,8 +627,11 @@ impl RelayServer {
 
         let (out_tcp_in_tx, out_tcp_in_rx) = mpsc::channel(512);
 
+        let mut dns = Dns::default();
+        dns.track([&config.peer_hosts]);
         Ok(Self {
             config,
+            dns,
             _identity_store: identity_store,
             sockets,
             tcp_listeners,
@@ -1185,6 +1193,26 @@ impl RelayServer {
         .await;
     }
 
+    async fn refresh_seeds(&mut self) {
+        let mut resolved = self.dns.endpoints(&self.config.peer_hosts, None);
+        resolved.udp.retain(|a| {
+            self.sockets
+                .iter()
+                .any(|s| s.local_addr.is_ipv4() == a.is_ipv4())
+        });
+        resolved.udp.extend_from_slice(&self.config.peer_relays);
+        resolved.tcp.extend_from_slice(&self.config.peer_tcp_relays);
+        for addr in self
+            .federation
+            .replace_seeds(&resolved.udp, &resolved.tcp, self.now_ms())
+        {
+            if let Some(conn) = self.outbound_tcp_trunks.remove(&addr) {
+                conn.task.abort();
+            }
+        }
+        self.on_federation_tick().await;
+    }
+
     async fn on_federation_tick(&mut self) {
         let now = self.now_ms();
         self.bridges.prune(now);
@@ -1277,7 +1305,8 @@ impl RelayServer {
             let sock = Arc::clone(&self.sockets[0].socket);
             let mut rx_buf = [0u8; UDP_CAP + 1];
             loop {
-                let has_fed_activity = !self.config.peer_relays.is_empty()
+                let has_fed_activity = !self.config.peer_hosts.is_empty()
+                    || !self.config.peer_relays.is_empty()
                     || self.federation.active_neighbor_count() > 0
                     || !self.pending_bind_lookups.is_empty()
                     || !self.outbound_tcp_trunks.is_empty();
@@ -1307,6 +1336,9 @@ impl RelayServer {
                             &frame.buf[..frame.len],
                             &mut tx_buf,
                         ).await;
+                    }
+                    changed = self.dns.refresh() => {
+                        if changed { self.refresh_seeds().await; }
                     }
                     _ = fed_ticker.tick(), if has_fed_activity => {
                         self.on_federation_tick().await;
@@ -1450,6 +1482,9 @@ impl RelayServer {
                             &frame.buf[..frame.len],
                             &mut tx_buf,
                         ).await;
+                    }
+                    changed = self.dns.refresh() => {
+                        if changed { self.refresh_seeds().await; }
                     }
                     _ = fed_ticker.tick() => {
                         self.on_federation_tick().await;

@@ -516,51 +516,7 @@ impl FederationEngine {
         let mut short_to_full = HashMap::new();
         short_to_full.insert(local_short, local_id);
 
-        let mut targets = HashMap::new();
-        for &u in seed_udp_peers {
-            let canon = canonicalize_socket_addr(u);
-            if Some(canon) != adv_udp {
-                targets.insert(
-                    canon,
-                    DiscoveredRelayTarget {
-                        udp_addr: Some(canon),
-                        tcp_addr: None,
-                        is_static: true,
-                        udp_failures: 0,
-                        last_dial_ms: 0,
-                    },
-                );
-            }
-        }
-        for &t in seed_tcp_peers {
-            let canon = canonicalize_socket_addr(t);
-            if Some(canon) != adv_tcp {
-                targets
-                    .entry(canon)
-                    .and_modify(|e| {
-                        e.tcp_addr = Some(canon);
-                        e.is_static = true;
-                    })
-                    .or_insert(DiscoveredRelayTarget {
-                        udp_addr: None,
-                        tcp_addr: Some(canon),
-                        is_static: true,
-                        udp_failures: 0,
-                        last_dial_ms: 0,
-                    });
-            }
-        }
-
-        let mut needed_tcp: Vec<SocketAddr> = seed_tcp_peers
-            .iter()
-            .copied()
-            .map(canonicalize_socket_addr)
-            .filter(|a| Some(*a) != adv_tcp)
-            .collect();
-        needed_tcp.sort_unstable();
-        needed_tcp.dedup();
-
-        Ok(Self {
+        let mut engine = Self {
             local_seed,
             local_pk,
             local_id,
@@ -570,7 +526,7 @@ impl FederationEngine {
             adv_tcp: adv_tcp.map(canonicalize_socket_addr),
             allowed_relay_ids: allowed_relay_ids.iter().copied().collect(),
             enable_gossip,
-            targets,
+            targets: HashMap::new(),
             outbound_hs: HashMap::new(),
             inbound_hs: Vec::new(),
             neighbors: HashMap::new(),
@@ -589,9 +545,92 @@ impl FederationEngine {
             local_published_at: HashMap::new(),
             next_msg_id: 1,
             outbox: Vec::new(),
-            newly_needed_tcp_peers: needed_tcp,
+            newly_needed_tcp_peers: Vec::new(),
             resolved_clients: Vec::new(),
-        })
+        };
+        engine.replace_seeds(seed_udp_peers, seed_tcp_peers, 0);
+        Ok(engine)
+    }
+
+    /// Reconcile both transports together. Preserve retry state for unchanged
+    /// seeds and leave independently discovered neighbors alone.
+    pub(crate) fn replace_seeds(
+        &mut self,
+        udp: &[SocketAddr],
+        tcp: &[SocketAddr],
+        now: u64,
+    ) -> Vec<SocketAddr> {
+        let mut seeds = HashMap::new();
+        for (is_tcp, addresses, local) in [(false, udp, self.adv_udp), (true, tcp, self.adv_tcp)] {
+            for addr in addresses.iter().copied().map(canonicalize_socket_addr) {
+                if Some(addr) == local {
+                    continue;
+                }
+                let t = seeds.entry(addr).or_insert(DiscoveredRelayTarget {
+                    udp_addr: None,
+                    tcp_addr: None,
+                    is_static: true,
+                    udp_failures: 0,
+                    last_dial_ms: 0,
+                });
+                if is_tcp {
+                    t.tcp_addr = Some(addr);
+                } else {
+                    t.udp_addr = Some(addr);
+                }
+            }
+        }
+        let mut retired = HashSet::new();
+        self.targets.retain(|key, old| {
+            if !old.is_static {
+                return true;
+            }
+            let next = seeds.get(key);
+            for (is_tcp, before, after) in [
+                (false, old.udp_addr, next.and_then(|t| t.udp_addr)),
+                (true, old.tcp_addr, next.and_then(|t| t.tcp_addr)),
+            ] {
+                if let Some(addr) = before
+                    && after != before
+                {
+                    retired.insert(TrunkEndpoint { addr, is_tcp });
+                }
+            }
+            next.is_some()
+        });
+        for (key, seed) in seeds {
+            if let Some(old) = self.targets.get(&key)
+                && old.is_static
+                && old.udp_addr == seed.udp_addr
+                && old.tcp_addr == seed.tcp_addr
+            {
+                continue;
+            }
+            if let Some(addr) = seed.tcp_addr {
+                self.newly_needed_tcp_peers.push(addr);
+            }
+            self.targets.insert(key, seed);
+        }
+        self.outbound_hs.retain(|ep, _| !retired.contains(ep));
+        self.outbox.retain(|packet| !retired.contains(&packet.dst));
+        let mut close = Vec::new();
+        let mut changed = false;
+        for ep in retired {
+            if ep.is_tcp && !self.targets.values().any(|t| t.tcp_addr == Some(ep.addr)) {
+                close.push(ep.addr);
+            }
+            if let Some(id) = self.neighbor_by_ep.remove(&ep) {
+                self.neighbors.remove(&id);
+                changed = true;
+            }
+        }
+        self.newly_needed_tcp_peers
+            .retain(|addr| !close.contains(addr));
+        if changed {
+            self.recompute_routes(now);
+            self.originate_and_flood_local_lsa(now);
+        }
+        close
     }
 
     pub fn local_node_id(&self) -> NodeId {
@@ -2259,6 +2298,32 @@ fn derive_trunk_keys(
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn rotated_seeds_drop_old_trunks_and_preserve_unchanged_transports() {
+        let a = "127.0.0.1:8000".parse().unwrap();
+        let b = "127.0.0.1:8001".parse().unwrap();
+        let c = "127.0.0.1:8002".parse().unwrap();
+        let mut engine = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            None,
+            None,
+            &[a, b],
+            &[a],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(engine.drain_needed_tcp_connectors(), [a]);
+        assert_eq!(engine.replace_seeds(&[b, c], &[c], 1), [a]);
+        assert_eq!(engine.drain_needed_tcp_connectors(), [c]);
+        assert!(!engine.targets.contains_key(&a));
+        assert_eq!(engine.targets[&c].udp_addr, Some(c));
+        assert!(engine.replace_seeds(&[c, b], &[c], 2).is_empty());
+        assert!(engine.drain_needed_tcp_connectors().is_empty());
+        assert_eq!(engine.replace_seeds(&[b, c], &[], 3), [c]);
+        assert!(engine.targets[&c].tcp_addr.is_none());
+    }
 
     #[test]
     fn nearby_peers_can_use_directory_replicas_beyond_the_data_hop_limit() {

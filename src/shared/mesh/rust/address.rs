@@ -1,3 +1,4 @@
+use crate::dns::{Hosts, add_endpoint};
 use std::fmt;
 use std::net::{Ipv6Addr, SocketAddr};
 
@@ -229,6 +230,7 @@ impl NodeId {
 /// out-of-list private relay and offline LAN bootstrap.
 #[derive(Clone)]
 pub struct MeshAddress {
+    pub hosts: Hosts,
     pub node_id: NodeId,
     pub relays: Vec<SocketAddr>,
     pub tcp_relays: Vec<SocketAddr>,
@@ -241,6 +243,7 @@ impl MeshAddress {
     pub fn new(node_id: NodeId) -> Self {
         Self {
             node_id,
+            hosts: Hosts::default(),
             relays: Vec::new(),
             tcp_relays: Vec::new(),
             direct_addrs: Vec::new(),
@@ -293,6 +296,7 @@ impl MeshAddress {
     pub fn without_invite(&self) -> Self {
         Self {
             node_id: self.node_id,
+            hosts: self.hosts.clone(),
             relays: self.relays.clone(),
             tcp_relays: self.tcp_relays.clone(),
             direct_addrs: self.direct_addrs.clone(),
@@ -328,6 +332,9 @@ impl MeshAddress {
         for d in &self.direct_addrs {
             params.push(format!("direct={d}"));
         }
+        params.extend(self.hosts.udp.iter().map(|h| format!("relay={h}")));
+        params.extend(self.hosts.tcp.iter().map(|h| format!("tcp={h}")));
+        params.extend(self.hosts.direct.iter().map(|h| format!("direct={h}")));
         if let Some(inv) = &self.invite {
             params.push(format!("invite={}", inv.to_b64url()));
         }
@@ -368,10 +375,8 @@ impl MeshAddress {
         let mut addr = Self::new(node_id);
 
         if let Some(r_str) = at_relay_opt {
-            let sock: SocketAddr = r_str.parse().map_err(|_| {
-                MeshError::InvalidArgument("invalid @relay SocketAddr in peer address")
-            })?;
-            push_unique_addr(&mut addr.relays, canonicalize_socket_addr(sock));
+            add_endpoint(r_str, &mut addr.relays, &mut addr.hosts.udp)
+                .map_err(|_| MeshError::InvalidArgument("invalid @relay endpoint"))?;
         }
 
         if let Some(query) = query_opt
@@ -385,23 +390,13 @@ impl MeshAddress {
                     "malformed query parameter in peer address",
                 ))?;
                 match k {
-                    "relay" => {
-                        let sock: SocketAddr = v.parse().map_err(|_| {
-                            MeshError::InvalidArgument("invalid relay= SocketAddr in peer address")
-                        })?;
-                        push_unique_addr(&mut addr.relays, canonicalize_socket_addr(sock));
-                    }
-                    "tcp" => {
-                        let sock: SocketAddr = v.parse().map_err(|_| {
-                            MeshError::InvalidArgument("invalid tcp= SocketAddr in peer address")
-                        })?;
-                        push_unique_addr(&mut addr.tcp_relays, canonicalize_socket_addr(sock));
-                    }
+                    "relay" => add_endpoint(v, &mut addr.relays, &mut addr.hosts.udp)
+                        .map_err(|_| MeshError::InvalidArgument("invalid relay endpoint"))?,
+                    "tcp" => add_endpoint(v, &mut addr.tcp_relays, &mut addr.hosts.tcp)
+                        .map_err(|_| MeshError::InvalidArgument("invalid TCP relay endpoint"))?,
                     "direct" | "lan" => {
-                        let sock: SocketAddr = v.parse().map_err(|_| {
-                            MeshError::InvalidArgument("invalid direct= SocketAddr in peer address")
-                        })?;
-                        push_unique_addr(&mut addr.direct_addrs, canonicalize_socket_addr(sock));
+                        add_endpoint(v, &mut addr.direct_addrs, &mut addr.hosts.direct)
+                            .map_err(|_| MeshError::InvalidArgument("invalid direct endpoint"))?
                     }
                     "invite" | "token" => {
                         addr.invite = Some(InviteSecret::from_b64url(v)?);
@@ -433,6 +428,20 @@ fn push_unique_addr(list: &mut Vec<SocketAddr>, addr: SocketAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostnames_round_trip_without_resolving_or_serializing_answers() {
+        let id = NodeId([45; 48]);
+        let addr = MeshAddress::parse(&format!("ncmesh://{id}@MESH.example:77?tcp=mesh.example:443&relay=mesh.example:77&direct=node.example:12")).unwrap();
+        assert_eq!(addr.hosts.udp, ["mesh.example:77"]);
+        assert!(addr.relays.is_empty());
+        assert_eq!(
+            MeshAddress::parse(&addr.without_invite().to_uri())
+                .unwrap()
+                .hosts,
+            addr.hosts
+        );
+    }
 
     #[test]
     fn canonical_peer_links_preserve_hints_and_invites() {

@@ -65,6 +65,10 @@ test('deterministic address derivation from seed & public key, and invite hygien
 
     const parsed = parseAddress(derived1.uri);
     assert.equal(parsed.nodeId, derived1.nodeId);
+    const named = parseAddress(`ncmesh://${derived1.nodeId}@udp.example:88?tcp=tcp.example:89&direct=peer.example:90`);
+    assert.deepEqual(named.relays, ['udp.example:88']);
+    assert.deepEqual(named.tcpRelays, ['tcp.example:89']);
+    assert.deepEqual(named.directAddrs, ['peer.example:90']);
     assert.deepEqual(parsed.relays, ['127.0.0.1:47610']);
     assert.deepEqual(parsed.tcpRelays, ['127.0.0.1:4443']);
 
@@ -94,7 +98,7 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
       seedDir: path.join(tmpDir, 'station-seed'),
       name: 'rover-beta',
       listen: '127.0.0.1:0',
-      relays: [relay.listenAddr],
+      relays: [relay.listenAddr.replace('127.0.0.1:', 'localhost:')],
       autoUpgradeDirect: false,
     });
     await station.startEchoListener(1); // PORT_NORMFS
@@ -116,7 +120,8 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
       .split('&')
       .filter((kv) => !kv.startsWith('direct='))
       .join('&');
-    const relayOnlyUri = `ncmesh://${station.nodeId}@${relay.listenAddr}?${queryNoDirect}`;
+    assert.ok(queryNoDirect.includes('relay=localhost:'));
+    const relayOnlyUri = `ncmesh://${station.nodeId}?${queryNoDirect}`;
 
     cockpit = await MeshClient.start({
       stateDir: path.join(tmpDir, 'cockpit-mesh'),

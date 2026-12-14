@@ -1,8 +1,9 @@
 mod napi_sys;
 
+use ncmesh::dns::Hosts;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -76,59 +77,6 @@ fn redact_uri_for_diag(uri: &str) -> String {
     }
 }
 
-fn resolve_endpoint_str(addr_str: &str, field: &str) -> Result<SocketAddr, String> {
-    if let Ok(sock) = addr_str.parse::<SocketAddr>() {
-        return Ok(sock);
-    }
-    let mut iter = addr_str
-        .to_socket_addrs()
-        .map_err(|e| format!("invalid endpoint in {field} ({addr_str:?}): {e}"))?;
-    iter.next()
-        .ok_or_else(|| format!("endpoint in {field} ({addr_str:?}) resolved to no addresses"))
-}
-
-fn parse_relay_specs(
-    relays: &[String],
-    tcp_relays: &[String],
-) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), String> {
-    let mut udp_out = Vec::new();
-    let mut tcp_out = Vec::new();
-    for raw in relays {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (is_tcp, addr_str) = if let Some(rest) = trimmed.strip_prefix("tcp://") {
-            (true, rest)
-        } else if let Some(rest) = trimmed.strip_prefix("udp://") {
-            (false, rest)
-        } else if trimmed.contains("://") {
-            return Err(format!(
-                "unsupported scheme in relays entry {trimmed:?} (expected host:port, udp://host:port, or tcp://host:port)"
-            ));
-        } else {
-            (false, trimmed)
-        };
-        let sock = resolve_endpoint_str(addr_str, "relays")?;
-        let target = if is_tcp { &mut tcp_out } else { &mut udp_out };
-        if !target.contains(&sock) {
-            target.push(sock);
-        }
-    }
-    for raw in tcp_relays {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let addr_str = trimmed.strip_prefix("tcp://").unwrap_or(trimmed);
-        let sock = resolve_endpoint_str(addr_str, "tcpRelays")?;
-        if !tcp_out.contains(&sock) {
-            tcp_out.push(sock);
-        }
-    }
-    Ok((udp_out, tcp_out))
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ParsedAddressOut {
@@ -154,9 +102,24 @@ fn address_to_parsed_out(addr: &MeshAddress) -> ParsedAddressOut {
         label: addr.qualified_name(),
         name: addr.name.clone(),
         overlay_ipv6: addr.node_id.overlay_ipv6().to_string(),
-        relays: addr.relays.iter().map(ToString::to_string).collect(),
-        tcp_relays: addr.tcp_relays.iter().map(ToString::to_string).collect(),
-        direct_addrs: addr.direct_addrs.iter().map(ToString::to_string).collect(),
+        relays: addr
+            .relays
+            .iter()
+            .map(ToString::to_string)
+            .chain(addr.hosts.udp.iter().cloned())
+            .collect(),
+        tcp_relays: addr
+            .tcp_relays
+            .iter()
+            .map(ToString::to_string)
+            .chain(addr.hosts.tcp.iter().cloned())
+            .collect(),
+        direct_addrs: addr
+            .direct_addrs
+            .iter()
+            .map(ToString::to_string)
+            .chain(addr.hosts.direct.iter().cloned())
+            .collect(),
         has_invite: addr.invite.is_some(),
     }
 }
@@ -413,15 +376,13 @@ unsafe extern "C" fn napi_derive_address_from_seed_dir_json(
                     .1
             }
         };
-        let (udp_relays, tcp_relays) = parse_relay_specs(&args.relays, &args.tcp_relays)?;
-        let mut direct = Vec::new();
-        for d in &args.direct_addrs {
-            direct.push(resolve_endpoint_str(d.trim(), "directAddrs")?);
-        }
+        let (ips, hosts) = Hosts::parse(&args.relays, &args.tcp_relays, &args.direct_addrs)
+            .map_err(|e| e.to_string())?;
         let mut addr = MeshAddress::new(pk.node_id())
-            .with_relays(udp_relays)
-            .with_tcp_relays(tcp_relays)
-            .with_direct_addrs(direct);
+            .with_relays(ips.udp)
+            .with_tcp_relays(ips.tcp)
+            .with_direct_addrs(ips.direct);
+        addr.hosts = hosts;
         if let Some(name) = args.name {
             addr = addr.with_name(name);
         }
@@ -456,15 +417,13 @@ unsafe extern "C" fn napi_derive_address_from_public_key_json(
             .map_err(|e| format!("invalid base64url public key: {e}"))?;
         let pk = PublicKey::try_from_slice(&pk_bytes[..decoded_len])
             .map_err(|e| format!("invalid 1,952-byte ML-DSA-65 public key: {e}"))?;
-        let (udp_relays, tcp_relays) = parse_relay_specs(&args.relays, &args.tcp_relays)?;
-        let mut direct = Vec::new();
-        for d in &args.direct_addrs {
-            direct.push(resolve_endpoint_str(d.trim(), "directAddrs")?);
-        }
+        let (ips, hosts) = Hosts::parse(&args.relays, &args.tcp_relays, &args.direct_addrs)
+            .map_err(|e| e.to_string())?;
         let mut addr = MeshAddress::new(pk.node_id())
-            .with_relays(udp_relays)
-            .with_tcp_relays(tcp_relays)
-            .with_direct_addrs(direct);
+            .with_relays(ips.udp)
+            .with_tcp_relays(ips.tcp)
+            .with_direct_addrs(ips.direct);
+        addr.hosts = hosts;
         if let Some(name) = args.name {
             addr = addr.with_name(name);
         }
@@ -495,7 +454,6 @@ unsafe extern "C" fn napi_start_client_json(env: napi_env, info: napi_callback_i
             let listen_addr: SocketAddr = listen_str
                 .parse()
                 .map_err(|e| format!("invalid listen SocketAddr {listen_str:?}: {e}"))?;
-            let (udp_relays, tcp_relays) = parse_relay_specs(&cfg.relays, &cfg.tcp_relays)?;
             let mut allow_ids = Vec::with_capacity(cfg.allow_ids.len());
             for raw_id in &cfg.allow_ids {
                 let id = NodeId::from_b64url_or_hex(raw_id)
@@ -513,12 +471,13 @@ unsafe extern "C" fn napi_start_client_json(env: napi_env, info: napi_callback_i
                 .map_err(|e| format!("failed to build mesh tokio runtime: {e}"))?;
 
             let has_explicit_relays =
-                !udp_relays.is_empty() || !tcp_relays.is_empty() || cfg.use_default_relays;
+                !cfg.relays.is_empty() || !cfg.tcp_relays.is_empty() || cfg.use_default_relays;
             let mut svc_cfg = MeshServiceConfig::new(&cfg.state_dir, listen_addr);
             svc_cfg.root_seed_dir = cfg.seed_dir.map(PathBuf::from);
             svc_cfg.node_name = cfg.name;
-            svc_cfg.relays = udp_relays;
-            svc_cfg.tcp_relays = tcp_relays;
+            svc_cfg
+                .set_relays(&cfg.relays, &cfg.tcp_relays)
+                .map_err(|e| e.to_string())?;
             svc_cfg.use_default_relays = cfg.use_default_relays;
             svc_cfg.allowed_peer_ids = allow_ids;
             svc_cfg.open_peers = cfg.open_peers;

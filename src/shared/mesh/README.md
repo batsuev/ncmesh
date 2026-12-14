@@ -17,7 +17,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.2"
+ncmesh = "0.0.3"
 ```
 
 ```rust
@@ -35,6 +35,27 @@ selection. Peers exchange public keys during enrollment and verify them against
 their IDs. [MeshStreamMux](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/stream.rs) provides reliable, ordered byte
 streams over the same session as [chunked messages](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/chunk.rs) of 1 to
 8,192 bytes.
+
+### Relay names and DNS
+
+```rust
+use ncmesh::service::MeshServiceConfig;
+let mut config = MeshServiceConfig::new("state", "0.0.0.0:0".parse()?);
+config.set_relays(&["pool.example:47620".into()], &["pool.example:443".into()])?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The service looks up names asynchronously and repeats the lookup 60 seconds
+after each pass using the system resolver. It keeps all distinct addresses
+in memory. UDP uses the family of the bound socket and TCP accepts either
+family. An empty answer, an error or a five-second timeout preserves the last
+successful answer. If the first lookup fails, discovery retries while other
+routes continue working. Removing an address from a successful answer retires
+it unless another configured name or literal still supplies it.
+
+Peer addresses can include `?direct=node.example:1234&relay=pool.example:47620`
+and `&tcp=pool.example:443`. Names in those addresses are scoped to that peer.
+Shared addresses retain the names so recipients can follow DNS changes.
 
 The [peer](https://github.com/norma-core/ncmesh/blob/main/src/bin/mesh-node/README.md) and [relay](https://github.com/norma-core/ncmesh/blob/main/src/bin/mesh-relay/README.md)
 guides cover local use and deployment. The [test runner](https://github.com/norma-core/ncmesh/blob/main/src/bin/mesh-test/README.md)

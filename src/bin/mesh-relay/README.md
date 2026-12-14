@@ -45,6 +45,13 @@ across UDP and TCP (`TCP <-> mesh-relay <-> UDP`), so a peer on a UDP-blocked
 firewall can communicate directly with a peer on UDP/LTE. Every relay
 control and forwarded session datagram fits in `<= 1,200` bytes.
 
+## Federation seed names
+
+`--peer-relay pool.example:47620` and `--peer-tcp-relay pool.example:443`
+accept pools with multiple IPs. The relay checks DNS every 60 seconds. A
+successful answer replaces the seed addresses for that name. Failed or
+empty lookups keep the last good set in memory. Literal seeds stay configured.
+
 ## Running two federated relays
 
 Start each command in its own terminal on the same machine.

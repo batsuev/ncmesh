@@ -54,15 +54,15 @@ enum Commands {
 
         /// Optional Tier-2 UDP relay(s) to embed in the `ncmesh://` URI (omitting uses default/known relays).
         #[arg(short = 'r', long = "relay")]
-        relays: Vec<SocketAddr>,
+        relays: Vec<String>,
 
         /// Optional Tier-3 TCP relay(s) to embed in the `ncmesh://` URI.
         #[arg(short = 't', long = "tcp-relay")]
-        tcp_relays: Vec<SocketAddr>,
+        tcp_relays: Vec<String>,
 
         /// Optional direct UDP hint(s) (`?direct=HOST:PORT`) to embed in the `ncmesh://` URI.
         #[arg(long = "direct")]
-        direct_addrs: Vec<SocketAddr>,
+        direct_addrs: Vec<String>,
     },
 
     /// Run the async multi-peer mesh endpoint.
@@ -85,11 +85,11 @@ enum Commands {
 
         /// Tier-2 open `mesh-relay` UDP server address(es) for ID broadcast & NAT traversal.
         #[arg(short = 'r', long = "relay")]
-        relays: Vec<SocketAddr>,
+        relays: Vec<String>,
 
         /// Tier-3 open `mesh-relay` TCP fallback address(es) when outbound UDP is blocked.
         #[arg(short = 't', long = "tcp-relay")]
-        tcp_relays: Vec<SocketAddr>,
+        tcp_relays: Vec<String>,
 
         /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`relay*.mesh.normacore.dev`) once provisioned.
         #[arg(long)]
@@ -181,11 +181,11 @@ enum Commands {
 
         /// Tier-2 open `mesh-relay` UDP server address(es).
         #[arg(short = 'r', long = "relay")]
-        relays: Vec<SocketAddr>,
+        relays: Vec<String>,
 
         /// Tier-3 open `mesh-relay` TCP fallback address(es).
         #[arg(short = 't', long = "tcp-relay")]
-        tcp_relays: Vec<SocketAddr>,
+        tcp_relays: Vec<String>,
 
         /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`relay*.mesh.normacore.dev`).
         #[arg(long)]
@@ -250,13 +250,12 @@ fn redact_uri_for_diag(raw: &str) -> String {
     }
 }
 
-fn parse_peer_spec(spec: &str) -> Result<PeerConfig> {
-    let (pub_path_str, addr_opt) = match spec.rsplit_once('@') {
-        Some((left, right)) if right.parse::<SocketAddr>().is_ok() => {
-            (left, Some(right.parse::<SocketAddr>()?))
-        }
-        _ => (spec, None),
+fn parse_peer_spec(spec: &str) -> Result<(PeerConfig, Option<MeshAddress>)> {
+    let (pub_path_str, direct) = match spec.rsplit_once('@') {
+        Some((left, right)) if right.contains(':') => (left, vec![right.to_owned()]),
+        _ => (spec, Vec::new()),
     };
+    let (ips, hosts) = ncmesh::dns::Hosts::parse(&[], &[], &direct)?;
     let pub_path = Path::new(pub_path_str);
     let raw = fs::read(pub_path)
         .with_context(|| format!("failed to read peer public key {}", pub_path.display()))?;
@@ -266,11 +265,19 @@ fn parse_peer_spec(spec: &str) -> Result<PeerConfig> {
         .file_stem()
         .and_then(|s| s.to_str())
         .map(str::to_owned);
-    Ok(PeerConfig {
-        public_key,
-        direct_addr: addr_opt,
-        name,
-    })
+    let named = (!hosts.is_empty()).then(|| {
+        let mut addr = MeshAddress::new(public_key.node_id());
+        addr.hosts = hosts;
+        addr
+    });
+    Ok((
+        PeerConfig {
+            public_key,
+            direct_addr: ips.direct.first().copied(),
+            name,
+        },
+        named,
+    ))
 }
 
 async fn wait_for_shutdown_signal() {
@@ -343,10 +350,12 @@ async fn main() -> Result<()> {
                 }
             };
             let id = pk.node_id();
+            let (ips, hosts) = ncmesh::dns::Hosts::parse(&relays, &tcp_relays, &direct_addrs)?;
             let mut addr = MeshAddress::new(id)
-                .with_relays(relays)
-                .with_tcp_relays(tcp_relays)
-                .with_direct_addrs(direct_addrs);
+                .with_relays(ips.udp)
+                .with_tcp_relays(ips.tcp)
+                .with_direct_addrs(ips.direct);
+            addr.hosts = hosts;
             if let Some(n) = name {
                 addr = addr.with_name(n);
             }
@@ -401,11 +410,12 @@ async fn main() -> Result<()> {
             }
 
             let mut parsed_peers = Vec::with_capacity(peers.len());
-            for spec in &peers {
-                parsed_peers.push(parse_peer_spec(spec)?);
-            }
-
             let mut parsed_addresses = Vec::with_capacity(connect_addrs.len());
+            for spec in &peers {
+                let (p, named) = parse_peer_spec(spec)?;
+                parsed_peers.push(p);
+                parsed_addresses.extend(named);
+            }
             for uri in &connect_addrs {
                 let addr = MeshAddress::parse(uri).map_err(|e| {
                     anyhow!(
@@ -429,8 +439,7 @@ async fn main() -> Result<()> {
             let mut cfg = MeshServiceConfig::new(state_dir, listen);
             cfg.root_seed_dir = seed_dir;
             cfg.node_name = name;
-            cfg.relays = relays;
-            cfg.tcp_relays = tcp_relays;
+            cfg.set_relays(&relays, &tcp_relays)?;
             cfg.use_default_relays = use_default_relays && !no_default_relays;
             cfg.peers = parsed_peers;
             cfg.peer_addresses = parsed_addresses;
@@ -609,9 +618,9 @@ async fn main() -> Result<()> {
                     (Vec::new(), vec![addr], tid)
                 }
                 (None, Some(spec)) => {
-                    let p = parse_peer_spec(&spec)?;
+                    let (p, named) = parse_peer_spec(&spec)?;
                     let tid = p.public_key.node_id();
-                    (vec![p], Vec::new(), tid)
+                    (vec![p], named.into_iter().collect(), tid)
                 }
                 _ => {
                     bail!(
@@ -650,8 +659,7 @@ async fn main() -> Result<()> {
             let mut cfg = MeshServiceConfig::new(state_dir, listen);
             cfg.root_seed_dir = seed_dir;
             cfg.node_name = name;
-            cfg.relays = relays;
-            cfg.tcp_relays = tcp_relays;
+            cfg.set_relays(&relays, &tcp_relays)?;
             cfg.use_default_relays = use_default_relays;
             if relay_only {
                 cfg.relay_only = true;

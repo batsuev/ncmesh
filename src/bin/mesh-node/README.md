@@ -33,6 +33,12 @@ Look for `transport=Direct(...)` and incoming `MESSAGE` lines on both peers.
 Press Ctrl+C in each terminal when finished. The example uses disposable
 state under `target/`, which Cargo can clean.
 
+## Relay pools
+
+`--relay pool.example:47620` and `--tcp-relay pool.example:443` can each
+name multiple servers. DNS refreshes every 60 seconds. A failed lookup
+keeps the previous answers in memory. Direct hints also accept hostnames.
+
 ## Try a relay
 
 Start a relay in a third terminal.

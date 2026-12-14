@@ -1,8 +1,8 @@
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use clap::Parser;
 use mesh_relay::{RelayConfig, RelayServer};
 use ncmesh::{NodeId, RelayRateLimits};
@@ -85,56 +85,6 @@ struct Cli {
     stats_interval_secs: u64,
 }
 
-fn resolve_host_port(spec: &str) -> Result<Vec<SocketAddr>> {
-    if let Ok(addr) = spec.parse::<SocketAddr>() {
-        return Ok(vec![addr]);
-    }
-    let addrs: Vec<SocketAddr> = spec
-        .to_socket_addrs()
-        .with_context(|| format!("failed to resolve peer relay endpoint '{spec}'"))?
-        .collect();
-    if addrs.is_empty() {
-        bail!("peer relay endpoint '{spec}' resolved to zero addresses");
-    }
-    Ok(addrs)
-}
-
-fn parse_peer_relays(
-    raw_udp: &[String],
-    raw_tcp: &[String],
-) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>)> {
-    let mut udp = Vec::new();
-    let mut tcp = Vec::new();
-
-    for entry in raw_udp {
-        let s = entry.trim();
-        if let Some(rest) = s.strip_prefix("tcp://") {
-            for a in resolve_host_port(rest)? {
-                if !tcp.contains(&a) {
-                    tcp.push(a);
-                }
-            }
-        } else {
-            let clean = s.strip_prefix("udp://").unwrap_or(s);
-            for a in resolve_host_port(clean)? {
-                if !udp.contains(&a) {
-                    udp.push(a);
-                }
-            }
-        }
-    }
-    for entry in raw_tcp {
-        let s = entry.trim();
-        let clean = s.strip_prefix("tcp://").unwrap_or(s);
-        for a in resolve_host_port(clean)? {
-            if !tcp.contains(&a) {
-                tcp.push(a);
-            }
-        }
-    }
-    Ok((udp, tcp))
-}
-
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
@@ -162,7 +112,7 @@ async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let cli = Cli::parse();
-    let (peer_relays, peer_tcp_relays) = parse_peer_relays(&cli.peer_relay, &cli.peer_tcp_relay)?;
+    let (ips, peer_hosts) = ncmesh::dns::Hosts::parse(&cli.peer_relay, &cli.peer_tcp_relay, &[])?;
     let mut allowed_relay_ids = Vec::with_capacity(cli.allow_relay_id.len());
     for hex_id in &cli.allow_relay_id {
         let id = NodeId::from_hex(hex_id.trim())
@@ -189,8 +139,9 @@ async fn main() -> Result<()> {
         state_dir: cli.state_dir,
         advertise_udp_addrs: cli.advertise_udp,
         advertise_tcp_addrs: cli.advertise_tcp,
-        peer_relays,
-        peer_tcp_relays,
+        peer_relays: ips.udp,
+        peer_tcp_relays: ips.tcp,
+        peer_hosts,
         allowed_relay_ids,
         enable_gossip: !cli.no_relay_gossip,
     };

@@ -1,0 +1,308 @@
+//! DNS state for configured endpoints. Only hostnames cross the persistence
+//! boundary. All IP answers live in the service that requested them.
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until, timeout};
+
+use crate::canonicalize_socket_addr;
+
+const REFRESH: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_secs(5);
+const PARALLEL: usize = 8;
+
+/// Hostnames remain separate from literal addresses and peer-provided wire hints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hosts {
+    pub udp: Vec<String>,
+    pub tcp: Vec<String>,
+    pub direct: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Endpoints {
+    pub udp: Vec<SocketAddr>,
+    pub tcp: Vec<SocketAddr>,
+    pub direct: Vec<SocketAddr>,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "expected a hostname or IP with a nonzero port",
+    )
+}
+
+/// Split without blocking the caller, including when parsing URIs on the JS thread.
+pub(crate) fn add_endpoint(
+    raw: &str,
+    ips: &mut Vec<SocketAddr>,
+    names: &mut Vec<String>,
+) -> io::Result<()> {
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        let addr = canonicalize_socket_addr(addr);
+        if addr.ip().is_unspecified() || addr.port() == 0 {
+            return Err(invalid());
+        }
+        if !ips.contains(&addr) {
+            ips.push(addr);
+        }
+        return Ok(());
+    }
+    let (name, port) = raw.rsplit_once(':').ok_or_else(invalid)?;
+    let port = port.parse::<u16>().map_err(|_| invalid())?;
+    if port == 0
+        || name.len() > 254
+        || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || name
+            .strip_suffix('.')
+            .unwrap_or(name)
+            .split('.')
+            .any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    {
+        return Err(invalid());
+    }
+    let canonical = format!("{}:{port}", name.to_ascii_lowercase());
+    if !names.contains(&canonical) {
+        names.push(canonical);
+    }
+    Ok(())
+}
+
+impl Hosts {
+    pub fn parse(
+        udp: &[String],
+        tcp: &[String],
+        direct: &[String],
+    ) -> io::Result<(Endpoints, Self)> {
+        let mut ips = Endpoints::default();
+        let mut names = Self::default();
+        for spec in udp {
+            let raw = spec.trim();
+            if let Some(value) = raw.strip_prefix("tcp://") {
+                add_endpoint(value, &mut ips.tcp, &mut names.tcp)?;
+            } else {
+                add_endpoint(
+                    raw.strip_prefix("udp://").unwrap_or(raw),
+                    &mut ips.udp,
+                    &mut names.udp,
+                )?;
+            }
+        }
+        for spec in tcp {
+            let raw = spec.trim();
+            add_endpoint(
+                raw.strip_prefix("tcp://").unwrap_or(raw),
+                &mut ips.tcp,
+                &mut names.tcp,
+            )?;
+        }
+        for spec in direct {
+            add_endpoint(spec.trim(), &mut ips.direct, &mut names.direct)?;
+        }
+        Ok((ips, names))
+    }
+
+    fn all(&self) -> impl Iterator<Item = &String> {
+        self.udp.iter().chain(&self.tcp).chain(&self.direct)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.all().next().is_none()
+    }
+}
+
+type Answers = BTreeMap<String, Vec<SocketAddr>>;
+
+/// One resolver per service. Call `refresh` from the service's select loop.
+/// Dropping the service also drops the lookup tasks. No detached timer.
+#[derive(Default)]
+pub struct Dns {
+    records: Answers,
+    next: Option<Instant>,
+    jobs: JoinSet<(String, Vec<SocketAddr>)>,
+    pending: Vec<String>,
+    batch: Answers,
+}
+
+impl Dns {
+    /// Share a lookup among all users of a name. Remove unreferenced names.
+    pub fn track<'a>(&mut self, hosts: impl IntoIterator<Item = &'a Hosts>) {
+        let keys: BTreeSet<_> = hosts.into_iter().flat_map(Hosts::all).cloned().collect();
+        if self.records.keys().eq(keys.iter()) {
+            return;
+        }
+        self.records.retain(|name, _| keys.contains(name));
+        for key in keys {
+            self.records.entry(key).or_default();
+        }
+        self.next = Some(Instant::now());
+    }
+
+    pub fn endpoints(&self, hosts: &Hosts, family: Option<SocketAddr>) -> Endpoints {
+        let collect = |names: &[String], local: Option<SocketAddr>| {
+            names
+                .iter()
+                .filter_map(|name| self.records.get(name))
+                .flatten()
+                .copied()
+                .filter(|addr| local.is_none_or(|a| addr.is_ipv4() == a.is_ipv4()))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        Endpoints {
+            udp: collect(&hosts.udp, family),
+            tcp: collect(&hosts.tcp, None),
+            direct: collect(&hosts.direct, family),
+        }
+    }
+
+    pub(crate) fn apply(&mut self, batch: Answers) -> bool {
+        let mut changed = false;
+        for (name, mut addrs) in batch {
+            let Some(current) = self.records.get_mut(&name) else {
+                continue;
+            };
+            addrs.retain(|a| !a.ip().is_unspecified() && a.port() != 0);
+            addrs.sort_unstable();
+            addrs.dedup();
+            if addrs.is_empty() {
+                log::warn!(
+                    "No usable DNS answer for {name}, retaining {} previous addresses",
+                    current.len()
+                );
+            } else if *current != addrs {
+                *current = addrs;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Cancellation-safe. A slow name cannot block packet handling or replace
+    /// another name's last good answers. Publish one coherent set per pass.
+    pub async fn refresh(&mut self) -> bool {
+        if self.jobs.is_empty() && self.pending.is_empty() {
+            if self.records.is_empty() {
+                return std::future::pending().await;
+            }
+            if let Some(next) = self.next {
+                sleep_until(next).await;
+            }
+            self.next = None;
+            self.pending.extend(self.records.keys().cloned());
+        }
+        loop {
+            while self.jobs.len() < PARALLEL {
+                let Some(name) = self.pending.pop() else {
+                    break;
+                };
+                self.jobs.spawn(async move {
+                    let addrs = match timeout(TIMEOUT, tokio::net::lookup_host(&name)).await {
+                        Ok(Ok(iter)) => iter.map(canonicalize_socket_addr).collect(),
+                        _ => Vec::new(),
+                    };
+                    (name, addrs)
+                });
+            }
+            match self.jobs.join_next().await {
+                Some(Ok((name, addrs))) => {
+                    self.batch.insert(name, addrs);
+                }
+                Some(Err(error)) => log::warn!("DNS task failed: {error}"),
+                None => break,
+            }
+        }
+        self.next.get_or_insert_with(|| Instant::now() + REFRESH);
+        let batch = std::mem::take(&mut self.batch);
+        self.apply(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_answers_are_kept_per_name_and_refreshed_as_sets() {
+        let (_, hosts) = Hosts::parse(
+            &["one.example:90".into(), "two.example:90".into()],
+            &["one.example:90".into()],
+            &[],
+        )
+        .unwrap();
+        let mut dns = Dns::default();
+        dns.track([&hosts]);
+        let a = hosts.udp[0].clone();
+        let b = hosts.udp[1].clone();
+        let mut many: Vec<_> = (1..=64)
+            .map(|i| SocketAddr::from(([192, 0, 2, i], 90)))
+            .collect();
+        let v6 = "[2001:db8::1]:90".parse().unwrap();
+        many.extend([v6, many[0]]);
+        let other = "203.0.113.1:90".parse().unwrap();
+        assert!(dns.apply([(a.clone(), many.clone()), (b.clone(), vec![many[1], other])].into()));
+        let endpoints = dns.endpoints(&hosts, Some(many[0]));
+        assert_eq!(endpoints.udp.len(), 65);
+        assert_eq!(endpoints.tcp.len(), 65);
+        assert_eq!(dns.endpoints(&hosts, Some(v6)).udp, [v6]);
+        many.reverse();
+        assert!(!dns.apply([(a.clone(), many), (b.clone(), vec![])].into()));
+        assert!(dns.apply([(a, vec![other]), (b, vec![])].into()));
+        assert_eq!(
+            dns.endpoints(&hosts, None).udp,
+            ["192.0.2.2:90".parse().unwrap(), other]
+        );
+        assert_eq!(dns.endpoints(&hosts, None).tcp, [other]);
+        dns.track([]);
+        assert!(dns.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn periodic_refresh_uses_the_system_resolver_and_replaces_old_answers() {
+        let (_, hosts) = Hosts::parse(&["localhost:3456".into()], &[], &[]).unwrap();
+        let mut dns = Dns::default();
+        dns.track([&hosts]);
+        assert!(dns.refresh().await);
+        assert!(dns.next.unwrap() > Instant::now());
+        let initial = dns.endpoints(&hosts, None);
+        assert!(initial.udp.iter().any(|a| a.ip().is_loopback()));
+        dns.apply(
+            [(
+                "localhost:3456".into(),
+                vec!["192.0.2.1:3456".parse().unwrap()],
+            )]
+            .into(),
+        );
+        dns.next = Some(Instant::now());
+        assert!(dns.refresh().await);
+        assert_eq!(dns.endpoints(&hosts, None), initial);
+    }
+
+    #[test]
+    fn reject_invalid_specs_without_dns() {
+        for s in [
+            "bad:0",
+            "missing-port",
+            "0.0.0.0:99",
+            "bad@relay:90",
+            "a..b:8",
+            "host:99999",
+            "[::]:80",
+            "1.2.3.400:9",
+        ] {
+            assert!(Hosts::parse(&[s.into()], &[], &[]).is_err(), "{s}");
+        }
+    }
+}

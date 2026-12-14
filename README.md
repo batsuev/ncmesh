@@ -11,6 +11,10 @@ each other through relays and switch paths as latency changes. A route can
 use up to four relays over UDP or TCP. Use `--relay-only` to disable direct
 connections and direct address hints.
 
+Use hostnames or IPs for UDP relays, TCP fallback and direct hints. A domain
+can return multiple addresses. ncmesh refreshes them every 60 seconds and keeps
+the last successful answer in memory if a lookup fails.
+
 ## Try it locally
 
 Install Rust 1.99 or later, a C11 compiler and CMake. Run the following
@@ -32,7 +36,7 @@ Add `ncmesh` to `Cargo.toml`.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.2"
+ncmesh = "0.0.3"
 ```
 
 [MeshService](src/shared/mesh/rust/service.rs) manages connections and messages.

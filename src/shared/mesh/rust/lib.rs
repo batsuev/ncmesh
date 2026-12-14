@@ -2,6 +2,7 @@ use aws_lc_sys as _;
 
 pub mod address;
 pub mod chunk;
+pub mod dns;
 pub mod protobuf;
 pub mod service;
 pub mod store;

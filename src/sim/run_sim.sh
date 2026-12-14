@@ -235,11 +235,13 @@ fi
 # Verify msim-peer-corp can open TCP :443 to relay-fast, while UDP :47620 is 100% dropped by router-corp
 "$ENGINE" exec msim-peer-corp python3 -c '
 import socket, sys
+from packet import Packet
+from relay import Hello
 s = socket.create_connection(("172.28.0.10", 443), timeout=2.0)
 s.close()
 u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 u.settimeout(0.4)
-hello = b"MRY\x00\x01\x00\x00\x00" + (b"\x11" * 48) + (b"\x22" * 16) + (b"\x00" * 56)
+hello = Packet(hello=Hello(node=b"\x11" * 48, nonce=b"\x22" * 16, padding=bytes(58))).encode()
 u.sendto(hello, ("172.28.0.10", 47620))
 try:
     u.recvfrom(2048)
@@ -255,7 +257,7 @@ pass "Phase 0: Verified strict private-subnet isolation & kernel nftables 100% U
 "$ENGINE" exec -d msim-peer-a1 bash -c \
     'mesh-node run --state-dir /state/p1 --name lan-station --relay 172.28.0.10:47620 --print-invite --send-message tier0-from-a1 --send-interval-ms 150 --exit-after-messages 4 > /tmp/p1.log 2>&1'
 
-wait_for_log_pattern msim-peer-a1 /tmp/p1.log '^INVITE mesh://' 80
+wait_for_log_pattern msim-peer-a1 /tmp/p1.log '^INVITE ncmesh://' 80
 P1_INVITE="$("$ENGINE" exec msim-peer-a1 awk '/^INVITE / {print $2; exit}' /tmp/p1.log | tr -d '\r')"
 
 "$ENGINE" exec msim-peer-a2 bash -c \
@@ -264,7 +266,7 @@ P1_INVITE="$("$ENGINE" exec msim-peer-a1 awk '/^INVITE / {print $2; exit}' /tmp/
 wait_for_log_pattern msim-peer-a1 /tmp/p1.log 'MESSAGE .*tier0-from-a2' 80
 wait_for_log_pattern msim-peer-a2 /tmp/p1.log 'Direct\(10\.42\.1\.10:' 80
 wait_for_log_pattern msim-peer-a1 /tmp/p1.log 'Direct\(10\.42\.1\.11:' 80
-pass "Phase 1: Tier 0 same-LAN private IP upgrade (10.42.1.10 <-> 10.42.1.11 via encrypted EndpointHints, zero NAT hairpin)"
+pass "Phase 1: Tier 0 same-LAN private IP upgrade (10.42.1.10 <-> 10.42.1.11 via encrypted Hints, zero NAT hairpin)"
 
 # ==============================================================================
 # Phase 2: Tier 1 Cross-WAN Simultaneous Kernel NAT Hole-Punching + Mid-Session NAT Cut Fallback
@@ -303,7 +305,7 @@ pass "Phase 2b: Mid-session kernel NAT blackout detected; seamlessly fell back t
 # ==============================================================================
 P3_LTE_BARE="$("$ENGINE" exec msim-peer-lte mesh-node address --state-dir /state/p3 --name lte-station | tr -d '\r')"
 if [[ "$P3_LTE_BARE" == *"@"* || "$P3_LTE_BARE" == *"relay="* ]]; then
-    fail "Phase 3: expected bare mesh:// URI without embedded relays, got ${P3_LTE_BARE}"
+    fail "Phase 3: expected bare ncmesh:// URI without embedded relays, got ${P3_LTE_BARE}"
 fi
 
 # LTE station broadcasts ID on both relay-slow (172.28.0.11, ~90ms RTT) and relay-fast (172.28.0.10, ~1ms RTT).
@@ -311,7 +313,7 @@ fi
     'mesh-node run --state-dir /state/p3 --name lte-station --relay 172.28.0.11:47620 --relay 172.28.0.10:47620 --open-peers --discovery-keepalive-ms 600 --send-message lte-cgnat-payload --send-interval-ms 200 --exit-after-messages 8 > /tmp/p3.log 2>&1'
 sleep 0.5
 
-# Traveler starts knowing ONLY relay-slow (172.28.0.11:47620) and dials bare `mesh://<lte_id>`.
+# Traveler starts knowing ONLY relay-slow (172.28.0.11:47620) and dials bare `ncmesh://<lte_id>`.
 "$ENGINE" exec msim-peer-b1 bash -c \
     "mesh-node run --state-dir /state/p3 --relay 172.28.0.11:47620 --connect '${P3_LTE_BARE}' --discovery-keepalive-ms 600 --send-message traveler-to-lte --send-interval-ms 200 --exit-after-messages 8 > /tmp/p3.log 2>&1"
 
@@ -321,7 +323,7 @@ if "$ENGINE" exec msim-peer-b1 grep -q 'Direct(' /tmp/p3.log; then
     fail "Phase 3: Symmetric LTE CGNAT (`masquerade fully-random`) unexpectedly allowed Direct UDP!"
 fi
 wait_for_log_pattern msim-peer-lte /tmp/p3.log 'MESSAGE .*traveler-to-lte' 60
-pass "Phase 3: Symmetric LTE CGNAT blocked UDP hole-punch cleanly; bare mesh:// ID connected on slow relay (.11, ~90ms) and migrated via in-band hints to fast relay (.10, ~1ms)"
+pass "Phase 3: Symmetric LTE CGNAT blocked UDP hole-punch cleanly; bare ncmesh:// ID connected on slow relay (.11, ~90ms) and migrated via in-band hints to fast relay (.10, ~1ms)"
 
 # ==============================================================================
 # Phase 4: 100% UDP-Blocked Corporate Firewall -> Tier-3 TCP (:443) <-> Tier-2 LTE CGNAT UDP
@@ -329,7 +331,7 @@ pass "Phase 3: Symmetric LTE CGNAT blocked UDP hole-punch cleanly; bare mesh:// 
 "$ENGINE" exec -d msim-peer-lte bash -c \
     'mesh-node run --state-dir /state/p4 --name lte-edge --relay 172.28.0.10:47620 --print-invite --send-message from-lte-udp --send-interval-ms 150 --exit-after-messages 4 > /tmp/p4.log 2>&1'
 
-wait_for_log_pattern msim-peer-lte /tmp/p4.log '^INVITE mesh://' 80
+wait_for_log_pattern msim-peer-lte /tmp/p4.log '^INVITE ncmesh://' 80
 P4_INVITE="$("$ENGINE" exec msim-peer-lte awk '/^INVITE / {print $2; exit}' /tmp/p4.log | tr -d '\r')"
 
 # Corporate cockpit passes BOTH --relay (UDP, 100% dropped by router-corp!) and --tcp-relay (:443).
@@ -340,7 +342,7 @@ wait_for_log_pattern msim-peer-corp /tmp/p4.log 'CONNECTED .*RelayedTcp \{ relay
 wait_for_log_pattern msim-peer-corp /tmp/p4.log 'MESSAGE .*from-lte-udp' 60
 wait_for_log_pattern msim-peer-lte /tmp/p4.log 'CONNECTED .*Relayed \{ relay: 172\.28\.0\.10:47620' 60
 wait_for_log_pattern msim-peer-lte /tmp/p4.log 'MESSAGE .*from-corp-tcp443' 60
-pass "Phase 4: 100% UDP-blocked corporate client enrolled via MRP & bridged Tier-3 TCP (:443) <-> Open Relay <-> Symmetric LTE CGNAT Tier-2 UDP"
+pass "Phase 4: 100% UDP-blocked corporate client enrolled & bridged Tier-3 TCP (:443) <-> Open Relay <-> Symmetric LTE CGNAT Tier-2 UDP"
 
 # ==============================================================================
 # Phase 5: Lossy/Jittery WAN (10% packet loss, 15±5ms jitter) + Open-Relay Bandwidth/PPS Cap
@@ -359,7 +361,9 @@ wait_for_log_pattern msim-peer-lte /tmp/p5.log 'MESSAGE .*survived-10pct-loss-b1
 
 # Verify open-relay token-bucket rate-limit enforcement on relay-lossy (`MAX_CIRCUIT_PPS=25`)
 "$ENGINE" exec msim-peer-b1 python3 -c '
-import os, socket, struct, time
+import os, socket
+from packet import Packet, PacketReader
+from relay import Bind, EnrollProbe, Forward, Hello
 
 RELAY = ("172.28.0.12", 47620)
 
@@ -368,33 +372,37 @@ def bind_circuit(tag_byte: int):
     s.settimeout(1.0)
     nid = bytes([tag_byte]) * 48
     nonce = os.urandom(16)
-    hello = b"MRY\x00\x01\x00\x00\x00" + nid + nonce + (b"\x00" * 56)
+    hello = Packet(hello=Hello(node=nid, nonce=nonce, padding=bytes(58))).encode()
     for _ in range(10):
         s.sendto(hello, RELAY)
         try:
-            chal, _ = s.recvfrom(2048)
-            if len(chal) == 128 and chal[:5] == b"MRY\x00\x02":
+            chal = PacketReader(memoryview(s.recvfrom(2048)[0])).get_challenge()
+            if (chal.get_node() == nid
+                    and chal.get_nonce() == nonce
+                    and len(chal.get_generation()) == 8 and len(chal.get_tag()) == 48):
                 break
         except socket.timeout:
             continue
     else:
         raise RuntimeError("relay challenge timeout")
-    gen_and_tag = chal[72:128]
-    bind = b"MRY\x00\x03\x00\x00\x00" + nid + nonce + gen_and_tag + (b"\x00" * 48)
+    bind = Packet(bind=Bind(node=nid, nonce=nonce, generation=chal.get_generation(),
+                            tag=chal.get_tag(), peer=bytes(48))).encode()
     for _ in range(10):
         s.sendto(bind, RELAY)
         try:
-            peers, _ = s.recvfrom(2048)
-            if len(peers) >= 112 and peers[:5] == b"MRY\x00\x04":
-                return s, peers[24:40], nid
+            peers = PacketReader(memoryview(s.recvfrom(2048)[0])).get_peers()
+            if (peers.get_nonce() == nonce
+                    and len(peers.get_circuit()) == 16):
+                return s, peers.get_circuit(), nid
         except socket.timeout:
             continue
     raise RuntimeError("relay bind timeout")
 
 sa, cid_a, id_a = bind_circuit(0x61)
 sb, cid_b, id_b = bind_circuit(0x62)
-inner_mrp = b"MRP\x00\x01\x00\x00\x00" + (b"\x77" * 16) + id_a + id_b + (b"\x00" * 56)
-fwd = b"MRY\x00\x05\x00" + struct.pack(">H", len(inner_mrp)) + cid_b + inner_mrp
+inner = Packet(enroll_probe=EnrollProbe(nonce=b"\x77" * 16, sender=id_a, target=id_b,
+                                      padding=bytes(58))).encode()
+fwd = Packet(forward=Forward(ttl=4, circuit=cid_b, inner=inner)).encode()
 for _ in range(220):
     sa.sendto(fwd, RELAY)
 '
@@ -404,6 +412,6 @@ if (( LOSSY_REJECTED < 20 )); then
     "$ENGINE" logs msim-relay-lossy >&2 || true
     fail "Phase 5: expected open-relay token bucket on msim-relay-lossy to throttle burst (got rejected=${LOSSY_REJECTED})"
 fi
-pass "Phase 5: Completed MRP + 15-fragment PQ R1 handshake over 10%-loss/jitter WAN & verified open-relay token-bucket throttling (rejected=${LOSSY_REJECTED} excess burst packets)"
+pass "Phase 5: Completed enrollment + fragmented PQ R1 handshake over 10%-loss/jitter WAN & verified open-relay token-bucket throttling (rejected=${LOSSY_REJECTED} excess burst packets)"
 
 log "All 6 multi-subnet Docker/Podman simulation phases PASSED."

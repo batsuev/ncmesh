@@ -4,7 +4,7 @@ begin
 /*
   Symbolic model of Layer-2 untrusted UDP relay binding, reflexive endpoint
   discovery, complete 4-flight R1 session establishment + READY activation, and
-  relay-to-direct post-handshake path upgrade ("MRY\0").
+  relay-to-direct post-handshake path upgrade.
 
   Scope: endpoints with persistent long-term signing identities (pk(sk))
   communicating through an untrusted UDP relay and over direct UDP routes
@@ -59,7 +59,7 @@ rule Observe_Relay_Challenge:
   let tag = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $p_cli, idX, rn>) in
   [ TapRChal($p_r, $p_cli, idX, rn, ~ckey, ~rboot) ]
   --[ ObservePath($p_cli) ]->
-  [ Out(<$p_r, $p_cli, <'mry_challenge', idX, rn, tag>>) ]
+  [ Out(<$p_r, $p_cli, <'relay_challenge', idX, rn, tag>>) ]
 
 rule Observe_Path_Challenge:
   let kAB = kdf(root, 'mesh_key_a_to_b', sid)
@@ -76,11 +76,11 @@ rule Client_Send_Hello:
   [ !At(idX, $p_x), Fr(~rn) ]
   -->
   [ PendingBind(idX, $p_x, $p_r, ~rn)
-  , Out(<$p_x, $p_r, <'mry_hello', idX, ~rn>>) ]
+  , Out(<$p_x, $p_r, <'relay_hello', idX, ~rn>>) ]
 
 rule Relay_Answer_Hello:
   [ !HonestRelay(~ckey, ~rboot, $p_r)
-  , In(<$p_cli, $p_r, <'mry_hello', idX, rn>>) ]
+  , In(<$p_cli, $p_r, <'relay_hello', idX, rn>>) ]
   --[ RelayChallengeIssued($p_r, $p_cli, idX, rn) ]->
   [ WireRChal($p_r, $p_cli, idX, rn, ~ckey, ~rboot)
   , TapRChal($p_r, $p_cli, idX, rn, ~ckey, ~rboot) ]
@@ -91,24 +91,24 @@ rule Client_Send_Bind:
   , !Pin(idPeer, vkPeer)
   , WireRChal($p_r, $p_x, idX, ~rn, ~ckey, ~rboot) ]
   -->
-  [ Out(<$p_x, $p_r, <'mry_bind', idX, ~rn, tag, idPeer>>) ]
+  [ Out(<$p_x, $p_r, <'relay_bind', idX, ~rn, tag, idPeer>>) ]
 
 rule Relay_Accept_Bind:
   let expected = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $p_cli, idX, rn>) in
   [ !HonestRelay(~ckey, ~rboot, $p_r)
-  , In(<$p_cli, $p_r, <'mry_bind', idX, rn, expected, idPeer>>)
+  , In(<$p_cli, $p_r, <'relay_bind', idX, rn, expected, idPeer>>)
   , Fr(~cid) ]
   --[ RelayCircuitBound($p_r, $p_cli, idX, ~cid) ]->
   [ !RelaySlot($p_r, idX, $p_cli, ~cid)
   , RelayBindReply($p_r, $p_cli, rn, ~cid, idPeer)
-  , Out(<$p_r, $p_cli, <'mry_peers_empty', rn, ~cid, $p_cli, idPeer>>) ]
+  , Out(<$p_r, $p_cli, <'relay_peers_empty', rn, ~cid, $p_cli, idPeer>>) ]
 
 rule Relay_Reply_Candidate:
   [ RelayBindReply($p_r, $p_cli, rn, ~cid, idPeer)
   , !RelaySlot($p_r, idPeer, $p_peer, ~cidPeer) ]
   --[ Neq($p_cli, $p_peer)
     , RelayDiscovered($p_r, $p_cli, idPeer, ~cidPeer, $p_peer) ]->
-  [ Out(<$p_r, $p_cli, <'mry_peers_one', idPeer, ~cidPeer, $p_peer>>) ]
+  [ Out(<$p_r, $p_cli, <'relay_peers_one', idPeer, ~cidPeer, $p_peer>>) ]
 
 // -------------------------- Full 4-flight R1 + READY session over a relay
 
@@ -124,11 +124,11 @@ rule Initiator_M1_Over_Relay:
   [ !Ltk(idA, skA)
   , !Pin(idB, vkB)
   , !At(idA, $p_a)
-  , In(<$p_r, $p_a, <'mry_peers_one', idB, cidB, $p_adv>>)
+  , In(<$p_r, $p_a, <'relay_peers_one', idB, cidB, $p_adv>>)
   , Fr(~na), Fr(~esk) ]
   --[ Neq(idA, idB) ]->
   [ InitWaitM2(idA, idB, skA, vkB, $p_a, $p_r, cidB, $p_adv, ~na, ~esk, m1)
-  , Out(<$p_a, $p_r, <'mry_fwd', cidB, 'm1', m1>>) ]
+  , Out(<$p_a, $p_r, <'relay_fwd', cidB, 'm1', m1>>) ]
 
 // Flight 2: Responder verifies M1 under A's persistent public key, encapsulates
 // ~ss, signs sid, and waits for M3 before installing any candidate session.
@@ -145,13 +145,13 @@ rule Responder_M2_Over_Relay:
   [ !Ltk(idB, skB)
   , !Pin(idA, vkA)
   , !At(idB, $p_b)
-  , In(<$p_r, $p_b, <'mry_fwd', src_cid, 'm1', m1>>)
+  , In(<$p_r, $p_b, <'relay_fwd', src_cid, 'm1', m1>>)
   , Fr(~nb), Fr(~ss) ]
   --[ Neq(idA, idB)
     , Eq(verify(sig0, <'initiation', h(header)>, vkA), true)
     , ResponderResponded(idB, idA, na, ~nb, sid) ]->
   [ RespWaitM3(idB, idA, vkA, $p_b, $p_r, src_cid, na, ~nb, sid, ~ss, t1)
-  , Out(<$p_b, $p_r, <'mry_fwd', src_cid, 'm2', na, ~nb, ct, sigB, finB>>) ]
+  , Out(<$p_b, $p_r, <'relay_fwd', src_cid, 'm2', na, ~nb, ct, sigB, finB>>) ]
 
 // Flight 3: Initiator authenticates B's M2, signs transcript t1, derives the
 // full 4-flight session root, sends M3, and waits for B's M4 confirmation.
@@ -165,13 +165,13 @@ rule Initiator_M3_Over_Relay:
       root = kdf(ss, 'session_root', h(<t1, sigA, finA>))
   in
   [ InitWaitM2(idA, idB, skA, vkB, $p_a, $p_r, cidB, $p_adv, ~na, ~esk, m1)
-  , In(<$p_r, $p_a, <'mry_fwd', rx_cid2, 'm2', ~na, nb, ct, sigB, finB>>) ]
+  , In(<$p_r, $p_a, <'relay_fwd', rx_cid2, 'm2', ~na, nb, ct, sigB, finB>>) ]
   --[ Eq(verify(sigB, <'responder', sid>, vkB), true)
     , Eq(finB, mac(h(<t0, sigB>), kdf(ss, 'finished_B', sid)))
     , InitiatorConfirmed(idA, idB, ~na, nb, sid, root) ]->
   [ InitWaitM4(idA, idB, $p_a, $p_r, cidB, $p_adv, ~na, nb, sid, root)
   , !SessionRoot(sid, root)
-  , Out(<$p_a, $p_r, <'mry_fwd', cidB, 'm3', sid, sigA, finA>>) ]
+  , Out(<$p_a, $p_r, <'relay_fwd', cidB, 'm3', sid, sigA, finA>>) ]
 
 // Flight 4: Responder authenticates A's M3 (sigA + finA), derives the 4-flight
 // root, installs a Candidate session (waiting for READY), and sends M4.
@@ -180,13 +180,13 @@ rule Responder_M4_Over_Relay:
       ack  = mac(<'accepted', sid>, kdf(root, 'confirm_B', sid))
   in
   [ RespWaitM3(idB, idA, vkA, $p_b, $p_r, src_cid, na, ~nb, sid, ~ss, t1)
-  , In(<$p_r, $p_b, <'mry_fwd', rx_cid3, 'm3', sid, sigA, finA>>) ]
+  , In(<$p_r, $p_b, <'relay_fwd', rx_cid3, 'm3', sid, sigA, finA>>) ]
   --[ Eq(verify(sigA, <'initiator', h(t1)>, vkA), true)
     , Eq(finA, mac(h(<t1, sigA>), kdf(~ss, 'finished_A', sid)))
     , ResponderComplete(idB, idA, sid, root) ]->
   [ RespCandidate(idB, idA, sid, root)
   , !SessionRoot(sid, root)
-  , Out(<$p_b, $p_r, <'mry_fwd', src_cid, 'm4', sid, ack>>) ]
+  , Out(<$p_b, $p_r, <'relay_fwd', src_cid, 'm4', sid, ack>>) ]
 
 // Initiator verifies M4 key confirmation and transmits READY over the relay.
 rule Initiator_Complete_And_Ready_Over_Relay:
@@ -194,12 +194,12 @@ rule Initiator_Complete_And_Ready_Over_Relay:
       ready = <<'ready', '0', sid>, mac(<'ready', '0', sid>, kAB)>
   in
   [ InitWaitM4(idA, idB, $p_a, $p_r, cidB, $p_adv, ~na, nb, sid, root)
-  , In(<$p_r, $p_a, <'mry_fwd', rx_cid4, 'm4', sid,
+  , In(<$p_r, $p_a, <'relay_fwd', rx_cid4, 'm4', sid,
          mac(<'accepted', sid>, kdf(root, 'confirm_B', sid))>>) ]
   --[ InitiatorComplete(idA, idB, ~na, nb, sid, root)
     , RelayedSessionEstablished(idA, idB, sid, $p_r, cidB) ]->
   [ RelayedSession(idA, idB, $p_a, sid, root, $p_adv)
-  , Out(<$p_a, $p_r, <'mry_fwd', cidB, 'rec', ready>>) ]
+  , Out(<$p_a, $p_r, <'relay_fwd', cidB, 'rec', ready>>) ]
 
 // Responder promotes Candidate -> Active only upon receiving authentic READY.
 rule Responder_Activate_On_Ready_Over_Relay:
@@ -208,7 +208,7 @@ rule Responder_Activate_On_Ready_Over_Relay:
   in
   [ RespCandidate(idB, idA, sid, root)
   , !At(idB, $p_b)
-  , In(<$p_r, $p_b, <'mry_fwd', rx_cid5, 'rec', ready>>) ]
+  , In(<$p_r, $p_b, <'relay_fwd', rx_cid5, 'rec', ready>>) ]
   --[ ResponderActivated(idB, idA, sid, root) ]->
   [ !RespEndpoint(idB, idA, sid, root) ]
 

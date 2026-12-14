@@ -1,4 +1,6 @@
 #include "internal.h"
+#include "pb.h"
+#include "../gremlin/session.pb.h"
 #include "mesh/crypto.h"
 
 static const uint8_t MESH_K_EXTRACT[15] = {
@@ -139,19 +141,29 @@ mesh_status mesh_record_seal(uint8_t *out, uint32_t cap, uint32_t *written,
     uint8_t nonce[12];
 
     if (pt_len > MESH_RECORD_MAX_PLAINTEXT ||
-        cap < MESH_RECORD_OVERHEAD + pt_len) {
+        cap < MESH_RECORD_OVERHEAD + pt_len + mesh_control_overhead(type)) {
         return MESH_REJECT;
     }
-    if (mesh_record_header_encode(out, type, direction, sid, number, pt_len,
-                                  limit) != MESH_OK) {
+    uint32_t hdr = mesh_record_prefix(out, type, direction, sid, number, pt_len, limit);
+    if (!hdr)
         return MESH_REJECT;
+    uint8_t control[MESH_NONCE_SIZE + 2];
+    if (mesh_control_overhead(type)) {
+        wire_RecordControl m = {0};
+        if (type == MESH_RECORD_CLOSE)
+            m.reason = PB_BYTES(pt, pt_len);
+        else
+            m.nonce = PB_BYTES(pt, pt_len);
+        if (PB_WRITE(RecordControl, m, control, sizeof control) != pt_len + 2u)
+            return MESH_REJECT;
+        pt = control;
+        pt_len += 2u;
     }
     mesh_nonce(nonce, iv, number);
-    if (mesh_crypto_aead_seal(out + MESH_RECORD_HEADER_SIZE, key, nonce, out,
-                              MESH_RECORD_HEADER_SIZE, pt, pt_len) != MESH_OK) {
+    if (mesh_crypto_aead_seal(out + hdr, key, nonce, out, hdr, pt, pt_len) != MESH_OK) {
         return MESH_REJECT;
     }
-    *written = MESH_RECORD_OVERHEAD + pt_len;
+    *written = hdr + MESH_AEAD_TAG_SIZE + pt_len;
     return MESH_OK;
 }
 
@@ -171,7 +183,20 @@ mesh_status mesh_record_open(uint8_t *pt, uint32_t cap, mesh_record *rec,
         return MESH_REJECT;
     }
     mesh_nonce(nonce, iv, rec->number);
-    return mesh_crypto_aead_open(pt, key, nonce, d, MESH_RECORD_HEADER_SIZE,
-                                 d + MESH_RECORD_HEADER_SIZE,
-                                 rec->plaintext_len);
+    uint32_t aad = (uint32_t)(rec->sealed - d);
+    if (!mesh_control_overhead(rec->type)) {
+        return mesh_crypto_aead_open(pt, key, nonce, d, aad, rec->sealed, rec->plaintext_len);
+    }
+    uint8_t control[MESH_NONCE_SIZE + 2];
+    uint32_t n = rec->plaintext_len + 2u;
+    wire_RecordControl_reader r;
+    if (n > sizeof control ||
+        mesh_crypto_aead_open(control, key, nonce, d, aad, rec->sealed, n) != MESH_OK ||
+        !PB_READ(RecordControl, r, control, n))
+        return MESH_REJECT;
+    struct gremlin_bytes value = rec->type == MESH_RECORD_CLOSE ? r.reason : r.nonce;
+    if (value.len != rec->plaintext_len)
+        return MESH_REJECT;
+    mesh_copy(pt, value.data, rec->plaintext_len);
+    return MESH_OK;
 }

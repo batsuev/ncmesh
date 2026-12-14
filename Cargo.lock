@@ -1164,18 +1164,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f52b00d39961fc5b2736ea853c9cc86238e165017a493d1d5c8eac6bdc4cc273"
 
 [[package]]
-name = "mesh"
-version = "0.1.0-beta.12"
-dependencies = [
- "aws-lc-sys",
- "cc",
- "log",
- "tokio",
-]
-
-[[package]]
 name = "mesh-bench"
-version = "0.1.0-beta.12"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "aws-lc-sys",
@@ -1183,8 +1173,8 @@ dependencies = [
  "clap",
  "env_logger",
  "log",
- "mesh",
  "mesh-relay",
+ "ncmesh",
  "normfs",
  "tempfile",
  "tokio",
@@ -1192,9 +1182,9 @@ dependencies = [
 
 [[package]]
 name = "mesh-napi"
-version = "0.1.0-beta.12"
+version = "0.0.0"
 dependencies = [
- "mesh",
+ "ncmesh",
  "serde",
  "serde_json",
  "tokio",
@@ -1202,38 +1192,38 @@ dependencies = [
 
 [[package]]
 name = "mesh-node"
-version = "0.1.0-beta.12"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
  "env_logger",
  "log",
- "mesh",
+ "ncmesh",
  "tokio",
 ]
 
 [[package]]
 name = "mesh-relay"
-version = "0.1.0-beta.12"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
  "env_logger",
  "log",
- "mesh",
+ "ncmesh",
  "tokio",
 ]
 
 [[package]]
 name = "mesh-test"
-version = "0.1.0-beta.12"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
  "env_logger",
  "log",
- "mesh",
  "mesh-relay",
+ "ncmesh",
  "tempfile",
  "tokio",
 ]
@@ -1247,6 +1237,16 @@ dependencies = [
  "libc",
  "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.1",
+]
+
+[[package]]
+name = "ncmesh"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-sys",
+ "cc",
+ "log",
+ "tokio",
 ]
 
 [[package]]

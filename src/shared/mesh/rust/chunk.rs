@@ -7,24 +7,21 @@ pub const MAX_MESSAGE_CHUNKS: usize = 8;
 pub const REASSEMBLY_TTL_MS: u64 = 3_000;
 pub const DEFAULT_REASSEMBLY_SLOTS: usize = 16;
 
-const RECORD_HEADER_SIZE: usize = 66;
-const RECORD_SID_OFFSET: usize = 8;
-const RECORD_NUMBER_OFFSET: usize = 56;
-
-/// Extracts `(sid, packet_number)` from an outer 66-byte R1 record header.
+/// Borrow metadata from a checked protobuf record.
 pub fn record_wire_meta(datagram: &[u8]) -> Result<([u8; sys::MESH_SID_SIZE], u64), MeshError> {
-    if datagram.len() < RECORD_HEADER_SIZE {
+    let mut sid = [0; sys::MESH_SID_SIZE];
+    let mut number = 0;
+    let len = u32::try_from(datagram.len()).map_err(|_| MeshError::Rejected)?;
+    let rc =
+        unsafe { sys::mesh_record_meta(datagram.as_ptr(), len, sid.as_mut_ptr(), &mut number) };
+    if rc != sys::MESH_OK {
         return Err(MeshError::Rejected);
     }
-    let mut sid = [0u8; sys::MESH_SID_SIZE];
-    sid.copy_from_slice(&datagram[RECORD_SID_OFFSET..RECORD_SID_OFFSET + sys::MESH_SID_SIZE]);
-    let mut num_bytes = [0u8; 8];
-    num_bytes.copy_from_slice(&datagram[RECORD_NUMBER_OFFSET..RECORD_NUMBER_OFFSET + 8]);
-    Ok((sid, u64::from_be_bytes(num_bytes)))
+    Ok((sid, number))
 }
 
 /// Encodes chunk `index` of a `1..=8192`-byte message starting at record number `base`
-/// into `out` (`14 + chunk_len` bytes), returning the total framed plaintext length.
+/// into `out` as a protobuf Chunk, returning the total framed plaintext length.
 pub fn encode_message_chunk(
     base: u64,
     message: &[u8],
@@ -37,27 +34,20 @@ pub fn encode_message_chunk(
         ));
     }
     let idx_u32 = u32::try_from(index).map_err(|_| MeshError::Rejected)?;
-    let mut info = MaybeUninit::<sys::mesh_data>::zeroed();
-    let rc = unsafe {
-        sys::mesh_data_header_encode(
+    let n = unsafe {
+        sys::mesh_data_encode(
             out.as_mut_ptr(),
             base,
+            message.as_ptr(),
             message.len() as u32,
             idx_u32,
             sys::MESH_SESSION_RECORDS,
-            MAX_MESSAGE_SIZE as u32,
-            info.as_mut_ptr(),
         )
     };
-    if rc != sys::MESH_OK {
+    if n == 0 {
         return Err(MeshError::Rejected);
     }
-    let info = unsafe { info.assume_init() };
-    let chunk_len = usize::from(info.payload_len);
-    let offset = index * CHUNK_CAP;
-    out[DATA_HEADER_SIZE..DATA_HEADER_SIZE + chunk_len]
-        .copy_from_slice(&message[offset..offset + chunk_len]);
-    Ok(DATA_HEADER_SIZE + chunk_len)
+    Ok(n as usize)
 }
 
 #[derive(Clone)]
@@ -120,7 +110,7 @@ impl MessageReassembler {
         pt: &[u8],
         now_ms: u64,
     ) -> Result<Option<Vec<u8>>, MeshError> {
-        if pt.len() <= DATA_HEADER_SIZE || pt.len() > DATA_HEADER_SIZE + CHUNK_CAP {
+        if pt.is_empty() || pt.len() > DATA_HEADER_SIZE + CHUNK_CAP {
             return Err(MeshError::Rejected);
         }
         let mut meta = MaybeUninit::<sys::mesh_data>::zeroed();
@@ -138,7 +128,8 @@ impl MessageReassembler {
             return Err(MeshError::Rejected);
         }
         let meta = unsafe { meta.assume_init() };
-        let payload = &pt[DATA_HEADER_SIZE..];
+        let start = usize::from(meta.payload_offset);
+        let payload = &pt[start..start + usize::from(meta.payload_len)];
 
         // Fast path: single-chunk message needs no reassembly buffer.
         if meta.count == 1 {

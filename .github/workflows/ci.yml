@@ -41,7 +41,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang cmake nasm ninja-build
+          sudo apt-get install -y --no-install-recommends clang clang-format cmake nasm ninja-build
 
       - name: Install macOS build tools
         if: runner.os == 'macOS'
@@ -59,7 +59,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Rustfmt and Clippy
+      - name: Rust and protobuf checks
         if: matrix.runner == 'ubuntu-24.04'
         run: make lint
 

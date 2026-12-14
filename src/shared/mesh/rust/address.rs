@@ -15,6 +15,8 @@ pub const DEFAULT_TCP_RELAY_HOSTS: &[&str] = &[
     "relay2.mesh.normacore.dev:443",
 ];
 
+const URI_PREFIX: &str = "ncmesh://";
+
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -117,7 +119,7 @@ pub fn decode_b64url(s: &str, out: &mut [u8]) -> Result<usize, MeshError> {
     Ok(out_idx)
 }
 
-/// 32-byte single-use or TTL-scoped pairing token for `mesh://...?invite=<token>`.
+/// 32-byte single-use or TTL-scoped pairing token for `ncmesh://...?invite=<token>`.
 /// Hand-written `Drop` wipes the secret bytes; `Debug` is intentionally omitted.
 pub struct InviteSecret([u8; sys::MESH_INVITE_SECRET_SIZE]);
 
@@ -220,7 +222,7 @@ impl NodeId {
     }
 }
 
-/// Shareable decentralized Station / peer address (`mesh://<id>[?relay=...&tcp=...&direct=...&invite=...][#<name>]`).
+/// Shareable peer address (`ncmesh://<id>[?relay=...&tcp=...&direct=...&invite=...][#<name>]`).
 ///
 /// When `relays` and `tcp_relays` are empty, callers discover the target via their
 /// default / configured open relays; optional relay and direct hints allow
@@ -307,9 +309,9 @@ impl MeshAddress {
         }
     }
 
-    /// Renders `mesh://<64-char-id>[@relay][?relay=...&tcp=...&direct=...&invite=...][#name]`.
+    /// Renders `ncmesh://<64-char-id>[@relay][?relay=...&tcp=...&direct=...&invite=...][#name]`.
     pub fn to_uri(&self) -> String {
-        let mut out = format!("mesh://{}", self.node_id.to_b64url());
+        let mut out = format!("{URI_PREFIX}{}", self.node_id.to_b64url());
         let mut params: Vec<String> = Vec::new();
 
         if self.relays.len() == 1 {
@@ -340,10 +342,13 @@ impl MeshAddress {
         out
     }
 
-    /// Parses a `mesh://...` URI or bare `<node_id>[#name]`.
+    /// Accepts `ncmesh://` links, previously issued `mesh://` links and bare node IDs.
     pub fn parse(input: &str) -> Result<Self, MeshError> {
         let raw = input.trim();
-        let body = raw.strip_prefix("mesh://").unwrap_or(raw);
+        let body = raw
+            .strip_prefix(URI_PREFIX)
+            .or_else(|| raw.strip_prefix("mesh://"))
+            .unwrap_or(raw);
 
         let (before_frag, frag_opt) = match body.split_once('#') {
             Some((b, f)) => (b, Some(f)),
@@ -364,7 +369,7 @@ impl MeshAddress {
 
         if let Some(r_str) = at_relay_opt {
             let sock: SocketAddr = r_str.parse().map_err(|_| {
-                MeshError::InvalidArgument("invalid @relay SocketAddr in mesh:// URI")
+                MeshError::InvalidArgument("invalid @relay SocketAddr in peer address")
             })?;
             push_unique_addr(&mut addr.relays, canonicalize_socket_addr(sock));
         }
@@ -377,24 +382,24 @@ impl MeshAddress {
                     continue;
                 }
                 let (k, v) = pair.split_once('=').ok_or(MeshError::InvalidArgument(
-                    "malformed query parameter in mesh:// URI",
+                    "malformed query parameter in peer address",
                 ))?;
                 match k {
                     "relay" => {
                         let sock: SocketAddr = v.parse().map_err(|_| {
-                            MeshError::InvalidArgument("invalid relay= SocketAddr in mesh:// URI")
+                            MeshError::InvalidArgument("invalid relay= SocketAddr in peer address")
                         })?;
                         push_unique_addr(&mut addr.relays, canonicalize_socket_addr(sock));
                     }
                     "tcp" => {
                         let sock: SocketAddr = v.parse().map_err(|_| {
-                            MeshError::InvalidArgument("invalid tcp= SocketAddr in mesh:// URI")
+                            MeshError::InvalidArgument("invalid tcp= SocketAddr in peer address")
                         })?;
                         push_unique_addr(&mut addr.tcp_relays, canonicalize_socket_addr(sock));
                     }
                     "direct" | "lan" => {
                         let sock: SocketAddr = v.parse().map_err(|_| {
-                            MeshError::InvalidArgument("invalid direct= SocketAddr in mesh:// URI")
+                            MeshError::InvalidArgument("invalid direct= SocketAddr in peer address")
                         })?;
                         push_unique_addr(&mut addr.direct_addrs, canonicalize_socket_addr(sock));
                     }
@@ -422,5 +427,27 @@ impl fmt::Display for MeshAddress {
 fn push_unique_addr(list: &mut Vec<SocketAddr>, addr: SocketAddr) {
     if !list.contains(&addr) {
         list.push(addr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_peer_links_preserve_hints_and_invites() {
+        let id = NodeId([42; 48]).to_b64url();
+        let hints = "@127.0.0.1:47620?tcp=[::1]:443&direct=127.0.0.1:47611";
+        let token = InviteSecret::generate().unwrap().to_b64url();
+        let link = format!("{id}{hints}&invite={token}#peer");
+        for prefix in ["ncmesh://", "mesh://", ""] {
+            let addr = MeshAddress::parse(&format!("{prefix}{link}")).unwrap();
+            assert!(addr.to_uri() == format!("ncmesh://{link}"));
+            assert_eq!(
+                addr.without_invite().to_uri(),
+                format!("ncmesh://{id}{hints}#peer")
+            );
+        }
+        assert!(MeshAddress::parse(&format!("https://{id}")).is_err());
     }
 }

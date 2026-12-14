@@ -2,7 +2,7 @@
 
 ## Ownership
 
-- Work from the Cargo workspace root. The reusable `mesh` crate lives in
+- Work from the Cargo workspace root. The reusable `ncmesh` crate lives in
   `src/shared/mesh`. Keep it usable as a path dependency without
   sibling repositories, app runtimes or CLI dependencies.
 - The C11 core owns wire codecs and protocol state transitions. Rust owns
@@ -11,8 +11,12 @@
   `rust/sys.rs`, layout checks in `rust/ffi_check.c` and wrapper tests.
 - Keep command-line tools under `src/bin`, language adapters under
   `bindings` and apps under `clients`. Put client code in `clients/shared`
-  once multiple apps use it. The app directories and `protobufs/mesh` are
-  placeholders.
+  once multiple apps use it. The app directories are placeholders.
+- Maintain schemas in `protobufs/mesh` with named Packet fields and enums.
+  Do not use `oneof`. Document each message, direction and field constraints in
+  the schema. Run `make fmt` for four-space indentation and aligned fields.
+  Regenerate with `make protobuf` and `make protobuf-py`.
+  Run `make check`. Keep packet fields borrowed for the lifetime of the input.
 - Track `Cargo.lock`. The AWS-LC include path in the core build script is
   versioned. Check both the Cargo and standalone C builds when changing it.
 

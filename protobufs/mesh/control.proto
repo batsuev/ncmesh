@@ -1,0 +1,186 @@
+syntax = "proto3";
+
+package wire;
+
+import "session.proto";
+
+// Peer -> peer inside Record DATA. Echo each 16-byte nonce from a
+// CHANNEL_PATH_PING as CHANNEL_PATH_PONG on the path it arrived on.
+// The sender compares paired round trips before challenging a new path.
+message PathSample {
+    Channel channel = 1;
+    bytes   nonce   = 2;
+}
+
+// Hints and relay advertisements embed each socket address as Endpoint bytes.
+// An empty byte string means no advertised address for that transport.
+message Endpoint {
+    bytes  ip   = 1; // 4 IPv4 or 16 IPv6 bytes in network order
+    uint32 port = 2; // 1..65535
+}
+
+// Peer -> peer inside Record DATA. Advertise up to eight Endpoints per
+// list for path selection. Relay-only peers send empty address lists.
+message Hints {
+    Channel        channel = 1; // CHANNEL_HINTS
+    uint32         flags   = 2; // bit 0 requests a reply, bit 1 enables RTT sampling
+    repeated bytes direct  = 3; // Endpoint for direct UDP
+    repeated bytes udp     = 4; // Endpoint for a UDP relay
+    repeated bytes tcp     = 5; // Endpoint for a TCP relay
+}
+
+// Dialer -> listener    NeighborHello                    AuthInit x7
+// Listener -> dialer                   NeighborCookie                 AuthReply x7
+// Each side verifies Signed(Auth) before deriving the Control keys.
+
+// Dialing relay -> listener. Request a return-path cookie before sending keys.
+message NeighborHello {
+    bytes node    = 1; // dialing relay's 48-byte ID
+    bytes nonce   = 2; // 16 random bytes for this attempt
+    bytes padding = 3; // 57 zero bytes cover the largest reply
+}
+
+// Listener -> dialing relay. Echo the ID and nonce with a path-bound MAC.
+message NeighborCookie {
+    bytes   node   = 1;
+    bytes   nonce  = 2;
+    fixed64 bucket = 3; // 15-second time bucket
+    bytes   cookie = 4; // 48 bytes
+}
+
+// Dialer -> listener. Repeat the cookie on every piece. Concatenate all
+// seven payloads in index order, then verify Signed(Auth) with the public key.
+message AuthInit {
+    bytes   node    = 1;
+    bytes   nonce   = 2;
+    fixed64 bucket  = 3;
+    bytes   cookie  = 4;
+    uint32  index   = 5; // 0..6
+    bytes   payload = 6; // at most 980 bytes
+}
+
+// Listener -> dialer. Return the listener's Signed(Auth) in seven pieces.
+message AuthReply {
+    bytes  node            = 1; // listener's ID
+    bytes  nonce           = 2; // dialer's nonce
+    bytes  responder_nonce = 3; // 16 bytes
+    uint32 index           = 4; // 0..6
+    bytes  payload         = 5;
+}
+
+// Signed contents of the neighbor exchange. The dialer supplies an ephemeral
+// ML-KEM key. The listener binds its response to both IDs and nonces.
+message Auth {
+    bytes domain          = 1; // mesh/auth/init or mesh/auth/resp
+    bytes signer          = 2;
+    bytes peer            = 3; // dialer ID in the response
+    bytes nonce           = 4;
+    bytes responder_nonce = 5; // response only
+    bytes kem             = 6; // encapsulation key in init, ciphertext in response
+    bytes udp             = 7; // optional Endpoint
+    bytes tcp             = 8; // optional Endpoint
+}
+
+// Origin signature for Auth, LinkState or Presence. Preserve the exact
+// message bytes across hops so recipients can verify the origin.
+message Signed {
+    bytes message    = 1;
+    bytes signature  = 2; // ML-DSA-65 over message
+    bytes public_key = 3; // Auth only, otherwise use the cached origin key
+}
+
+// One hop of authenticated routing traffic. Verify the MAC before dispatch.
+// Forwarded control messages receive a fresh MAC for each neighbor.
+message Authenticated {
+    bytes message = 1; // serialized Control
+    bytes mac     = 2; // first 32 bytes of HMAC-SHA384 over message
+}
+
+// Decode Control.body only after verifying the hop MAC and sequence.
+enum ControlKind {
+    CONTROL_UNSPECIFIED = 0;
+    CONTROL_PING        = 1; // Ping
+    CONTROL_PONG        = 2; // echo the Ping
+    CONTROL_GOSSIP      = 3; // Gossip
+    CONTROL_PUBLIC_KEY  = 4; // Part of a public key
+    CONTROL_LINK_STATE  = 5; // Part of Signed(LinkState)
+    CONTROL_PRESENCE    = 6; // Part of Signed(Presence)
+    CONTROL_QUERY       = 7; // Query
+}
+
+// Reject a source ID that differs from the authenticated neighbor and
+// reject replayed sequence numbers on that link.
+message Control {
+    ControlKind kind     = 1;
+    bytes       source   = 2; // immediate sender's 8-byte relay ID
+    fixed64     sequence = 3;
+    bytes       body     = 4;
+}
+
+// Echo sent_ms unchanged in PONG. The origin measures RTT on its own clock.
+message Ping {
+    fixed64 sent_ms = 1;
+}
+
+// A possible neighbor. Authenticate its identity before routing through it.
+message Advertisement {
+    bytes relay = 1; // 48-byte ID
+    bytes udp   = 2; // optional Endpoint
+    bytes tcp   = 3; // optional Endpoint
+}
+
+// Suggest relay neighbors without broadcasting client presence.
+message Gossip {
+    repeated bytes entries = 1; // serialized Advertisement entries
+}
+
+// Reassemble by sender, kind and id. In v0 a relay key uses two 976-byte
+// parts. A signed update uses up to four parts of at most 1,000 bytes.
+message Part {
+    fixed64 id          = 1;
+    uint32  index       = 2; // zero based
+    uint32  total       = 3; // number of parts
+    bytes   owner       = 4; // 48-byte signer ID for public keys
+    uint32  ttl         = 5; // routing budget for signed updates
+    bytes   destination = 6; // 8-byte destination for routed presence
+    bytes   payload     = 7;
+}
+
+// The route cost is the sum of the advertised link RTTs along the path.
+message Edge {
+    bytes  relay = 1; // 8-byte neighbor ID
+    uint32 cost  = 2; // smoothed RTT, 1..10000 ms
+}
+
+// Flood the newest signed update per origin. Each advertises up to 24
+// neighbors. Expire the update after 45 seconds without a refresh.
+message LinkState {
+    bytes          domain    = 1; // mesh/link-state
+    bytes          origin    = 2; // 48-byte relay ID
+    fixed64        sequence  = 3;
+    bytes          udp       = 4; // optional Endpoint
+    bytes          tcp       = 5; // optional Endpoint
+    repeated bytes neighbors = 6; // serialized Edge entries
+}
+
+// A home relay publishes its signed binding to up to three rendezvous
+// replicas selected by client ID. Replicas cache it for 35 seconds.
+message Presence {
+    bytes   domain   = 1; // mesh/presence
+    bytes   client   = 2; // 48-byte peer ID
+    bytes   home     = 3; // 48-byte signing relay ID
+    uint32  slot     = 4; // destination binding on the home relay
+    bytes   direct   = 5; // optional Endpoint
+    fixed64 sequence = 6;
+}
+
+// Entry relay -> directory replica. Route by destination with a decreasing
+// hop budget. The replica routes matching signed Presence records back to
+// requester. The entry can then offer a circuit in Peers.
+message Query {
+    uint32  ttl         = 1;
+    bytes   destination = 2; // 8-byte replica ID
+    bytes   requester   = 3; // 8-byte entry relay ID
+    fixed64 id          = 4;
+    bytes   target      = 5; // requested 48-byte client ID
+}

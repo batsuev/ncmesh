@@ -42,8 +42,8 @@ This produces a single self-contained binary at `target/release/mesh-relay`.
 Open UDP (and optional Tier-3 `--tcp-listen` TCP) port `47620` or `443`
 inbound/outbound in your server firewall. `mesh-relay` bridges asymmetrically
 across UDP and TCP (`TCP <-> mesh-relay <-> UDP`), so a peer on a UDP-blocked
-firewall can communicate directly with a peer on UDP/LTE. Every `"MRY\0"`
-control and `"MR1\0"` forwarded datagram fits in `<= 1,200` bytes.
+firewall can communicate directly with a peer on UDP/LTE. Every relay
+control and forwarded session datagram fits in `<= 1,200` bytes.
 
 ## Running two federated relays
 

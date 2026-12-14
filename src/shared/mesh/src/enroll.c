@@ -1,5 +1,7 @@
 #include "internal.h"
 #include "mesh/crypto.h"
+#include "pb.h"
+#include "../gremlin/relay.pb.h"
 
 static const uint8_t MESH_ENROLL_COOKIE_DOMAIN[21] = {
     'm', 'e', 's', 'h', '-', 'e', 'n', 'r', 'o', 'l', 'l',
@@ -8,84 +10,75 @@ static const uint8_t MESH_ENROLL_COOKIE_DOMAIN[21] = {
 static const uint8_t MESH_ENROLL_INVITE_DOMAIN[14] = {
     'm', 'e', 's', 'h', '-', 'i', 'n', 'v', 'i', 't', 'e', '-', 'r', '1'};
 
-/*@ requires \valid_read(d + (0 .. 3));
-    assigns \nothing;
-    ensures \result == 0 || \result == 1;
-    ensures \result == 1 <==>
-      (d[0] == 0x4d && d[1] == 0x52 && d[2] == 0x50 && d[3] == 0); */
-static int mesh_enroll_has_magic(const uint8_t *d)
-{
-    return d[0] == 0x4d && d[1] == 0x52 && d[2] == 0x50 && d[3] == 0;
-}
+static const uint8_t enrollment_zeros[58] = {0};
 
-/*@ requires \valid(d + (0 .. 3));
-    assigns d[0 .. 3];
-    ensures d[0] == 0x4d && d[1] == 0x52 && d[2] == 0x50 && d[3] == 0; */
-static void mesh_enroll_put_magic(uint8_t *d)
+static bool read_enroll_probe(wire_EnrollProbe_reader *r, const uint8_t *d, uint32_t n)
 {
-    d[0] = 0x4d;
-    d[1] = 0x52;
-    d[2] = 0x50;
-    d[3] = 0;
+    return packet_read_EnrollProbe(r, d, n) &&
+           packet_size(r->src_len, PACKET_ENROLL_PROBE) == MESH_ENROLL_HELLO_SIZE &&
+           r->nonce.len == 16 && r->sender.len == 48 && r->target.len == 48 &&
+           pb_equal(r->padding, enrollment_zeros, 58);
 }
-
-/*@ requires from <= to <= MESH_UDP_CAP;
-    requires \valid(p + (from .. to - 1));
-    assigns p[from .. to - 1];
-    ensures \forall integer i; from <= i < to ==> p[i] == 0; */
-static void mesh_enroll_zero_range(uint8_t *p, uint32_t from, uint32_t to)
+static bool read_enroll_cookie(wire_EnrollCookie_reader *r, const uint8_t *d, uint32_t n)
 {
-    /*@ loop invariant from <= i <= to;
-        loop invariant \forall integer j; from <= j < i ==> p[j] == 0;
-        loop assigns i, p[from .. to - 1];
-        loop variant to - i; */
-    for (uint32_t i = from; i < to; i++) {
-        p[i] = 0;
-    }
+    return packet_read_EnrollCookie(r, d, n) &&
+           packet_size(r->src_len, PACKET_ENROLL_COOKIE) == MESH_ENROLL_HELLO_SIZE &&
+           r->nonce.len == 16 && r->sender.len == 48 && r->target.len == 48 &&
+           r->generation.len == 8 && r->cookie.len == 48;
 }
-
-/*@ requires from <= to <= MESH_UDP_CAP;
-    requires \valid_read(p + (from .. to - 1));
-    assigns \nothing;
-    ensures \result == 0 || \result == 1;
-    ensures \result == 1 <==>
-      (\forall integer i; from <= i < to ==> p[i] == 0); */
-static int mesh_enroll_range_is_zero(const uint8_t *p, uint32_t from,
-                                     uint32_t to)
+static bool read_enroll_push(wire_EnrollPush_reader *r, const uint8_t *d, uint32_t n)
 {
-    /*@ loop invariant from <= i <= to;
-        loop invariant \forall integer j; from <= j < i ==> p[j] == 0;
-        loop assigns i;
-        loop variant to - i; */
-    for (uint32_t i = from; i < to; i++) {
-        if (p[i] != 0) {
-            return 0;
-        }
-    }
-    return 1;
+    return packet_read_EnrollPush(r, d, n) &&
+           packet_size(r->src_len, PACKET_ENROLL_PUSH) == MESH_ENROLL_PUSH_SIZE &&
+           r->nonce.len == 16 && r->sender.len == 48 && r->generation.len == 8 &&
+           r->cookie.len == 48 &&
+           (r->invite.len == 48 || pb_equal(r->padding, enrollment_zeros, 48)) &&
+           r->part >= 1 && r->part <= 2 && r->key_chunk.len == MESH_ENROLL_PART_SIZE;
+}
+static bool read_enroll_reply(wire_EnrollReply_reader *r, const uint8_t *d, uint32_t n)
+{
+    return packet_read_EnrollReply(r, d, n) &&
+           packet_size(r->src_len, PACKET_ENROLL_REPLY) == MESH_ENROLL_REPLY_SIZE &&
+           r->nonce.len == 16 && r->sender.len == 48 && r->target.len == 48 && r->part >= 1 &&
+           r->part <= 2 && r->key_chunk.len == MESH_ENROLL_PART_SIZE;
 }
 
 uint8_t mesh_enroll_datagram_kind(const uint8_t *d, uint32_t len)
 {
-    uint8_t kind;
-
-    if (len < 5 || len > MESH_RELAY_MAX_INNER || !mesh_enroll_has_magic(d)) {
+    switch (mesh_packet_kind(d, len)) {
+    case PACKET_ENROLL_PROBE: {
+        wire_EnrollProbe_reader r;
+        return read_enroll_probe(&r, d, len) ? MESH_ENROLL_KIND_PROBE : 0;
+    }
+    case PACKET_ENROLL_COOKIE: {
+        wire_EnrollCookie_reader r;
+        return read_enroll_cookie(&r, d, len) ? MESH_ENROLL_KIND_COOKIE : 0;
+    }
+    case PACKET_ENROLL_PUSH: {
+        wire_EnrollPush_reader r;
+        return read_enroll_push(&r, d, len) ? MESH_ENROLL_KIND_PUSH : 0;
+    }
+    case PACKET_ENROLL_REPLY: {
+        wire_EnrollReply_reader r;
+        return read_enroll_reply(&r, d, len) ? MESH_ENROLL_KIND_REPLY : 0;
+    }
+    default:
         return 0;
     }
-    kind = d[4];
-    if ((kind == MESH_ENROLL_KIND_PROBE || kind == MESH_ENROLL_KIND_COOKIE) &&
-        len == MESH_ENROLL_HELLO_SIZE) {
-        return kind;
-    }
-    if (kind == MESH_ENROLL_KIND_PUSH && len == MESH_ENROLL_PUSH_SIZE) {
-        return kind;
-    }
-    if (kind == MESH_ENROLL_KIND_REPLY && len == MESH_ENROLL_REPLY_SIZE) {
-        return kind;
-    }
-    return 0;
 }
 
+mesh_status mesh_enroll_peer(const uint8_t *d, uint32_t len, uint8_t *id)
+{
+    wire_EnrollCookie_reader cookie;
+    wire_EnrollReply_reader reply;
+    if (read_enroll_cookie(&cookie, d, len))
+        mesh_copy(id, cookie.target.data, 48);
+    else if (read_enroll_reply(&reply, d, len))
+        mesh_copy(id, reply.sender.data, 48);
+    else
+        return MESH_REJECT;
+    return MESH_OK;
+}
 /* tag = HMAC(secret, E("mesh-enroll-cookie-r1", boot_id, generation, path,
                         sender_id, target_id, nonce)) */
 /*@ requires 1 <= path_len <= MESH_PATH_MAX_SIZE;
@@ -151,149 +144,101 @@ static void mesh_enroll_invite_tag(uint8_t *tag, const uint8_t *invite_secret,
                             144);
 }
 
-void mesh_enroll_probe_encode(uint8_t *out, const uint8_t *nonce,
-                              const uint8_t *sender_id,
+void mesh_enroll_probe_encode(uint8_t *out, const uint8_t *nonce, const uint8_t *sender_id,
                               const uint8_t *target_id)
 {
-    mesh_enroll_put_magic(out);
-    out[4] = MESH_ENROLL_KIND_PROBE;
-    out[5] = 0;
-    out[6] = 0;
-    out[7] = 0;
-    mesh_copy(out + 8, nonce, MESH_ENROLL_NONCE_SIZE);
-    mesh_copy(out + 24, sender_id, MESH_ID_SIZE);
-    mesh_copy(out + 72, target_id, MESH_ID_SIZE);
-    mesh_enroll_zero_range(out, 120, MESH_ENROLL_HELLO_SIZE);
+    wire_EnrollProbe m = {.nonce = PB_BYTES(nonce, 16),
+                          .sender = PB_BYTES(sender_id, 48),
+                          .target = PB_BYTES(target_id, 48),
+                          .padding = PB_BYTES(enrollment_zeros, 58)};
+    (void)packet_write_EnrollProbe(&m, out, MESH_ENROLL_HELLO_SIZE);
 }
 
 mesh_status mesh_enroll_cookie_issue(const mesh_cookie_keys *k, uint8_t *out,
                                      const uint8_t *probe, uint32_t len,
-                                     const uint8_t *local_id,
-                                     const uint8_t *boot_id,
-                                     const uint8_t *path, uint32_t path_len,
-                                     uint64_t now)
+                                     const uint8_t *local_id, const uint8_t *boot_id,
+                                     const uint8_t *path, uint32_t path_len, uint64_t now)
 {
-    uint8_t tag[MESH_HASH_SIZE];
-
-    if (len != MESH_ENROLL_HELLO_SIZE ||
-        mesh_enroll_datagram_kind(probe, len) != MESH_ENROLL_KIND_PROBE ||
-        !mesh_enroll_range_is_zero(probe, 5, 8) ||
-        !mesh_enroll_range_is_zero(probe, 120, MESH_ENROLL_HELLO_SIZE) ||
-        mesh_is_zero(probe + 8, MESH_ENROLL_NONCE_SIZE) ||
-        mesh_is_zero(probe + 24, MESH_ID_SIZE) ||
-        !mesh_equal(probe + 72, local_id, MESH_ID_SIZE) ||
-        mesh_equal(probe + 24, local_id, MESH_ID_SIZE) || !k->live[0] ||
-        now >= k->expires[0]) {
+    wire_EnrollProbe_reader r;
+    if (!read_enroll_probe(&r, probe, len) || mesh_is_zero(r.nonce.data, 16) ||
+        mesh_is_zero(r.sender.data, 48) || !pb_equal(r.target, local_id, 48) ||
+        pb_equal(r.sender, local_id, 48) || !k->live[0] || now >= k->expires[0])
         return MESH_REJECT;
-    }
-    mesh_enroll_cookie_tag(tag, k->secret[0], boot_id, k->generation[0], path,
-                           path_len, probe + 24, local_id, probe + 8);
-    mesh_enroll_put_magic(out);
-    out[4] = MESH_ENROLL_KIND_COOKIE;
-    out[5] = 0;
-    out[6] = 0;
-    out[7] = 0;
-    mesh_copy(out + 8, probe + 8, MESH_ENROLL_NONCE_SIZE);
-    mesh_copy(out + 24, probe + 24, MESH_ID_SIZE);
-    mesh_copy(out + 72, local_id, MESH_ID_SIZE);
-    mesh_copy(out + 120, k->generation[0], MESH_GENERATION_SIZE);
-    mesh_copy(out + 128, tag, MESH_HASH_SIZE);
-    return MESH_OK;
+    uint8_t tag[48];
+    mesh_enroll_cookie_tag(tag, k->secret[0], boot_id, k->generation[0], path, path_len,
+                           r.sender.data, local_id, r.nonce.data);
+    wire_EnrollCookie m = {.nonce = r.nonce,
+                           .sender = r.sender,
+                           .target = r.target,
+                           .generation = PB_BYTES(k->generation[0], 8),
+                           .cookie = PB_BYTES(tag, 48)};
+    return packet_write_EnrollCookie(&m, out, MESH_ENROLL_HELLO_SIZE) ==
+                   MESH_ENROLL_HELLO_SIZE
+               ? MESH_OK
+               : MESH_REJECT;
 }
 
-mesh_status mesh_enroll_push_encode(uint8_t *out, uint8_t part,
-                                    const uint8_t *cookie_pkt,
-                                    uint32_t cookie_len,
-                                    const uint8_t *sender_id,
-                                    const uint8_t *target_id,
-                                    const uint8_t *nonce,
-                                    const uint8_t *sender_pk,
-                                    uint8_t has_invite,
+mesh_status mesh_enroll_push_encode(uint8_t *out, uint8_t part, const uint8_t *cookie_pkt,
+                                    uint32_t cookie_len, const uint8_t *sender_id,
+                                    const uint8_t *target_id, const uint8_t *nonce,
+                                    const uint8_t *sender_pk, uint8_t has_invite,
                                     const uint8_t *invite_secret)
 {
-    uint32_t pk_off;
-
-    if ((part != 0 && part != 1) || (has_invite != 0 && has_invite != 1) ||
-        cookie_len != MESH_ENROLL_HELLO_SIZE ||
-        mesh_enroll_datagram_kind(cookie_pkt, cookie_len) !=
-            MESH_ENROLL_KIND_COOKIE ||
-        !mesh_enroll_range_is_zero(cookie_pkt, 5, 8) ||
-        mesh_is_zero(nonce, MESH_ENROLL_NONCE_SIZE) ||
-        mesh_is_zero(sender_id, MESH_ID_SIZE) ||
-        mesh_is_zero(target_id, MESH_ID_SIZE) ||
-        mesh_equal(sender_id, target_id, MESH_ID_SIZE) ||
-        !mesh_equal(cookie_pkt + 8, nonce, MESH_ENROLL_NONCE_SIZE) ||
-        !mesh_equal(cookie_pkt + 24, sender_id, MESH_ID_SIZE) ||
-        !mesh_equal(cookie_pkt + 72, target_id, MESH_ID_SIZE)) {
+    wire_EnrollCookie_reader r;
+    if (part > 1 || has_invite > 1 || !read_enroll_cookie(&r, cookie_pkt, cookie_len) ||
+        mesh_is_zero(nonce, 16) || mesh_is_zero(sender_id, 48) ||
+        mesh_is_zero(target_id, 48) || mesh_equal(sender_id, target_id, 48) ||
+        !pb_equal(r.nonce, nonce, 16) || !pb_equal(r.sender, sender_id, 48) ||
+        !pb_equal(r.target, target_id, 48))
         return MESH_REJECT;
-    }
-    mesh_enroll_put_magic(out);
-    out[4] = MESH_ENROLL_KIND_PUSH;
-    out[5] = part;
-    out[6] = has_invite;
-    out[7] = 0;
-    mesh_copy(out + 8, nonce, MESH_ENROLL_NONCE_SIZE);
-    mesh_copy(out + 24, sender_id, MESH_ID_SIZE);
-    mesh_copy(out + 72, cookie_pkt + 120, MESH_GENERATION_SIZE);
-    mesh_copy(out + 80, cookie_pkt + 128, MESH_HASH_SIZE);
-    if (has_invite == 1) {
-        mesh_enroll_invite_tag(out + 128, invite_secret, nonce, sender_id,
-                               target_id);
-    } else {
-        mesh_enroll_zero_range(out, 128, 176);
-    }
-    pk_off = (uint32_t)part * MESH_ENROLL_PART_SIZE;
-    mesh_copy(out + MESH_ENROLL_PUSH_HEADER_SIZE, sender_pk + pk_off,
-              MESH_ENROLL_PART_SIZE);
-    return MESH_OK;
+    wire_EnrollPush m = {.nonce = r.nonce,
+                         .sender = r.sender,
+                         .generation = r.generation,
+                         .cookie = r.cookie,
+                         .part = part + 1u,
+                         .key_chunk = PB_BYTES(sender_pk + part * MESH_ENROLL_PART_SIZE,
+                                               MESH_ENROLL_PART_SIZE)};
+    uint8_t tag[48];
+    if (has_invite) {
+        mesh_enroll_invite_tag(tag, invite_secret, nonce, sender_id, target_id);
+        m.invite = PB_BYTES(tag, 48);
+    } else
+        m.padding = PB_BYTES(enrollment_zeros, 48);
+    return packet_write_EnrollPush(&m, out, MESH_ENROLL_PUSH_SIZE) == MESH_ENROLL_PUSH_SIZE
+               ? MESH_OK
+               : MESH_REJECT;
 }
 
-mesh_status mesh_enroll_push_verify(
-    const mesh_cookie_keys *k, const uint8_t *d, uint32_t len,
-    const uint8_t *local_id, const uint8_t *boot_id, const uint8_t *path,
-    uint32_t path_len, uint64_t now, uint8_t *part_out,
-    uint8_t *has_invite_out, uint8_t *nonce_out, uint8_t *sender_id_out,
-    uint8_t *invite_tag_out, uint8_t *pk_part_out)
+mesh_status mesh_enroll_push_verify(const mesh_cookie_keys *k, const uint8_t *d, uint32_t len,
+                                    const uint8_t *local_id, const uint8_t *boot_id,
+                                    const uint8_t *path, uint32_t path_len, uint64_t now,
+                                    uint8_t *part_out, uint8_t *has_invite_out,
+                                    uint8_t *nonce_out, uint8_t *sender_id_out,
+                                    uint8_t *invite_tag_out, uint8_t *pk_part_out)
 {
-    uint8_t expected_tag[MESH_HASH_SIZE];
+    wire_EnrollPush_reader r;
+    if (!read_enroll_push(&r, d, len) || mesh_is_zero(r.nonce.data, 16) ||
+        mesh_is_zero(r.sender.data, 48) || pb_equal(r.sender, local_id, 48))
+        return MESH_REJECT;
     uint32_t g;
-
-    if (len != MESH_ENROLL_PUSH_SIZE ||
-        mesh_enroll_datagram_kind(d, len) != MESH_ENROLL_KIND_PUSH ||
-        (d[5] != 0 && d[5] != 1) || (d[6] != 0 && d[6] != 1) || d[7] != 0 ||
-        mesh_is_zero(d + 8, MESH_ENROLL_NONCE_SIZE) ||
-        mesh_is_zero(d + 24, MESH_ID_SIZE) ||
-        mesh_equal(d + 24, local_id, MESH_ID_SIZE)) {
+    for (g = 0; g < 2; g++)
+        if (k->live[g] && now < k->expires[g] && pb_equal(r.generation, k->generation[g], 8))
+            break;
+    if (g == 2)
         return MESH_REJECT;
-    }
-    if (d[6] == 0 && !mesh_enroll_range_is_zero(d, 128, 176)) {
+    uint8_t tag[48];
+    mesh_enroll_cookie_tag(tag, k->secret[g], boot_id, k->generation[g], path, path_len,
+                           r.sender.data, local_id, r.nonce.data);
+    if (!mesh_crypto_equal(tag, r.cookie.data, 48))
         return MESH_REJECT;
-    }
-    if (k->live[0] && now < k->expires[0] &&
-        mesh_equal(d + 72, k->generation[0], MESH_GENERATION_SIZE)) {
-        g = 0;
-    } else if (k->live[1] && now < k->expires[1] &&
-               mesh_equal(d + 72, k->generation[1], MESH_GENERATION_SIZE)) {
-        g = 1;
-    } else {
-        return MESH_REJECT;
-    }
-    mesh_enroll_cookie_tag(expected_tag, k->secret[g], boot_id,
-                           k->generation[g], path, path_len, d + 24, local_id,
-                           d + 8);
-    if (!mesh_crypto_equal(expected_tag, d + 80, MESH_HASH_SIZE)) {
-        return MESH_REJECT;
-    }
-    *part_out = d[5];
-    *has_invite_out = d[6];
-    mesh_copy(nonce_out, d + 8, MESH_ENROLL_NONCE_SIZE);
-    mesh_copy(sender_id_out, d + 24, MESH_ID_SIZE);
-    mesh_copy(invite_tag_out, d + 128, MESH_HASH_SIZE);
-    mesh_copy(pk_part_out, d + MESH_ENROLL_PUSH_HEADER_SIZE,
-              MESH_ENROLL_PART_SIZE);
+    *part_out = (uint8_t)(r.part - 1u);
+    *has_invite_out = (uint8_t)(r.invite.len == 48);
+    mesh_copy(nonce_out, r.nonce.data, 16);
+    mesh_copy(sender_id_out, r.sender.data, 48);
+    mesh_copy(invite_tag_out, r.invite.len == 48 ? r.invite.data : enrollment_zeros, 48);
+    mesh_copy(pk_part_out, r.key_chunk.data, MESH_ENROLL_PART_SIZE);
     return MESH_OK;
 }
-
 mesh_status mesh_enroll_invite_check(const uint8_t *invite_secret,
                                      const uint8_t *nonce,
                                      const uint8_t *sender_id,
@@ -308,54 +253,38 @@ mesh_status mesh_enroll_invite_check(const uint8_t *invite_secret,
                : MESH_REJECT;
 }
 
-mesh_status mesh_enroll_reply_encode(uint8_t *out, uint8_t part,
-                                     const uint8_t *nonce,
-                                     const uint8_t *local_id,
-                                     const uint8_t *recipient_id,
+mesh_status mesh_enroll_reply_encode(uint8_t *out, uint8_t part, const uint8_t *nonce,
+                                     const uint8_t *local_id, const uint8_t *recipient_id,
                                      const uint8_t *local_pk)
 {
-    uint32_t pk_off;
-
-    if (part != 0 && part != 1) {
+    if (part > 1)
         return MESH_REJECT;
-    }
-    mesh_enroll_put_magic(out);
-    out[4] = MESH_ENROLL_KIND_REPLY;
-    out[5] = part;
-    out[6] = 0;
-    out[7] = 0;
-    mesh_copy(out + 8, nonce, MESH_ENROLL_NONCE_SIZE);
-    mesh_copy(out + 24, local_id, MESH_ID_SIZE);
-    mesh_copy(out + 72, recipient_id, MESH_ID_SIZE);
-    mesh_enroll_zero_range(out, 120, MESH_ENROLL_REPLY_HEADER_SIZE);
-    pk_off = (uint32_t)part * MESH_ENROLL_PART_SIZE;
-    mesh_copy(out + MESH_ENROLL_REPLY_HEADER_SIZE, local_pk + pk_off,
-              MESH_ENROLL_PART_SIZE);
-    return MESH_OK;
+    wire_EnrollReply m = {.nonce = PB_BYTES(nonce, 16),
+                          .sender = PB_BYTES(local_id, 48),
+                          .target = PB_BYTES(recipient_id, 48),
+                          .part = part + 1u,
+                          .key_chunk = PB_BYTES(local_pk + part * MESH_ENROLL_PART_SIZE,
+                                                MESH_ENROLL_PART_SIZE)};
+    return packet_write_EnrollReply(&m, out, MESH_ENROLL_REPLY_SIZE) == MESH_ENROLL_REPLY_SIZE
+               ? MESH_OK
+               : MESH_REJECT;
 }
 
 mesh_status mesh_enroll_reply_decode(const uint8_t *d, uint32_t len,
                                      const uint8_t *expected_nonce,
                                      const uint8_t *expected_sender_id,
-                                     const uint8_t *local_id,
-                                     uint8_t *part_out, uint8_t *pk_part_out)
+                                     const uint8_t *local_id, uint8_t *part_out,
+                                     uint8_t *pk_part_out)
 {
-    if (len != MESH_ENROLL_REPLY_SIZE ||
-        mesh_enroll_datagram_kind(d, len) != MESH_ENROLL_KIND_REPLY ||
-        (d[5] != 0 && d[5] != 1) || d[6] != 0 || d[7] != 0 ||
-        !mesh_enroll_range_is_zero(d, 120, MESH_ENROLL_REPLY_HEADER_SIZE) ||
-        !mesh_equal(d + 8, expected_nonce, MESH_ENROLL_NONCE_SIZE) ||
-        !mesh_equal(d + 24, expected_sender_id, MESH_ID_SIZE) ||
-        !mesh_equal(d + 72, local_id, MESH_ID_SIZE) ||
-        mesh_equal(expected_sender_id, local_id, MESH_ID_SIZE)) {
+    wire_EnrollReply_reader r;
+    if (!read_enroll_reply(&r, d, len) || !pb_equal(r.nonce, expected_nonce, 16) ||
+        !pb_equal(r.sender, expected_sender_id, 48) || !pb_equal(r.target, local_id, 48) ||
+        mesh_equal(expected_sender_id, local_id, 48))
         return MESH_REJECT;
-    }
-    *part_out = d[5];
-    mesh_copy(pk_part_out, d + MESH_ENROLL_REPLY_HEADER_SIZE,
-              MESH_ENROLL_PART_SIZE);
+    *part_out = (uint8_t)(r.part - 1u);
+    mesh_copy(pk_part_out, r.key_chunk.data, MESH_ENROLL_PART_SIZE);
     return MESH_OK;
 }
-
 mesh_status mesh_enroll_key_check(const uint8_t *pk, const uint8_t *expected_id,
                                   const uint8_t *local_id)
 {

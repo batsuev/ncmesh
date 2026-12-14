@@ -21,27 +21,6 @@ void mesh_flight_commitment(uint8_t *out, uint8_t flight,
     mesh_crypto_sha384_2(out, prefix, 29, logical, len);
 }
 
-mesh_status mesh_fragment_encode(uint8_t *out, uint32_t *written,
-                                 uint8_t flight, uint8_t index,
-                                 const uint8_t *logical, uint32_t len,
-                                 const uint8_t *na, const uint8_t *commitment,
-                                 const uint8_t *generation, const uint8_t *tag)
-{
-    mesh_fragment info;
-
-    if (flight < 1 || flight > 4 || len != mesh_flight_length(flight)) {
-        return MESH_REJECT;
-    }
-    if (mesh_fragment_header_encode(out, flight, index, na, commitment,
-                                    generation, tag, &info) != MESH_OK) {
-        return MESH_REJECT;
-    }
-    mesh_copy(out + MESH_FRAGMENT_HEADER_SIZE,
-              logical + (uint32_t)info.index * MESH_CHUNK, info.payload_len);
-    *written = MESH_FRAGMENT_HEADER_SIZE + info.payload_len;
-    return MESH_OK;
-}
-
 void mesh_assembly_reset(mesh_assembly *a)
 {
     a->active = 0;
@@ -74,7 +53,7 @@ mesh_status mesh_assembly_start(mesh_assembly *a, uint8_t flight,
     a->deadline = deadline;
     a->flight = flight;
     a->total = total;
-    a->count = (uint8_t)((total + (MESH_CHUNK - 1)) / MESH_CHUNK);
+    a->count = (uint8_t)((total + (MESH_FLIGHT_CHUNK - 1)) / MESH_FLIGHT_CHUNK);
     a->active = 1;
     return MESH_OK;
 }
@@ -107,20 +86,16 @@ mesh_status mesh_assembly_add(mesh_assembly *a, const uint8_t *d, uint32_t len,
         return MESH_REJECT;
     }
     if (mesh_fragment_decode(d, len, &f) != MESH_OK || f.flight != a->flight ||
-        !mesh_equal(d + MESH_FRAGMENT_NA_OFFSET, a->na, MESH_NONCE_SIZE) ||
-        !mesh_equal(d + MESH_FRAGMENT_COMMITMENT_OFFSET, a->commitment,
-                    MESH_HASH_SIZE)) {
+        !mesh_equal(f.nonce, a->na, MESH_NONCE_SIZE) ||
+        !mesh_equal(f.commitment, a->commitment, MESH_HASH_SIZE)) {
         return MESH_REJECT;
     }
-    off = (uint32_t)f.index * MESH_CHUNK;
+    off = (uint32_t)f.index * MESH_FLIGHT_CHUNK;
     if (a->have[f.index]) {
         /* The first bytes at a position stay; only an exact repeat passes. */
-        return mesh_equal(a->data + off, d + MESH_FRAGMENT_HEADER_SIZE,
-                          f.payload_len)
-                   ? MESH_OK
-                   : MESH_REJECT;
+        return mesh_equal(a->data + off, f.payload, f.payload_len) ? MESH_OK : MESH_REJECT;
     }
-    mesh_copy(a->data + off, d + MESH_FRAGMENT_HEADER_SIZE, f.payload_len);
+    mesh_copy(a->data + off, f.payload, f.payload_len);
     a->have[f.index] = 1;
     if (!mesh_assembly_full(a)) {
         return MESH_OK;
@@ -347,16 +322,14 @@ mesh_status mesh_cookie_issue(const mesh_cookie_keys *k, uint8_t *out,
 {
     uint8_t tag[48];
 
-    if (mesh_probe_check(probe, len) != MESH_OK || !k->live[0] ||
+    mesh_admission a;
+    if (mesh_admission_read(probe, len, MESH_KIND_PROBE, &a) != MESH_OK || !k->live[0] ||
         now >= k->expires[0]) {
         return MESH_REJECT;
     }
-    mesh_cookie_tag(tag, k->secret[0], node_id, boot_id, k->generation[0], path,
-                    path_len, probe + MESH_PROBE_NA_OFFSET,
-                    probe + MESH_PROBE_COMMITMENT_OFFSET);
-    mesh_cookie_encode(out, probe + MESH_PROBE_NA_OFFSET,
-                       probe + MESH_PROBE_COMMITMENT_OFFSET, k->generation[0],
-                       tag);
+    mesh_cookie_tag(tag, k->secret[0], node_id, boot_id, k->generation[0], path, path_len,
+                    a.nonce, a.commitment);
+    mesh_cookie_encode(out, a.nonce, a.commitment, k->generation[0], tag);
     return MESH_OK;
 }
 
@@ -374,22 +347,17 @@ mesh_status mesh_cookie_verify(const mesh_cookie_keys *k,
         return MESH_REJECT;
     }
     if (k->live[0] && now < k->expires[0] &&
-        mesh_equal(fragment + MESH_FRAGMENT_GENERATION_OFFSET, k->generation[0],
-                   MESH_GENERATION_SIZE)) {
+        mesh_equal(f.generation, k->generation[0], MESH_GENERATION_SIZE)) {
         g = 0;
     } else if (k->live[1] && now < k->expires[1] &&
-               mesh_equal(fragment + MESH_FRAGMENT_GENERATION_OFFSET,
-                          k->generation[1], MESH_GENERATION_SIZE)) {
+               mesh_equal(f.generation, k->generation[1], MESH_GENERATION_SIZE)) {
         g = 1;
     } else {
         return MESH_REJECT;
     }
-    mesh_cookie_tag(tag, k->secret[g], node_id, boot_id, k->generation[g], path,
-                    path_len, fragment + MESH_FRAGMENT_NA_OFFSET,
-                    fragment + MESH_FRAGMENT_COMMITMENT_OFFSET);
-    return mesh_crypto_equal(tag, fragment + MESH_FRAGMENT_TAG_OFFSET, 48)
-               ? MESH_OK
-               : MESH_REJECT;
+    mesh_cookie_tag(tag, k->secret[g], node_id, boot_id, k->generation[g], path, path_len,
+                    f.nonce, f.commitment);
+    return mesh_crypto_equal(tag, f.tag, 48) ? MESH_OK : MESH_REJECT;
 }
 
 void mesh_bucket_init(mesh_bucket *b, uint32_t capacity, uint64_t interval_ms,

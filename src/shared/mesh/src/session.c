@@ -76,7 +76,7 @@ static void mesh_slot_shorten(mesh_slot *t, uint64_t now)
     ensures mesh_slot_valid(t);
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
-      *written == MESH_RECORD_OVERHEAD + pt_len && *written <= cap; */
+      pt_len + 16 <= *written <= MESH_RECORD_OVERHEAD + pt_len + 2 && *written <= cap; */
 static mesh_status mesh_slot_seal(mesh_slot *t, uint8_t *out, uint32_t cap,
                                   uint32_t *written, uint8_t type,
                                   uint8_t direction, const uint8_t *pt,
@@ -125,7 +125,7 @@ static mesh_status mesh_slot_seal(mesh_slot *t, uint8_t *out, uint32_t cap,
     ensures mesh_aggregate_valid(aggregate);
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==> rec->plaintext_len <= cap &&
-      len == MESH_RECORD_OVERHEAD + rec->plaintext_len &&
+      rec->plaintext_len + 16 <= len <= MESH_UDP_CAP &&
       1 <= rec->type <= 7;
     ensures \result == MESH_OK ==> role == MESH_ROLE_CANDIDATE ==>
       rec->type == MESH_RECORD_READY; */
@@ -240,7 +240,7 @@ static void mesh_session_shorten_slot(mesh_session *s, uint8_t k, uint64_t now)
     ensures mesh_session_valid(s);
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
-      *written == MESH_RECORD_OVERHEAD + pt_len && *written <= cap; */
+      pt_len + 16 <= *written <= MESH_RECORD_OVERHEAD + pt_len + 2 && *written <= cap; */
 static mesh_status mesh_session_seal_slot(mesh_session *s, uint8_t k,
                                           uint8_t *out, uint32_t cap,
                                           uint32_t *written, uint8_t type,
@@ -273,7 +273,7 @@ static mesh_status mesh_session_seal_slot(mesh_session *s, uint8_t k,
     ensures mesh_aggregate_valid(aggregate);
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==> rec->plaintext_len <= cap &&
-      len == MESH_RECORD_OVERHEAD + rec->plaintext_len &&
+      rec->plaintext_len + 16 <= len <= MESH_UDP_CAP &&
       1 <= rec->type <= 7;
     ensures \result == MESH_OK ==> role == MESH_ROLE_CANDIDATE ==>
       rec->type == MESH_RECORD_READY; */
@@ -358,28 +358,24 @@ static void mesh_session_retire_current(mesh_session *s, uint64_t now)
     }
 }
 
-/* The slot whose session id is at d[8 .. 56), or MESH_NO_SLOT. */
+/* The slot matching the borrowed session id, or MESH_NO_SLOT. */
 /*@ requires mesh_session_valid(s);
-    requires \valid_read(d + (0 .. 65));
+    requires \valid_read(d + (0 .. 47));
     assigns \nothing;
     ensures \result <= 3;
     ensures \result < 3 ==> (\result == s->current ||
       \result == s->candidate || \result == s->previous); */
 static uint8_t mesh_session_find(const mesh_session *s, const uint8_t *d)
 {
-    if (s->current < MESH_NO_SLOT &&
-        mesh_equal(d + MESH_RECORD_SID_OFFSET, s->slot[s->current].sid,
-                   MESH_SID_SIZE)) {
+    if (s->current < MESH_NO_SLOT && mesh_equal(d, s->slot[s->current].sid, MESH_SID_SIZE)) {
         return s->current;
     }
     if (s->candidate < MESH_NO_SLOT &&
-        mesh_equal(d + MESH_RECORD_SID_OFFSET, s->slot[s->candidate].sid,
-                   MESH_SID_SIZE)) {
+        mesh_equal(d, s->slot[s->candidate].sid, MESH_SID_SIZE)) {
         return s->candidate;
     }
     if (s->previous < MESH_NO_SLOT &&
-        mesh_equal(d + MESH_RECORD_SID_OFFSET, s->slot[s->previous].sid,
-                   MESH_SID_SIZE)) {
+        mesh_equal(d, s->slot[s->previous].sid, MESH_SID_SIZE)) {
         return s->previous;
     }
     return MESH_NO_SLOT;
@@ -525,10 +521,9 @@ mesh_status mesh_session_open(mesh_session *s, mesh_aggregate *aggregate,
     uint8_t role;
     uint8_t i;
 
-    if (len < MESH_RECORD_OVERHEAD) {
+    if (mesh_record_read(d, len, rec) != MESH_OK)
         return MESH_REJECT;
-    }
-    i = mesh_session_find(s, d);
+    i = mesh_session_find(s, rec->sid);
     if (i >= MESH_NO_SLOT) {
         return MESH_REJECT;
     }

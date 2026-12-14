@@ -64,7 +64,7 @@ rule Reveal_Relay:
 // -------------------------- Authenticated Relay Peering & Two-Way Signed LSAs
 
 rule Relay_Establish_Neighbor_And_Emit_Lsa:
-  let lsa = <'mrf_lsa_v1', ridU, ridV, $cost>
+  let lsa = <'link_state', ridU, ridV, $cost>
       sig = sign(lsa, rskU)
   in
   [ !RelayLtk(ridU, rskU)
@@ -75,8 +75,8 @@ rule Relay_Establish_Neighbor_And_Emit_Lsa:
   , Out(<lsa, sig>) ]
 
 rule Relay_Accept_TwoWay_Graph_Edge:
-  let lsaUV = <'mrf_lsa_v1', ridU, ridV, costUV>
-      lsaVU = <'mrf_lsa_v1', ridV, ridU, costVU>
+  let lsaUV = <'link_state', ridU, ridV, costUV>
+      lsaVU = <'link_state', ridV, ridU, costVU>
   in
   [ !RelayLtk(ridObs, rskObs)
   , !RelayPin(ridU, rvkU)
@@ -93,7 +93,7 @@ rule Relay_Accept_TwoWay_Graph_Edge:
 // reciprocal signed adjacency from `ridV` allows a Sybil relay `ridU` to claim
 // a 1-ms link directly into honest `ridV`.
 rule Loophole_Accept_OneWay_Lsa:
-  let lsaUV = <'mrf_lsa_v1', ridU, ridV, costUV> in
+  let lsaUV = <'link_state', ridU, ridV, costUV> in
   [ !RelayLtk(ridObs, rskObs)
   , !RelayPin(ridU, rvkU)
   , !RelayPin(ridV, rvkV)
@@ -107,7 +107,7 @@ rule Loophole_Accept_OneWay_Lsa:
 // --------------------- Client Bind & Signed HRW Rendezvous Presence Records
 
 rule Relay_Bind_Local_Client_And_Publish_Presence:
-  let pres = <'mrf_presence_v1', idCli, ridHome, $slot>
+  let pres = <'presence', idCli, ridHome, $slot>
       psig = sign(pres, rskHome)
   in
   [ !RelayLtk(ridHome, rskHome)
@@ -119,7 +119,7 @@ rule Relay_Bind_Local_Client_And_Publish_Presence:
   , Out(<pres, psig>) ]
 
 rule Relay_Verify_Remote_Presence_And_Bridge:
-  let pres = <'mrf_presence_v1', idPeer, ridHome, $slot> in
+  let pres = <'presence', idPeer, ridHome, $slot> in
   [ !RelayLtk(ridEntry, rskEntry)
   , !RelayPin(ridHome, rvkHome)
   , !ClientPin(idPeer, vkPeer)
@@ -130,7 +130,7 @@ rule Relay_Verify_Remote_Presence_And_Bridge:
     , PresenceVerified(ridEntry, idPeer, ridHome, $slot)
     , BridgeCircuitIssued(ridEntry, idPeer, ridHome, $slot, ~vcid) ]->
   [ !BridgeSlot(ridEntry, ~vcid, ridHome, $slot)
-  , Out(<'mry_peers_bridge', ridEntry, idPeer, ~vcid>) ]
+  , Out(<'relay_peers_bridge', ridEntry, idPeer, ~vcid>) ]
 
 // --------- Strict Hop-TTL Multi-Hop TRUNK_FORWARD (`ttl3 -> ttl2 -> ttl1 -> ttl0`)
 
@@ -143,7 +143,7 @@ rule Relay_Ingress_Wrap_To_Trunk:
   --[ Neq(ridEntry, ridDst)
     , RelayIngressWrapped(ridEntry, ridDst, 'ttl3') ]->
   [ WireTrunk('ttl3', ridEntry, ridDst, $srcSlot, $dstSlot, inner)
-  , Out(<'mry_trunk_hdr', 'ttl3', ridEntry, ridDst, $srcSlot, $dstSlot>) ]
+  , Out(<'relay_trunk_hdr', 'ttl3', ridEntry, ridDst, $srcSlot, $dstSlot>) ]
 
 rule Relay_Transit_Step_Ttl3_To_Ttl2:
   [ !GraphEdge(ridMid, ridMid, ridNext)
@@ -154,7 +154,7 @@ rule Relay_Transit_Step_Ttl3_To_Ttl2:
     , Neq(ridMid, ridDst)
     , RelayTransited(ridMid, 'ttl3', 'ttl2') ]->
   [ WireTrunk('ttl2', ridSrc, ridDst, $sSlot, $dSlot, inner)
-  , Out(<'mry_trunk_hdr', 'ttl2', ridSrc, ridDst, $sSlot, $dSlot>) ]
+  , Out(<'relay_trunk_hdr', 'ttl2', ridSrc, ridDst, $sSlot, $dSlot>) ]
 
 rule Relay_Transit_Step_Ttl2_To_Ttl1:
   [ !GraphEdge(ridMid2, ridMid2, ridNext)
@@ -165,23 +165,23 @@ rule Relay_Transit_Step_Ttl2_To_Ttl1:
     , Neq(ridMid2, ridDst)
     , RelayTransited(ridMid2, 'ttl2', 'ttl1') ]->
   [ WireTrunk('ttl1', ridSrc, ridDst, $sSlot, $dSlot, inner)
-  , Out(<'mry_trunk_hdr', 'ttl1', ridSrc, ridDst, $sSlot, $dSlot>) ]
+  , Out(<'relay_trunk_hdr', 'ttl1', ridSrc, ridDst, $sSlot, $dSlot>) ]
 
 // Network-injected transit header check (`hop_ttl >= 2`: only `'ttl3'` or `'ttl2'`
 // are ever accepted by `mesh_relay_trunk_step`; `'ttl1'` and `'ttl0'` are dropped).
 rule Relay_Transit_Net_Ttl3:
   [ !GraphEdge(ridMid, ridMid, ridNext)
-  , In(<'mry_trunk_probe', 'ttl3', $ridSrc, $ridDst, $sSlot, $dSlot, $tag>) ]
+  , In(<'relay_trunk_probe', 'ttl3', $ridSrc, $ridDst, $sSlot, $dSlot, $tag>) ]
   --[ Neq($ridSrc, $ridDst)
     , RelayTransited(ridMid, 'ttl3', 'ttl2') ]->
-  [ Out(<'mry_trunk_probe', 'ttl2', $ridSrc, $ridDst, $sSlot, $dSlot, $tag>) ]
+  [ Out(<'relay_trunk_probe', 'ttl2', $ridSrc, $ridDst, $sSlot, $dSlot, $tag>) ]
 
 rule Relay_Transit_Net_Ttl2:
   [ !GraphEdge(ridMid, ridMid, ridNext)
-  , In(<'mry_trunk_probe', 'ttl2', $ridSrc, $ridDst, $sSlot, $dSlot, $tag>) ]
+  , In(<'relay_trunk_probe', 'ttl2', $ridSrc, $ridDst, $sSlot, $dSlot, $tag>) ]
   --[ Neq($ridSrc, $ridDst)
     , RelayTransited(ridMid, 'ttl2', 'ttl1') ]->
-  [ Out(<'mry_trunk_probe', 'ttl1', $ridSrc, $ridDst, $sSlot, $dSlot, $tag>) ]
+  [ Out(<'relay_trunk_probe', 'ttl1', $ridSrc, $ridDst, $sSlot, $dSlot, $tag>) ]
 
 rule Relay_Egress_Deliver_Ttl2:
   [ !LocalSlot(ridDst, $dstSlot, idDst, dstCid)
@@ -190,7 +190,7 @@ rule Relay_Egress_Deliver_Ttl2:
   --[ Neq(ridSrc, ridDst)
     , RelayEgressDelivered(ridDst, idDst, 'ttl2', 'ttl1') ]->
   [ !BridgeSlot(ridDst, ~rev_vcid, ridSrc, $srcSlot)
-  , Out(<'mry_deliver_hdr', ridDst, idDst, ~rev_vcid, 'ttl1'>) ]
+  , Out(<'relay_deliver_hdr', ridDst, idDst, ~rev_vcid, 'ttl1'>) ]
 
 // ----------------- End-to-End 4-Flight R1 Session Over Multi-Hop Relay Chain
 
@@ -203,12 +203,12 @@ rule Initiator_M1_Multihop:
   [ !ClientLtk(idA, skA)
   , !ClientPin(idB, vkB)
   , !ClientBoundAt(idA, ridA, cidA)
-  , In(<'mry_peers_bridge', ridA, idB, vcidB>)
+  , In(<'relay_peers_bridge', ridA, idB, vcidB>)
   , Fr(~na), Fr(~esk) ]
   --[ Neq(idA, idB) ]->
   [ InitWaitM2(idA, idB, skA, vkB, ridA, ~na, ~esk, m1)
   , WireFwd(ridA, vcidB, 'ttl4', <'m1', m1>)
-  , Out(<'mry_fwd', ridA, 'ttl4', <'m1', m1>>) ]
+  , Out(<'relay_fwd', ridA, 'ttl4', <'m1', m1>>) ]
 
 rule Responder_M2_Multihop:
   let header = <'mesh_session_r1', idA, idB, na, ek>
@@ -223,13 +223,13 @@ rule Responder_M2_Multihop:
   [ !ClientLtk(idB, skB)
   , !ClientPin(idA, vkA)
   , !ClientBoundAt(idB, ridB, cidB)
-  , In(<'mry_deliver', ridB, idB, rev_vcid, ttl_in, <'m1', m1>>)
+  , In(<'relay_deliver', ridB, idB, rev_vcid, ttl_in, <'m1', m1>>)
   , Fr(~nb), Fr(~ss) ]
   --[ Neq(idA, idB)
     , Eq(verify(sig0, <'initiation', h(header)>, vkA), true)
     , ResponderResponded(idB, idA, na, ~nb, sid) ]->
   [ RespWaitM3(idB, idA, vkA, ridB, na, ~nb, sid, ~ss, t1)
-  , Out(<'mry_fwd', ridB, 'ttl4', <'m2', ~nb, ct, sigB, finB>>) ]
+  , Out(<'relay_fwd', ridB, 'ttl4', <'m2', ~nb, ct, sigB, finB>>) ]
 
 rule Initiator_M3_Multihop:
   let t0   = <m1, nb, ct>
@@ -241,44 +241,44 @@ rule Initiator_M3_Multihop:
       root = kdf(ss, 'session_root', h(<t1, sigA, finA>))
   in
   [ InitWaitM2(idA, idB, skA, vkB, ridA, ~na, ~esk, m1)
-  , In(<'mry_deliver', ridA, idA, rx_vcid2, ttl_in, <'m2', nb, ct, sigB, finB>>) ]
+  , In(<'relay_deliver', ridA, idA, rx_vcid2, ttl_in, <'m2', nb, ct, sigB, finB>>) ]
   --[ Eq(verify(sigB, <'responder', sid>, vkB), true)
     , Eq(finB, mac(h(<t0, sigB>), kdf(ss, 'finished_B', sid)))
     , InitiatorConfirmed(idA, idB, ~na, nb, sid, root) ]->
   [ InitWaitM4(idA, idB, ridA, ~na, nb, sid, root)
   , !SessionRoot(sid, root)
-  , Out(<'mry_fwd', ridA, 'ttl4', <'m3', sid, sigA, finA>>) ]
+  , Out(<'relay_fwd', ridA, 'ttl4', <'m3', sid, sigA, finA>>) ]
 
 rule Responder_M4_Multihop:
   let root = kdf(~ss, 'session_root', h(<t1, sigA, finA>))
       ack  = mac(<'accepted', sid>, kdf(root, 'confirm_B', sid))
   in
   [ RespWaitM3(idB, idA, vkA, ridB, na, ~nb, sid, ~ss, t1)
-  , In(<'mry_deliver', ridB, idB, rx_vcid3, ttl_in, <'m3', sid, sigA, finA>>) ]
+  , In(<'relay_deliver', ridB, idB, rx_vcid3, ttl_in, <'m3', sid, sigA, finA>>) ]
   --[ Eq(verify(sigA, <'initiator', h(t1)>, vkA), true)
     , Eq(finA, mac(h(<t1, sigA>), kdf(~ss, 'finished_A', sid)))
     , ResponderComplete(idB, idA, sid, root) ]->
   [ RespCandidate(idB, idA, ridB, sid, root)
   , !SessionRoot(sid, root)
-  , Out(<'mry_fwd', ridB, 'ttl4', <'m4', sid, ack>>) ]
+  , Out(<'relay_fwd', ridB, 'ttl4', <'m4', sid, ack>>) ]
 
 rule Initiator_Complete_And_Ready_Multihop:
   let kAB   = kdf(root, 'mesh_key_a_to_b', sid)
       ready = <<'ready', '0', sid>, mac(<'ready', '0', sid>, kAB)>
   in
   [ InitWaitM4(idA, idB, ridA, ~na, nb, sid, root)
-  , In(<'mry_deliver', ridA, idA, rx_vcid4, ttl_in,
+  , In(<'relay_deliver', ridA, idA, rx_vcid4, ttl_in,
          <'m4', sid, mac(<'accepted', sid>, kdf(root, 'confirm_B', sid))>>) ]
   --[ InitiatorComplete(idA, idB, ~na, nb, sid, root)
     , MultihopSessionEstablished(idA, idB, ridA, sid) ]->
-  [ Out(<'mry_fwd', ridA, 'ttl4', <'rec', ready>>) ]
+  [ Out(<'relay_fwd', ridA, 'ttl4', <'rec', ready>>) ]
 
 rule Responder_Activate_On_Ready_Multihop:
   let kAB   = kdf(root, 'mesh_key_a_to_b', sid)
       ready = <<'ready', '0', sid>, mac(<'ready', '0', sid>, kAB)>
   in
   [ RespCandidate(idB, idA, ridB, sid, root)
-  , In(<'mry_deliver', ridB, idB, rx_vcid5, ttl_in, <'rec', ready>>) ]
+  , In(<'relay_deliver', ridB, idB, rx_vcid5, ttl_in, <'rec', ready>>) ]
   --[ ResponderActivated(idB, idA, ridB, sid, root) ]->
   [ ]
 

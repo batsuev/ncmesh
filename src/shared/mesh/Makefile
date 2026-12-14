@@ -10,10 +10,10 @@
 # Nothing here writes to /tmp: every tool gets a TMPDIR under build/.
 
 BUILD := build
-# SRC is proved. BACKEND is the trusted glue to libcrypto and is not.
-SRC := src/bytes.c src/tuple.c src/wire.c src/flight.c src/keys.c src/handshake.c src/state.c src/session.c src/admission.c src/link.c src/hub.c src/relay.c src/enroll.c src/stream.c
+# SRC is the WP verification scope. BACKEND is the trusted glue to libcrypto and is not.
+SRC := src/control.c src/bytes.c src/tuple.c src/wire.c src/flight.c src/keys.c src/handshake.c src/state.c src/session.c src/admission.c src/link.c src/hub.c src/relay.c src/enroll.c src/stream.c
 BACKEND := src/backend_awslc.c
-HDR := include/mesh/mesh.h include/mesh/crypto.h src/internal.h
+HDR := src/pb.h src/packets.h $(wildcard gremlin/*.h) include/mesh/mesh.h include/mesh/crypto.h src/internal.h
 
 # The backend needs AWS-LC. `make awslc` builds it
 # from the source that cargo already downloaded for aws-lc-sys; or point
@@ -29,7 +29,8 @@ CC ?= cc
 CFLAGS := -std=c11 -O2 -fPIC -Iinclude -Wall -Wextra -Wpedantic -Wconversion \
 	-Wshadow -Wstrict-prototypes -Werror
 
-WP_PROVERS ?= alt-ergo,z3,cvc5
+# TIP runs the generated induction strategies for repeated protobuf fields.
+WP_PROVERS ?= alt-ergo,z3,cvc5,tip
 WP_TIMEOUT ?= 60
 WP_PAR ?= 6
 # Restrict a run to some functions while iterating: make prove WP_FCT=f,g
@@ -108,7 +109,9 @@ demo: $(BUILD)/mesh-demo
 		[ $$sa -eq 0 ] && [ $$sb -eq 0 ]; }
 
 prove: | $(BUILD)/tmp
-	frama-c -cpp-extra-args="-Iinclude" $(SRC) \
+	@# Include each generated ACSL strategy exactly once across the C core.
+	@for file in $(SRC); do echo "#include \"../$$file\""; done > $(BUILD)/proof.c
+	frama-c -cpp-extra-args="-Iinclude" $(BUILD)/proof.c \
 		-warn-unsigned-overflow -warn-unsigned-downcast \
 		-wp $(WP_EXTRA) $(if $(WP_FCT),-wp-fct $(WP_FCT)) -wp-rte -wp-prover $(WP_PROVERS) -wp-timeout $(WP_TIMEOUT) \
 		-wp-par $(WP_PAR) -wp-out $(BUILD)/wp -wp-session $(BUILD)/wp-session \

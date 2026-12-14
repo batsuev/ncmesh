@@ -8,10 +8,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use log::{info, warn};
-use mesh::service::{MeshEvent, MeshService, MeshServiceConfig, PeerConfig};
-use mesh::store::DurableStore;
-use mesh::stream::{MeshStreamMux, PORT_NORMFS, PORT_WEB, proxy_tcp_listener};
-use mesh::{MeshAddress, NodeId, PublicKey};
+use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig, PeerConfig};
+use ncmesh::store::DurableStore;
+use ncmesh::stream::{MeshStreamMux, PORT_NORMFS, PORT_WEB, proxy_tcp_listener};
+use ncmesh::{MeshAddress, NodeId, PublicKey};
 
 /// Standalone NormaCore mesh peer node binary (R1 post-quantum secure channel).
 #[derive(Debug, Parser)]
@@ -38,7 +38,7 @@ enum Commands {
         out_pub: Option<PathBuf>,
     },
 
-    /// Print this node's shareable `mesh://` address (with optional relay / LAN hints).
+    /// Print this node's shareable `ncmesh://` address (with optional relay / LAN hints).
     Address {
         /// Directory holding `.crypto_seed` (or `--seed-dir`) and `identity.pub`.
         #[arg(long)]
@@ -48,19 +48,19 @@ enum Commands {
         #[arg(long)]
         seed_dir: Option<PathBuf>,
 
-        /// Optional human label appended as `#<name>` to the `mesh://` URI.
+        /// Optional human label appended as `#<name>` to the `ncmesh://` URI.
         #[arg(long)]
         name: Option<String>,
 
-        /// Optional Tier-2 UDP relay(s) to embed in the `mesh://` URI (omitting uses default/known relays).
+        /// Optional Tier-2 UDP relay(s) to embed in the `ncmesh://` URI (omitting uses default/known relays).
         #[arg(short = 'r', long = "relay")]
         relays: Vec<SocketAddr>,
 
-        /// Optional Tier-3 TCP relay(s) to embed in the `mesh://` URI.
+        /// Optional Tier-3 TCP relay(s) to embed in the `ncmesh://` URI.
         #[arg(short = 't', long = "tcp-relay")]
         tcp_relays: Vec<SocketAddr>,
 
-        /// Optional direct UDP hint(s) (`?direct=HOST:PORT`) to embed in the `mesh://` URI.
+        /// Optional direct UDP hint(s) (`?direct=HOST:PORT`) to embed in the `ncmesh://` URI.
         #[arg(long = "direct")]
         direct_addrs: Vec<SocketAddr>,
     },
@@ -75,7 +75,7 @@ enum Commands {
         #[arg(long)]
         seed_dir: Option<PathBuf>,
 
-        /// Optional human label included as `#<name>` in shareable `mesh://` addresses.
+        /// Optional human label included as `#<name>` in shareable `ncmesh://` addresses.
         #[arg(long)]
         name: Option<String>,
 
@@ -103,7 +103,7 @@ enum Commands {
         #[arg(short = 'p', long = "peer")]
         peers: Vec<String>,
 
-        /// Shareable `mesh://...` peer address or invite URI to resolve & exchange keys dynamically.
+        /// Shareable `ncmesh://...` peer address or invite URI to resolve & exchange keys dynamically.
         #[arg(short = 'c', long = "connect")]
         connect_addrs: Vec<String>,
 
@@ -119,7 +119,7 @@ enum Commands {
         #[arg(long, default_value_t = 128)]
         max_peers: usize,
 
-        /// Mint and print a single-use `mesh://...?invite=...` pairing URI on stdout at startup.
+        /// Mint and print a single-use `ncmesh://...?invite=...` pairing URI on stdout at startup.
         #[arg(long)]
         print_invite: bool,
 
@@ -195,7 +195,7 @@ enum Commands {
         #[arg(long)]
         relay_only: bool,
 
-        /// Target Station `mesh://...` address or single-use invite URI (mutually exclusive with `--peer`).
+        /// Target Station `ncmesh://...` address or single-use invite URI (mutually exclusive with `--peer`).
         #[arg(short = 'c', long = "connect")]
         connect: Option<String>,
 
@@ -234,7 +234,7 @@ fn open_store(state_dir: &Path, seed_dir: Option<&Path>) -> Result<DurableStore>
 }
 
 /// Redacts query parameters (such as `?invite=<secret>`) before formatting a
-/// `mesh://` URI into any CLI error or log diagnostic.
+/// `ncmesh://` URI into any CLI error or log diagnostic.
 fn redact_uri_for_diag(raw: &str) -> String {
     let trimmed = raw.trim();
     match trimmed.split_once('?') {
@@ -615,11 +615,12 @@ async fn main() -> Result<()> {
                 }
                 _ => {
                     bail!(
-                        "`mesh-node proxy` requires exactly one target: `--connect <mesh://...>` or `--peer <pub>`"
+                        "`mesh-node proxy` requires exactly one target: `--connect <ncmesh://...>` or `--peer <pub>`"
                     );
                 }
             };
 
+            let target_address = MeshAddress::new(target_id);
             let (bind_normfs, bind_web) = if normfs_listen.is_none() && web_listen.is_none() {
                 (
                     Some("127.0.0.1:8888".parse::<SocketAddr>().unwrap()),
@@ -668,7 +669,7 @@ async fn main() -> Result<()> {
             if let Some(listener) = normfs_listener {
                 let local = listener.local_addr()?;
                 info!(
-                    "NormFS TCP proxy listening on {local} -> mesh://{target_id} (port {PORT_NORMFS})"
+                    "NormFS TCP proxy listening on {local} -> {target_address} (port {PORT_NORMFS})"
                 );
                 println!("PROXY_NORMFS {local}");
                 let mux_c = mux.clone();
@@ -684,7 +685,7 @@ async fn main() -> Result<()> {
             if let Some(listener) = web_listener {
                 let local = listener.local_addr()?;
                 info!(
-                    "Station Web/WS proxy listening on http://{local} -> mesh://{target_id} (port {PORT_WEB})"
+                    "Station Web/WS proxy listening on http://{local} -> {target_address} (port {PORT_WEB})"
                 );
                 println!("PROXY_WEB http://{local}");
                 let mux_c = mux.clone();

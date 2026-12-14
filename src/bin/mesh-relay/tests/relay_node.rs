@@ -1,13 +1,13 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use mesh::{
+use mesh_relay::{RelayConfig, RelayServer};
+use ncmesh::{
     CircuitId, EncodedPath, Hub, LinkEvent, NodeId, RECORD_MAX_PLAINTEXT, RELAY_BIND_SIZE,
     RELAY_HELLO_SIZE, RelayDatagramKind, RelayPeers, SigningSeed, UDP_CAP,
     extract_single_chunk_message, random_bytes, relay_bind_encode, relay_challenge_check,
     relay_forward_unwrap, relay_forward_wrap, relay_hello_encode, relay_peers_decode,
 };
-use mesh_relay::{RelayConfig, RelayServer};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
@@ -110,7 +110,7 @@ async fn live_udp_relay_discovery_handshake_direct_upgrade_and_close() {
     {
         let probe_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut bogus_fwd = [0u8; UDP_CAP];
-        let bogus_inner = b"MR1\0\x010123456789";
+        let bogus_inner = &probe();
         let flen = relay_forward_wrap(&CircuitId([0x77; 16]), bogus_inner, &mut bogus_fwd).unwrap();
         probe_sock
             .send_to(&bogus_fwd[..flen], relay_addr)
@@ -414,10 +414,10 @@ async fn multi_listener_ipv4_and_ipv6_relay_bridge() {
     assert_eq!(peers_4.candidates.len(), 1);
     assert_eq!(peers_4.candidates[0].circuit_id, peers_6.self_circuit);
 
-    // Forward an MR1 probe from the IPv4 peer to the IPv6 peer across the two relay listeners!
+    // Forward a probe from the IPv4 peer to the IPv6 peer across the two relay listeners!
     let mut fwd = [0u8; UDP_CAP];
-    let sample_mr1 = b"MR1\0\x01cross-family-relay-forward";
-    let flen = relay_forward_wrap(&peers_6.self_circuit, sample_mr1, &mut fwd).unwrap();
+    let probe_packet = &probe();
+    let flen = relay_forward_wrap(&peers_6.self_circuit, probe_packet, &mut fwd).unwrap();
     sock_v4.send_to(&fwd[..flen], relay_v4).await.unwrap();
 
     let mut rx = [0u8; UDP_CAP];
@@ -428,7 +428,7 @@ async fn multi_listener_ipv4_and_ipv6_relay_bridge() {
     assert_eq!(from, relay_v6);
     let (rewritten_cid, inner) = relay_forward_unwrap(&rx[..rlen]).unwrap();
     assert_eq!(rewritten_cid, peers_4.self_circuit);
-    assert_eq!(inner, sample_mr1);
+    assert_eq!(inner, probe_packet);
 
     let _ = stop_tx.send(());
     let final_stats = server_task.await.unwrap();
@@ -513,8 +513,8 @@ impl SpawnedRelay {
 
 #[tokio::test]
 async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() {
-    use mesh::service::{MeshEvent, MeshService, MeshServiceConfig, TransportKind};
-    use mesh::stream::MeshStreamMux;
+    use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig, TransportKind};
+    use ncmesh::stream::MeshStreamMux;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // Backbone R2 listens on both UDP (for R1) and TCP (for NATed/UDP-blocked edge relay R3).
@@ -648,7 +648,7 @@ async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() 
         }
     });
 
-    // Wait for cold MRP invite enrollment + 4-flight MR1 PQ handshake across A -> R1 -> R2 -> R3 -> B!
+    // Wait for cold invite enrollment + 4-flight R1 PQ handshake across A -> R1 -> R2 -> R3 -> B!
     mux_a
         .wait_peer_connected(id_b, Duration::from_secs(10))
         .await
@@ -667,10 +667,23 @@ async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() 
 
     echo_server.await.unwrap();
 
-    // Verify all 3 relays actively forwarded trunk packets and allocated virtual bridge circuits cleanly.
-    let s1 = r1.stats.snapshot();
+    // Bridge counts refresh on the federation tick. The echo can finish first.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (s1, s3) = loop {
+        let s1 = r1.stats.snapshot();
+        let s3 = r3.stats.snapshot();
+        if s1.active_bridges >= 1 && s3.active_bridges >= 1 {
+            break (s1, s3);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing endpoint bridges (r1={}, r3={})",
+            s1.active_bridges,
+            s3.active_bridges
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     let s2 = r2.stats.snapshot();
-    let s3 = r3.stats.snapshot();
     assert!(s1.trunk_forwards_sent > 0, "R1 must emit trunk forwards");
     assert!(
         s2.trunk_forwards_sent > 0,
@@ -680,7 +693,6 @@ async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() 
         s3.trunk_forwards_sent > 0,
         "R3 must emit return trunk forwards"
     );
-    assert!(s1.active_bridges >= 1 && s3.active_bridges >= 1);
     assert_eq!(
         s2.active_bridges, 0,
         "Intermediate transit relay R2 must maintain zero per-client bridge state!"
@@ -701,9 +713,9 @@ async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() 
 
 #[tokio::test]
 async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
-    use mesh::service::{MeshService, MeshServiceConfig, PeerConfig, TransportKind};
-    use mesh::store::DurableStore;
-    use mesh::stream::MeshStreamMux;
+    use ncmesh::service::{MeshService, MeshServiceConfig, PeerConfig, TransportKind};
+    use ncmesh::store::DurableStore;
+    use ncmesh::stream::MeshStreamMux;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // 4-relay diamond:
@@ -861,7 +873,7 @@ async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
     let _ = r2.shutdown().await;
 
     // Wait for R1 & R4 neighbor timeout / LSA update (or immediate alternate route) while keeping stream alive!
-    // Even during neighbor timeout convergence, MST1's SACK/RTO retransmits seamlessly once Dijkstra switches to R3!
+    // Even during neighbor timeout convergence, stream SACK/RTO retransmits seamlessly once Dijkstra switches to R3!
     stream
         .write_all(b"phase-2-after-r2-transit-kill")
         .await
@@ -892,7 +904,7 @@ async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
 
-    // Verify the SAME already-open MST1 stream continues delivering bytes after entry-relay migration!
+    // Verify the SAME already-open stream continues delivering bytes after entry-relay migration!
     stream
         .write_all(b"phase-3-after-r1-entry-failover")
         .await
@@ -901,7 +913,7 @@ async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
     let mut reply3 = [0u8; 31];
     tokio::time::timeout(Duration::from_secs(8), stream.read_exact(&mut reply3))
         .await
-        .expect("existing MST1 stream must survive entry-relay failover from R1 to R3")
+        .expect("existing stream must survive entry-relay failover from R1 to R3")
         .unwrap();
     assert_eq!(&reply3, b"phase-3-after-r1-entry-failover");
     let _ = stream.shutdown().await;
@@ -921,13 +933,13 @@ async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
 
 #[tokio::test]
 async fn relay_allowlist_and_unauthenticated_trunk_spoofing_rejected() {
-    use mesh::{RelayTrunkHeader, relay_trunk_encode};
+    use ncmesh::{RelayTrunkHeader, relay_trunk_encode};
 
     let dir_r1 = TestTempDir::new("allow-r1");
     let dir_r2 = TestTempDir::new("allow-r2");
     let dir_evil = TestTempDir::new("allow-evil");
 
-    let pk_r2 = mesh::store::DurableStore::open(dir_r2.path())
+    let pk_r2 = ncmesh::store::DurableStore::open(dir_r2.path())
         .unwrap()
         .load_or_generate_identity()
         .unwrap()
@@ -1014,7 +1026,7 @@ async fn relay_allowlist_and_unauthenticated_trunk_spoofing_rejected() {
         dst_slot: 0,
     };
     let mut forged = [0u8; UDP_CAP];
-    let flen = relay_trunk_encode(&hdr, b"MR1\0\x01spoofed-trunk-inject!!", &mut forged).unwrap();
+    let flen = relay_trunk_encode(&hdr, &probe(), &mut forged).unwrap();
     let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let rej_before = r1.stats.snapshot().rejected;
     attacker.send_to(&forged[..flen], r1_udp).await.unwrap();
@@ -1041,8 +1053,8 @@ async fn relay_allowlist_and_unauthenticated_trunk_spoofing_rejected() {
 
 #[tokio::test]
 async fn double_blind_relay_only_mode_blocks_direct_upgrade_and_direct_packets() {
-    use mesh::service::{MeshService, MeshServiceConfig, PeerConfig, TransportKind};
-    use mesh::store::DurableStore;
+    use ncmesh::service::{MeshService, MeshServiceConfig, PeerConfig, TransportKind};
+    use ncmesh::store::DurableStore;
 
     let r2 = SpawnedRelay::start(
         RelayConfig {
@@ -1161,15 +1173,15 @@ async fn double_blind_relay_only_mode_blocks_direct_upgrade_and_direct_packets()
 
     // Drain events and ensure neither node ever emitted a Direct transport event.
     while let Ok(ev) = ev_a.try_recv() {
-        if let mesh::service::MeshEvent::PeerConnected { transport, .. }
-        | mesh::service::MeshEvent::PeerMigrated { transport, .. } = ev
+        if let ncmesh::service::MeshEvent::PeerConnected { transport, .. }
+        | ncmesh::service::MeshEvent::PeerMigrated { transport, .. } = ev
         {
             assert!(!matches!(transport, TransportKind::Direct(_)));
         }
     }
     while let Ok(ev) = ev_b.try_recv() {
-        if let mesh::service::MeshEvent::PeerConnected { transport, .. }
-        | mesh::service::MeshEvent::PeerMigrated { transport, .. } = ev
+        if let ncmesh::service::MeshEvent::PeerConnected { transport, .. }
+        | ncmesh::service::MeshEvent::PeerMigrated { transport, .. } = ev
         {
             assert!(!matches!(transport, TransportKind::Direct(_)));
         }
@@ -1245,8 +1257,8 @@ async fn transitive_relay_gossip_auto_discovers_and_forms_direct_shortcut_trunk(
 
 #[tokio::test]
 async fn faster_two_relay_route_replaces_a_live_direct_path() {
-    use mesh::service::{MeshEvent, MeshService, MeshServiceConfig, PeerConfig, TransportKind};
-    use mesh::store::DurableStore;
+    use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig, PeerConfig, TransportKind};
+    use ncmesh::store::DurableStore;
     use std::sync::Arc;
 
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -1279,12 +1291,12 @@ async fn faster_two_relay_route_replaces_a_live_direct_path() {
             .1
     };
     let (pk_a, pk_b) = (identity(&dir_a), identity(&dir_b));
-    let config = |dir: &TestTempDir, relay, peer: mesh::PublicKey| {
+    let config = |dir: &TestTempDir, relay, peer: ncmesh::PublicKey| {
         let mut cfg = MeshServiceConfig::new(dir.path(), loopback);
-        // Peer-scoped relays stay out of EndpointHints, so each peer has its own
+        // Peer-scoped relays stay out of Hints, so each peer has its own
         // local relay. Global relay hints could create a shared relay.
         cfg.peer_addresses
-            .push(mesh::MeshAddress::new(peer.node_id()).with_relays([relay]));
+            .push(ncmesh::MeshAddress::new(peer.node_id()).with_relays([relay]));
         cfg.peers.push(PeerConfig {
             public_key: peer,
             direct_addr: Some(slow_addr),
@@ -1349,7 +1361,7 @@ async fn faster_two_relay_route_replaces_a_live_direct_path() {
     }));
     tokio::time::timeout(timeout, async {
         loop {
-            let relayed = |s: mesh::service::PeerStatus, ep| matches!(s.transport, Some(TransportKind::Relayed { relay, .. }) if relay == ep);
+            let relayed = |s: ncmesh::service::PeerStatus, ep| matches!(s.transport, Some(TransportKind::Relayed { relay, .. }) if relay == ep);
             if a.peer_status(pk_b.node_id()).await.is_some_and(|s| relayed(s, entry_addr))
                 && b.peer_status(pk_a.node_id()).await.is_some_and(|s| relayed(s, exit_addr)) {
                 break;
@@ -1382,4 +1394,13 @@ async fn faster_two_relay_route_replaces_a_live_direct_path() {
     stop_exit.send(()).unwrap();
     assert!(entry_task.await.unwrap().unwrap().trunk_forwards_sent > 0);
     assert!(exit_task.await.unwrap().unwrap().trunk_forwards_sent > 0);
+}
+
+fn probe() -> Vec<u8> {
+    ncmesh::protobuf::Probe {
+        nonce: &[1; 32],
+        commitment: &[2; 48],
+        padding: &[0; 71],
+    }
+    .encode()
 }

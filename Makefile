@@ -10,8 +10,11 @@ release:
 
 fmt:
 	cargo fmt --all
+	clang-format -i protobufs/mesh/*.proto
 
-lint:
+lint: check-protobuf
+	clang-format --dry-run -Werror protobufs/mesh/*.proto
+	python3 -BS src/sim/python/test_wire.py
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -21,7 +24,45 @@ test: build
 	node --test src/bindings/node/test.mjs
 
 test-c:
-	cargo build --locked -p mesh
+	cargo build --locked -p ncmesh
 	$(MAKE) -C $(CORE) test-asan CC=clang
 
 check: lint test test-c
+
+GREMLIN_DIR ?= ../gremlin.c
+GREMLIN_REV := e24fa7e098a76e75f40418eea040a7284cfdb7d7
+GREMLIN_BUILD ?= target/gremlin
+GREMLIN_PY_DIR ?= ../gremlin_py
+.PHONY: protobuf
+protobuf: check-protobuf
+	@test "$$(git -C $(GREMLIN_DIR) rev-parse HEAD)" = "$(GREMLIN_REV)" || { echo "Set GREMLIN_DIR to gremlin.c at $(GREMLIN_REV)"; exit 1; }
+	cmake -S $(GREMLIN_DIR) -B $(GREMLIN_BUILD) -G Ninja
+	cmake --build $(GREMLIN_BUILD) --target gremlinc-gen
+	$(GREMLIN_BUILD)/gremlinc-gen/gremlinc-gen -R protobufs/mesh -o $(CORE)/gremlin session.proto relay.proto control.proto packet.proto
+	cp $(GREMLIN_DIR)/runtime/include/gremlin.h $(CORE)/gremlin/
+	python3 tools/gremlin-bindings.py
+	rustfmt --edition 2024 $(CORE)/rust/protobuf/generated.rs
+
+.PHONY: protobuf-py
+protobuf-py: check-protobuf
+	python3 tools/gremlin-python.py "$(GREMLIN_PY_DIR)"
+
+.PHONY: check-protobuf
+check-protobuf:
+	@python3 tools/check-protobuf.py
+
+# Run the pinned Gremlin proof drivers on copies. They write temporary
+# translation units alongside the header they check.
+.PHONY: prove-protobuf
+prove-protobuf: check-protobuf
+	@test "$$(git -C $(GREMLIN_DIR) rev-parse HEAD)" = "$(GREMLIN_REV)"
+	@mkdir -p target/gremlin-wp
+	@cp $(CORE)/gremlin/*.h target/gremlin-wp/
+	@set -e; for schema in packet session relay control; do \
+		if [ "$$schema" = packet ]; then side=reader; else side=writer; fi; \
+		cmake -DFRAMAC="$$(command -v frama-c)" \
+			-DHEADER="$(CURDIR)/target/gremlin-wp/$$schema.pb.h" \
+			-DRUNTIME_INCLUDE="$(CURDIR)/target/gremlin-wp" \
+			-DREPORT="$(CURDIR)/target/gremlin-wp/$$schema-$$side.json" \
+			-P $(GREMLIN_DIR)/integration-test/verify/verify_$$side.cmake; \
+	done

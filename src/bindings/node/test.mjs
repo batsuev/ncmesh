@@ -49,6 +49,7 @@ test('deterministic address derivation from seed & public key, and invite hygien
       tcpRelays: ['127.0.0.1:4443'],
     });
     assert.equal(derived1.nodeId.length, 64);
+    assert.ok(derived1.uri.startsWith(`ncmesh://${derived1.nodeId}`));
     assert.equal(derived1.label, `dogzilla#${derived1.shortPrefix}`);
     assert.equal(derived1.hasInvite, false);
     assert.ok(derived1.overlayIpv6.startsWith('fd00:'));
@@ -70,7 +71,7 @@ test('deterministic address derivation from seed & public key, and invite hygien
     // Malformed query with secret invite must redact query parameters in thrown error!
     const secretToken = 'SUPER_SECRET_PAIRING_TOKEN_VALUE_1234567890';
     assert.throws(
-      () => parseAddress(`mesh://${derived1.nodeId}?invite=${secretToken}&relay=not_an_ip`),
+      () => parseAddress(`ncmesh://${derived1.nodeId}?invite=${secretToken}&relay=not_an_ip`),
       (err) => {
         assert.ok(!String(err.message).includes(secretToken), `leaked token in ${err.message}`);
         assert.ok(String(err.message).includes('?<redacted>'));
@@ -105,6 +106,8 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
       includeRelays: true,
     });
     assert.equal(invite.hasInvite, true);
+    assert.ok(invite.uri.startsWith(`ncmesh://${station.nodeId}`));
+    assert.ok(invite.cleanUri.startsWith(`ncmesh://${station.nodeId}`));
     assert.ok(!invite.cleanUri.includes('invite='));
 
     // Strip LAN direct hint from query so traffic strictly traverses the UDP relay.
@@ -113,7 +116,7 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
       .split('&')
       .filter((kv) => !kv.startsWith('direct='))
       .join('&');
-    const relayOnlyUri = `mesh://${station.nodeId}@${relay.listenAddr}?${queryNoDirect}`;
+    const relayOnlyUri = `ncmesh://${station.nodeId}@${relay.listenAddr}?${queryNoDirect}`;
 
     cockpit = await MeshClient.start({
       stateDir: path.join(tmpDir, 'cockpit-mesh'),

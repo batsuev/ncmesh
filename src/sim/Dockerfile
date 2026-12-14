@@ -1,4 +1,4 @@
-FROM ubuntu:25.10
+FROM ubuntu:26.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -11,6 +11,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     python3 \
     && rm -rf /var/lib/apt/lists/*
+
+COPY python/ /usr/local/share/mesh-sim/
+ENV PYTHONPATH=/usr/local/share/mesh-sim
 
 COPY .bin/mesh-node /usr/local/bin/mesh-node
 COPY .bin/mesh-relay /usr/local/bin/mesh-relay

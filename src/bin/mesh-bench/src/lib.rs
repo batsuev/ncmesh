@@ -5,15 +5,14 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use mesh::chunk::{MessageReassembler, record_wire_meta};
-use mesh::{
-    DATA_HEADER_SIZE, EncodedPath, Hub, LinkEvent, RECORD_MAX_PLAINTEXT, RELAY_BIND_SIZE,
-    RELAY_HELLO_SIZE, RelayDatagramKind, RelayState, SigningSeed, UDP_CAP,
-    extract_single_chunk_message, read_relay_tcp_frame, relay_bind_encode, relay_challenge_check,
-    relay_forward_unwrap, relay_forward_wrap, relay_hello_encode, relay_peers_decode,
-    write_relay_tcp_frame,
-};
 use mesh_relay::{RelayConfig, RelayServer};
+use ncmesh::chunk::{MessageReassembler, record_wire_meta};
+use ncmesh::{
+    EncodedPath, Hub, LinkEvent, RECORD_MAX_PLAINTEXT, RELAY_BIND_SIZE, RELAY_HELLO_SIZE,
+    RelayDatagramKind, RelayState, SigningSeed, UDP_CAP, extract_single_chunk_message,
+    read_relay_tcp_frame, relay_bind_encode, relay_challenge_check, relay_forward_unwrap,
+    relay_forward_wrap, relay_hello_encode, relay_peers_decode, write_relay_tcp_frame,
+};
 use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::oneshot;
@@ -25,9 +24,6 @@ use crate::wg_baseline::{
     WG_HANDSHAKE_TOTAL_BYTES, WG_OVERHEAD, WgPeer, WgStaticIdentity,
     run_wireguard_noise_ik_handshake,
 };
-
-pub const MESH_RECORD_WIRE_OVERHEAD: usize = 82 + DATA_HEADER_SIZE; // 96 B
-pub const MESH_RELAY_WIRE_OVERHEAD: usize = 24 + MESH_RECORD_WIRE_OVERHEAD; // 120 B
 
 #[derive(Debug, Clone, Copy)]
 pub struct BenchConfig {
@@ -503,9 +499,11 @@ fn bench_data_plane(packets: usize) -> Result<Vec<DataPlaneRow>> {
         let mut mesh_wire = [0u8; UDP_CAP];
         let mut mesh_pt = [0u8; RECORD_MAX_PLAINTEXT];
         let mut reply = [0u8; 160];
+        let mut overhead = 0;
         let t_mesh = Instant::now();
         for _ in 0..packets {
             let mlen = hub_a.send_message(idx_a, &payload, &mut mesh_wire, 1_000)?;
+            overhead = mlen - size;
             let out = hub_b.receive(
                 &mesh_wire[..mlen],
                 &path_ba,
@@ -523,13 +521,13 @@ fn bench_data_plane(packets: usize) -> Result<Vec<DataPlaneRow>> {
         rows.push(make_row(
             "mesh R1 Session (seal+open)",
             size,
-            MESH_RECORD_WIRE_OVERHEAD,
+            overhead,
             packets,
             packets * size,
             t_mesh.elapsed(),
         ));
 
-        // Relay forwarder switching speed on a genuine sealed MR1 record of this payload size.
+        // Relay forwarder switching speed on a sealed record of this payload size.
         let sample_len = hub_a.send_message(idx_a, &payload, &mut mesh_wire, 1_000)?;
         let mut fwd_in = [0u8; UDP_CAP];
         let fwd_len = relay_forward_wrap(&cid_b, &mesh_wire[..sample_len], &mut fwd_in)?;
@@ -542,7 +540,7 @@ fn bench_data_plane(packets: usize) -> Result<Vec<DataPlaneRow>> {
         rows.push(make_row(
             "mesh-relay Forwarder (switch)",
             size,
-            24,
+            fwd_len - sample_len,
             packets,
             packets * size,
             t_rel.elapsed(),
@@ -576,9 +574,11 @@ fn bench_data_plane(packets: usize) -> Result<Vec<DataPlaneRow>> {
         let mut reasm = MessageReassembler::new(16);
         let mut mesh_pt = [0u8; RECORD_MAX_PLAINTEXT];
         let mut reply = [0u8; 160];
+        let mut overhead = 0;
         let t_m8 = Instant::now();
         for _ in 0..chunk_msgs {
             let pkts = hub_a.seal_multi_chunk_message(idx_a, &big_payload, 1_000)?;
+            overhead = pkts.iter().map(Vec::len).sum::<usize>() - 8192;
             let mut got_complete = false;
             for p in &pkts {
                 let (sid, pnum) = record_wire_meta(p)?;
@@ -595,7 +595,7 @@ fn bench_data_plane(packets: usize) -> Result<Vec<DataPlaneRow>> {
         rows.push(make_row(
             "mesh R1 Multi-Chunk (8 KiB)",
             8192,
-            MESH_RECORD_WIRE_OVERHEAD * 8,
+            overhead,
             chunk_msgs * 8,
             chunk_msgs * 8192,
             t_m8.elapsed(),
@@ -838,9 +838,9 @@ async fn bench_mesh_udp_live(
         async fn bind_one(
             sock: &UdpSocket,
             r_addr: SocketAddr,
-            self_id: mesh::NodeId,
-            peer_id: mesh::NodeId,
-        ) -> mesh::RelayPeers {
+            self_id: ncmesh::NodeId,
+            peer_id: ncmesh::NodeId,
+        ) -> ncmesh::RelayPeers {
             let nonce = [0x55u8; 16];
             let mut hello = [0u8; RELAY_HELLO_SIZE];
             relay_hello_encode(&self_id, &nonce, &mut hello);
@@ -1038,9 +1038,9 @@ async fn bench_mesh_udp_live(
 async fn bind_relay_over_udp(
     sock: &UdpSocket,
     r_addr: SocketAddr,
-    self_id: mesh::NodeId,
-    peer_id: mesh::NodeId,
-) -> Result<mesh::RelayPeers> {
+    self_id: ncmesh::NodeId,
+    peer_id: ncmesh::NodeId,
+) -> Result<ncmesh::RelayPeers> {
     let nonce = [0x55u8; 16];
     let mut hello = [0u8; RELAY_HELLO_SIZE];
     relay_hello_encode(&self_id, &nonce, &mut hello);
@@ -1057,9 +1057,9 @@ async fn bind_relay_over_udp(
 async fn bind_relay_over_tcp<R, W>(
     reader: &mut R,
     writer: &mut W,
-    self_id: mesh::NodeId,
-    peer_id: mesh::NodeId,
-) -> Result<mesh::RelayPeers>
+    self_id: ncmesh::NodeId,
+    peer_id: ncmesh::NodeId,
+) -> Result<ncmesh::RelayPeers>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -1463,7 +1463,7 @@ pub fn format_markdown_report(report: &BenchReport) -> String {
 
     writeln!(
         out,
-        "\n### 4. `\"MST1\"` Multiplexed Reliable Stream Layer (`MeshStreamMux`: SACK + AIMD)\n"
+        "\n### 4. Protobuf Multiplexed Reliable Stream Layer (`MeshStreamMux`: SACK + AIMD)\n"
     )
     .unwrap();
     writeln!(

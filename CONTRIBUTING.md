@@ -9,11 +9,14 @@ tests start local UDP and TCP listeners on loopback.
 | --- | --- |
 | `make build` | All workspace packages in debug mode |
 | `make release` | Optimized peer, relay and end-to-end runner |
-| `make fmt` | Rust formatting |
+| `make fmt` | Format Rust and protobuf sources with rustfmt and clang-format |
 | `make lint` | Formatting check and Clippy with warnings denied |
 | `make test` | Rust tests, peer processes and Node bindings |
 | `make test-c` | C tests with address and undefined behavior sanitizers |
 | `make check` | Lint and both test suites |
+| `make protobuf` | Regenerate the bundled Gremlin codecs and Rust bindings from [the schemas](protobufs/mesh/) |
+| `make protobuf-py` | Regenerate the simulator’s Python relay messages using Gremlin |
+| `make prove-protobuf` | Check generated readers and writers using the Gremlin proof drivers |
 | `cargo test --locked -p mesh-relay --test relay_node` | Live relay routing, failover and transport policies |
 
 For a routing change, exercise the affected path with a real pair of peers.

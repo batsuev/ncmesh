@@ -1,9 +1,8 @@
 //! Reliable, ordered, flow-controlled multiplexed byte streams (`AsyncRead + AsyncWrite`)
 //! over post-quantum `mesh` sessions.
 //!
-//! Wire parsing, canonical encoding, 7-state flag grammar enforcement, canonical R1 role-parity
-//! stream-ID validation, non-wrapping sequence bounds (`< 2^30`), receive-window membership, and
-//! 64-bit SACK bit translation are delegated to the Frama-C/WP-proved C11 core (`src/stream.c`).
+//! Gremlin decodes stream fields in the C11 core. The stream state machine
+//! checks the flag grammar, role parity, sequence bounds and 64-slot window.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
@@ -24,11 +23,8 @@ pub const PORT_NORMFS: u16 = 1;
 /// Well-known multiplexed stream service port for Station HTTP + WebSocket UI (`:8889`).
 pub const PORT_WEB: u16 = 2;
 
-/// 4-byte wire discriminator for multiplexed stream segments carried inside R1 data chunks.
-pub const STREAM_MAGIC: [u8; 4] = *b"MST1";
-
 const SEG_HDR_LEN: usize = sys::MESH_STREAM_HEADER_SIZE;
-const MAX_SEG_PAYLOAD: usize = sys::MESH_STREAM_MAX_PAYLOAD; // 988 (36 + 988 == 1024 == CHUNK_CAP)
+const MAX_SEG_PAYLOAD: usize = sys::MESH_STREAM_MAX_PAYLOAD;
 
 const FLAG_SYN: u8 = sys::MESH_STREAM_FLAG_SYN;
 const FLAG_SYN_ACK: u8 = sys::MESH_STREAM_FLAG_SYN_ACK;
@@ -65,8 +61,7 @@ const MAX_UNACKED_STALL_MS: u64 = 30_000;
 const TOMBSTONE_TTL_MS: u64 = 15_000;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Returns `true` iff `payload` begins with the 4-byte `"MST1"` discriminator and holds at least
-/// the 36-byte fixed header (checked via Frama-C/WP-proved `mesh_stream_has_magic`).
+/// Checks the stream protocol identifier inside the protobuf message.
 pub fn is_stream_packet(payload: &[u8]) -> bool {
     let Ok(len) = u32::try_from(payload.len()) else {
         return false;
@@ -74,7 +69,7 @@ pub fn is_stream_packet(payload: &[u8]) -> bool {
     if len == 0 {
         return false;
     }
-    unsafe { sys::mesh_stream_has_magic(payload.as_ptr(), len) == 1 }
+    unsafe { sys::mesh_stream_has_protocol(payload.as_ptr(), len) == 1 }
 }
 
 #[derive(Clone, Debug)]
@@ -103,13 +98,11 @@ impl WireSegment {
             payload_len,
         };
         let mut out = vec![0u8; SEG_HDR_LEN + self.payload.len()];
-        let rc = unsafe { sys::mesh_stream_header_encode(out.as_mut_ptr(), &hdr) };
-        if rc != sys::MESH_OK {
+        let n = unsafe { sys::mesh_stream_encode(out.as_mut_ptr(), &hdr, self.payload.as_ptr()) };
+        if n == 0 {
             return None;
         }
-        if !self.payload.is_empty() {
-            out[SEG_HDR_LEN..].copy_from_slice(&self.payload);
-        }
+        out.truncate(n as usize);
         debug_assert!(out.len() <= CHUNK_CAP);
         Some(out)
     }
@@ -120,11 +113,14 @@ impl WireSegment {
             return None;
         }
         let mut hdr = sys::mesh_stream_header::default();
-        let rc = unsafe { sys::mesh_stream_header_decode(raw.as_ptr(), len, &mut hdr) };
+        let mut offset = 0;
+        let rc =
+            unsafe { sys::mesh_stream_header_decode(raw.as_ptr(), len, &mut hdr, &mut offset) };
         if rc != sys::MESH_OK {
             return None;
         }
-        let payload = raw[SEG_HDR_LEN..].to_vec();
+        let start = offset as usize;
+        let payload = raw.get(start..start + hdr.payload_len as usize)?.to_vec();
         debug_assert_eq!(payload.len(), hdr.payload_len as usize);
         Some(Self {
             flags: hdr.flags,
@@ -1893,16 +1889,18 @@ mod tests {
 
     #[tokio::test]
     async fn adversarial_fuzzed_segments_parity_and_syn_rst_churn_are_contained() {
-        // 1. Proved C11 wire decoder rejects all malformed flag combinations, non-zero reserved
-        //    bytes, zero stream_id, wrapped/overflowing seq >= 2^30, and oversize windows.
+        // 1. C11 stream decoder rejects all malformed flag combinations, invalid protobuf
+        //    fields, zero stream_id, wrapped/overflowing seq >= 2^30, and oversize windows.
         let mut prng: u64 = 0x1234_5678_9abc_def0;
         let mut valid_count = 0usize;
+        // Stream.protocol is field 1, encoded as fixed32.
+        let protocol = [0x0d, 0x01, 0x53, 0x43, 0x4e];
         for _ in 0..5_000 {
             prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let len = 36 + ((prng as usize) % 64);
+            let len = protocol.len() + ((prng as usize) % 96);
             let mut raw = vec![0u8; len];
-            raw[..4].copy_from_slice(&STREAM_MAGIC);
-            for b in &mut raw[4..] {
+            raw[..protocol.len()].copy_from_slice(&protocol);
+            for b in &mut raw[protocol.len()..] {
                 prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
                 *b = (prng >> 32) as u8;
             }

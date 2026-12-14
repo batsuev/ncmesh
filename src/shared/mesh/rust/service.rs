@@ -41,17 +41,13 @@ const RELAY_SWITCH_MIN_SAVING_MS: u64 = 15;
 const HINTS_REFRESH_MS: u64 = 30_000;
 const MIN_INBOUND_HINTS_UPDATE_MS: u64 = 5_000;
 const MIN_INBOUND_HINTS_PONG_MS: u64 = 100;
-const CHANNEL_CTRL_VERSION: u8 = 1;
-const CHANNEL_ENDPOINT_HINTS: u8 = 2;
+const CHANNEL_ENDPOINT_HINTS: u8 = crate::protobuf::CHANNEL_HINTS as u8;
 const HINTS_SUPPORT_PATH_RTT: u8 = 2;
-const CHANNEL_PATH_PING: u8 = 3;
-const CHANNEL_PATH_PONG: u8 = 4;
-const PATH_SAMPLE_SIZE: usize = 18;
+const CHANNEL_PATH_PING: u8 = crate::protobuf::CHANNEL_PATH_PING as u8;
+const CHANNEL_PATH_PONG: u8 = crate::protobuf::CHANNEL_PATH_PONG as u8;
 const PATH_SAMPLE_TIMEOUT_MS: u64 = 2_000;
 const PATH_SAMPLE_INTERVAL_MS: u64 = 3_000;
 const PATH_CONFIRM_INTERVAL_MS: u64 = 250;
-const ENDPOINT_HINTS_HDR_LEN: usize = 16;
-const ENDPOINT_WIRE_LEN: usize = 19;
 
 const TCP_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_RELAY_RECONNECT_DELAY: Duration = Duration::from_millis(200);
@@ -63,12 +59,12 @@ const DEFAULT_DNS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(1_500);
 pub enum TransportKind {
     /// Tier 0 / Tier 1: Direct peer-to-peer UDP (LAN or hole-punched WAN).
     Direct(SocketAddr),
-    /// Tier 2: Relayed UDP (`"MRY\0"` over UDP).
+    /// Tier 2: Relayed UDP (relay over UDP).
     Relayed {
         relay: SocketAddr,
         circuit_id: CircuitId,
     },
-    /// Tier 3: Relayed TCP (`[u16_be len]["MRY\0"]` over `TCP_NODELAY` stream)
+    /// Tier 3: Relayed TCP (`[varint len][relay]` over `TCP_NODELAY` stream)
     /// used automatically when outbound UDP is blocked by a restrictive firewall.
     RelayedTcp {
         relay: SocketAddr,
@@ -118,18 +114,18 @@ pub struct MeshServiceConfig {
     /// Optional external directory containing `.crypto_seed` (e.g. Station's `station_data/`).
     /// Defaults to `state_dir` when `None`.
     pub root_seed_dir: Option<PathBuf>,
-    /// Optional human label included as `#name` in shareable `mesh://` addresses.
+    /// Optional human label included as `#name` in shareable `ncmesh://` addresses.
     pub node_name: Option<String>,
     pub listen_addr: SocketAddr,
-    /// Tier-2 `"MRY\0"` open UDP relay server addresses.
+    /// Tier-2 relay open UDP relay server addresses.
     pub relays: Vec<SocketAddr>,
-    /// Tier-3 `"MRY\0"`-over-TCP fallback relay server addresses for UDP-blocked networks.
+    /// Tier-3 relay-over-TCP fallback relay server addresses for UDP-blocked networks.
     pub tcp_relays: Vec<SocketAddr>,
     /// Resolve and include `DEFAULT_RELAY_HOSTS` / `DEFAULT_TCP_RELAY_HOSTS`.
     pub use_default_relays: bool,
     /// Pre-pinned peers with full `1,952`-byte public keys.
     pub peers: Vec<PeerConfig>,
-    /// Shareable `mesh://...` peer addresses/invites to resolve and connect dynamically.
+    /// Shareable `ncmesh://...` peer addresses/invites to resolve and connect dynamically.
     pub peer_addresses: Vec<MeshAddress>,
     /// Self-certifying 48-byte `NodeId`s allowed to exchange public keys without an invite token.
     pub allowed_peer_ids: Vec<NodeId>,
@@ -274,7 +270,7 @@ impl MeshHandle {
         &self.clock
     }
 
-    /// Builds a public shareable `mesh://` address for this node, optionally embedding
+    /// Builds a public shareable `ncmesh://` address for this node, optionally embedding
     /// its active UDP/TCP relay list and LAN hints for out-of-list bootstrap.
     pub async fn shareable_address(&self, include_relays: bool) -> Result<MeshAddress, MeshError> {
         let (tx, rx) = oneshot::channel();
@@ -288,7 +284,7 @@ impl MeshHandle {
         rx.await.map_err(|_| MeshError::Rejected)
     }
 
-    /// Mints a time-bounded pairing invite (`mesh://...?invite=<token>`). When `single_use`
+    /// Mints a time-bounded pairing invite (`ncmesh://...?invite=<token>`). When `single_use`
     /// is true, the invite is burned only after the caller completes the 4-flight R1
     /// ML-DSA-65 handshake (`PeerConnected`).
     pub async fn create_invite(
@@ -310,9 +306,9 @@ impl MeshHandle {
         rx.await.map_err(|_| MeshError::Rejected)?
     }
 
-    /// Dynamically connects to a shareable `mesh://` address or invite, learning any
+    /// Dynamically connects to a shareable `ncmesh://` address or invite, learning any
     /// out-of-list relays / LAN hints, exchanging `1,952`-byte ML-DSA-65 public keys
-    /// peer-to-peer (`"MRP\0"`), and establishing an R1 session.
+    /// peer-to-peer (enrollment), and establishing an R1 session.
     pub async fn connect_address(&self, address: MeshAddress) -> Result<NodeId, MeshError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -858,113 +854,70 @@ fn encode_wire_sockaddr(addr: SocketAddr, out: &mut [u8]) {
     }
 }
 
-fn decode_wire_sockaddr(raw: &[u8]) -> Option<SocketAddr> {
-    if raw.len() < ENDPOINT_WIRE_LEN {
-        return None;
-    }
-    let port = u16::from_be_bytes([raw[1], raw[2]]);
-    if port == 0 {
-        return None;
-    }
-    match raw[0] {
-        4 => {
-            let ip = Ipv4Addr::new(raw[3], raw[4], raw[5], raw[6]);
-            if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
-                return None;
-            }
-            Some(SocketAddr::new(IpAddr::V4(ip), port))
-        }
-        6 => {
-            let octets: [u8; 16] = raw[3..19].try_into().ok()?;
-            let ip = Ipv6Addr::from(octets);
-            if ip.is_unspecified() || ip.is_multicast() {
-                return None;
-            }
-            Some(canonicalize_socket_addr(SocketAddr::new(
-                IpAddr::V6(ip),
-                port,
-            )))
-        }
-        _ => None,
-    }
-}
-
 fn encode_endpoint_hints_frame(
     lan: &[SocketAddr],
     udp_relays: &[SocketAddr],
     tcp_relays: &[SocketAddr],
     ping: bool,
 ) -> Vec<u8> {
-    let lc = lan.len().min(8);
-    let uc = udp_relays.len().min(8);
-    let tc = tcp_relays.len().min(8);
-    let total_eps = lc + uc + tc;
-    let mut buf = vec![0u8; ENDPOINT_HINTS_HDR_LEN + total_eps * ENDPOINT_WIRE_LEN];
-    buf[0] = CHANNEL_CTRL_VERSION;
-    buf[1] = CHANNEL_ENDPOINT_HINTS;
-    buf[2] = lc as u8;
-    buf[3] = uc as u8;
-    buf[4] = tc as u8;
-    buf[5] = u8::from(ping) | HINTS_SUPPORT_PATH_RTT;
-    let mut off = ENDPOINT_HINTS_HDR_LEN;
-    for &a in &lan[..lc] {
-        encode_wire_sockaddr(a, &mut buf[off..off + ENDPOINT_WIRE_LEN]);
-        off += ENDPOINT_WIRE_LEN;
+    let endpoints = |list: &[SocketAddr]| {
+        list.iter()
+            .take(8)
+            .map(|a| crate::protobuf::encode_endpoint(Some(canonicalize_socket_addr(*a))))
+            .collect::<Vec<_>>()
+    };
+    let direct = endpoints(lan);
+    let udp = endpoints(udp_relays);
+    let tcp = endpoints(tcp_relays);
+    crate::protobuf::Hints {
+        channel: CHANNEL_ENDPOINT_HINTS.into(),
+        flags: u32::from(u8::from(ping) | HINTS_SUPPORT_PATH_RTT),
+        direct: direct.iter().map(Vec::as_slice).collect(),
+        udp: udp.iter().map(Vec::as_slice).collect(),
+        tcp: tcp.iter().map(Vec::as_slice).collect(),
     }
-    for &a in &udp_relays[..uc] {
-        encode_wire_sockaddr(a, &mut buf[off..off + ENDPOINT_WIRE_LEN]);
-        off += ENDPOINT_WIRE_LEN;
-    }
-    for &a in &tcp_relays[..tc] {
-        encode_wire_sockaddr(a, &mut buf[off..off + ENDPOINT_WIRE_LEN]);
-        off += ENDPOINT_WIRE_LEN;
-    }
-    buf
+    .encode()
 }
 
-type DecodedEndpointHints = (bool, Vec<SocketAddr>, Vec<SocketAddr>, Vec<SocketAddr>);
-
+type DecodedEndpointHints = (
+    bool,
+    bool,
+    Vec<SocketAddr>,
+    Vec<SocketAddr>,
+    Vec<SocketAddr>,
+);
 fn decode_endpoint_hints_frame(pt: &[u8]) -> Option<DecodedEndpointHints> {
-    if pt.len() < ENDPOINT_HINTS_HDR_LEN
-        || pt[0] != CHANNEL_CTRL_VERSION
-        || pt[1] != CHANNEL_ENDPOINT_HINTS
-    {
+    let h = crate::protobuf::Hints::read(pt)?;
+    if h.channel != u32::from(CHANNEL_ENDPOINT_HINTS) {
         return None;
     }
-    let lc = usize::from(pt[2]);
-    let uc = usize::from(pt[3]);
-    let tc = usize::from(pt[4]);
-    let is_ping = (pt[5] & 1) != 0;
-    if lc > 8 || uc > 8 || tc > 8 {
-        return None;
-    }
-    let total = lc + uc + tc;
-    if pt.len() != ENDPOINT_HINTS_HDR_LEN + total * ENDPOINT_WIRE_LEN {
-        return None;
-    }
-    let mut off = ENDPOINT_HINTS_HDR_LEN;
-    let mut lan = Vec::with_capacity(lc);
-    let mut udp_r = Vec::with_capacity(uc);
-    let mut tcp_r = Vec::with_capacity(tc);
-    for _ in 0..lc {
-        if let Some(a) = decode_wire_sockaddr(&pt[off..off + ENDPOINT_WIRE_LEN]) {
-            push_unique_sock(&mut lan, a);
+    fn endpoints(list: Vec<&[u8]>) -> Option<Vec<SocketAddr>> {
+        if list.len() > 8 {
+            return None;
         }
-        off += ENDPOINT_WIRE_LEN;
-    }
-    for _ in 0..uc {
-        if let Some(a) = decode_wire_sockaddr(&pt[off..off + ENDPOINT_WIRE_LEN]) {
-            push_unique_sock(&mut udp_r, a);
+        let mut result = Vec::new();
+        for raw in list {
+            let Some(Some(addr)) = crate::protobuf::decode_endpoint(raw) else {
+                continue;
+            };
+            let a = canonicalize_socket_addr(addr);
+            let ip = a.ip();
+            if !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !matches!(ip,IpAddr::V4(v) if v.is_broadcast())
+            {
+                push_unique_sock(&mut result, a);
+            }
         }
-        off += ENDPOINT_WIRE_LEN;
+        Some(result)
     }
-    for _ in 0..tc {
-        if let Some(a) = decode_wire_sockaddr(&pt[off..off + ENDPOINT_WIRE_LEN]) {
-            push_unique_sock(&mut tcp_r, a);
-        }
-        off += ENDPOINT_WIRE_LEN;
-    }
-    Some((is_ping, lan, udp_r, tcp_r))
+    Some((
+        h.flags & 1 != 0,
+        h.flags & u32::from(HINTS_SUPPORT_PATH_RTT) != 0,
+        endpoints(h.direct)?,
+        endpoints(h.udp)?,
+        endpoints(h.tcp)?,
+    ))
 }
 
 /// Discovers local outbound LAN interface addresses using non-transmitting UDP route
@@ -1808,7 +1761,7 @@ impl MeshService {
     }
 
     /// Broadcasts this node's self-certifying `NodeId` on global operator relays for all targets,
-    /// while querying peer-scoped (`EndpointHints` / `--connect`) relays strictly for their
+    /// while querying peer-scoped (`Hints` / `--connect`) relays strictly for their
     /// owning peer's `NodeId` so one peer's advertised relay never learns unrelated peer IDs.
     async fn send_relay_hellos(&mut self, now: u64) {
         if !self.has_any_relays() {
@@ -2210,9 +2163,9 @@ impl MeshService {
                 if datagram.len() != ENROLL_HELLO_SIZE {
                     return;
                 }
-                let mut target_arr = [0u8; sys::MESH_ID_SIZE];
-                target_arr.copy_from_slice(&datagram[72..120]);
-                let target_id = NodeId(target_arr);
+                let Some(target_id) = crate::enrollment_peer(datagram) else {
+                    return;
+                };
                 let Some(out_e) = self.outbound_enrolls.get(&target_id) else {
                     return;
                 };
@@ -2329,7 +2282,7 @@ impl MeshService {
                     };
 
                     // P1-2: Never mutate a known peer's route table (`candidates`, `lan_candidates`,
-                    // `static_direct`) on unauthenticated `"MRP\0"` PUSH! Keep `in_path` purely as
+                    // `static_direct`) on unauthenticated enrollment PUSH! Keep `in_path` purely as
                     // a temporary `enroll_bootstrap_path` until 4-flight R1 proves private-key ownership.
                     let ready = if let Some(&existing_idx) =
                         self.peer_by_id.get(&completed.sender_id)
@@ -2390,10 +2343,9 @@ impl MeshService {
                 if datagram.len() != ENROLL_REPLY_SIZE {
                     return;
                 }
-                let mut sender_arr = [0u8; sys::MESH_ID_SIZE];
-                sender_arr.copy_from_slice(&datagram[24..72]);
-                let sender_id = NodeId(sender_arr);
-
+                let Some(sender_id) = crate::enrollment_peer(datagram) else {
+                    return;
+                };
                 let Some(out_e) = self.outbound_enrolls.get_mut(&sender_id) else {
                     return;
                 };
@@ -2413,7 +2365,7 @@ impl MeshService {
                     else {
                         return;
                     };
-                    // P1-2: Outbound `"MRP\0"` REPLY only proves public-key hash (`SHA-384`), not
+                    // P1-2: Outbound enrollment REPLY only proves public-key hash (`SHA-384`), not
                     // private-key possession. Keep the peer provisional (`durable_committed = false`)
                     // and `in_path` temporary until 4-flight R1 `LinkEvent::Connected` succeeds.
                     let tcp_to_keep = completed.extra_tcp_relays.clone();
@@ -2609,10 +2561,11 @@ impl MeshService {
         channel: u8,
         nonce: &[u8],
     ) -> u64 {
-        let mut frame = [0; PATH_SAMPLE_SIZE];
-        frame[0] = CHANNEL_CTRL_VERSION;
-        frame[1] = channel;
-        frame[2..].copy_from_slice(nonce);
+        let frame = crate::protobuf::PathSample {
+            channel: channel.into(),
+            nonce,
+        }
+        .encode();
         let mut out = [0; UDP_CAP];
         let sent_ms = self.now_ms();
         if let Ok(n) = self.hub.send_raw_data(idx, &frame, &mut out, sent_ms) {
@@ -2776,7 +2729,7 @@ impl MeshService {
                     // Direct-path NAT keepalive + dead-path fallback back to best warm relay (RS-2).
                     // Note: `mesh_link_probe_path` intentionally rejects probing the *current*
                     // `active_path`, so active-path keepalive sends an AEAD-authenticated
-                    // `EndpointHints(ping=true)` DATA control frame expecting a `ping=false` pong.
+                    // `Hints(ping=true)` DATA control frame expecting a `ping=false` pong.
                     let probe_spacing_ms = (dead_ms / 3).clamp(100, 1_500);
                     let probe_ready = self.peers[idx].last_keepalive_probe_ms == 0
                         || now.saturating_sub(self.peers[idx].last_keepalive_probe_ms)
@@ -3046,7 +2999,7 @@ impl MeshService {
                     if let Some(ekind) = EnrollDatagramKind::classify(inner) {
                         self.handle_enroll_packet(inner, &in_path, ekind, now).await;
                     } else {
-                        self.handle_mr1_packet(inner, &in_path, now).await;
+                        self.handle_session_packet(inner, &in_path, now).await;
                     }
                 }
             }
@@ -3104,7 +3057,7 @@ impl MeshService {
         Ok(())
     }
 
-    async fn handle_mr1_packet(&mut self, datagram: &[u8], in_path: &EncodedPath, now: u64) {
+    async fn handle_session_packet(&mut self, datagram: &[u8], in_path: &EncodedPath, now: u64) {
         let record_meta = record_wire_meta(datagram).ok();
         let mut pt = [0u8; RECORD_MAX_PLAINTEXT];
         let mut reply = [0u8; 160];
@@ -3141,33 +3094,29 @@ impl MeshService {
 
         if let Some(idx) = outcome.peer_index {
             // Sample traffic never counts as active-path liveness or adds address hints.
-            if outcome.event == LinkEvent::Data(PATH_SAMPLE_SIZE)
-                && pt[0] == CHANNEL_CTRL_VERSION
-                && matches!(pt[1], CHANNEL_PATH_PING | CHANNEL_PATH_PONG)
+            if let LinkEvent::Data(n) = outcome.event
+                && let Some(sample) = crate::protobuf::PathSample::read(&pt[..n])
+                && sample.nonce.len() == 16
+                && (sample.channel == u32::from(CHANNEL_PATH_PING)
+                    || sample.channel == u32::from(CHANNEL_PATH_PONG))
             {
                 if outcome.on_current_session {
-                    if pt[1] == CHANNEL_PATH_PING {
+                    if sample.channel == u32::from(CHANNEL_PATH_PING) {
                         if !self.peers[idx].measurements.allow_pong(now) {
                             return;
                         }
-                        self.send_path_sample(
-                            idx,
-                            in_path,
-                            CHANNEL_PATH_PONG,
-                            &pt[2..PATH_SAMPLE_SIZE],
-                        )
-                        .await;
+                        self.send_path_sample(idx, in_path, CHANNEL_PATH_PONG, sample.nonce)
+                            .await;
                     } else if let Some(active) = self.hub.route(idx).ok().flatten()
                         && self.peers[idx]
                             .measurements
                             .round
                             .as_ref()
                             .is_some_and(|r| r.active.path == active)
-                        && let Some(winner) = self.peers[idx].measurements.on_echo(
-                            in_path,
-                            &pt[2..PATH_SAMPLE_SIZE],
-                            now,
-                        )
+                        && let Some(winner) =
+                            self.peers[idx]
+                                .measurements
+                                .on_echo(in_path, sample.nonce, now)
                         && self.hub.probe_path(idx, &winner, now).is_ok()
                     {
                         self.poll_all_peers(now).await;
@@ -3203,7 +3152,7 @@ impl MeshService {
                 LinkEvent::None | LinkEvent::Floor(_) => {}
                 LinkEvent::Connected => {
                     self.peers[idx].measurements = PathMeasurements {
-                        // Allow the initial EndpointHints exchange before legacy migration.
+                        // Wait for the peer to advertise RTT sampling in its first Hints packet.
                         next_ms: now.saturating_add(PATH_SAMPLE_TIMEOUT_MS),
                         ..Default::default()
                     };
@@ -3241,10 +3190,10 @@ impl MeshService {
                             transport,
                         })
                         .await;
-                        // Flush queued READY / READY_ACK BEFORE sending EndpointHints DATA so
+                        // Flush queued READY / READY_ACK BEFORE sending Hints DATA so
                         // Side B's MESH_EVENT_ACTIVATED is normally consumed by READY. On Side B
                         // (`!is_initiator`), set `ping = true` so if WAN UDP reordering delivered
-                        // Side A's initial EndpointHints ahead of READY (swallowing it during
+                        // Side A's initial Hints ahead of READY (swallowing it during
                         // activation), Side A immediately echoes a fresh `ping = false` copy!
                         self.poll_all_peers(now).await;
                         let is_side_b = !self.hub.link_is_a(idx).unwrap_or(true);
@@ -3273,16 +3222,15 @@ impl MeshService {
                     }
                 }
                 LinkEvent::Data(plen) => {
-                    if let Some((is_ping, lan, udp_r, tcp_r)) =
+                    if let Some((is_ping, supported, lan, udp_r, tcp_r)) =
                         decode_endpoint_hints_frame(&pt[..plen])
                     {
                         if !outcome.on_current_session {
                             debug!(
-                                "ignoring EndpointHints from retired previous session on peer {}",
+                                "ignoring Hints from retired previous session on peer {}",
                                 self.peers[idx].name
                             );
                         } else {
-                            let supported = pt[5] & HINTS_SUPPORT_PATH_RTT != 0;
                             let tracker = &mut self.peers[idx].measurements;
                             if tracker.supported != Some(supported) {
                                 tracker.supported = Some(supported);
@@ -3644,7 +3592,7 @@ impl MeshService {
                             if let Some(ekind) = EnrollDatagramKind::classify(pkt) {
                                 self.handle_enroll_packet(pkt, &in_path, ekind, t).await;
                             } else {
-                                self.handle_mr1_packet(pkt, &in_path, t).await;
+                                self.handle_session_packet(pkt, &in_path, t).await;
                             }
                         }
                     }
@@ -3769,7 +3717,7 @@ mod tests {
                 .is_unspecified()
         );
 
-        // WAN peer EndpointHints: LAN field allows RFC1918 for Tier-0 same-LAN upgrade,
+        // WAN peer Hints: LAN field allows RFC1918 for Tier-0 same-LAN upgrade,
         // while Relay field rejects RFC1918/loopback/link-local when peer route is global WAN!
         let wan_route = Some("198.51.100.77".parse::<IpAddr>().unwrap());
         assert!(is_valid_hint_addr(

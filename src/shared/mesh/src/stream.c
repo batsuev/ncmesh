@@ -1,11 +1,13 @@
 #include "mesh/mesh.h"
 
-int mesh_stream_has_magic(const uint8_t *d, uint32_t len)
+#include "pb.h"
+#include "../gremlin/session.pb.h"
+
+#define STREAM_PROTOCOL 0x4e435301u
+int mesh_stream_has_protocol(const uint8_t *d, uint32_t len)
 {
-    if (len < MESH_STREAM_HEADER_SIZE) {
-        return 0;
-    }
-    return d[0] == 0x4d && d[1] == 0x53 && d[2] == 0x54 && d[3] == 0x31;
+    wire_Stream_reader r;
+    return len <= MESH_CHUNK && PB_READ(Stream, r, d, len) && r.protocol == STREAM_PROTOCOL;
 }
 
 /*@ assigns \nothing;
@@ -62,69 +64,40 @@ int mesh_stream_header_check(const mesh_stream_header *h)
                                     h->sack_bits, h->rwnd_segs, h->payload_len);
 }
 
-mesh_status mesh_stream_header_encode(uint8_t *out,
-                                      const mesh_stream_header *h)
+uint32_t mesh_stream_encode(uint8_t *out, const mesh_stream_header *h, const uint8_t *payload)
 {
-    if (!mesh_stream_header_check(h)) {
-        return MESH_REJECT;
-    }
-    out[0] = 0x4d;
-    out[1] = 0x53;
-    out[2] = 0x54;
-    out[3] = 0x31;
-    out[4] = h->flags;
-    out[5] = 0;
-    mesh_put_u16(out + 6, h->port);
-    mesh_put_u64(out + 8, h->stream_id);
-    mesh_put_u32(out + 16, h->seq);
-    mesh_put_u32(out + 20, h->ack_next);
-    mesh_put_u64(out + 24, h->sack_bits);
-    mesh_put_u32(out + 32, h->rwnd_segs);
-    return MESH_OK;
+    if (!mesh_stream_header_check(h))
+        return 0;
+    wire_Stream m = {.protocol = STREAM_PROTOCOL,
+                     .flags = h->flags,
+                     .port = h->port,
+                     .stream_id = h->stream_id,
+                     .sequence = h->seq,
+                     .ack_next = h->ack_next,
+                     .sack = h->sack_bits,
+                     .window = h->rwnd_segs,
+                     .payload = PB_BYTES(payload, h->payload_len)};
+    return PB_WRITE(Stream, m, out, MESH_CHUNK);
 }
 
-mesh_status mesh_stream_header_decode(const uint8_t *d, uint32_t len,
-                                      mesh_stream_header *h)
+mesh_status mesh_stream_header_decode(const uint8_t *d, uint32_t len, mesh_stream_header *h,
+                                      uint32_t *offset)
 {
-    uint8_t flags;
-    uint16_t port;
-    uint64_t stream_id;
-    uint32_t seq;
-    uint32_t ack_next;
-    uint64_t sack_bits;
-    uint32_t rwnd_segs;
-    uint32_t payload_len;
-
-    if (len < MESH_STREAM_HEADER_SIZE || len > MESH_CHUNK) {
+    wire_Stream_reader r;
+    if (len > MESH_CHUNK || !PB_READ(Stream, r, d, len) || r.protocol != STREAM_PROTOCOL ||
+        r.flags > UINT8_MAX || r.port > UINT16_MAX)
         return MESH_REJECT;
-    }
-    if (d[0] != 0x4d || d[1] != 0x53 || d[2] != 0x54 || d[3] != 0x31 ||
-        d[5] != 0) {
+    *h = (mesh_stream_header){.flags = (uint8_t)r.flags,
+                              .port = (uint16_t)r.port,
+                              .stream_id = r.stream_id,
+                              .seq = r.sequence,
+                              .ack_next = r.ack_next,
+                              .sack_bits = r.sack,
+                              .rwnd_segs = r.window,
+                              .payload_len = (uint32_t)r.payload.len};
+    if (!mesh_stream_header_check(h))
         return MESH_REJECT;
-    }
-    flags = d[4];
-    port = mesh_get_u16(d + 6);
-    stream_id = mesh_get_u64(d + 8);
-    seq = mesh_get_u32(d + 16);
-    ack_next = mesh_get_u32(d + 20);
-    sack_bits = mesh_get_u64(d + 24);
-    rwnd_segs = mesh_get_u32(d + 32);
-    payload_len = len - MESH_STREAM_HEADER_SIZE;
-
-    if (stream_id == 0 ||
-        !mesh_stream_check_fields(flags, port, seq, ack_next, sack_bits,
-                                  rwnd_segs, payload_len)) {
-        return MESH_REJECT;
-    }
-
-    h->flags = flags;
-    h->port = port;
-    h->stream_id = stream_id;
-    h->seq = seq;
-    h->ack_next = ack_next;
-    h->sack_bits = sack_bits;
-    h->rwnd_segs = rwnd_segs;
-    h->payload_len = payload_len;
+    *offset = r.payload.len ? (uint32_t)(r.payload.data - d) : len;
     return MESH_OK;
 }
 

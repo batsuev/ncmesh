@@ -31,9 +31,7 @@ static void mesh_tr_m1(uint8_t *w, const uint8_t *m1)
     w[12] = 0;
     w[13] = 3;
     mesh_put_u32(w + 14, MESH_M1_INNER_SIZE);
-    w[18] = 0;
-    w[19] = 2;
-    mesh_copy(w + 20, m1 + 8, MESH_M1_SIZE - 8);
+    mesh_m1_inner(w + 18, m1);
 }
 
 /* Appends nb and ct; sid = H(t0). */

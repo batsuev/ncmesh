@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use mesh::{NodeId, RelayRateLimits};
 use mesh_relay::{RelayConfig, RelayServer};
+use ncmesh::{NodeId, RelayRateLimits};
 
-/// Standalone NormaCore `"MRY\0"` untrusted UDP/TCP relay, reflexive endpoint discovery,
+/// Standalone Mesh UDP/TCP relay, reflexive endpoint discovery,
 /// and multi-hop intra-mesh federation daemon.
 #[derive(Debug, Parser)]
 #[command(name = "mesh-relay", version, about)]

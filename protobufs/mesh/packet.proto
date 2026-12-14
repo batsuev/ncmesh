@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package wire;
+
+import "session.proto";
+import "relay.proto";
+import "control.proto";
+
+// One payload per datagram, up to 1,200 bytes. TCP prepends a varint length.
+// Known peers start with probe. New peers exchange signing keys first.
+// For a relayed session, bind before sending peer packets in Forward.inner.
+message Packet {
+    // Place version before record so the AEAD tag covers it.
+    uint32 version = 1;
+
+    // Direct or relayed session (session.proto).
+    Probe    probe    = 2;
+    Cookie   cookie   = 3;
+    Fragment fragment = 4;
+    Record   record   = 5;
+
+    // Relay binding and delivery (relay.proto).
+    Hello     hello     = 11;
+    Challenge challenge = 12;
+    Bind      bind      = 13;
+    Peers     peers     = 14;
+    Forward   forward   = 15;
+    Trunk     trunk     = 16;
+
+    // Peer signing keys (relay.proto).
+    EnrollProbe  enroll_probe  = 21;
+    EnrollCookie enroll_cookie = 22;
+    EnrollPush   enroll_push   = 23;
+    EnrollReply  enroll_reply  = 24;
+
+    // Relay authentication and routing updates (control.proto).
+    NeighborHello  neighbor_hello  = 31;
+    NeighborCookie neighbor_cookie = 32;
+    AuthInit       auth_init       = 33;
+    AuthReply      auth_reply      = 34;
+    Authenticated  authenticated   = 40;
+}

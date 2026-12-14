@@ -177,7 +177,7 @@ services:
       - -c
       - |
         ip route replace default via 10.42.4.2
-        echo "cockpit-corp ready behind 100% UDP-blocked firewall; run: mesh-node run --state-dir /state/corp --tcp-relay 172.28.0.10:443 --connect <mesh://...>"
+        echo "cockpit-corp ready behind 100% UDP-blocked firewall; run: mesh-node run --state-dir /state/corp --tcp-relay 172.28.0.10:443 --connect <ncmesh://...>"
         sleep infinity
     networks:
       lan_corp:

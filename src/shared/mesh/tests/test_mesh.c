@@ -1,6 +1,5 @@
-/* Executable tests. The proofs cover memory safety and the stated contracts
-   of the C code; these cover what proofs cannot: that derived keys and sealed
-   records are the right bytes, and that tampering is rejected.
+/* Executable tests for packet encoding, key derivation, authentication,
+   routing and protocol state transitions.
 
    The expected values were computed independently with Python's hashlib and
    hmac and the `cryptography` package's ChaCha20-Poly1305, from the formulas
@@ -13,6 +12,11 @@
 #include "mesh/mesh.h"
 
 static unsigned checks;
+
+/* Complete Packet envelopes with a truncated nonce inside the payload. */
+static const uint8_t short_probe[] = {0x12, 2, 0x0a, 32};
+static const uint8_t short_frag[] = {0x22, 4, 0x08, 1, 0x1a, 32};
+static const uint8_t short_m2[] = {0x22, 4, 0x08, 2, 0x1a, 32};
 
 #define CHECK(condition) \
     do { \
@@ -55,19 +59,17 @@ static const uint8_t V_CONFIRM[48] = {
     0x3b, 0xc8, 0x10, 0xd2, 0x2c, 0x53, 0x85, 0xe9, 0x0c, 0xac, 0x48, 0x04,
     0x22, 0xc9, 0x76, 0x4a, 0x87, 0x9a, 0x1d, 0x95, 0x05, 0x17, 0x9d, 0x85,
     0x97, 0xfb, 0x32, 0xac, 0x2b, 0x9b, 0x5f, 0x02, 0x73, 0x17, 0x7f, 0x56};
-static const uint8_t V_DATA_PT[20] = {
-    0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x06,
-    0x00, 0x01, 0x70, 0x61, 0x63, 0x6b, 0x65, 0x74};
-static const uint8_t V_RECORD[102] = {
-    0x4d, 0x52, 0x31, 0x00, 0x04, 0x03, 0x00, 0x00, 0x10, 0x11, 0x12, 0x13,
-    0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
-    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b,
-    0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
-    0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x05, 0x00, 0x14, 0x1b, 0x4f, 0xd3, 0xfe, 0xc7, 0xb4,
-    0x1d, 0xd0, 0xd8, 0x7b, 0x8e, 0xd1, 0x3e, 0x04, 0xbe, 0xbe, 0x2a, 0x00,
-    0xe4, 0xfc, 0xde, 0xfc, 0x1b, 0xca, 0xcd, 0x5f, 0xcc, 0x9e, 0x2b, 0x80,
-    0x31, 0xbb, 0xf1, 0x67, 0x17, 0xa4};
+static const uint8_t V_DATA_PT[21] = {0x08, 0x01, 0x11, 0x05, 0x00, 0x00, 0x00,
+                                      0x00, 0x00, 0x00, 0x00, 0x18, 0x06, 0x2a,
+                                      0x06, 0x70, 0x61, 0x63, 0x6b, 0x65, 0x74};
+static const uint8_t V_RECORD[104] = {
+    0x2a, 0x66, 0x08, 0x03, 0x10, 0x01, 0x1a, 0x30, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
+    0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25,
+    0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34,
+    0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x21, 0x05, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x25, 0x12, 0x4f, 0xc2, 0xfb, 0xc7, 0xb4, 0x1d, 0xd0,
+    0xd8, 0x7e, 0x8e, 0xcf, 0x38, 0x2f, 0xc8, 0xaf, 0x28, 0x08, 0xea, 0xed, 0xd2, 0xac, 0xbe,
+    0xa7, 0xf3, 0xff, 0x4d, 0x53, 0xc1, 0x62, 0x87, 0x10, 0x33, 0x2b, 0xd0, 0x97, 0x24};
 
 static void fill(uint8_t *p, size_t n, uint8_t first)
 {
@@ -176,19 +178,19 @@ static void test_record(void)
     /* Empty and largest records round-trip; each direction has its own key. */
     CHECK(mesh_record_seal(datagram, sizeof datagram, &written, V_KEY_AB, V_IV_AB,
                            sid, MESH_RECORD_READY, 0, 0, NULL, 0, limit) == MESH_OK);
-    CHECK(written == MESH_RECORD_OVERHEAD);
+    CHECK(written == 74); /* zero counter omitted */
     CHECK(mesh_record_open(plain, sizeof plain, &rec, datagram, written, V_KEY_AB,
                            V_IV_AB, sid, 0, limit) == MESH_OK);
     CHECK(rec.type == MESH_RECORD_READY && rec.plaintext_len == 0);
 
-    fill(copy, 1038, 3);
-    CHECK(mesh_record_seal(datagram, sizeof datagram, &written, V_KEY_BA, V_IV_BA,
-                           sid, MESH_RECORD_DATA, 1, 77, copy, 1038, limit) == MESH_OK);
-    CHECK(written == MESH_RECORD_OVERHEAD + 1038);
+    fill(copy, 1043, 3);
+    CHECK(mesh_record_seal(datagram, sizeof datagram, &written, V_KEY_BA, V_IV_BA, sid,
+                           MESH_RECORD_DATA, 1, 77, copy, 1043, limit) == MESH_OK);
+    CHECK(written == MESH_RECORD_OVERHEAD + 1043);
     CHECK(mesh_record_open(plain, sizeof plain, &rec, datagram, written, V_KEY_BA,
                            V_IV_BA, sid, 1, limit) == MESH_OK);
-    CHECK(rec.number == 77 && rec.plaintext_len == 1038);
-    CHECK(memcmp(plain, copy, 1038) == 0);
+    CHECK(rec.number == 77 && rec.plaintext_len == 1043);
+    CHECK(memcmp(plain, copy, 1043) == 0);
     CHECK(mesh_record_open(plain, sizeof plain, &rec, datagram, written, V_KEY_AB,
                            V_IV_AB, sid, 1, limit) == MESH_REJECT);
 }
@@ -653,20 +655,24 @@ static const uint8_t V_PATH6[104] = {
     0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x00, 0x00,
     0x00, 0x02, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00};
 static const uint8_t V_COOKIE[160] = {
-    0x4d, 0x52, 0x31, 0x00, 0x02, 0x01, 0x12, 0x8d, 0x61, 0x62, 0x63, 0x64,
-    0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70,
-    0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c,
-    0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
-    0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94,
-    0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0,
-    0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac,
-    0xad, 0xae, 0xaf, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-    0x9b, 0x58, 0x33, 0x34, 0x59, 0xf6, 0x0e, 0x97, 0x35, 0x89, 0xae, 0x86,
-    0x37, 0x66, 0xd2, 0x4e, 0xbf, 0x84, 0x68, 0x16, 0x13, 0xd4, 0x3f, 0x4d,
-    0x88, 0x9a, 0xef, 0x16, 0xf4, 0x2a, 0xca, 0xfb, 0x21, 0x16, 0x54, 0xc8,
-    0x2a, 0x9c, 0x10, 0xd7, 0x79, 0x97, 0x97, 0xca, 0xcc, 0x0f, 0x18, 0x33,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00};
+    0x1a, 0x9d, 0x01, 0x0a, 0x20, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
+    0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+    0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x12, 0x30, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86,
+    0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95,
+    0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4,
+    0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0x1a, 0x08, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x22, 0x30, 0x9b, 0x58, 0x33, 0x34, 0x59, 0xf6,
+    0x0e, 0x97, 0x35, 0x89, 0xae, 0x86, 0x37, 0x66, 0xd2, 0x4e, 0xbf, 0x84, 0x68, 0x16, 0x13,
+    0xd4, 0x3f, 0x4d, 0x88, 0x9a, 0xef, 0x16, 0xf4, 0x2a, 0xca, 0xfb, 0x21, 0x16, 0x54, 0xc8,
+    0x2a, 0x9c, 0x10, 0xd7, 0x79, 0x97, 0x97, 0xca, 0xcc, 0x0f, 0x18, 0x33, 0x2a, 0x0b, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+static mesh_admission read_cookie(const uint8_t *d)
+{
+    mesh_admission a;
+    CHECK(mesh_admission_read(d, 160, MESH_KIND_COOKIE, &a) == MESH_OK);
+    return a;
+}
 
 static void test_admission(void)
 {
@@ -763,17 +769,22 @@ static void test_admission(void)
     CHECK(mesh_cookie_issue(&keys, cookie, probe, 160, node, boot, path, n, 1000) == MESH_OK);
     for (uint8_t i = 0; i < 5; i++) {
         CHECK(mesh_fragment_encode(datagram[i], &size[i], 1, i, flight, MESH_M1_SIZE, na,
-                                   commitment, cookie + MESH_COOKIE_GENERATION_OFFSET,
-                                   cookie + MESH_COOKIE_TAG_OFFSET) == MESH_OK);
-        CHECK(size[i] == (i < 4 ? 1172u : 148u + 4749u - 4096u));
+                                   commitment, read_cookie(cookie).generation,
+                                   read_cookie(cookie).tag) == MESH_OK);
+        mesh_fragment piece;
+        CHECK(mesh_fragment_decode(datagram[i], size[i], &piece) == MESH_OK);
+        CHECK(piece.payload_len == (i < 4 ? 1000 : 749));
+        CHECK(piece.payload == datagram[i] + size[i] - piece.payload_len);
+        CHECK(size[i] <= MESH_RELAY_TRUNK_MAX_INNER);
     }
     CHECK(mesh_fragment_encode(copy, &size[0], 1, 5, flight, MESH_M1_SIZE, na, commitment,
                                zero_generation, zero_tag) == MESH_REJECT);
     CHECK(mesh_fragment_encode(copy, &size[0], 1, 0, flight, MESH_M1_SIZE - 1, na,
                                commitment, zero_generation, zero_tag) == MESH_REJECT);
     CHECK(mesh_fragment_encode(copy, &size[0], 2, 0, flight, MESH_M2_SIZE, na, commitment,
-                               cookie + MESH_COOKIE_GENERATION_OFFSET, zero_tag) == MESH_REJECT);
-    size[0] = 1172;
+                               read_cookie(cookie).generation, zero_tag) == MESH_REJECT);
+    mesh_fragment first;
+    CHECK(mesh_fragment_decode(datagram[0], size[0], &first) == MESH_OK);
 
     /* The cookie admits exactly this path, node, boot, nonce and commitment,
        and only while its generation lives. */
@@ -782,7 +793,8 @@ static void test_admission(void)
     CHECK(mesh_cookie_verify(&keys, datagram[0], size[0], node, boot, other_path, other_len, 1000) == MESH_REJECT);
     CHECK(mesh_cookie_verify(&keys, datagram[0], size[0], com, boot, path, n, 1000) == MESH_REJECT);
     CHECK(mesh_cookie_verify(&keys, datagram[0], size[0], node, node, path, n, 1000) == MESH_REJECT);
-    for (uint32_t i = MESH_FRAGMENT_NA_OFFSET; i < MESH_FRAGMENT_HEADER_SIZE; i += 3) {
+    for (uint32_t i = (uint32_t)(first.nonce - datagram[0]); i < size[0] - first.payload_len;
+         i += 3) {
         memcpy(copy, datagram[0], size[0]);
         copy[i] ^= 1;
         CHECK(mesh_cookie_verify(&keys, copy, size[0], node, boot, path, n, 1000) == MESH_REJECT);
@@ -815,10 +827,10 @@ static void test_admission(void)
     copy[500] ^= 1;
     CHECK(mesh_assembly_add(&assembly, copy, size[3], 0) == MESH_REJECT);
     memcpy(copy, datagram[1], size[1]);
-    copy[MESH_FRAGMENT_NA_OFFSET] ^= 1;
+    copy[first.nonce - datagram[0]] ^= 1;
     CHECK(mesh_assembly_add(&assembly, copy, size[1], 0) == MESH_REJECT);
     memcpy(copy, datagram[1], size[1]);
-    copy[MESH_FRAGMENT_COMMITMENT_OFFSET] ^= 1;
+    copy[first.commitment - datagram[0]] ^= 1;
     CHECK(mesh_assembly_add(&assembly, copy, size[1], 0) == MESH_REJECT);
     CHECK(mesh_assembly_add(&assembly, datagram[1], size[1] - 1, 0) == MESH_REJECT);
     CHECK(mesh_assembly_add(&assembly, datagram[4], size[4], 0) == MESH_OK);
@@ -862,7 +874,7 @@ static void carry(mesh_assembly *to, uint8_t flight, const uint8_t *logical, uin
                   uint64_t now)
 {
     uint8_t commitment[48], datagram[MESH_FRAGMENT_MAX_SIZE];
-    uint32_t size = 0, count = (len + 1023) / 1024;
+    uint32_t size = 0, count = (len + MESH_FLIGHT_CHUNK - 1) / MESH_FLIGHT_CHUNK;
 
     mesh_flight_commitment(commitment, flight, logical, len);
     CHECK(mesh_assembly_start(to, flight, na, commitment, now + 1000) == MESH_OK);
@@ -934,16 +946,16 @@ static void test_wire(void)
     /* A: M1 in fragments with the cookie. B checks the cookie of the first
        one it sees before it reserves an assembly. */
     CHECK(mesh_fragment_encode(datagram, &size, 1, 2, alice.m1, MESH_M1_SIZE, alice.na,
-                               commitment, cookie + MESH_COOKIE_GENERATION_OFFSET,
-                               cookie + MESH_COOKIE_TAG_OFFSET) == MESH_OK);
+                               commitment, read_cookie(cookie).generation,
+                               read_cookie(cookie).tag) == MESH_OK);
     CHECK(mesh_cookie_verify(&keys, datagram, size, pair_b->b_id, boot, path, path_len,
                              now) == MESH_OK);
     CHECK(mesh_fragment_encode(datagram, &size, 1, 2, alice.m1, MESH_M1_SIZE, alice.na,
                                commitment, zero, zero) == MESH_OK);
     CHECK(mesh_cookie_verify(&keys, datagram, size, pair_b->b_id, boot, path, path_len,
                              now) == MESH_REJECT);
-    carry(&at_b, 1, alice.m1, MESH_M1_SIZE, alice.na, cookie + MESH_COOKIE_GENERATION_OFFSET,
-          cookie + MESH_COOKIE_TAG_OFFSET, now);
+    carry(&at_b, 1, alice.m1, MESH_M1_SIZE, alice.na, read_cookie(cookie).generation,
+          read_cookie(cookie).tag, now);
     CHECK(mesh_responder_m1(&bob, pair_b, seed_b, pk_a, at_b.data, at_b.total, 1, &seq) == MESH_OK);
 
     /* The other flights carry no cookie; each side expects exactly one. */
@@ -1270,28 +1282,30 @@ static void test_link(void)
            because that cookie was made for the other one. */
         CHECK(mesh_link_receive(&w.node[0], &la, cookie, 160, w.path[0], w.path_len[0], pt,
                                 sizeof pt, &pt_len, reply, &reply_len, &event, now) == MESH_OK);
-        CHECK(mesh_link_poll(&la, out, &n, now) == MESH_OK && n == 1172);
+        CHECK(mesh_link_poll(&la, out, &n, now) == MESH_OK && n == 1152);
         CHECK(mesh_link_receive(&w.node[1], &lb, out, n, w.path[1], w.path_len[1], pt,
                                 sizeof pt, &pt_len, reply, &reply_len, &event, now) == MESH_REJECT);
         CHECK(lb.phase == MESH_LINK_IDLE && lb.in.active == 0);
         /* A malformed fragment for the flight A waits on does not lock A's assembly. */
-        out[5] = 2;
-        CHECK(mesh_link_receive(&w.node[0], &la, out, MESH_FRAGMENT_HEADER_SIZE,
+        CHECK(mesh_datagram_kind(short_m2, sizeof short_m2) == MESH_KIND_FRAGMENT);
+        CHECK(mesh_link_receive(&w.node[0], &la, short_m2, sizeof short_m2,
                                 w.path[0], w.path_len[0], pt, sizeof pt, &pt_len,
                                 reply, &reply_len, &event, now) == MESH_REJECT);
         CHECK(la.in.active == 0);
         /* Malformed probes and fragments do not spend the responder's work budget. */
         {
             uint32_t before = w.node[1].work.tokens;
-            uint8_t short_probe[5] = {'M', 'R', '1', 0, MESH_KIND_PROBE};
-            uint8_t short_frag[5] = {'M', 'R', '1', 0, MESH_KIND_FRAGMENT};
-            CHECK(mesh_link_receive(&w.node[1], &lb, short_probe, 5, w.path[1],
+            uint32_t cookies = w.node[1].cookie_work.tokens;
+            CHECK(mesh_datagram_kind(short_probe, sizeof short_probe) == MESH_KIND_PROBE);
+            CHECK(mesh_datagram_kind(short_frag, sizeof short_frag) == MESH_KIND_FRAGMENT);
+            CHECK(mesh_link_receive(&w.node[1], &lb, short_probe, sizeof short_probe, w.path[1],
                                     w.path_len[1], pt, sizeof pt, &pt_len,
                                     reply, &reply_len, &event, now) == MESH_REJECT);
-            CHECK(mesh_link_receive(&w.node[1], &lb, short_frag, 5, w.path[1],
+            CHECK(mesh_link_receive(&w.node[1], &lb, short_frag, sizeof short_frag, w.path[1],
                                     w.path_len[1], pt, sizeof pt, &pt_len,
                                     reply, &reply_len, &event, now) == MESH_REJECT);
             CHECK(w.node[1].work.tokens == before);
+            CHECK(w.node[1].cookie_work.tokens == cookies);
         }
         /* Garbage and a probe sent to A are dropped. */
         memset(out, 0xaa, sizeof out);
@@ -1318,26 +1332,26 @@ static void test_link(void)
        legitimate rekey to complete uninterrupted. */
     mesh_node_init(&w.node[1], pk_b, boot_b, 2, 100000, 1000, now);
     {
-        uint8_t spoof_probe[MESH_PROBE_SIZE], forged_m1[MESH_FRAGMENT_HEADER_SIZE + MESH_CHUNK];
+        uint8_t spoof_probe[MESH_PROBE_SIZE], forged_m1[MESH_FRAGMENT_MAX_SIZE];
         uint8_t zero_gen[MESH_GENERATION_SIZE] = {0}, zero_tag[MESH_HASH_SIZE] = {0};
         uint8_t fake_na[32] = {9}, fake_comm[48] = {8};
         uint8_t pt[MESH_RECORD_MAX_PLAINTEXT], reply[160];
-        mesh_fragment finfo;
+        uint32_t forged_len;
+        static const uint8_t empty[MESH_M1_SIZE] = {0};
         uint32_t pt_len = 0, reply_len = 0;
         uint8_t event = 0;
 
         mesh_probe_encode(spoof_probe, fake_na, fake_comm);
         memset(forged_m1, 0, sizeof forged_m1);
-        CHECK(mesh_fragment_header_encode(forged_m1, 1, 0, fake_na, fake_comm,
-                                          zero_gen, zero_tag, &finfo) == MESH_OK);
+        CHECK(mesh_fragment_encode(forged_m1, &forged_len, 1, 0, empty, sizeof empty, fake_na,
+                                   fake_comm, zero_gen, zero_tag) == MESH_OK);
         for (int k = 0; k < 500; k++) {
             (void)mesh_link_receive(&w.node[1], &lb, spoof_probe, MESH_PROBE_SIZE,
                                     w.path[1], w.path_len[1], pt, sizeof pt,
                                     &pt_len, reply, &reply_len, &event, now);
-            (void)mesh_link_receive(&w.node[1], &lb, forged_m1,
-                                    MESH_FRAGMENT_HEADER_SIZE + finfo.payload_len,
-                                    w.path[1], w.path_len[1], pt, sizeof pt,
-                                    &pt_len, reply, &reply_len, &event, now);
+            (void)mesh_link_receive(&w.node[1], &lb, forged_m1, forged_len, w.path[1],
+                                    w.path_len[1], pt, sizeof pt, &pt_len, reply, &reply_len,
+                                    &event, now);
         }
         CHECK(w.node[1].work.tokens == 2);
     }
@@ -1448,10 +1462,9 @@ static mesh_status hub_send_m1(party *resp, const uint8_t *m1, const uint8_t *na
     CHECK(reply_len == 160 && pt_len == 0 && event == MESH_LINK_NONE &&
           which == MESH_NO_LINK);
     for (uint8_t i = 0; i < 5; i++) {
-        CHECK(mesh_fragment_encode(frag, &size, 1, i, m1, MESH_M1_SIZE, na,
-                                   commitment,
-                                   cookie + MESH_COOKIE_GENERATION_OFFSET,
-                                   cookie + MESH_COOKIE_TAG_OFFSET) == MESH_OK);
+        CHECK(mesh_fragment_encode(frag, &size, 1, i, m1, MESH_M1_SIZE, na, commitment,
+                                   read_cookie(cookie).generation,
+                                   read_cookie(cookie).tag) == MESH_OK);
         status = mesh_hub_receive(&resp->node, resp->link, PARTIES - 1,
                                   resp->pool, 4, 2, frag, size, path, path_len,
                                   pt, sizeof pt, &pt_len, reply, &reply_len,
@@ -1527,7 +1540,7 @@ static void test_hub(void)
     }
 
     /* A record for a session nobody has, and garbage, reach no link. */
-    out[MESH_RECORD_SID_OFFSET] ^= 1;
+    out[8] ^= 1; /* first byte of encoded session ID */
     town_deliver(0, 1, out, n, now);
     memset(out, 0x55, sizeof out);
     town_deliver(0, 1, out, 200, now);
@@ -1552,13 +1565,10 @@ static void test_hub(void)
         {
             uint8_t probe[160], frag[MESH_FRAGMENT_MAX_SIZE], reply[160];
             uint8_t pt[MESH_RECORD_MAX_PLAINTEXT], na[32] = {0}, com[48] = {0};
-            uint8_t short_probe[5] = {'M', 'R', '1', 0, MESH_KIND_PROBE};
-            uint8_t short_frag[5] = {'M', 'R', '1', 0, MESH_KIND_FRAGMENT};
             uint8_t event = 9;
             uint32_t path_len = route_path(path, ia, ib), fsize = 0;
             uint32_t pt_len = 9, reply_len = 9, which = 9;
             uint32_t before_a = town[ia].node.work.tokens;
-            uint32_t before_b = town[ib].node.work.tokens;
 
             mesh_probe_encode(probe, na, com);
             CHECK(mesh_fragment_encode(frag, &fsize, 1, 0, town[0].link[0].init.m1,
@@ -1583,18 +1593,19 @@ static void test_hub(void)
                                    NULL, 0, 0, frag, fsize, path, path_len, pt,
                                    sizeof pt, &pt_len, reply, &reply_len,
                                    &event, &which, now) == MESH_REJECT);
-            /* Note: the empty-pool call above verified a bad cookie and spent 1 work token;
-               short datagrams below must spend 0. */
-            before_b = town[ib].node.work.tokens;
+            /* Reject malformed payloads before charging either budget. */
+            uint32_t before_b = town[ib].node.work.tokens;
+            uint32_t cookies = town[ib].node.cookie_work.tokens;
             CHECK(mesh_hub_receive(&town[ib].node, town[ib].link, PARTIES - 1,
-                                   town[ib].pool, 4, 2, short_probe, 5, path,
+                                   town[ib].pool, 4, 2, short_probe, sizeof short_probe, path,
                                    path_len, pt, sizeof pt, &pt_len, reply,
                                    &reply_len, &event, &which, now) == MESH_REJECT);
             CHECK(mesh_hub_receive(&town[ib].node, town[ib].link, PARTIES - 1,
-                                   town[ib].pool, 4, 2, short_frag, 5, path,
+                                   town[ib].pool, 4, 2, short_frag, sizeof short_frag, path,
                                    path_len, pt, sizeof pt, &pt_len, reply,
                                    &reply_len, &event, &which, now) == MESH_REJECT);
             CHECK(town[ib].node.work.tokens == before_b);
+            CHECK(town[ib].node.cookie_work.tokens == cookies);
         }
 
         /* Start a rekey from ia to ib and pause mid-M3 (2 of 4 fragments at ib). */
@@ -1760,7 +1771,7 @@ static void test_hub(void)
         CHECK(pool[1].a.active == 0);
         CHECK(mesh_pool_add(pool, 3, 2, datagram, size, other, other_len, UINT64_MAX) == MESH_NO_ENTRY);
         CHECK(pool[1].a.active == 0 && pool[1].path_len == 0);
-        datagram[5] = 2;
+        datagram[3] = 2;
         CHECK(mesh_pool_add(pool, 3, 2, datagram, size, path, path_len, now) == MESH_NO_ENTRY);
     }
 }
@@ -1854,7 +1865,7 @@ static void test_path_validation(void)
     /* Both measurement controls can travel on route 2 while application
        traffic continues to use route 1 on each end. */
     {
-        uint8_t sample[MESH_PATH_SAMPLE_SIZE] = {1u, MESH_CHANNEL_PATH_PING};
+        uint8_t sample[MESH_PATH_SAMPLE_SIZE] = {8u, MESH_CHANNEL_PATH_PING, 18u, 16u};
         CHECK(mesh_link_send(&la, out, sizeof out, &n, sample, sizeof sample, now) == MESH_OK);
         CHECK(mesh_hub_receive(&nb, &lb, 1, pool_b, 2, 2, out, n, pba2, lba2, pt,
                                sizeof pt, &pt_len, reply, &reply_len, &event,
@@ -1888,7 +1899,7 @@ static void test_path_validation(void)
         uint32_t challenges = 0;
         for (uint64_t dt = 0; dt < MESH_PATH_MS; dt += 50) {
             if (mesh_link_poll_to(&lb, out, &n, tx, &tx_len, now + dt) == MESH_OK) {
-                CHECK(n == MESH_RECORD_OVERHEAD + MESH_NONCE_SIZE);
+                CHECK(n <= MESH_RECORD_OVERHEAD + 2 + MESH_NONCE_SIZE);
                 CHECK(tx_len == lvic && memcmp(tx, pvic, lvic) == 0);
                 challenges++;
             }
@@ -2140,32 +2151,37 @@ static void test_relay(void)
     mesh_relay_init(&relay, boot_r, 32, 10, now);
     mesh_relay_slots_init(slots, 8);
 
-    /* 1. Wire codecs, 1,196-byte max fragment wrap, and tamper refusal. */
+    /* 1. Wire codecs, maximum fragment wrap, and tamper refusal. */
     {
         uint8_t hello[MESH_RELAY_HELLO_SIZE], nonce[16] = {7, 8, 9};
-        uint8_t frag[MESH_UDP_CAP] = {0x4d, 0x52, 0x31, 0x00,
-                                      MESH_KIND_FRAGMENT};
+        uint8_t frag[MESH_UDP_CAP] = {34, 0x88, 9, 58, 0x85, 9};
         uint8_t wrapped[MESH_UDP_CAP], cid[16] = {0xaa, 1}, cid_out[16];
         uint32_t wlen = 0, ioff = 0, ilen = 0;
 
         mesh_relay_hello_encode(hello, id_a, nonce);
         CHECK(mesh_relay_datagram_kind(hello, sizeof hello) ==
               MESH_RELAY_KIND_HELLO);
+        uint8_t explicit_version[2 + MESH_RELAY_HELLO_SIZE] = {8, 0};
+        memcpy(explicit_version + 2, hello, sizeof hello);
+        CHECK(mesh_relay_hello_check(explicit_version, sizeof explicit_version) == MESH_OK);
+        explicit_version[1] = 1;
+        CHECK(mesh_relay_hello_check(explicit_version, sizeof explicit_version) ==
+              MESH_REJECT);
         hello[90] ^= 1;
         CHECK(mesh_relay_hello_check(hello, sizeof hello) == MESH_REJECT);
         hello[90] ^= 1;
         CHECK(mesh_relay_hello_check(hello, sizeof hello) == MESH_OK);
 
-        /* Full 1,172-byte handshake fragment fits inside 1,200-byte MESH_UDP_CAP
-           when wrapped (24 + 1172 = 1196 <= 1200). */
-        CHECK(mesh_relay_forward_wrap(wrapped, sizeof wrapped, &wlen, cid, frag,
-                                      1172) == MESH_OK);
-        CHECK(wlen == 1196);
+        /* A 1,163-byte inner datagram fits inside 1,200-byte MESH_UDP_CAP
+           when wrapped (26 + 1163 = 1189 <= 1200). */
+        CHECK(mesh_relay_forward_wrap(wrapped, sizeof wrapped, &wlen, cid, frag, 1163) ==
+              MESH_OK);
+        CHECK(wlen == 1189);
         CHECK(mesh_relay_forward_unwrap(wrapped, wlen, cid_out, &ioff, &ilen) ==
               MESH_OK);
-        CHECK(ioff == 24 && ilen == 1172 && memcmp(cid, cid_out, 16) == 0);
+        CHECK(ioff == 26 && ilen == 1163 && memcmp(cid, cid_out, 16) == 0);
 
-        /* Nested "MRY\0" inside FORWARD and all-zero circuit ids are refused. */
+        /* Nested relay frames inside FORWARD and all-zero circuit ids are refused. */
         CHECK(mesh_relay_forward_wrap(wrapped, sizeof wrapped, &wlen, cid,
                                       hello, sizeof hello) == MESH_REJECT);
         memset(cid_out, 0, sizeof cid_out);
@@ -2178,7 +2194,8 @@ static void test_relay(void)
         uint8_t hello[MESH_RELAY_HELLO_SIZE], chal[MESH_UDP_CAP];
         uint8_t bind_pkt[MESH_RELAY_BIND_SIZE], out[MESH_UDP_CAP];
         uint8_t dst[MESH_PATH_MAX_SIZE], nonce[16] = {1, 2, 3, 4};
-        uint8_t fake_fwd[MESH_UDP_CAP], probe_pkt[160] = {0x4d, 0x52, 0x31, 0, 1};
+        uint8_t fake_fwd[MESH_UDP_CAP], probe_pkt[160];
+        mesh_probe_encode(probe_pkt, id_a, id_b);
         uint8_t dummy_cid[16] = {5};
         uint32_t out_len = 99, dst_len = 99, fw_len = 0;
 
@@ -2528,9 +2545,11 @@ static void test_link_controls(void)
         uint64_t t = now + 200;
         for (int i = 0; i < 20; i++, t += 1000) {
             if (mesh_link_poll_to(&lb, out, &n, tx, &tx_len, t) == MESH_OK) {
-                CHECK(n == MESH_RECORD_OVERHEAD);
-                CHECK(out[4] == MESH_KIND_RECORD &&
-                      out[5] == MESH_RECORD_REKEY_REQUEST && out[6] == 1);
+                mesh_record meta;
+                CHECK(mesh_record_read(out, n, &meta) == MESH_OK);
+                CHECK(n == MESH_RECORD_OVERHEAD - 2);
+                CHECK(meta.type == MESH_RECORD_REKEY_REQUEST && meta.direction == 1 &&
+                      meta.plaintext_len == 0);
                 CHECK(tx_len == lba && memcmp(tx, pba, lba) == 0);
                 if (sent_rekeys == 0) {
                     memcpy(rekey_pkt, out, n);
@@ -2630,7 +2649,7 @@ static void test_link_controls(void)
        keeps activated==2, and side B tears down with MESH_LINK_CLOSED + reason. */
     CHECK(mesh_link_close(&la, 42, close_pkt, sizeof close_pkt, &close_len,
                           now + 40) == MESH_OK);
-    CHECK(close_len == MESH_RECORD_OVERHEAD + 1);
+    CHECK(close_len <= MESH_RECORD_OVERHEAD + 3);
     CHECK(la.session.current == MESH_NO_SLOT && la.session.previous == MESH_NO_SLOT);
     CHECK(la.session.activated == 2);
     CHECK(mesh_link_send(&la, out, sizeof out, &n, data, sizeof data, now + 40) == MESH_REJECT);
@@ -2872,14 +2891,14 @@ static void test_enroll_and_relay_limits(void)
         relay_client_bind(&relay, slots, 4, 4, path_a, plen_a, id_a, id_b, &pa,
                           now);
 
-        /* Wrap an MRP PROBE (176 B -> 200 B FORWARD frame) */
+        /* Wrap an enrollment probe (182 B -> 208 B FORWARD frame) */
         mesh_enroll_probe_encode(probe, nonce, id_a, id_b);
         CHECK(mesh_relay_forward_wrap(fwd, sizeof fwd, &fwd_len,
                                       pb.self_circuit, probe,
                                       sizeof probe) == MESH_OK);
-        CHECK(fwd_len == 200);
+        CHECK(fwd_len == 208);
 
-        /* Packet 1 (200 B) and Packet 2 (200 B -> 400 B spent <= 500 B, 2 pkts spent) pass */
+        /* Packet 1 (208 B) and Packet 2 (208 B -> 416 B spent <= 500 B, 2 pkts spent) pass */
         CHECK(mesh_relay_receive(&relay, slots, 4, 4, fwd, fwd_len, path_a,
                                  plen_a, out, &out_len, dst, &dst_len,
                                  now) == MESH_OK);
@@ -2906,7 +2925,7 @@ static void test_enroll_and_relay_limits(void)
                                  now + 100) == MESH_OK);
     }
 
-    /* 3. Decentralized 2-part ML-DSA-65 public-key exchange ("MRP\0") + R2 negative control */
+    /* 3. Decentralized 2-part ML-DSA-65 public-key exchange + R2 negative control */
     {
         uint8_t seed_a[32], seed_b[32], seed_evil[32];
         uint8_t pk_a[MESH_PK_SIZE], pk_b[MESH_PK_SIZE], pk_evil[MESH_PK_SIZE];
@@ -3018,6 +3037,8 @@ static void test_stream(void)
 {
     uint8_t buf[MESH_CHUNK + 8];
     mesh_stream_header h, out_h;
+    uint8_t payload[MESH_STREAM_MAX_PAYLOAD] = {0x77};
+    uint32_t encoded, offset;
     uint8_t id_a[MESH_ID_SIZE], id_b[MESH_ID_SIZE];
 
     memset(buf, 0, sizeof buf);
@@ -3027,43 +3048,44 @@ static void test_stream(void)
     /* 1. All 7 canonical flag states round-trip bijectively. */
     /* RST */
     h = (mesh_stream_header){MESH_STREAM_FLAG_RST, 0, 5, 0, 0, 0, 0, 0};
-    CHECK(mesh_stream_header_encode(buf, &h) == MESH_OK);
-    CHECK(mesh_stream_has_magic(buf, MESH_STREAM_HEADER_SIZE) == 1);
-    CHECK(mesh_stream_has_magic(buf, MESH_STREAM_HEADER_SIZE - 1) == 0);
-    CHECK(mesh_stream_header_decode(buf, MESH_STREAM_HEADER_SIZE, &out_h) == MESH_OK);
+    CHECK((encoded = mesh_stream_encode(buf, &h, payload)) > 0);
+    CHECK(mesh_stream_has_protocol(buf, encoded) == 1);
+    CHECK(mesh_stream_has_protocol(buf, encoded - 1) == 0);
+    CHECK(mesh_stream_header_decode(buf, encoded, &out_h, &offset) == MESH_OK);
     CHECK(out_h.flags == h.flags && out_h.stream_id == 5 && out_h.payload_len == 0);
 
     /* SYN */
     h = (mesh_stream_header){MESH_STREAM_FLAG_SYN, 1, 7, 0, 0, 0, 64, 0};
-    CHECK(mesh_stream_header_encode(buf, &h) == MESH_OK);
-    CHECK(mesh_stream_header_decode(buf, MESH_STREAM_HEADER_SIZE, &out_h) == MESH_OK);
+    CHECK((encoded = mesh_stream_encode(buf, &h, payload)) > 0);
+    CHECK(mesh_stream_header_decode(buf, encoded, &out_h, &offset) == MESH_OK);
     CHECK(out_h.port == 1 && out_h.rwnd_segs == 64);
 
     /* SYN_ACK | ACK */
     h = (mesh_stream_header){
         MESH_STREAM_FLAG_SYN_ACK | MESH_STREAM_FLAG_ACK, 2, 7, 0, 1, 0, 64, 0};
-    CHECK(mesh_stream_header_encode(buf, &h) == MESH_OK);
-    CHECK(mesh_stream_header_decode(buf, MESH_STREAM_HEADER_SIZE, &out_h) == MESH_OK);
+    CHECK((encoded = mesh_stream_encode(buf, &h, payload)) > 0);
+    CHECK(mesh_stream_header_decode(buf, encoded, &out_h, &offset) == MESH_OK);
     CHECK(out_h.port == 2 && out_h.ack_next == 1);
 
     /* ACK & WIN_PROBE */
     h = (mesh_stream_header){MESH_STREAM_FLAG_ACK, 0, 7, 10, 9, UINT64_C(0x55aa), 32, 0};
-    CHECK(mesh_stream_header_encode(buf, &h) == MESH_OK);
-    CHECK(mesh_stream_header_decode(buf, MESH_STREAM_HEADER_SIZE, &out_h) == MESH_OK);
+    CHECK((encoded = mesh_stream_encode(buf, &h, payload)) > 0);
+    CHECK(mesh_stream_header_decode(buf, encoded, &out_h, &offset) == MESH_OK);
     CHECK(out_h.seq == 10 && out_h.ack_next == 9 && out_h.sack_bits == UINT64_C(0x55aa));
 
     h.flags = MESH_STREAM_FLAG_ACK | MESH_STREAM_FLAG_WIN_PROBE;
-    CHECK(mesh_stream_header_encode(buf, &h) == MESH_OK);
-    CHECK(mesh_stream_header_decode(buf, MESH_STREAM_HEADER_SIZE, &out_h) == MESH_OK);
+    CHECK((encoded = mesh_stream_encode(buf, &h, payload)) > 0);
+    CHECK(mesh_stream_header_decode(buf, encoded, &out_h, &offset) == MESH_OK);
     CHECK(out_h.flags == (MESH_STREAM_FLAG_ACK | MESH_STREAM_FLAG_WIN_PROBE));
 
-    /* DATA | ACK (max single-chunk payload 988 B => 1,024 B wire chunk) */
+    /* DATA | ACK (max single-chunk payload 984 B => 1,024 B wire chunk) */
     h = (mesh_stream_header){
         MESH_STREAM_FLAG_DATA | MESH_STREAM_FLAG_ACK, 0, 9,
         MESH_STREAM_MAX_SEGS - 1u, MESH_STREAM_MAX_SEGS, UINT64_MAX,
         MESH_STREAM_MAX_WINDOW, MESH_STREAM_MAX_PAYLOAD};
-    CHECK(mesh_stream_header_encode(buf, &h) == MESH_OK);
-    CHECK(mesh_stream_header_decode(buf, MESH_CHUNK, &out_h) == MESH_OK);
+    CHECK((encoded = mesh_stream_encode(buf, &h, payload)) > 0);
+    CHECK(mesh_stream_header_decode(buf, MESH_CHUNK, &out_h, &offset) == MESH_OK);
+    CHECK(encoded == MESH_CHUNK && memcmp(buf + offset, payload, sizeof payload) == 0);
     CHECK(out_h.payload_len == MESH_STREAM_MAX_PAYLOAD &&
           out_h.seq == MESH_STREAM_MAX_SEGS - 1u);
 
@@ -3071,14 +3093,14 @@ static void test_stream(void)
     h = (mesh_stream_header){
         MESH_STREAM_FLAG_FIN | MESH_STREAM_FLAG_ACK, 0, 9,
         MESH_STREAM_MAX_SEGS - 1u, 1, 0, 16, 0};
-    CHECK(mesh_stream_header_encode(buf, &h) == MESH_OK);
-    CHECK(mesh_stream_header_decode(buf, MESH_STREAM_HEADER_SIZE, &out_h) == MESH_OK);
+    CHECK((encoded = mesh_stream_encode(buf, &h, payload)) > 0);
+    CHECK(mesh_stream_header_decode(buf, encoded, &out_h, &offset) == MESH_OK);
 
     /* 2. Rejections: reserved byte, bad flags, stream_id==0, seq>=2^30, oversize chunk. */
-    buf[5] = 1;
-    CHECK(mesh_stream_header_decode(buf, MESH_STREAM_HEADER_SIZE, &out_h) == MESH_REJECT);
-    buf[5] = 0;
-    CHECK(mesh_stream_header_decode(buf, MESH_CHUNK + 1u, &out_h) == MESH_REJECT);
+    buf[5] = 1; /* invalid wire type for flags */
+    CHECK(mesh_stream_header_decode(buf, encoded, &out_h, &offset) == MESH_REJECT);
+    buf[5] = 16;
+    CHECK(mesh_stream_header_decode(buf, MESH_CHUNK + 1u, &out_h, &offset) == MESH_REJECT);
 
     /* Exhaustively check that out of all 256 flag values, ONLY the 7 canonical values
        can ever pass `mesh_stream_header_check`. */
@@ -3140,9 +3162,8 @@ static void test_stream(void)
 
 static void test_relay_multihop(void)
 {
-    uint8_t frag[MESH_UDP_CAP] = {0x4d, 0x52, 0x31, 0x00, MESH_KIND_FRAGMENT};
-    uint8_t hello[MESH_RELAY_HELLO_SIZE] = {0x4d, 0x52, 0x59, 0x00,
-                                            MESH_RELAY_KIND_HELLO};
+    uint8_t frag[MESH_UDP_CAP] = {34, 0x88, 9, 58, 0x85, 9};
+    uint8_t hello[MESH_RELAY_HELLO_SIZE];
     uint8_t fwd[MESH_UDP_CAP], trunk1[MESH_UDP_CAP], trunk2[MESH_UDP_CAP];
     uint8_t trunk3[MESH_UDP_CAP], out[MESH_UDP_CAP];
     uint8_t cid_a[16] = {0x11, 0x22}, cid_b[16] = {0x33, 0x44}, cid_out[16];
@@ -3161,42 +3182,38 @@ static void test_relay_multihop(void)
     mesh_relay_slot slots[4];
     uint64_t now = 90000;
 
-    for (uint32_t i = 5; i < 1172; i++) {
+    for (uint32_t i = 6; i < 1163; i++) {
         frag[i] = (uint8_t)(i & 0xffu);
     }
 
     /* 1. FORWARD default hop_ttl == 4, TTL bounds, and 1-hop decrement. */
-    CHECK(mesh_relay_forward_wrap(fwd, sizeof fwd, &wlen, cid_b, frag, 1172) ==
-          MESH_OK);
-    CHECK(wlen == 1196 && fwd[5] == MESH_RELAY_MAX_HOPS);
+    CHECK(mesh_relay_forward_wrap(fwd, sizeof fwd, &wlen, cid_b, frag, 1163) == MESH_OK);
+    CHECK(wlen == 1189 && fwd[4] == MESH_RELAY_MAX_HOPS);
     CHECK(mesh_relay_forward_unwrap_ttl(fwd, wlen, cid_out, &ttl, &ioff,
                                         &ilen) == MESH_OK);
-    CHECK(ttl == 4 && ioff == 24 && ilen == 1172);
+    CHECK(ttl == 4 && ioff == 26 && ilen == 1163);
     CHECK(mesh_relay_forward_wrap_ttl(fwd, sizeof fwd, &wlen, cid_b, 5, frag,
                                       160) == MESH_REJECT);
-    fwd[5] = 5;
-    CHECK(mesh_relay_forward_unwrap(fwd, 1196, cid_out, &ioff, &ilen) ==
-          MESH_REJECT);
+    fwd[4] = 5;
+    CHECK(mesh_relay_forward_unwrap(fwd, 1189, cid_out, &ioff, &ilen) == MESH_REJECT);
 
-    /* 2. 28-byte TRUNK_FORWARD fits full 1,172-byte R1 fragment in 1,200 B exact,
+    /* 2. Maximal TRUNK_FORWARD fits a 1,163-byte inner datagram in 1,200 B exact,
           enforces 4-hop ceiling (`4 -> 3 -> 2 -> 1 -> 0`), and rejects loops. */
     memset(&hdr, 0, sizeof hdr);
     hdr.hop_ttl = 3;
-    hdr.inner_len = 1172;
+    hdr.inner_len = 1163;
     hdr.src_relay[0] = 0xa1;
     hdr.dst_relay[0] = 0xb2;
-    hdr.src_slot = 7;
-    hdr.dst_slot = 19;
+    hdr.src_slot = 65534;
+    hdr.dst_slot = 65535;
 
-    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
-                                  1172) == MESH_OK);
+    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag, 1163) == MESH_OK);
     CHECK(wlen == MESH_UDP_CAP);
     CHECK(mesh_relay_datagram_kind(trunk1, wlen) ==
           MESH_RELAY_KIND_TRUNK_FORWARD);
     CHECK(mesh_relay_trunk_decode(trunk1, wlen, &dec, &ioff) == MESH_OK);
-    CHECK(ioff == 28 && dec.hop_ttl == 3 && dec.inner_len == 1172 &&
-          dec.src_slot == 7 && dec.dst_slot == 19 &&
-          memcmp(trunk1 + ioff, frag, 1172) == 0);
+    CHECK(ioff == 37 && dec.hop_ttl == 3 && dec.inner_len == 1163 && dec.src_slot == 65534 &&
+          dec.dst_slot == 65535 && memcmp(trunk1 + ioff, frag, 1163) == 0);
 
     /* Relay 2 transit step: 3 -> 2. */
     CHECK(mesh_relay_trunk_step(trunk2, sizeof trunk2, &wlen, trunk1, wlen,
@@ -3221,13 +3238,14 @@ static void test_relay_multihop(void)
                                       trunk3 + ioff, dec.inner_len) == MESH_OK);
     CHECK(mesh_relay_forward_unwrap_ttl(fwd, out_len, cid_out, &ttl, &ioff,
                                         &ilen) == MESH_OK);
-    CHECK(ttl == 0 && ilen == 1172);
+    CHECK(ttl == 0 && ilen == 1163);
 
-    /* Rejections: >1172 inner, self-loop `src_relay == dst_relay`, zero relay id,
-       `hop_ttl == 0`, `hop_ttl == 5`, and nested `"MRY\0"` inside TRUNK_FORWARD. */
-    hdr.inner_len = 1173;
-    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
-                                  1173) == MESH_REJECT);
+    /* Rejections: >1163 inner, self-loop `src_relay == dst_relay`, zero relay id,
+       `hop_ttl == 0`, `hop_ttl == 5`, and nested relay frames inside TRUNK_FORWARD. */
+    hdr.inner_len = 1164;
+    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag, 1164) ==
+          MESH_REJECT);
+    mesh_probe_encode(frag, id_a, id_b);
     hdr.inner_len = 160;
     memcpy(hdr.dst_relay, hdr.src_relay, 8);
     CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
@@ -3243,6 +3261,8 @@ static void test_relay_multihop(void)
     CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
                                   160) == MESH_REJECT);
     hdr.hop_ttl = 2;
+    mesh_relay_hello_encode(hello, id_a, sock_r);
+    CHECK(mesh_relay_hello_check(hello, sizeof hello) == MESH_OK);
     hdr.inner_len = sizeof hello;
     CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, hello,
                                   sizeof hello) == MESH_REJECT);
@@ -3288,7 +3308,7 @@ static void test_relay_multihop(void)
                                   frag, 160) == MESH_OK);
     CHECK(mesh_relay_receive(&relay, slots, 4, 2, fwd, wlen, p_ra, l_ra, out,
                              &out_len, dst, &dst_len, now) == MESH_OK);
-    CHECK(out[5] == 3);
+    CHECK(out[4] == 3);
 
     /* `mesh_relay_charge_path` charges the second token in A's 2-pkt burst, then
        rejects the third within the same millisecond! */
@@ -3319,7 +3339,7 @@ static void test_relay_multihop(void)
     peers_in.candidates[1].port = 47620;
 
     CHECK(mesh_relay_peers_encode(out, &out_len, &peers_in) == MESH_OK);
-    CHECK(out_len == 112 + 2 * 40);
+    CHECK(out_len <= MESH_RELAY_PEERS_MAX_SIZE);
     CHECK(mesh_relay_peers_decode(out, out_len, peers_in.nonce, &peers_out) ==
           MESH_OK);
     CHECK(peers_out.count == 2 &&

@@ -2,6 +2,7 @@ use std::env;
 
 const C_SOURCES: &[&str] = &[
     "src/bytes.c",
+    "src/control.c",
     "src/tuple.c",
     "src/wire.c",
     "src/flight.c",
@@ -23,6 +24,9 @@ const HEADERS: &[&str] = &[
     "include/mesh/mesh.h",
     "include/mesh/crypto.h",
     "src/internal.h",
+    "src/pb.h",
+    "src/packets.h",
+    "gremlin",
 ];
 
 fn main() {

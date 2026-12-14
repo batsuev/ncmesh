@@ -1,0 +1,126 @@
+syntax = "proto3";
+
+package wire;
+
+// Client -> relay    Hello                Bind
+// Relay -> client           Challenge           Peers
+// Use a fresh 16-byte nonce per attempt. Node IDs are 48 bytes.
+
+// Hello requests a cookie without allocating a circuit slot.
+message Hello {
+    bytes node    = 1;
+    bytes nonce   = 2;
+    bytes padding = 3; // 58 zero bytes
+}
+
+// The client checks node and nonce, then returns generation and tag in Bind.
+message Challenge {
+    bytes node       = 1;
+    bytes nonce      = 2;
+    bytes generation = 3; // 8-byte cookie key generation
+    bytes tag        = 4; // 48-byte cookie bound to the client path
+}
+
+// Bind creates or renews a 30-second circuit. Set peer to the lookup target
+// or to 48 zero bytes for registration only.
+message Bind {
+    bytes node       = 1;
+    bytes nonce      = 2;
+    bytes generation = 3;
+    bytes tag        = 4;
+    bytes peer       = 5;
+}
+
+// One way to reach the requested peer. Use circuit as the Forward destination.
+// A circuit is an opaque 16-byte token. IP is 4 or 16 bytes in network order.
+message Candidate {
+    bytes  circuit = 1;
+    bytes  ip      = 2;
+    uint32 port    = 3;
+}
+
+// The relay returns the requester's circuit and observed endpoint even
+// when it has no route to peer. Use one of up to four candidates for Forward.
+message Peers {
+    bytes              nonce      = 1;
+    bytes              circuit    = 2;
+    bytes              ip         = 3;
+    uint32             port       = 4;
+    bytes              peer       = 5;
+    repeated Candidate candidates = 6;
+}
+
+// Client -> relay -> client. Start with a budget of four relays. Each relay
+// consumes one hop. The recipient sees the return circuit of the sender.
+// Carry only a session or enrollment Packet, never another forwarding layer.
+message Forward {
+    uint32 ttl     = 1;
+    bytes  circuit = 2;
+    bytes  inner   = 3; // exact serialized Packet
+}
+
+// Relay -> next authenticated relay on a route to the exit. Source and
+// destination are 8-byte relay IDs. Slot numbers identify the endpoint
+// bindings at the two edges. The exit emits Forward for its local client.
+message Trunk {
+    uint32 ttl              = 1; // remaining relay budget, positive in transit
+    bytes  source           = 2;
+    bytes  destination      = 3;
+    uint32 source_slot      = 4;
+    uint32 destination_slot = 5;
+    bytes  inner            = 6; // unchanged Packet from Forward.inner
+}
+
+// Enrollment precedes the handshake, so Packet.version selects the key
+// format before Initiation.suite arrives. Each peer checks the key against
+// the expected Node ID, which binds the algorithm and public key.
+// v0: EnrollProbe -> EnrollCookie -> EnrollPush x2 -> EnrollReply x2.
+
+// Use the target ID from the peer address. Reuse nonce throughout enrollment.
+message EnrollProbe {
+    bytes nonce   = 1; // 16 random bytes for the exchange
+    bytes sender  = 2;
+    bytes target  = 3;
+    bytes padding = 4; // 58 zero bytes
+}
+
+// Target -> requester. Echo the IDs in their original order. The cookie
+// binds them to the observed path, nonce and target's current key generation.
+message EnrollCookie {
+    bytes nonce      = 1;
+    bytes sender     = 2;
+    bytes target     = 3;
+    bytes generation = 4; // 8 bytes
+    bytes cookie     = 5; // 48 bytes
+}
+
+// v0 reconstructs the 1,952-byte ML-DSA-65 key at offsets 0 and 976.
+// A full EnrollPush leaves exactly 37 bytes for the outer Trunk.
+enum KeyPart {
+    KEY_PART_UNSPECIFIED = 0;
+    KEY_PART_FIRST       = 1;
+    KEY_PART_SECOND      = 2;
+}
+
+// Requester -> target. Echo the cookie with each half of the requester's
+// key. Invite enrollment sends a proof of the secret, never the secret.
+message EnrollPush {
+    bytes   nonce      = 1;
+    bytes   sender     = 2;
+    bytes   generation = 3;
+    bytes   cookie     = 4;
+    bytes   invite     = 5; // 48-byte invite tag if required
+    KeyPart part       = 6;
+    bytes   key_chunk  = 7;
+    bytes   padding    = 8; // 48 zero bytes when invite is absent
+}
+
+// The target returns its signing key in two replies with the original
+// nonce and the sender and target IDs reversed.
+message EnrollReply {
+    bytes   nonce     = 1;
+    bytes   sender    = 2;
+    bytes   target    = 3;
+    KeyPart part      = 4;
+    bytes   key_chunk = 5;
+}

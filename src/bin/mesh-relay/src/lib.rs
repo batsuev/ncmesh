@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
-use mesh::store::DurableStore;
-use mesh::{
+use ncmesh::store::DurableStore;
+use ncmesh::{
     EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT,
     RELAY_TRUNK_HEADER_SIZE, RelayCandidate, RelayDatagramKind, RelayPeers, RelayRateLimits,
     RelayState, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes,
@@ -160,7 +160,7 @@ fn encode_listener_client_path(
     socket_id: &[u8; 16],
     listener_local: SocketAddr,
     peer_addr: SocketAddr,
-) -> Result<EncodedPath, mesh::MeshError> {
+) -> Result<EncodedPath, ncmesh::MeshError> {
     let remote = canonicalize_socket_addr(peer_addr);
     let local = match (listener_local, remote) {
         (SocketAddr::V6(v6), SocketAddr::V4(_)) if v6.ip().is_unspecified() => {
@@ -178,7 +178,7 @@ struct BoundUdpSocket {
 }
 
 impl BoundUdpSocket {
-    fn encode_client_path(&self, peer_addr: SocketAddr) -> Result<EncodedPath, mesh::MeshError> {
+    fn encode_client_path(&self, peer_addr: SocketAddr) -> Result<EncodedPath, ncmesh::MeshError> {
         encode_listener_client_path(&self.socket_id, self.local_addr, peer_addr)
     }
 
@@ -200,7 +200,7 @@ struct BoundTcpListener {
 }
 
 impl BoundTcpListener {
-    fn encode_client_path(&self, peer_addr: SocketAddr) -> Result<EncodedPath, mesh::MeshError> {
+    fn encode_client_path(&self, peer_addr: SocketAddr) -> Result<EncodedPath, ncmesh::MeshError> {
         encode_listener_client_path(&self.socket_id, self.local_addr, peer_addr)
     }
 }
@@ -944,13 +944,15 @@ impl RelayServer {
         tx_buf: &mut [u8; UDP_CAP],
         now: u64,
     ) {
-        if !self.federation.is_authenticated_neighbor(src_trunk) || datagram.len() < 33 {
+        if !self.federation.is_authenticated_neighbor(src_trunk) {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let mut dst_short = [0u8; 8];
-        dst_short.copy_from_slice(&datagram[16..24]);
-
+        let Ok((hdr, inner)) = relay_trunk_decode(datagram) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let dst_short = hdr.dst_relay;
         if dst_short != self.federation.local_short_id() {
             // Zero-per-flow-state intermediate transit relay step (`hop_ttl >= 2` proved in C11).
             let Ok((wlen, hdr)) = relay_trunk_step(datagram, tx_buf) else {
@@ -977,11 +979,7 @@ impl RelayServer {
             return;
         }
 
-        // Egress home relay: unwrap TRUNK_FORWARD and deliver standard 24-byte FORWARD to local client.
-        let Ok((hdr, inner)) = relay_trunk_decode(datagram) else {
-            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
+        // Egress home relay: unwrap TRUNK_FORWARD and deliver a FORWARD frame to local client.
         let Some(dst_slot) = self.state.live_slot(hdr.dst_slot, now) else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
@@ -1038,7 +1036,7 @@ impl RelayServer {
             is_tcp,
         };
 
-        // 1. Inter-relay "MRF1" federation control plane (neighbor auth, LSAs, HRW presence).
+        // 1. Inter-relay federation control plane (neighbor auth, LSAs, HRW presence).
         if is_federation_packet(datagram) {
             let live = self.collect_live_local_clients(now);
             self.federation.on_packet(trunk_ep, datagram, &live, now);
@@ -1048,7 +1046,7 @@ impl RelayServer {
 
         let in_kind = RelayDatagramKind::classify(datagram);
 
-        // 2. Inter-relay 28-byte TRUNK_FORWARD data plane (authenticated neighbors only).
+        // 2. Inter-relay TRUNK_FORWARD data plane (authenticated neighbors only).
         if in_kind == Some(RelayDatagramKind::TrunkForward) {
             self.handle_trunk_forward(trunk_ep, datagram, tx_buf, now)
                 .await;
@@ -1106,10 +1104,8 @@ impl RelayServer {
         }
 
         // 4. Local C11 relay engine (`HELLO`, `BIND`, or 1-hop local `FORWARD`).
-        let bind_nonce_opt = if in_kind == Some(RelayDatagramKind::Bind) && datagram.len() >= 72 {
-            let mut n = [0u8; 16];
-            n.copy_from_slice(&datagram[56..72]);
-            Some(n)
+        let bind_nonce_opt = if in_kind == Some(RelayDatagramKind::Bind) {
+            ncmesh::relay_bind_nonce(datagram)
         } else {
             None
         };

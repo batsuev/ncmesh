@@ -1,12 +1,21 @@
 [package]
-name = "mesh"
+name = "ncmesh"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/norma-core/ncmesh"
+readme = "README.md"
+include = [
+    "Cargo.toml", "README.md", "LICENSE", "build.rs", "Makefile",
+    "gremlin/*.h", "include/mesh/*.h", "rust/**/*.rs", "rust/ffi_check.c",
+    "src/*.c", "src/*.h", "proofs/*.spthy", "tests/*.c", "tools/*.c",
+]
+keywords = ["p2p", "mesh", "udp", "relay", "networking"]
+categories = ["network-programming", "asynchronous"]
 description = "Peer-to-peer secure sessions and multiplexed streams over direct UDP and relays"
 
 [lib]
-name = "mesh"
+name = "ncmesh"
 path = "rust/lib.rs"
 
 [dependencies]

@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use bytes::Bytes;
-use mesh::PublicKey;
-use mesh::service::{MeshService, MeshServiceConfig, PeerConfig};
-use mesh::store::DurableStore;
-use mesh::stream::{MeshStreamMux, PORT_NORMFS};
 use mesh_relay::{RelayConfig, RelayServer};
+use ncmesh::PublicKey;
+use ncmesh::service::{MeshService, MeshServiceConfig, PeerConfig};
+use ncmesh::store::DurableStore;
+use ncmesh::stream::{MeshStreamMux, PORT_NORMFS};
 use normfs::proto::{ClientRequest, EncodeError, Offset, Request, Response, ServerResponse};
 use normfs::server::{CommandProcessor, ResponseSender};
 use normfs::{NormFS, NormFsSettings, QueueSettings};
@@ -63,13 +63,13 @@ enum TransportMode {
 struct ConnectedMuxPair {
     _dir_a: TempDir,
     _dir_b: TempDir,
-    handle_a: mesh::service::MeshHandle,
+    handle_a: ncmesh::service::MeshHandle,
     mux_a: MeshStreamMux,
     join_a: tokio::task::JoinHandle<()>,
-    handle_b: mesh::service::MeshHandle,
+    handle_b: ncmesh::service::MeshHandle,
     mux_b: MeshStreamMux,
     join_b: tokio::task::JoinHandle<()>,
-    id_b: mesh::NodeId,
+    id_b: ncmesh::NodeId,
     relay_stops: Vec<oneshot::Sender<()>>,
     relay_joins: Vec<tokio::task::JoinHandle<Result<mesh_relay::RelayStatsSnapshot>>>,
 }
@@ -733,7 +733,7 @@ pub async fn bench_normfs_transports(quick: bool) -> Result<Vec<NormFsBenchRow>>
     // 2..6. Station NormFS over mesh (Direct UDP, 1/2/3-Relay Multi-Hop UDP, Tier-3 TCP Relay)
     for (label, mode) in [
         (
-            "Station NormFS over mesh Direct UDP (PQ R1 + MST1)",
+            "Mesh direct UDP (PQ R1 + protobuf streams)",
             TransportMode::DirectUdp,
         ),
         (

@@ -1,17 +1,13 @@
-# mesh
+# ncmesh
 
-Mesh provides a post-quantum peer-to-peer secure channel. Its first layer
-(`"MR1\0"`) is an authenticated, encrypted session between two endpoints using
-self-certifying `48`-byte identities (`SHA-384(E("mesh-user-id-v1", "ML-DSA-65", pk))`).
-Its second layer (`"MRY\0"`, over Tier-2 UDP
-or Tier-3 TCP `[u16_be len]` framing) adds open untrusted relay forwarding,
-multi-hop inter-relay trunk routing (`TRUNK_FORWARD`, up to `4` relays end-to-end
-over post-quantum `ML-KEM-768 + ML-DSA-65` authenticated UDP/TCP trunks),
-token-bucket bandwidth/packet rate limits, and reflexive endpoint discovery.
-Its enrollment layer (`"MRP\0"`) adds cookie-gated, zero-amplification
-decentralized `1,952`-byte `ML-DSA-65` public-key exchange from shareable
-`mesh://<id>[@relay][?relay=...&tcp=...&direct=...&invite=...][#<name>]`
-addresses.
+ncmesh provides a post-quantum peer-to-peer secure channel. Each peer has a
+self-certifying 48-byte identity. Peers can communicate over direct UDP or use
+up to four relays over UDP or TCP. Enrollment exchanges public keys in two parts
+and checks them against the identities in `ncmesh://` addresses.
+
+The [protobuf schemas](https://github.com/norma-core/ncmesh/tree/main/protobufs/mesh) define the network messages.
+Generated Gremlin C readers borrow byte fields from the original packet. TCP
+uses the same datagrams with a canonical varint length prefix.
 
 The protocol is the R1 signed-KEM session profile: a four-flight handshake
 (ML-KEM-768, ML-DSA-65), ChaCha20-Poly1305 records, and rekeying by replacing
@@ -19,25 +15,35 @@ the whole session with a freshly authenticated one.
 
 ## Rust interface
 
-The `mesh` crate builds the C11 core against AWS-LC. Each endpoint derives a
-domain-separated signing key from `.crypto_seed`. The [durable store](rust/store.rs)
-persists peers and sequence state, and the [address module](rust/address.rs)
-handles `mesh://` URIs and single-use invites.
+```toml
+[dependencies]
+ncmesh = "0.0.0"
+```
 
-[MeshService](rust/service.rs) manages discovery, peer connections and path
+```rust
+use ncmesh::service::MeshService;
+use ncmesh::stream::MeshStreamMux;
+```
+
+The `ncmesh` crate builds the C11 core against AWS-LC. Each endpoint derives a
+domain-separated signing key from `.crypto_seed`. The [durable store](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/store.rs)
+persists peers and sequence state, and the [address module](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/address.rs)
+handles `ncmesh://` URIs and single-use invites.
+
+[MeshService](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/service.rs) manages discovery, peer connections and path
 selection. Peers exchange public keys during enrollment and verify them against
-their IDs. [MeshStreamMux](rust/stream.rs) provides reliable, ordered byte
-streams over the same session as [chunked messages](rust/chunk.rs) of 1 to
+their IDs. [MeshStreamMux](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/stream.rs) provides reliable, ordered byte
+streams over the same session as [chunked messages](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/chunk.rs) of 1 to
 8,192 bytes.
 
-The [peer](../../bin/mesh-node/README.md) and [relay](../../bin/mesh-relay/README.md)
-guides cover local use and deployment. The [test runner](../../bin/mesh-test/README.md)
-exercises direct links, relay upgrades and fallback. The [benchmarks](../../bin/mesh-bench/README.md)
+The [peer](https://github.com/norma-core/ncmesh/blob/main/src/bin/mesh-node/README.md) and [relay](https://github.com/norma-core/ncmesh/blob/main/src/bin/mesh-relay/README.md)
+guides cover local use and deployment. The [test runner](https://github.com/norma-core/ncmesh/blob/main/src/bin/mesh-test/README.md)
+exercises direct links, relay upgrades and fallback. The [benchmarks](https://github.com/norma-core/ncmesh/blob/main/src/bin/mesh-bench/README.md)
 compare protocol costs and end-to-end throughput.
 
 ## Path selection
 
-Once both peers advertise RTT sampling in authenticated EndpointHints, each
+Once both peers advertise RTT sampling in authenticated Hints, each
 compares its active path with one alternate at a time. The alternate must
 win two successive pairs of same-path nonce echoes. A win normally requires
 a saving of at least 8 ms and 15%. Direct UDP can replace a relay if its RTT
@@ -50,11 +56,8 @@ relay graph to choose up to three HRW replicas, preferring distinct advertised
 subnets. Presence and lookup messages use minimum-hop routes to the replicas,
 with a decreasing hop budget independent of the three-trunk data limit.
 
-**Compatibility.** Federation-capable peers that lack RTT sampling use the
-tier-based upgrade policy. Pre-federation releases require the reserved
-byte in a client `FORWARD` frame to be zero. Federated relays use that byte
-for the hop budget. Upgrade those older clients and relays together for
-relay bootstrap.
+Peers without RTT sampling use the tier-based upgrade policy. All participants
+use protobuf framing, including the hop budget on forwarded packets.
 
 ## Using it
 
@@ -116,17 +119,17 @@ The signing key is a 32-byte ML-DSA-65 seed. A link keeps its own copy until
 | Handshake datagrams | PROBE, COOKIE and FRAGMENT headers, fixed fragment geometry |
 | Admission | Flight commitment, fragmenting, bounded reassembly of one flight, canonical path encode and decode, cookie generations, cookie issue and check, a work budget |
 | Handshake flights | M1 to M4 encode and shape checks, transcript values, signed and MACed inputs |
-| Records | The 66-byte record header (the AEAD associated data), nonce construction |
-| DATA envelope | The 14-byte fragment header of an application message |
+| Records | The encoded prefix through the sealed field length is authenticated as AEAD associated data |
+| DATA envelope | Up to 19 bytes of metadata and 1,024 payload bytes per Chunk |
 | Handshake | Identities and roles, and the four steps of each side up to a shared session id and root |
 | Retransmission | Cached answer for an exact copy of an answered flight, at most three times; a send timer with doubling waits under a fixed deadline; wiping an attempt |
 | Keys | `K(secret,label,context)` on HKDF-SHA-384, root `.crypto_seed` subkey derivation (`mesh_seed_derive` under `"mesh.signing.mldsa65.v1"`), per-direction record keys and IVs |
 | Sealed records | Seal and open with ChaCha20-Poly1305 over the record header |
 | Link | One peer end to end: the pending attempt, one reassembly, the timers, active/probed routes (`PATH_CHALLENGE` / `PATH_RESPONSE`), side-B `REKEY_REQUEST` signalling, authenticated `CLOSE` teardown (`mesh_link_close` / `MESH_LINK_CLOSED`), and the sessions, driven by `mesh_link_receive` and `mesh_link_poll` / `mesh_link_poll_to` |
 | Hub | Several peers on one socket: dispatch by session id, route and association, and a per-route pool of M1 reassemblies (`mesh_hub_receive`) |
-| Relay & multi-hop trunks | Open untrusted `"MRY\0"` relay and reflexive endpoint discovery (`mesh_relay_receive`): cookie-gated circuit bindings capped per client IP and `(IP, node_id)`, per-circuit and global `FORWARD` packet/byte token-bucket ceilings (`mesh_rate_bucket`, `mesh_relay_set_limits`), `hop_ttl`-bounded `24`-byte `FORWARD` (`1..=4` hops) and zero-state-transit `28`-byte `TRUNK_FORWARD` (`mesh_relay_trunk_*`, `28 + 1,172 == 1,200` bytes with zero fragmentation), plus post-quantum `ML-KEM-768 + ML-DSA-65` inter-relay trunk federation, OSPF Two-Way signed LSAs, `K = 3` `/24` & `/48` subnet-diverse HRW presence, Virtual Bridge Circuits, warm-standby relay failover, and optional relay-only transport |
-| Decentralized enrollment | Cookie-gated, zero-amplification `"MRP\0"` 2-part `1,952`-byte `ML-DSA-65` public-key exchange (`mesh_enroll_*`): `176`-byte `PROBE` / `COOKIE`, `1,152`-byte `PUSH[0..1]` with optional single-use invite HMAC, `1,104`-byte `REPLY[0..1]`, and strict self-certifying `SHA-384` `NodeId == H(pk)` verification (`mesh_enroll_key_check`) |
-| Stream multiplex (`"MST1"`) | User-space reliable stream header (`36` bytes), role-parity stream IDs (`stream_id & 1 == role_is_b`), `64`-slot sliding SACK bitmask, non-wrapping sequence & window membership checks (`mesh_stream_*` in `src/stream.c`, `MeshStreamMux` in `rust/stream.rs`) |
+| Relay & multi-hop trunks | Cookie-gated bindings, rate limits, 26-byte maximum Forward overhead and 37-byte maximum Trunk overhead. The hop budget is four relays. |
+| Decentralized enrollment | 182-byte Probe and Cookie, two 1,163-byte Push packets and two 1,103-byte Reply packets. Each carries half of the 1,952-byte public key where applicable. |
+| Stream multiplex | Variable overhead up to 40 bytes, at most 984 payload bytes per segment and a 64-slot SACK window. |
 | Session | Current, candidate and previous sessions; READY activation; rekey with a grace period; deadlines and budgets |
 | Replay window | Accept each record number at most once within the last 1,024 |
 | Counters | Send-number allocation, failed-verification budgets |
@@ -137,30 +140,13 @@ record number and applies the session's rules in one step.
 
 ## Evidence
 
-**Proof (`make prove`).** Every function has an ACSL contract checked by
-Frama-C/WP with Alt-Ergo, Z3 and CVC5, with guards for every runtime error
-(out-of-bounds access, unsigned overflow, lossy unsigned conversion). The
-build fails if any obligation is left unproved. Beyond memory safety the
-contracts state:
-
-- the tuple decoder accepts only the single canonical layout of a schema;
-- header decoders return exactly the fields present in the accepted bytes;
-- a handshake flight is accepted exactly when it has the one fixed layout and
-  the expected public fields, and every encoder produces that layout;
-- field checks are equivalences, so both acceptance and rejection are specified;
-- the replay window refines a set of accepted numbers: a number is rejected
-  exactly when it is at or above the limit, already accepted, or below the
-  window; accepting a number adds it and nothing else; a number leaves the set
-  only by falling out of the window; a rejection changes nothing;
-- counters never exceed their limits and never wrap;
-- a reassembly never writes outside its buffer, whatever the fragments say,
-  and the work budget never holds more than its capacity;
-- a session object stays well-formed through every call, the highest
-  activated handshake sequence never decreases, and a rejected record changes
-  no session role;
-- the hub keeps the node, every link and the M1 reassembly pool well-formed
-  across dispatch, bounds output lengths, and reports an in-range link index
-  whenever an event fires.
+**Proof scope.** The C core has ACSL contracts for Frama-C/WP. Run
+`make prove` for the core and `make prove-protobuf` at the workspace root
+for Gremlin’s reader obligations and available writer contracts. Gremlin
+omits writer contracts for some nested messages, including Packet. Generated-code proofs do not cover
+Rust FFI, field validation at call sites, or the end-to-end cryptographic
+protocol. The full core proof is incomplete. Some memory safety and buffer size
+obligations in packet handling remain open.
 
 `make smoke` adds WP's smoke tests, which look for
 contradictory preconditions and unreachable code, so that a contract cannot be
@@ -208,7 +194,7 @@ generate keys, connect all three pairs over unconnected UDP sockets via
 ephemeral port mid-session, validate the new route with `PATH_CHALLENGE` /
 `PATH_RESPONSE`, and exchange messages on the new route. Second, two processes
 with no initial peer addresses discover each other and bootstrap an R1 session
-through an untrusted `"MRY\0"` relay process, then probe the discovered direct
+through an untrusted relay process, then probe the discovered direct
 UDP route and migrate off the relay onto direct peer-to-peer UDP. They run
 against AWS-LC 0.47.
 
@@ -222,18 +208,18 @@ session root stays secret even if both signing keys leak later.
 against source spoofing, route eavesdropping, wormhole relays and session-key
 compromise, proving challenge-token secrecy, peer challenge-response
 authentication, and that an off-path third-party victim route is never
-activated even if session keys leak. `proofs/relay.spthy` models `"MRY\0"`
+activated even if session keys leak. `proofs/relay.spthy` models relay
 cookie-gated relay binding, `node_id` squatting, poisoned discovery responses
 and relay-to-direct path upgrades, proving relay return-routability, session
 authentication and secrecy over an untrusted relay, and off-path victim safety
 under poisoned discovery. `proofs/lifecycle.spthy` models sequence-floor
 anti-rollback, node-wide multi-key AEAD verification horizons, and suspend-aware
 session expiry. `proofs/enroll.spthy` models `.crypto_seed` subkey isolation
-against compromise of another signing subkey, `"MRP\0"` cookie
+against compromise of another signing subkey, enrollment cookie
 return-routability, self-certifying `NodeId == H(pk)` key-substitution
 resistance (plus the `R2` negative-control witness when the hash check is
 omitted), and single-use invite authentication and burn-after-R1.
-`proofs/stream.spthy` models `"MST1"` stream multiplexing (ports 1 and 2), proving per-stream and per-port data/reply authenticity and
+`proofs/stream.spthy` models protobuf stream multiplexing (ports 1 and 2), proving per-stream and per-port data/reply authenticity and
 isolation, role-parity collision freedom, tombstone duplicate-SYN rejection
 (plus the negative-control witness when tombstones are omitted), and
 post-close delivery blocking. `proofs/federation.spthy` models multi-hop
@@ -255,7 +241,7 @@ Tools, with the versions last used:
 
 | For | Tools |
 |---|---|
-| `make lib`, `make test` | a C11 compiler, CMake, Ninja, and the AWS-LC source that cargo downloads for `aws-lc-sys` (run `cargo build -p mesh` once, or set `AWSLC_SRC`) |
+| `make lib`, `make test` | a C11 compiler, CMake, Ninja, and the AWS-LC source that cargo downloads for `aws-lc-sys` (run `cargo build -p ncmesh` once, or set `AWSLC_SRC`) |
 | `make prove`, `make smoke` | Frama-C 32.1 with WP, Why3 1.8.2, Alt-Ergo 2.6.3, Z3 4.16.0, cvc5 1.3.4 |
 | `make symbolic` | Tamarin 1.12.0 and Maude 3.5.1 on `PATH`, or `TAMARIN=/path/to/tamarin-prover` |
 
@@ -288,7 +274,8 @@ The run succeeds only if it ends with `Proved goals: N / N` and exit status
 - `WP_TIMEOUT` (default 60): seconds per obligation. On a loaded machine an
   obligation can time out that passes otherwise; rerun with a larger value
   before changing code.
-- `WP_PROVERS` (default `alt-ergo,z3,cvc5`).
+- `WP_PROVERS` defaults to `alt-ergo,z3,cvc5,tip`. TIP applies Gremlin’s
+  induction strategies for the encoded sizes of repeated fields.
 - `TAMARIN_RTS` (default `-N8 -M16G`): threads and memory limit for Tamarin.
 
 Temporary files go to `build/tmp`, not `/tmp`. `make clean` removes `build/`,
@@ -338,7 +325,7 @@ including the AWS-LC build.
   new route gets its matching `PATH_RESPONSE` on that route (at most one live
   probe of four sends over three seconds at a time; an on-path wormhole that
   relays both directions can validate itself as a working route).
-- `mesh_link_send` takes 15 to 1038 bytes and does not interpret them.
+- `mesh_link_send` accepts 1 to 1,043 bytes of already encoded DATA. Use `mesh_data_encode` for application chunks.
 - The proofs for admission and the link cover memory safety and
   well-formedness. That a
   cookie is accepted only for its own path, and that a completed assembly
@@ -350,8 +337,7 @@ including the AWS-LC build.
 - The session rules implemented are the ones listed above. Key-permission
   leases, policy epochs and the durable sequence store are not implemented;
   the caller must reserve handshake sequence numbers durably.
-- The DATA envelope is R1's inner-IP adapter kind. Application-specific
-  adapters are outside the existing protocol models.
+- Application payloads remain opaque to the transport.
 
 ## Layout
 
@@ -362,7 +348,7 @@ src/                  implementation and loop invariants
 tests/                executable tests
 tools/mesh-demo.c     multi-peer UDP mesh, relay and port change demo
 proofs/               Tamarin models
-rust/                 safe Rust crate (`mesh`) and C/Rust FFI layout checks
+rust/                 safe Rust crate (`ncmesh`) and C/Rust FFI layout checks
 build.rs              Cargo C11 build against workspace aws-lc-sys headers
 ```
 

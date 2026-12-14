@@ -127,9 +127,10 @@ static void mesh_pool_claim(mesh_entry *pool, uint32_t count, uint32_t index,
                             uint64_t deadline)
 {
     (void)count;
-    (void)len;
-    (void)mesh_assembly_start(&pool[index].a, 1, d + MESH_FRAGMENT_NA_OFFSET,
-                              d + MESH_FRAGMENT_COMMITMENT_OFFSET, deadline);
+    mesh_fragment f;
+    if (mesh_fragment_decode(d, len, &f) != MESH_OK)
+        return;
+    (void)mesh_assembly_start(&pool[index].a, 1, f.nonce, f.commitment, deadline);
     mesh_copy(pool[index].path, path, path_len);
     pool[index].path_len = path_len;
 }
@@ -173,12 +174,8 @@ uint32_t mesh_pool_add(mesh_entry *pool, uint32_t count, uint32_t per_path,
                 spare = i;
             }
         } else if (mesh_entry_on_path(&pool[i], path, path_len)) {
-            if (pool[i].a.flight == 1 &&
-                mesh_equal(pool[i].a.na, d + MESH_FRAGMENT_NA_OFFSET,
-                           MESH_NONCE_SIZE) &&
-                mesh_equal(pool[i].a.commitment,
-                           d + MESH_FRAGMENT_COMMITMENT_OFFSET,
-                           MESH_HASH_SIZE)) {
+            if (pool[i].a.flight == 1 && mesh_equal(pool[i].a.na, f.nonce, MESH_NONCE_SIZE) &&
+                mesh_equal(pool[i].a.commitment, f.commitment, MESH_HASH_SIZE)) {
                 return mesh_pool_put(pool, count, i, d, len, now);
             }
             same += 1;

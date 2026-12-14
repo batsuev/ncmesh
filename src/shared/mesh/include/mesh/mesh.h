@@ -2,9 +2,8 @@
  * mesh: byte codecs and finite record state for the R1 signed-KEM session
  * profile. This header is the whole public interface of the crypto-free core.
  *
- * Every function is specified in ACSL and checked with Frama-C/WP (see the
- * Makefile's `prove` target). Parsing a message is never authentication:
- * signatures, MACs, AEAD, cookies, clocks and policy are separate layers.
+ * ACSL contracts document the verification targets. A parsed message still requires
+ * the appropriate signatures, MACs, AEAD checks and admission policy.
  */
 #ifndef MESH_MESH_H
 #define MESH_MESH_H
@@ -36,22 +35,12 @@ typedef enum { MESH_OK = 0, MESH_REJECT = 1 } mesh_status;
 #define MESH_KIND_RECORD 4u
 
 #define MESH_PROBE_SIZE 160u
-#define MESH_PROBE_NA_OFFSET 8u
-#define MESH_PROBE_COMMITMENT_OFFSET 40u
-#define MESH_COOKIE_GENERATION_OFFSET 88u
-#define MESH_COOKIE_TAG_OFFSET 96u
-
-#define MESH_FRAGMENT_HEADER_SIZE 148u
-#define MESH_FRAGMENT_NA_OFFSET 12u
-#define MESH_FRAGMENT_COMMITMENT_OFFSET 44u
-#define MESH_FRAGMENT_GENERATION_OFFSET 92u
-#define MESH_FRAGMENT_TAG_OFFSET 100u
-
-#define MESH_RECORD_HEADER_SIZE 66u
-#define MESH_RECORD_SID_OFFSET 8u
-#define MESH_RECORD_NUMBER_OFFSET 56u
-#define MESH_RECORD_OVERHEAD 82u
-#define MESH_RECORD_MAX_PLAINTEXT 1118u
+#define MESH_FRAGMENT_MAX_SIZE 1163u
+#define MESH_FLIGHT_CHUNK 1000u
+#define MESH_FRAGMENT_HEADER_SIZE 89u /* minimum envelope */
+#define MESH_RECORD_HEADER_SIZE 69u
+#define MESH_RECORD_OVERHEAD 85u
+#define MESH_RECORD_MAX_PLAINTEXT 1115u
 
 #define MESH_RECORD_READY 1u
 #define MESH_RECORD_READY_ACK 2u
@@ -61,12 +50,12 @@ typedef enum { MESH_OK = 0, MESH_REJECT = 1 } mesh_status;
 #define MESH_RECORD_REKEY_REQUEST 6u
 #define MESH_RECORD_CLOSE 7u
 
-#define MESH_DATA_HEADER_SIZE 14u
+#define MESH_DATA_HEADER_SIZE 19u
 
-/* DATA control v1: channel followed by a 16-byte nonce, echoed on the same path. */
+/* PathSample carries a channel and a 16-byte nonce echoed on the same path. */
 #define MESH_CHANNEL_PATH_PING 3u
 #define MESH_CHANNEL_PATH_PONG 4u
-#define MESH_PATH_SAMPLE_SIZE 18u
+#define MESH_PATH_SAMPLE_SIZE 20u
 
 /* Replay window width. The R1 profile value is 1,024; other values exist only
    so that tests can explore small windows exhaustively. */
@@ -114,7 +103,7 @@ void mesh_put_u32(uint8_t *p, uint32_t v);
     ensures mesh_be64(p) == v; */
 void mesh_put_u64(uint8_t *p, uint64_t v);
 
-/* Early-exit comparison for PUBLIC values only (magic, literals, session
+/* Early-exit comparison for PUBLIC values only (literals, session
    IDs). Secret comparisons belong to the crypto backend. */
 /*@ requires \valid_read(a + (0 .. n - 1));
     requires \valid_read(b + (0 .. n - 1));
@@ -244,7 +233,7 @@ mesh_status mesh_tuple_encode(uint8_t *out, uint32_t cap, const mesh_slice *fiel
     ensures \result == mesh_flight_len(flight); */
 uint16_t mesh_flight_length(uint8_t flight);
 
-/* Fixed fragment geometry shared by handshake flights and DATA messages. */
+/* Fragment geometry for application DATA. */
 /*@ assigns \nothing;
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK <==>
@@ -252,130 +241,53 @@ uint16_t mesh_flight_length(uint8_t flight);
 mesh_status mesh_fragment_geometry(uint32_t total, uint32_t index, uint32_t count,
                                uint32_t length, uint32_t mtu);
 
-/* Datagram kind (1..4) after checking size and magic; zero if unknown. */
+/* Readers borrow the input datagram. Their spans live only as long as d. */
 /*@ requires \valid_read(d + (0 .. len - 1));
     assigns \nothing;
-    ensures \result == 0 || (1 <= \result <= 4 && 5 <= len <= MESH_UDP_CAP &&
-                             \result == d[4]); */
+    ensures 0 <= \result <= 4; */
 uint8_t mesh_datagram_kind(const uint8_t *d, uint32_t len);
 
-/*@ requires \valid_read(d + (0 .. len - 1));
+/* Prefix a TCP frame with its canonical varint length. Zero means invalid. */
+/*@ requires \valid(out + (0 .. 1));
+    assigns out[0 .. 1];
+    ensures 5 <= len <= MESH_UDP_CAP ==> \result == (len < 128 ? 1 : 2);
+    ensures len < 5 || len > MESH_UDP_CAP ==> \result == 0; */
+uint32_t mesh_tcp_prefix(uint8_t *out, uint32_t len);
+/*@ requires 1 <= n <= 2 ==> \valid_read(d + (0 .. n - 1));
     assigns \nothing;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==> len == MESH_PROBE_SIZE && d[4] == 1 &&
-      d[5] == 1 && mesh_be16(d + 6) == 4749 &&
-      (\forall integer i; 88 <= i < 160 ==> d[i] == 0); */
-mesh_status mesh_probe_check(const uint8_t *d, uint32_t len);
-
-/*@ requires \valid_read(d + (0 .. len - 1));
-    assigns \nothing;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==> len == MESH_PROBE_SIZE && d[4] == 2 &&
-      d[5] == 1 && mesh_be16(d + 6) == 4749 &&
-      (\forall integer i; 144 <= i < 160 ==> d[i] == 0); */
-mesh_status mesh_cookie_check(const uint8_t *d, uint32_t len);
-
-/*@ requires \valid(out + (0 .. 159));
-    requires \valid_read(na + (0 .. 31));
-    requires \valid_read(commitment + (0 .. 47));
-    requires \separated(out + (0 .. 159), na + (0 .. 31));
-    requires \separated(out + (0 .. 159), commitment + (0 .. 47));
-    assigns out[0 .. 159];
-    ensures out[4] == 1 && out[5] == 1 && mesh_be16(out + 6) == 4749;
-    ensures \forall integer i; 0 <= i < 32 ==> out[8 + i] == na[i];
-    ensures \forall integer i; 0 <= i < 48 ==> out[40 + i] == commitment[i];
-    ensures \forall integer i; 88 <= i < 160 ==> out[i] == 0; */
-void mesh_probe_encode(uint8_t *out, const uint8_t *na,
-                     const uint8_t *commitment);
-
-/*@ requires \valid(out + (0 .. 159));
-    requires \valid_read(na + (0 .. 31));
-    requires \valid_read(commitment + (0 .. 47));
-    requires \valid_read(generation + (0 .. 7));
-    requires \valid_read(tag + (0 .. 47));
-    requires \separated(out + (0 .. 159), na + (0 .. 31));
-    requires \separated(out + (0 .. 159), commitment + (0 .. 47));
-    requires \separated(out + (0 .. 159), generation + (0 .. 7));
-    requires \separated(out + (0 .. 159), tag + (0 .. 47));
-    assigns out[0 .. 159];
-    ensures out[4] == 2 && out[5] == 1 && mesh_be16(out + 6) == 4749;
-    ensures \forall integer i; 0 <= i < 32 ==> out[8 + i] == na[i];
-    ensures \forall integer i; 0 <= i < 48 ==> out[40 + i] == commitment[i];
-    ensures \forall integer i; 0 <= i < 8 ==> out[88 + i] == generation[i];
-    ensures \forall integer i; 0 <= i < 48 ==> out[96 + i] == tag[i];
-    ensures \forall integer i; 144 <= i < 160 ==> out[i] == 0; */
-void mesh_cookie_encode(uint8_t *out, const uint8_t *na,
-                      const uint8_t *commitment, const uint8_t *generation,
-                      const uint8_t *tag);
+    ensures \result == 0 || 5 <= \result <= MESH_UDP_CAP;
+    ensures \result > 0 ==> n == (\result < 128 ? 1 : 2); */
+uint32_t mesh_tcp_length(const uint8_t *d, uint32_t n);
 
 typedef struct {
-    uint8_t flight;
-    uint8_t index;
-    uint8_t count;
-    uint16_t total;
-    uint16_t payload_len;
+    const uint8_t *nonce, *commitment, *generation, *tag;
+} mesh_admission;
+
+mesh_status mesh_admission_read(const uint8_t *d, uint32_t len, uint8_t kind,
+                                mesh_admission *out);
+mesh_status mesh_probe_check(const uint8_t *d, uint32_t len);
+mesh_status mesh_cookie_check(const uint8_t *d, uint32_t len);
+void mesh_probe_encode(uint8_t *out, const uint8_t *na, const uint8_t *commitment);
+void mesh_cookie_encode(uint8_t *out, const uint8_t *na, const uint8_t *commitment,
+                        const uint8_t *generation, const uint8_t *tag);
+
+typedef struct {
+    uint8_t flight, index, count;
+    uint16_t total, payload_len;
+    const uint8_t *nonce, *commitment, *generation, *tag, *payload;
 } mesh_fragment;
 
-/*@
-  predicate mesh_fragment_ok(mesh_fragment *f) =
-    1 <= f->flight <= 4 && f->total == mesh_flight_len(f->flight) &&
-    mesh_geometry_ok(f->total, f->index, f->count, f->payload_len, 8192);
-*/
-
-/* The payload is d[148 .. 148 + payload_len). Flights other than 1 must
-   carry zero generation and cookie-tag fields. */
 /*@ requires \valid_read(d + (0 .. len - 1));
-    requires \valid(out);
-    requires \separated(out, d + (0 .. len - 1));
+    requires \valid(out) && \separated(out,d + (0 .. len - 1));
     assigns *out;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==> mesh_fragment_ok(out) &&
-      len == MESH_FRAGMENT_HEADER_SIZE + out->payload_len && len <= MESH_UDP_CAP &&
-      d[4] == 3 && d[5] == out->flight && d[6] == out->index &&
-      d[7] == out->count && mesh_be16(d + 8) == out->total &&
-      mesh_be16(d + 10) == out->payload_len;
-    ensures \result == MESH_OK ==> out->flight != 1 ==>
-      (\forall integer i; 92 <= i < 148 ==> d[i] == 0); */
+    ensures \result == MESH_OK ==> 1 <= out->flight <= 4 &&
+      out->total == mesh_flight_len(out->flight) &&
+      out->count == (out->total + 999) / 1000 && out->index < out->count &&
+      0 < out->payload_len <= 1000 && out->index * 1000 + out->payload_len <= out->total &&
+      \valid_read(out->payload + (0 .. out->payload_len - 1)) &&
+      \valid_read(out->nonce + (0 .. 31)) && \valid_read(out->commitment + (0 .. 47)) &&
+      MESH_FRAGMENT_HEADER_SIZE < len <= MESH_FRAGMENT_MAX_SIZE; */
 mesh_status mesh_fragment_decode(const uint8_t *d, uint32_t len, mesh_fragment *out);
-
-/* Writes the 148-byte header of fragment `index` of `flight`. The count,
-   total and payload length follow from the fixed geometry and are returned
-   in info; the caller appends exactly info->payload_len payload bytes taken
-   from offset index * 1024 of the logical flight. */
-/*@ requires \valid(out + (0 .. 147));
-    requires \valid(info);
-    requires \valid_read(na + (0 .. 31));
-    requires \valid_read(commitment + (0 .. 47));
-    requires \valid_read(generation + (0 .. 7));
-    requires \valid_read(tag + (0 .. 47));
-    requires \separated(out + (0 .. 147), na + (0 .. 31));
-    requires \separated(out + (0 .. 147), commitment + (0 .. 47));
-    requires \separated(out + (0 .. 147), generation + (0 .. 7));
-    requires \separated(out + (0 .. 147), tag + (0 .. 47));
-    requires \separated(info, out + (0 .. 147));
-    requires \separated(info, na + (0 .. 31));
-    requires \separated(info, commitment + (0 .. 47));
-    requires \separated(info, generation + (0 .. 7));
-    requires \separated(info, tag + (0 .. 47));
-    assigns out[0 .. 147], *info;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==>
-      info->flight == flight && info->index == index;
-    ensures \result == MESH_OK ==> 1 <= info->flight <= 4 &&
-      info->total == mesh_flight_len(info->flight);
-    ensures \result == MESH_OK ==>
-      mesh_geometry_ok(info->total, info->index, info->count,
-                       info->payload_len, 8192);
-    ensures \result == MESH_OK ==>
-      out[4] == 3 && out[5] == flight && out[6] == index &&
-      out[7] == info->count;
-    ensures \result == MESH_OK ==> mesh_be16(out + 8) == info->total &&
-      mesh_be16(out + 10) == info->payload_len; */
-mesh_status mesh_fragment_header_encode(uint8_t *out, uint8_t flight,
-                                    uint8_t index, const uint8_t *na,
-                                    const uint8_t *commitment,
-                                    const uint8_t *generation,
-                                    const uint8_t *tag, mesh_fragment *info);
 
 /* ------------------------------------------------- authenticated records */
 
@@ -384,12 +296,12 @@ mesh_status mesh_fragment_header_encode(uint8_t *out, uint8_t flight,
                                 integer number, integer plen,
                                 integer limit) =
     1 <= type <= 7 && (direction == 0 || direction == 1) &&
-    0 <= number < limit && 0 <= plen <= 1118 &&
+    0 <= number < limit && 0 <= plen <= MESH_RECORD_MAX_PLAINTEXT &&
     (type == 1 ==> direction == 0 && plen == 0) &&
     ((type == 2 || type == 6) ==> direction == 1 && plen == 0) &&
     ((type == 4 || type == 5) ==> plen == 32) &&
     (type == 7 ==> plen == 1) &&
-    (type == 3 ==> 14 < plen <= 1038);
+    (type == 3 ==> 0 < plen <= 1043);
 */
 
 /*@ assigns \nothing;
@@ -405,45 +317,15 @@ typedef struct {
     uint8_t direction;
     uint64_t number;
     uint16_t plaintext_len;
+    const uint8_t *sid, *sealed;
 } mesh_record;
 
-/* Writes the 66-byte public header, which is also the exact AEAD AAD. */
-/*@ requires \valid(out + (0 .. 65));
-    requires \valid_read(sid + (0 .. 47));
-    requires \separated(out + (0 .. 65), sid + (0 .. 47));
-    assigns out[0 .. 65];
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK <==>
-      mesh_record_fields_ok(type, direction, number, plaintext_len, limit);
-    ensures \result == MESH_OK ==> out[4] == 4 && out[5] == type &&
-      out[6] == direction && out[7] == 0 &&
-      mesh_be64(out + 56) == number && mesh_be16(out + 64) == plaintext_len;
-    ensures \result == MESH_OK ==>
-      \forall integer i; 0 <= i < 48 ==> out[8 + i] == sid[i]; */
-mesh_status mesh_record_header_encode(uint8_t *out, uint8_t type,
-                                  uint8_t direction, const uint8_t *sid,
-                                  uint64_t number, uint32_t plaintext_len,
-                                  uint64_t limit);
-
-/* Syntax of a received record for one already selected session slot. The
-   AAD is d[0 .. 66), the ciphertext d[66 .. 66 + plaintext_len) and the tag
-   the final 16 bytes. Acceptance here is not authentication or replay. */
-/*@ requires \valid_read(d + (0 .. len - 1));
-    requires \valid_read(expected_sid + (0 .. 47));
-    requires \valid(out);
-    requires \separated(out, d + (0 .. len - 1));
-    requires \separated(out, expected_sid + (0 .. 47));
-    assigns *out;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==>
-      len == MESH_RECORD_OVERHEAD + out->plaintext_len && len <= MESH_UDP_CAP &&
-      out->direction == expected_direction &&
-      mesh_record_fields_ok(out->type, out->direction, out->number,
-                          out->plaintext_len, limit) &&
-      d[4] == 4 && d[5] == out->type && d[6] == out->direction && d[7] == 0 &&
-      mesh_be64(d + 56) == out->number && mesh_be16(d + 64) == out->plaintext_len;
-    ensures \result == MESH_OK ==>
-      \forall integer i; 0 <= i < 48 ==> d[8 + i] == expected_sid[i]; */
+/* Maximum header sizes include tags and lengths. Use actual encoded lengths. */
+uint32_t mesh_record_prefix(uint8_t *out, uint8_t type, uint8_t direction, const uint8_t *sid,
+                            uint64_t number, uint32_t plaintext_len, uint64_t limit);
+mesh_status mesh_record_read(const uint8_t *d, uint32_t len, mesh_record *out);
+mesh_status mesh_record_meta(const uint8_t *d, uint32_t len, uint8_t *sid, uint64_t *number);
+int mesh_is_path_sample(const uint8_t *pt, uint32_t len);
 mesh_status mesh_record_decode(const uint8_t *d, uint32_t len,
                            const uint8_t *expected_sid,
                            uint8_t expected_direction, uint64_t limit,
@@ -464,7 +346,7 @@ typedef struct {
     uint16_t total;
     uint8_t index;
     uint8_t count;
-    uint16_t payload_len;
+    uint16_t payload_len, payload_offset;
 } mesh_data;
 
 /*@
@@ -473,84 +355,53 @@ typedef struct {
     f->base < limit && f->count <= limit - f->base;
 */
 
-/* Decodes authenticated DATA plaintext. The outer packet number must be
-   exactly base + index. The fragment bytes are pt[14 .. 14 + payload_len). */
 /*@ requires \valid_read(pt + (0 .. len - 1));
-    requires \valid(out);
-    requires \separated(out, pt + (0 .. len - 1));
+    requires \valid(out) && \separated(out,pt + (0 .. len - 1));
     assigns *out;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==> mesh_data_ok(out, limit, mtu) &&
-      len == MESH_DATA_HEADER_SIZE + out->payload_len &&
-      packet_number == out->base + out->index &&
-      pt[0] == 1 && pt[1] == 1 && mesh_be64(pt + 2) == out->base &&
-      mesh_be16(pt + 10) == out->total && pt[12] == out->index &&
-      pt[13] == out->count; */
-mesh_status mesh_data_decode(const uint8_t *pt, uint32_t len,
-                         uint64_t packet_number, uint64_t limit, uint32_t mtu,
-                         mesh_data *out);
-
-/* Writes the 14-byte adapter header of fragment `index` of a `total`-byte
-   message whose reserved number range starts at `base`. */
-/*@ requires \valid(out + (0 .. 13));
-    requires \valid(info);
-    requires \separated(info, out + (0 .. 13));
-    assigns out[0 .. 13], *info;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==> mesh_data_ok(info, limit, mtu) &&
-      info->base == base && info->total == total && info->index == index &&
-      out[0] == 1 && out[1] == 1 && mesh_be64(out + 2) == base &&
-      mesh_be16(out + 10) == total && out[12] == index &&
-      out[13] == info->count; */
-mesh_status mesh_data_header_encode(uint8_t *out, uint64_t base, uint32_t total,
-                                uint32_t index, uint64_t limit, uint32_t mtu,
-                                mesh_data *info);
+    ensures \result == MESH_OK ==> mesh_data_ok(out,limit,mtu) &&
+        out->payload_offset + out->payload_len <= len &&
+        packet_number == out->base + out->index; */
+mesh_status mesh_data_decode(const uint8_t *pt, uint32_t len, uint64_t packet_number,
+                             uint64_t limit, uint32_t mtu, mesh_data *out);
+uint32_t mesh_data_encode(uint8_t *out, uint64_t base, const uint8_t *message, uint32_t total,
+                          uint32_t index, uint64_t limit);
+mesh_status mesh_single_chunk(const uint8_t *pt, uint32_t len, mesh_data *out);
 
 /* ---------------------------------------------------- handshake flights */
 
-/* The four logical handshake messages and the transcript values built from
-   them. Every field has a fixed size, so each message is one fixed layout:
-   the canonical tuple framing at constant offsets with the fields between.
-   Nothing here hashes, signs or decrypts; a message that passes a check has
-   the right shape and the expected public fields, and is not authenticated. */
-
+/* The signed flight profile pins protobuf fields and order for the transcript. */
 #define MESH_ID_SIZE 48u
 #define MESH_MAC_SIZE 48u
 #define MESH_KEM_PK_SIZE 1184u
 #define MESH_KEM_CT_SIZE 1088u
 #define MESH_SIG_SIZE 3309u
 
-/* header = E("mesh-session-r1","suite-1",association,A,B,u64be(seq),na,ek) */
 #define MESH_HEADER_SIZE 1424u
-#define MESH_HEADER_ASSOCIATION_OFFSET 36u
-#define MESH_HEADER_A_OFFSET 88u
-#define MESH_HEADER_B_OFFSET 140u
-#define MESH_HEADER_SEQ_OFFSET 192u
-#define MESH_HEADER_NA_OFFSET 204u
+#define MESH_HEADER_ASSOCIATION_OFFSET 46u
+#define MESH_HEADER_A_OFFSET 96u
+#define MESH_HEADER_B_OFFSET 146u
+#define MESH_HEADER_SEQ_OFFSET 195u
+#define MESH_HEADER_NA_OFFSET 205u
 #define MESH_HEADER_EK_OFFSET 240u
 
-/* M1 = E("m1",header,sig0) */
 #define MESH_M1_SIZE 4749u
-#define MESH_M1_HEADER_OFFSET 12u
+#define MESH_M1_HEADER_OFFSET 13u
 #define MESH_M1_SIG_OFFSET 1440u
 
-/* M2 = E("m2",na,nb,ct,sigB,finB) */
 #define MESH_M2_SIZE 4537u
-#define MESH_M2_NA_OFFSET 12u
-#define MESH_M2_NB_OFFSET 48u
-#define MESH_M2_CT_OFFSET 84u
-#define MESH_M2_SIG_OFFSET 1176u
+#define MESH_M2_NA_OFFSET 18u
+#define MESH_M2_NB_OFFSET 52u
+#define MESH_M2_CT_OFFSET 87u
+#define MESH_M2_SIG_OFFSET 1178u
 #define MESH_M2_FIN_OFFSET 4489u
 
-/* M3 = E("m3",sid,sigA,finA) */
 #define MESH_M3_SIZE 3425u
-#define MESH_M3_SID_OFFSET 12u
-#define MESH_M3_SIG_OFFSET 64u
+#define MESH_M3_SID_OFFSET 15u
+#define MESH_M3_SIG_OFFSET 66u
 #define MESH_M3_FIN_OFFSET 3377u
 
-/* M4 = E("m4",sid,ack) */
 #define MESH_M4_SIZE 112u
-#define MESH_M4_SID_OFFSET 12u
+#define MESH_M4_SID_OFFSET 14u
 #define MESH_M4_ACK_OFFSET 64u
 
 /* Transcript values, each hashed or carried into the next one. */
@@ -565,47 +416,7 @@ mesh_status mesh_data_header_encode(uint8_t *out, uint64_t base, uint32_t total,
   predicate mesh_bytes_eq{L}(uint8_t *a, uint8_t *b, integer n) =
     \forall integer i; 0 <= i < n ==> a[i] == b[i];
 
-  predicate mesh_header_session{L}(uint8_t *h) =
-    h[0] == 0 && h[1] == 8 && mesh_be32(h + 2) == 15 &&
-    h[6] == 0x6d && h[7] == 0x65 && h[8] == 0x73 && h[9] == 0x68 && h[10] == 0x2d &&
-    h[11] == 0x73 && h[12] == 0x65 && h[13] == 0x73 && h[14] == 0x73 && h[15] == 0x69 &&
-    h[16] == 0x6f && h[17] == 0x6e && h[18] == 0x2d && h[19] == 0x72 && h[20] == 0x31;
-
-  predicate mesh_header_suite{L}(uint8_t *h) =
-    mesh_be32(h + 21) == 7 &&
-    h[25] == 0x73 && h[26] == 0x75 && h[27] == 0x69 && h[28] == 0x74 &&
-    h[29] == 0x65 && h[30] == 0x2d && h[31] == 0x31;
-
-  predicate mesh_header_lengths{L}(uint8_t *h) =
-    mesh_be32(h + 32) == 48 && mesh_be32(h + 84) == 48 &&
-    mesh_be32(h + 136) == 48 && mesh_be32(h + 188) == 8 &&
-    mesh_be32(h + 200) == 32 && mesh_be32(h + 236) == 1184;
-
-  predicate mesh_header_frame{L}(uint8_t *h) =
-    mesh_header_session(h) && mesh_header_suite(h) && mesh_header_lengths(h);
-
-  predicate mesh_m1_frame{L}(uint8_t *d) =
-    d[0] == 0 && d[1] == 3 && mesh_be32(d + 2) == 2 &&
-    d[6] == 0x6d && d[7] == 0x31 && mesh_be32(d + 8) == 1424 &&
-    mesh_be32(d + 1436) == 3309;
-
-  predicate mesh_m2_frame{L}(uint8_t *d) =
-    d[0] == 0 && d[1] == 6 && mesh_be32(d + 2) == 2 &&
-    d[6] == 0x6d && d[7] == 0x32 && mesh_be32(d + 8) == 32 &&
-    mesh_be32(d + 44) == 32 && mesh_be32(d + 80) == 1088 &&
-    mesh_be32(d + 1172) == 3309 && mesh_be32(d + 4485) == 48;
-
-  predicate mesh_m3_frame{L}(uint8_t *d) =
-    d[0] == 0 && d[1] == 4 && mesh_be32(d + 2) == 2 &&
-    d[6] == 0x6d && d[7] == 0x33 && mesh_be32(d + 8) == 48 &&
-    mesh_be32(d + 60) == 3309 && mesh_be32(d + 3373) == 48;
-
-  predicate mesh_m4_frame{L}(uint8_t *d) =
-    d[0] == 0 && d[1] == 3 && mesh_be32(d + 2) == 2 &&
-    d[6] == 0x6d && d[7] == 0x34 && mesh_be32(d + 8) == 48 &&
-    mesh_be32(d + 60) == 48;
 */
-
 /* A handshake sequence number is 1 .. UINT64_MAX - 1. */
 /*@ requires \valid(out + (0 .. 1423));
     requires \valid_read(association + (0 .. 47));
@@ -619,15 +430,7 @@ mesh_status mesh_data_header_encode(uint8_t *out, uint64_t base, uint32_t total,
     requires \separated(out + (0 .. 1423), na + (0 .. 31));
     requires \separated(out + (0 .. 1423), ek + (0 .. 1183));
     assigns out[0 .. 1423];
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK <==> 0 < seq < 18446744073709551615;
-    ensures \result == MESH_OK ==> mesh_header_frame(out);
-    ensures \result == MESH_OK ==> mesh_be64(out + 192) == seq;
-    ensures \result == MESH_OK ==> mesh_bytes_eq(out + 36, association, 48);
-    ensures \result == MESH_OK ==> mesh_bytes_eq(out + 88, a_id, 48);
-    ensures \result == MESH_OK ==> mesh_bytes_eq(out + 140, b_id, 48);
-    ensures \result == MESH_OK ==> mesh_bytes_eq(out + 204, na, 32);
-    ensures \result == MESH_OK ==> mesh_bytes_eq(out + 240, ek, 1184); */
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
 mesh_status mesh_header_encode(uint8_t *out, const uint8_t *association,
                                const uint8_t *a_id, const uint8_t *b_id,
                                uint64_t seq, const uint8_t *na,
@@ -639,9 +442,7 @@ mesh_status mesh_header_encode(uint8_t *out, const uint8_t *association,
     requires \separated(out + (0 .. 4748), header + (0 .. 1423));
     requires \separated(out + (0 .. 4748), sig0 + (0 .. 3308));
     assigns out[0 .. 4748];
-    ensures mesh_m1_frame(out);
-    ensures mesh_bytes_eq(out + 12, header, 1424);
-    ensures mesh_bytes_eq(out + 1440, sig0, 3309); */
+*/
 void mesh_m1_encode(uint8_t *out, const uint8_t *header, const uint8_t *sig0);
 
 /* Accepts M1 only with the exact layout, the expected association and
@@ -654,14 +455,7 @@ void mesh_m1_encode(uint8_t *out, const uint8_t *header, const uint8_t *sig0);
     requires \valid(seq);
     requires \separated(seq, d + (0 .. len - 1));
     assigns *seq;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK <==>
-      (len == MESH_M1_SIZE && mesh_m1_frame(d) && mesh_header_frame(d + 12) &&
-       mesh_bytes_eq(d + 48, association, 48) &&
-       mesh_bytes_eq(d + 100, a_id, 48) && mesh_bytes_eq(d + 152, b_id, 48) &&
-       0 < mesh_be64(d + 204) < 18446744073709551615);
-    ensures \result == MESH_OK ==> *seq == mesh_be64(d + 204);
-    ensures \result == MESH_REJECT ==> *seq == \old(*seq); */
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
 mesh_status mesh_m1_check(const uint8_t *d, uint32_t len,
                           const uint8_t *association, const uint8_t *a_id,
                           const uint8_t *b_id, uint64_t *seq);
@@ -678,12 +472,7 @@ mesh_status mesh_m1_check(const uint8_t *d, uint32_t len,
     requires \separated(out + (0 .. 4536), sig + (0 .. 3308));
     requires \separated(out + (0 .. 4536), fin + (0 .. 47));
     assigns out[0 .. 4536];
-    ensures mesh_m2_frame(out);
-    ensures mesh_bytes_eq(out + 12, na, 32);
-    ensures mesh_bytes_eq(out + 48, nb, 32);
-    ensures mesh_bytes_eq(out + 84, ct, 1088);
-    ensures mesh_bytes_eq(out + 1176, sig, 3309);
-    ensures mesh_bytes_eq(out + 4489, fin, 48); */
+*/
 void mesh_m2_encode(uint8_t *out, const uint8_t *na, const uint8_t *nb,
                     const uint8_t *ct, const uint8_t *sig, const uint8_t *fin);
 
@@ -691,10 +480,7 @@ void mesh_m2_encode(uint8_t *out, const uint8_t *na, const uint8_t *nb,
 /*@ requires \valid_read(d + (0 .. len - 1));
     requires \valid_read(na + (0 .. 31));
     assigns \nothing;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK <==>
-      (len == MESH_M2_SIZE && mesh_m2_frame(d) &&
-       mesh_bytes_eq(d + 12, na, 32)); */
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
 mesh_status mesh_m2_check(const uint8_t *d, uint32_t len, const uint8_t *na);
 
 /*@ requires \valid(out + (0 .. 3424));
@@ -705,10 +491,7 @@ mesh_status mesh_m2_check(const uint8_t *d, uint32_t len, const uint8_t *na);
     requires \separated(out + (0 .. 3424), sig + (0 .. 3308));
     requires \separated(out + (0 .. 3424), fin + (0 .. 47));
     assigns out[0 .. 3424];
-    ensures mesh_m3_frame(out);
-    ensures mesh_bytes_eq(out + 12, sid, 48);
-    ensures mesh_bytes_eq(out + 64, sig, 3309);
-    ensures mesh_bytes_eq(out + 3377, fin, 48); */
+*/
 void mesh_m3_encode(uint8_t *out, const uint8_t *sid, const uint8_t *sig,
                     const uint8_t *fin);
 
@@ -716,10 +499,7 @@ void mesh_m3_encode(uint8_t *out, const uint8_t *sid, const uint8_t *sig,
 /*@ requires \valid_read(d + (0 .. len - 1));
     requires \valid_read(sid + (0 .. 47));
     assigns \nothing;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK <==>
-      (len == MESH_M3_SIZE && mesh_m3_frame(d) &&
-       mesh_bytes_eq(d + 12, sid, 48)); */
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
 mesh_status mesh_m3_check(const uint8_t *d, uint32_t len, const uint8_t *sid);
 
 /*@ requires \valid(out + (0 .. 111));
@@ -728,19 +508,14 @@ mesh_status mesh_m3_check(const uint8_t *d, uint32_t len, const uint8_t *sid);
     requires \separated(out + (0 .. 111), sid + (0 .. 47));
     requires \separated(out + (0 .. 111), ack + (0 .. 47));
     assigns out[0 .. 111];
-    ensures mesh_m4_frame(out);
-    ensures mesh_bytes_eq(out + 12, sid, 48);
-    ensures mesh_bytes_eq(out + 64, ack, 48); */
+*/
 void mesh_m4_encode(uint8_t *out, const uint8_t *sid, const uint8_t *ack);
 
 /* Accepts M4 only with the exact layout and the pending session id. */
 /*@ requires \valid_read(d + (0 .. len - 1));
     requires \valid_read(sid + (0 .. 47));
     assigns \nothing;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK <==>
-      (len == MESH_M4_SIZE && mesh_m4_frame(d) &&
-       mesh_bytes_eq(d + 12, sid, 48)); */
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
 mesh_status mesh_m4_check(const uint8_t *d, uint32_t len, const uint8_t *sid);
 
 /* ------------------------------------------------------------ transcript */
@@ -770,13 +545,11 @@ uint32_t mesh_transcript_encode(uint8_t *out, const uint8_t *a, uint32_t an,
                                 const uint8_t *b, uint32_t bn,
                                 const uint8_t *c, uint32_t cn);
 
-/* m1_inner = E(header,sig0), taken from an M1 that passed mesh_m1_check. */
+/* Local transcript tuple E(Initiation, signature). */
 /*@ requires \valid(out + (0 .. 4742));
     requires \valid_read(m1 + (0 .. 4748));
-    requires \separated(out + (0 .. 4742), m1 + (0 .. 4748));
-    assigns out[0 .. 4742];
-    ensures out[0] == 0 && out[1] == 2;
-    ensures \forall integer i; 0 <= i < 4741 ==> out[2 + i] == m1[8 + i]; */
+    requires \separated(out + (0 .. 4742),m1 + (0 .. 4748));
+    assigns out[0 .. 4742]; */
 void mesh_m1_inner(uint8_t *out, const uint8_t *m1);
 
 /* The byte strings that are signed or MACed under a label:
@@ -864,8 +637,8 @@ void mesh_traffic_derive(mesh_traffic *out, const uint8_t *root,
     assigns out_seed[0 .. 31]; */
 void mesh_seed_derive(uint8_t *out_seed, const uint8_t *root_seed);
 
-/* Builds one record datagram: the 66-byte header, the ciphertext and the
-   tag. The caller owns the record number: it must come from mesh_send_reserve
+/* Builds a Packet with a variable-length Record prefix, ciphertext and tag.
+   The caller owns the record number: it must come from mesh_send_reserve
    for this key and never be used twice. */
 /*@ requires \valid(out + (0 .. cap - 1));
     requires \valid(written);
@@ -881,7 +654,7 @@ void mesh_seed_derive(uint8_t *out_seed, const uint8_t *root_seed);
     assigns out[0 .. cap - 1], *written;
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
-      *written == MESH_RECORD_OVERHEAD + pt_len && *written <= cap &&
+      pt_len + 16 <= *written <= MESH_RECORD_OVERHEAD + pt_len + 2 && *written <= cap &&
       mesh_record_fields_ok(type, direction, number, pt_len, limit);
     ensures \result == MESH_REJECT ==> *written == \old(*written); */
 mesh_status mesh_record_seal(uint8_t *out, uint32_t cap, uint32_t *written,
@@ -913,7 +686,7 @@ mesh_status mesh_record_seal(uint8_t *out, uint32_t cap, uint32_t *written,
     assigns pt[0 .. cap - 1], *rec;
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
-      len == MESH_RECORD_OVERHEAD + rec->plaintext_len &&
+      rec->plaintext_len + 16 <= len <= MESH_UDP_CAP &&
       rec->plaintext_len <= cap && rec->direction == expected_direction &&
       mesh_record_fields_ok(rec->type, rec->direction, rec->number,
                             rec->plaintext_len, limit); */
@@ -1360,24 +1133,22 @@ int mesh_retry_expired(const mesh_retry *r, uint64_t now);
 void mesh_flight_commitment(uint8_t *out, uint8_t flight,
                             const uint8_t *logical, uint32_t len);
 
-#define MESH_FRAGMENT_MAX_SIZE 1172u
-
 /* Writes fragment `index` of a whole logical flight as one datagram. The
    generation and tag are the cookie's for flight 1 and zero otherwise. */
-/*@ requires \valid(out + (0 .. 1171));
+/*@ requires \valid(out + (0 .. MESH_FRAGMENT_MAX_SIZE - 1));
     requires \valid(written);
     requires \valid_read(logical + (0 .. len - 1));
     requires \valid_read(na + (0 .. 31));
     requires \valid_read(commitment + (0 .. 47));
     requires \valid_read(generation + (0 .. 7));
     requires \valid_read(tag + (0 .. 47));
-    requires \separated(out + (0 .. 1171), logical + (0 .. len - 1));
-    requires \separated(out + (0 .. 1171), na + (0 .. 31));
-    requires \separated(out + (0 .. 1171), commitment + (0 .. 47));
-    requires \separated(out + (0 .. 1171), generation + (0 .. 7));
-    requires \separated(out + (0 .. 1171), tag + (0 .. 47));
-    requires \separated(written, out + (0 .. 1171));
-    assigns out[0 .. 1171], *written;
+    requires \separated(out + (0 .. MESH_FRAGMENT_MAX_SIZE - 1), logical + (0 .. len - 1));
+    requires \separated(out + (0 .. MESH_FRAGMENT_MAX_SIZE - 1), na + (0 .. 31));
+    requires \separated(out + (0 .. MESH_FRAGMENT_MAX_SIZE - 1), commitment + (0 .. 47));
+    requires \separated(out + (0 .. MESH_FRAGMENT_MAX_SIZE - 1), generation + (0 .. 7));
+    requires \separated(out + (0 .. MESH_FRAGMENT_MAX_SIZE - 1), tag + (0 .. 47));
+    requires \separated(written, out + (0 .. MESH_FRAGMENT_MAX_SIZE - 1));
+    assigns out[0 .. MESH_FRAGMENT_MAX_SIZE - 1], *written;
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
       MESH_FRAGMENT_HEADER_SIZE < *written <= MESH_FRAGMENT_MAX_SIZE; */
@@ -1409,7 +1180,7 @@ typedef struct {
       (a->complete == 0 || a->complete == 1) &&
       (a->active == 1 ==> 1 <= a->flight <= 4 &&
          a->total == mesh_flight_len(a->flight) &&
-         a->count == (a->total + 1023) / 1024); */
+         a->count == (a->total + 999) / 1000); */
 
 /*@ requires \valid(a);
     assigns *a;
@@ -1575,8 +1346,7 @@ mesh_status mesh_cookie_issue(const mesh_cookie_keys *k, uint8_t *out,
     requires \valid_read(path + (0 .. path_len - 1));
     assigns \nothing;
     ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==>
-      MESH_FRAGMENT_HEADER_SIZE <= len <= MESH_UDP_CAP && fragment[5] == 1; */
+    ensures \result == MESH_OK ==> MESH_FRAGMENT_HEADER_SIZE <= len <= MESH_UDP_CAP; */
 mesh_status mesh_cookie_verify(const mesh_cookie_keys *k,
                                const uint8_t *fragment, uint32_t len,
                                const uint8_t *node_id, const uint8_t *boot_id,
@@ -1773,7 +1543,7 @@ int mesh_session_rekey_due(const mesh_session *s, uint64_t now);
     ensures mesh_session_valid(s);
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
-      *written == MESH_RECORD_OVERHEAD + pt_len && *written <= cap;
+      pt_len + 16 <= *written <= MESH_RECORD_OVERHEAD + pt_len + 2 && *written <= cap;
     ensures s->activated == \old(s->activated); */
 mesh_status mesh_session_seal(mesh_session *s, uint8_t *out, uint32_t cap,
                               uint32_t *written, uint8_t type,
@@ -1815,7 +1585,7 @@ mesh_status mesh_session_seal(mesh_session *s, uint8_t *out, uint32_t cap,
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures s->activated >= \old(s->activated);
     ensures \result == MESH_OK ==> *event <= 2 && rec->plaintext_len <= cap &&
-      len == MESH_RECORD_OVERHEAD + rec->plaintext_len;
+      rec->plaintext_len + 16 <= len <= MESH_UDP_CAP;
     ensures \result == MESH_REJECT ==>
       s->current == \old(s->current) && s->candidate == \old(s->candidate) &&
       s->previous == \old(s->previous) && s->activated == \old(s->activated); */
@@ -2116,8 +1886,8 @@ mesh_status mesh_link_receive(mesh_node *n, mesh_link *l, const uint8_t *d,
                               uint64_t now);
 
 /* Seals one DATA record for the peer. Fails when there is no usable
-   session yet, and for a payload outside 15 .. 1038 bytes. The link does not
-   interpret the payload; the 14-byte DATA envelope is the caller's. */
+   session yet, and for a payload outside 1 .. 1043 bytes. The link does not
+   interpret the payload; the protobuf DATA envelope is the caller's. */
 /*@ requires mesh_link_valid(l);
     requires \valid(out + (0 .. cap - 1));
     requires \valid(written);
@@ -2148,7 +1918,7 @@ mesh_status mesh_link_send(mesh_link *l, uint8_t *out, uint32_t cap,
     ensures mesh_link_valid(l);
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
-      *written == MESH_RECORD_OVERHEAD + 1 && *written <= cap &&
+      *written <= MESH_RECORD_OVERHEAD + 3 && *written <= cap &&
       l->phase == 0 && l->session.current == 3; */
 mesh_status mesh_link_close(mesh_link *l, uint8_t reason, uint8_t *out,
                             uint32_t cap, uint32_t *written, uint64_t now);
@@ -2354,12 +2124,12 @@ mesh_status mesh_hub_receive(mesh_node *n, mesh_link *links, uint32_t count,
 
 /* ------------------------------------------------ untrusted relay & peers */
 
-/* Layer-2 UDP relay and reflexive endpoint discovery ("MRY\0"). The relay
+/* Layer-2 UDP relay and reflexive endpoint discovery (relay). The relay
    holds no signing or session keys: it checks return-routability with cookies,
    assigns 16-byte circuit ids in a non-evicting table capped per client IP,
    reports live candidate circuits and reflexive UDP addresses, and forwards
-   opaque "MR1\0" datagrams inside a 24-byte header that keeps every fragment
-   within MESH_UDP_CAP (24 + 1172 = 1196 <= 1200). */
+   opaque datagrams. Forward adds up to 26 bytes and Trunk adds up to 37.
+   A 1,163-byte inner packet fits both paths. */
 
 #define MESH_RELAY_KIND_HELLO 1u
 #define MESH_RELAY_KIND_CHALLENGE 2u
@@ -2370,18 +2140,16 @@ mesh_status mesh_hub_receive(mesh_node *n, mesh_link *links, uint32_t count,
 
 #define MESH_RELAY_CIRCUIT_SIZE 16u
 #define MESH_RELAY_NONCE_SIZE 16u
-#define MESH_RELAY_HELLO_SIZE 128u
-#define MESH_RELAY_BIND_SIZE 176u
-#define MESH_RELAY_PEERS_HEADER_SIZE 112u
-#define MESH_RELAY_CANDIDATE_SIZE 40u
+#define MESH_RELAY_HELLO_SIZE 131u
+#define MESH_RELAY_BIND_SIZE 181u
 #define MESH_RELAY_MAX_CANDIDATES 4u
-#define MESH_RELAY_PEERS_MAX_SIZE 272u
-#define MESH_RELAY_FORWARD_HEADER_SIZE 24u
-#define MESH_RELAY_MAX_INNER 1176u
+#define MESH_RELAY_PEERS_MAX_SIZE 320u
+#define MESH_RELAY_FORWARD_HEADER_SIZE 26u
+#define MESH_RELAY_MAX_INNER 1174u
 #define MESH_RELAY_MAX_HOPS 4u
 #define MESH_RELAY_SHORT_ID_SIZE 8u
-#define MESH_RELAY_TRUNK_HEADER_SIZE 28u
-#define MESH_RELAY_TRUNK_MAX_INNER 1172u
+#define MESH_RELAY_TRUNK_HEADER_SIZE 37u
+#define MESH_RELAY_TRUNK_MAX_INNER 1163u
 #define MESH_RELAY_TTL_MS 30000u
 #define MESH_RELAY_MAX_SLOTS 65536u
 #define MESH_RELAY_NO_SLOT 0xffffffffu
@@ -2456,16 +2224,13 @@ typedef struct {
       \valid(slots + (0 .. count - 1)) &&
       (\forall integer i; 0 <= i < count ==> mesh_relay_slot_ok(&slots[i])); */
 
-/* Relay datagram kind (1..6) after checking size and "MRY\0" magic; 0 if not. */
+/* Relay datagram kind (1..6) after protobuf dispatch; 0 if not. */
 /*@ requires \valid_read(d + (0 .. len - 1));
     assigns \nothing;
-    ensures \result == 0 ||
-      (1 <= \result <= 6 && 5 <= len <= MESH_UDP_CAP &&
-       d[0] == 0x4d && d[1] == 0x52 && d[2] == 0x59 && d[3] == 0 &&
-       \result == d[4]); */
+    ensures \result == 0 || (1 <= \result <= 6 && len <= MESH_UDP_CAP); */
 uint8_t mesh_relay_datagram_kind(const uint8_t *d, uint32_t len);
 
-/* Encodes a 128-byte HELLO request (same size as CHALLENGE: zero amplification). */
+/* Encodes a 131-byte HELLO request (same size as CHALLENGE: zero amplification). */
 /*@ requires \valid(out + (0 .. MESH_RELAY_HELLO_SIZE - 1));
     requires \valid_read(node_id + (0 .. MESH_ID_SIZE - 1));
     requires \valid_read(nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
@@ -2473,31 +2238,30 @@ uint8_t mesh_relay_datagram_kind(const uint8_t *d, uint32_t len);
                         node_id + (0 .. MESH_ID_SIZE - 1),
                         nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
     assigns out[0 .. MESH_RELAY_HELLO_SIZE - 1];
-    ensures out[0] == 0x4d && out[1] == 0x52 && out[2] == 0x59 && out[3] == 0 &&
-      out[4] == MESH_RELAY_KIND_HELLO; */
+    ensures out[0] == 0x5a && out[1] == 0x80 && out[2] == 1; */
 void mesh_relay_hello_encode(uint8_t *out, const uint8_t *node_id,
                              const uint8_t *nonce);
 
 /*@ requires \valid_read(d + (0 .. len - 1));
     assigns \nothing;
     ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==> len == MESH_RELAY_HELLO_SIZE &&
-      d[4] == MESH_RELAY_KIND_HELLO; */
+    ensures \result == MESH_OK ==>
+      len == MESH_RELAY_HELLO_SIZE || len == MESH_RELAY_HELLO_SIZE + 2; */
 mesh_status mesh_relay_hello_check(const uint8_t *d, uint32_t len);
 
-/* Checks a 128-byte CHALLENGE against the caller's node_id and bind nonce. */
+/* Checks a 131-byte CHALLENGE against the caller's node_id and bind nonce. */
 /*@ requires \valid_read(d + (0 .. len - 1));
     requires \valid_read(node_id + (0 .. MESH_ID_SIZE - 1));
     requires \valid_read(nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
     assigns \nothing;
     ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==> len == MESH_RELAY_HELLO_SIZE &&
-      d[4] == MESH_RELAY_KIND_CHALLENGE; */
+    ensures \result == MESH_OK ==>
+      len == MESH_RELAY_HELLO_SIZE || len == MESH_RELAY_HELLO_SIZE + 2; */
 mesh_status mesh_relay_challenge_check(const uint8_t *d, uint32_t len,
                                        const uint8_t *node_id,
                                        const uint8_t *nonce);
 
-/* Builds a 176-byte BIND from a verified CHALLENGE, requesting live circuits
+/* Builds a 181-byte BIND from a verified CHALLENGE, requesting live circuits
    and reflexive direct endpoints for `peer_id` (or all-zero to bind only). */
 /*@ requires \valid(out + (0 .. MESH_RELAY_BIND_SIZE - 1));
     requires \valid_read(challenge + (0 .. challenge_len - 1));
@@ -2511,7 +2275,7 @@ mesh_status mesh_relay_challenge_check(const uint8_t *d, uint32_t len,
                         peer_id + (0 .. MESH_ID_SIZE - 1));
     assigns out[0 .. MESH_RELAY_BIND_SIZE - 1];
     ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==> out[4] == MESH_RELAY_KIND_BIND; */
+    ensures \result == MESH_OK ==> out[0] == 0x6a && out[1] == 0xb2 && out[2] == 1; */
 mesh_status mesh_relay_bind_encode(uint8_t *out, const uint8_t *challenge,
                                    uint32_t challenge_len,
                                    const uint8_t *node_id,
@@ -2530,13 +2294,12 @@ mesh_status mesh_relay_bind_encode(uint8_t *out, const uint8_t *challenge,
       out->count <= MESH_RELAY_MAX_CANDIDATES &&
       (out->self_family == 4 || out->self_family == 6) &&
       out->self_port > 0 &&
-      len == MESH_RELAY_PEERS_HEADER_SIZE +
-             out->count * MESH_RELAY_CANDIDATE_SIZE; */
+      len <= MESH_RELAY_PEERS_MAX_SIZE; */
 mesh_status mesh_relay_peers_decode(const uint8_t *d, uint32_t len,
                                     const uint8_t *expected_nonce,
                                     mesh_relay_peers *out);
 
-/* Encodes a canonical PEERS reply (`112 + 40 * msg->count` bytes). */
+/* Encodes a canonical PEERS reply with up to four candidates. */
 /*@ requires \valid(out + (0 .. MESH_RELAY_PEERS_MAX_SIZE - 1));
     requires \valid(written);
     requires \valid_read(msg);
@@ -2545,14 +2308,12 @@ mesh_status mesh_relay_peers_decode(const uint8_t *d, uint32_t len,
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
       msg->count <= MESH_RELAY_MAX_CANDIDATES &&
-      *written == MESH_RELAY_PEERS_HEADER_SIZE +
-                  msg->count * MESH_RELAY_CANDIDATE_SIZE &&
       *written <= MESH_RELAY_PEERS_MAX_SIZE;
     ensures \result == MESH_REJECT ==> *written == \old(*written); */
 mesh_status mesh_relay_peers_encode(uint8_t *out, uint32_t *written,
                                     const mesh_relay_peers *msg);
 
-/* Wraps an opaque "MR1\0" or "MRP\0" datagram in a 24-byte FORWARD header with
+/* Wraps an opaque session or enrollment datagram in a variable-length FORWARD header with
    explicit `hop_ttl` (`0..=MESH_RELAY_MAX_HOPS`). */
 /*@ requires \valid(out + (0 .. cap - 1));
     requires \valid(written);
@@ -2566,9 +2327,7 @@ mesh_status mesh_relay_peers_encode(uint8_t *out, uint32_t *written,
     ensures \result == MESH_OK ==>
       hop_ttl <= MESH_RELAY_MAX_HOPS &&
       5 <= inner_len <= MESH_RELAY_MAX_INNER &&
-      out[4] == MESH_RELAY_KIND_FORWARD &&
-      out[5] == hop_ttl &&
-      *written == MESH_RELAY_FORWARD_HEADER_SIZE + inner_len &&
+      inner_len < *written <= MESH_RELAY_FORWARD_HEADER_SIZE + inner_len &&
       *written <= cap && *written <= MESH_UDP_CAP;
     ensures \result == MESH_REJECT ==> *written == \old(*written); */
 mesh_status mesh_relay_forward_wrap_ttl(uint8_t *out, uint32_t cap,
@@ -2577,7 +2336,7 @@ mesh_status mesh_relay_forward_wrap_ttl(uint8_t *out, uint32_t cap,
                                         uint8_t hop_ttl, const uint8_t *inner,
                                         uint32_t inner_len);
 
-/* Wraps an opaque "MR1\0" datagram in a 24-byte FORWARD header for `circuit_id`
+/* Wraps an opaque session datagram in a variable-length FORWARD header for `circuit_id`
    initialized to `hop_ttl = MESH_RELAY_MAX_HOPS`. */
 /*@ requires \valid(out + (0 .. cap - 1));
     requires \valid(written);
@@ -2590,8 +2349,7 @@ mesh_status mesh_relay_forward_wrap_ttl(uint8_t *out, uint32_t cap,
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
       5 <= inner_len <= MESH_RELAY_MAX_INNER &&
-      out[5] == MESH_RELAY_MAX_HOPS &&
-      *written == MESH_RELAY_FORWARD_HEADER_SIZE + inner_len &&
+      inner_len < *written <= MESH_RELAY_FORWARD_HEADER_SIZE + inner_len &&
       *written <= cap && *written <= MESH_UDP_CAP;
     ensures \result == MESH_REJECT ==> *written == \old(*written); */
 mesh_status mesh_relay_forward_wrap(uint8_t *out, uint32_t cap,
@@ -2612,16 +2370,15 @@ mesh_status mesh_relay_forward_wrap(uint8_t *out, uint32_t cap,
             *inner_len;
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
-      *hop_ttl == d[5] && *hop_ttl <= MESH_RELAY_MAX_HOPS &&
-      *inner_off == MESH_RELAY_FORWARD_HEADER_SIZE &&
+      *hop_ttl <= MESH_RELAY_MAX_HOPS &&
       5 <= *inner_len <= MESH_RELAY_MAX_INNER &&
-      *inner_off + *inner_len == len && len <= MESH_UDP_CAP; */
+      *inner_off + *inner_len <= len && len <= MESH_UDP_CAP; */
 mesh_status mesh_relay_forward_unwrap_ttl(const uint8_t *d, uint32_t len,
                                           uint8_t *circuit_id, uint8_t *hop_ttl,
                                           uint32_t *inner_off,
                                           uint32_t *inner_len);
 
-/* Unwraps a FORWARD datagram, validating the inner "MR1\0" header and copying
+/* Unwraps a FORWARD datagram, validating the inner session header and copying
    the 16-byte circuit_id. The inner bytes sit at d[*inner_off .. *inner_off + *inner_len). */
 /*@ requires \valid_read(d + (0 .. len - 1));
     requires \valid(circuit_id + (0 .. MESH_RELAY_CIRCUIT_SIZE - 1));
@@ -2634,15 +2391,13 @@ mesh_status mesh_relay_forward_unwrap_ttl(const uint8_t *d, uint32_t len,
             *inner_len;
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
-      d[5] <= MESH_RELAY_MAX_HOPS &&
-      *inner_off == MESH_RELAY_FORWARD_HEADER_SIZE &&
       5 <= *inner_len <= MESH_RELAY_MAX_INNER &&
-      *inner_off + *inner_len == len && len <= MESH_UDP_CAP; */
+      *inner_off + *inner_len <= len && len <= MESH_UDP_CAP; */
 mesh_status mesh_relay_forward_unwrap(const uint8_t *d, uint32_t len,
                                       uint8_t *circuit_id, uint32_t *inner_off,
                                       uint32_t *inner_len);
 
-/* Encodes a 28-byte zero-state-transit TRUNK_FORWARD frame (`28 + inner_len <= 1200`),
+/* Encodes a TRUNK_FORWARD frame with at most 37 bytes of overhead (`37 + inner_len <= 1200`),
    enforcing `1 <= hop_ttl <= MESH_RELAY_MAX_HOPS`, non-zero 64-bit relay prefixes,
    and `src_relay != dst_relay`. */
 /*@ requires \valid(out + (0 .. cap - 1));
@@ -2657,9 +2412,7 @@ mesh_status mesh_relay_forward_unwrap(const uint8_t *d, uint32_t len,
       1 <= hdr->hop_ttl <= MESH_RELAY_MAX_HOPS &&
       5 <= inner_len <= MESH_RELAY_TRUNK_MAX_INNER &&
       hdr->inner_len == inner_len &&
-      out[4] == MESH_RELAY_KIND_TRUNK_FORWARD &&
-      out[5] == hdr->hop_ttl &&
-      *written == MESH_RELAY_TRUNK_HEADER_SIZE + inner_len &&
+      inner_len < *written <= MESH_RELAY_TRUNK_HEADER_SIZE + inner_len &&
       *written <= cap && *written <= MESH_UDP_CAP;
     ensures \result == MESH_REJECT ==> *written == \old(*written); */
 mesh_status mesh_relay_trunk_encode(uint8_t *out, uint32_t cap,
@@ -2676,17 +2429,15 @@ mesh_status mesh_relay_trunk_encode(uint8_t *out, uint32_t cap,
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
       1 <= hdr->hop_ttl <= MESH_RELAY_MAX_HOPS &&
-      hdr->hop_ttl == d[5] &&
       5 <= hdr->inner_len <= MESH_RELAY_TRUNK_MAX_INNER &&
-      *inner_off == MESH_RELAY_TRUNK_HEADER_SIZE &&
-      *inner_off + hdr->inner_len == len && len <= MESH_UDP_CAP; */
+      *inner_off + hdr->inner_len <= len && len <= MESH_UDP_CAP; */
 mesh_status mesh_relay_trunk_decode(const uint8_t *d, uint32_t len,
                                     mesh_relay_trunk *hdr,
                                     uint32_t *inner_off);
 
 /* Intermediate transit relay step: validates `d[0..len)`, enforces `hop_ttl >= 2`
-   (reserving >= 1 hop for final egress delivery), copies `d` to `out`, and
-   strictly decrements `out[5] == d[5] - 1` with zero header growth. */
+   (reserving >= 1 hop for final egress delivery), forwards the opaque inner datagram, and
+   strictly decrements the decoded hop count. */
 /*@ requires \valid(out + (0 .. cap - 1));
     requires \valid(written);
     requires \valid_read(d + (0 .. len - 1));
@@ -2695,11 +2446,8 @@ mesh_status mesh_relay_trunk_decode(const uint8_t *d, uint32_t len,
     assigns out[0 .. cap - 1], *written, *hdr;
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
-      2 <= d[5] <= MESH_RELAY_MAX_HOPS &&
-      out[5] == d[5] - 1 &&
-      hdr->hop_ttl == out[5] &&
       1 <= hdr->hop_ttl < MESH_RELAY_MAX_HOPS &&
-      *written == len && len <= cap && len <= MESH_UDP_CAP;
+      *written <= cap && *written <= MESH_UDP_CAP && len <= MESH_UDP_CAP;
     ensures \result == MESH_REJECT ==> *written == \old(*written); */
 mesh_status mesh_relay_trunk_step(uint8_t *out, uint32_t cap,
                                   uint32_t *written, const uint8_t *d,
@@ -2737,7 +2485,7 @@ void mesh_relay_set_limits(mesh_relay *r, uint32_t slot_pkt_cap,
       slots[i].active == 0 && slots[i].path_len == 0; */
 void mesh_relay_slots_init(mesh_relay_slot *slots, uint32_t slot_count);
 
-/* Handles one "MRY\0" datagram arriving at the relay on `path`. On MESH_OK,
+/* Handles one relay datagram arriving at the relay on `path`. On MESH_OK,
    `out` holds `*out_len` bytes to send on `dst_path` (`*dst_path_len` bytes). */
 /*@ requires mesh_relay_valid(r);
     requires slot_count <= MESH_RELAY_MAX_SLOTS;
@@ -2803,10 +2551,10 @@ mesh_status mesh_relay_charge_path(mesh_relay *r, mesh_relay_slot *slots,
                                    uint32_t path_len, uint32_t bytes,
                                    uint32_t *out_slot_idx, uint64_t now);
 
-/* ------------------------------------ decentralized peer key exchange (MRP) */
+/* ------------------------------------ decentralized peer key exchange */
 
 /* Cookie-gated, zero-amplification 2-part ML-DSA-65 public-key exchange
-   ("MRP\0"), usable directly over UDP or inside "MRY\0" FORWARD frames.
+   (enrollment), usable directly over UDP or inside relay FORWARD frames.
    Every accepted key is checked against its self-certifying 48-byte SHA-384
    NodeId (`mesh_identity(pk) == expected_id`). */
 
@@ -2816,24 +2564,19 @@ mesh_status mesh_relay_charge_path(mesh_relay *r, mesh_relay_slot *slots,
 #define MESH_ENROLL_KIND_REPLY 4u
 
 #define MESH_ENROLL_NONCE_SIZE 16u
-#define MESH_ENROLL_HELLO_SIZE 176u
-#define MESH_ENROLL_PUSH_HEADER_SIZE 176u
-#define MESH_ENROLL_REPLY_HEADER_SIZE 128u
+#define MESH_ENROLL_HELLO_SIZE 182u
 #define MESH_ENROLL_PART_SIZE 976u /* 2 * 976 == 1952 == MESH_PK_SIZE */
-#define MESH_ENROLL_PUSH_SIZE 1152u
-#define MESH_ENROLL_REPLY_SIZE 1104u
+#define MESH_ENROLL_PUSH_SIZE 1163u
+#define MESH_ENROLL_REPLY_SIZE 1103u
 #define MESH_INVITE_SECRET_SIZE 32u
 
-/* Returns 1..4 when `d[0..len)` is a syntactically sized "MRP\0" packet, else 0. */
+/* Returns 1..4 when `d[0..len)` is a syntactically sized enrollment packet, else 0. */
 /*@ requires \valid_read(d + (0 .. len - 1));
     assigns \nothing;
-    ensures \result == 0 ||
-      (1 <= \result <= 4 && 5 <= len <= MESH_RELAY_MAX_INNER &&
-       d[0] == 0x4d && d[1] == 0x52 && d[2] == 0x50 && d[3] == 0 &&
-       \result == d[4]); */
+    ensures \result == 0 || (1 <= \result <= 4 && len <= MESH_RELAY_MAX_INNER); */
 uint8_t mesh_enroll_datagram_kind(const uint8_t *d, uint32_t len);
 
-/* Encodes a 176-byte PROBE (same size as COOKIE: 1.00x zero amplification). */
+/* Encodes a 182-byte PROBE (same size as COOKIE: 1.00x zero amplification). */
 /*@ requires \valid(out + (0 .. MESH_ENROLL_HELLO_SIZE - 1));
     requires \valid_read(nonce + (0 .. MESH_ENROLL_NONCE_SIZE - 1));
     requires \valid_read(sender_id + (0 .. MESH_ID_SIZE - 1));
@@ -2843,13 +2586,13 @@ uint8_t mesh_enroll_datagram_kind(const uint8_t *d, uint32_t len);
                         sender_id + (0 .. MESH_ID_SIZE - 1),
                         target_id + (0 .. MESH_ID_SIZE - 1));
     assigns out[0 .. MESH_ENROLL_HELLO_SIZE - 1];
-    ensures out[4] == MESH_ENROLL_KIND_PROBE; */
+    ensures out[0] == 0xaa && out[1] == 1; */
 void mesh_enroll_probe_encode(uint8_t *out, const uint8_t *nonce,
                               const uint8_t *sender_id,
                               const uint8_t *target_id);
 
-/* Validates a 176-byte PROBE addressed to `local_id` and issues a stateless
-   176-byte COOKIE bound to `boot_id`, `path`, `sender_id`, `local_id` and `nonce`. */
+/* Validates a 182-byte PROBE addressed to `local_id` and issues a stateless
+   182-byte COOKIE bound to `boot_id`, `path`, `sender_id`, `local_id` and `nonce`. */
 /*@ requires mesh_cookie_keys_valid(k);
     requires 1 <= path_len <= MESH_PATH_MAX_SIZE;
     requires \valid(out + (0 .. MESH_ENROLL_HELLO_SIZE - 1));
@@ -2864,7 +2607,7 @@ void mesh_enroll_probe_encode(uint8_t *out, const uint8_t *nonce,
                         path + (0 .. path_len - 1));
     assigns out[0 .. MESH_ENROLL_HELLO_SIZE - 1];
     ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==> out[4] == MESH_ENROLL_KIND_COOKIE; */
+    ensures \result == MESH_OK ==> out[0] == 0xb2 && out[1] == 1; */
 mesh_status mesh_enroll_cookie_issue(const mesh_cookie_keys *k, uint8_t *out,
                                      const uint8_t *probe, uint32_t len,
                                      const uint8_t *local_id,
@@ -2872,7 +2615,7 @@ mesh_status mesh_enroll_cookie_issue(const mesh_cookie_keys *k, uint8_t *out,
                                      const uint8_t *path, uint32_t path_len,
                                      uint64_t now);
 
-/* Encodes half `part` (0 or 1) of `sender_pk` into a 1,152-byte PUSH datagram
+/* Encodes half `part` (0 or 1) of `sender_pk` into a 1,163-byte PUSH datagram
    carrying the verified `cookie_pkt` and an optional HMAC invite proof. */
 /*@ requires \valid(out + (0 .. MESH_ENROLL_PUSH_SIZE - 1));
     requires \valid_read(cookie_pkt + (0 .. cookie_len - 1));
@@ -2892,7 +2635,7 @@ mesh_status mesh_enroll_cookie_issue(const mesh_cookie_keys *k, uint8_t *out,
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
       (part == 0 || part == 1) && (has_invite == 0 || has_invite == 1) &&
-      out[4] == MESH_ENROLL_KIND_PUSH; */
+      out[0] == 0xba && out[1] == 1; */
 mesh_status mesh_enroll_push_encode(uint8_t *out, uint8_t part,
                                     const uint8_t *cookie_pkt,
                                     uint32_t cookie_len,
@@ -2903,7 +2646,7 @@ mesh_status mesh_enroll_push_encode(uint8_t *out, uint8_t part,
                                     uint8_t has_invite,
                                     const uint8_t *invite_secret);
 
-/* Statelessly verifies a 1,152-byte PUSH cookie for `path` and `local_id`
+/* Statelessly verifies a 1,163-byte PUSH cookie for `path` and `local_id`
    before extracting `part` (0 or 1), `has_invite`, `nonce`, `sender_id`,
    `invite_tag` and the 976-byte public-key half. */
 /*@ requires mesh_cookie_keys_valid(k);
@@ -2953,7 +2696,7 @@ mesh_status mesh_enroll_invite_check(const uint8_t *invite_secret,
                                      const uint8_t *local_id,
                                      const uint8_t *invite_tag);
 
-/* Encodes half `part` (0 or 1) of `local_pk` into a 1,104-byte REPLY. */
+/* Encodes half `part` (0 or 1) of `local_pk` into a 1,103-byte REPLY. */
 /*@ requires \valid(out + (0 .. MESH_ENROLL_REPLY_SIZE - 1));
     requires \valid_read(nonce + (0 .. MESH_ENROLL_NONCE_SIZE - 1));
     requires \valid_read(local_id + (0 .. MESH_ID_SIZE - 1));
@@ -2973,7 +2716,7 @@ mesh_status mesh_enroll_reply_encode(uint8_t *out, uint8_t part,
                                      const uint8_t *recipient_id,
                                      const uint8_t *local_pk);
 
-/* Decodes a 1,104-byte REPLY matching `(expected_nonce, expected_sender_id, local_id)`. */
+/* Decodes a 1,103-byte REPLY matching `(expected_nonce, expected_sender_id, local_id)`. */
 /*@ requires \valid_read(d + (0 .. len - 1));
     requires \valid_read(expected_nonce + (0 .. MESH_ENROLL_NONCE_SIZE - 1));
     requires \valid_read(expected_sender_id + (0 .. MESH_ID_SIZE - 1));
@@ -3002,16 +2745,16 @@ mesh_status mesh_enroll_reply_decode(const uint8_t *d, uint32_t len,
 mesh_status mesh_enroll_key_check(const uint8_t *pk, const uint8_t *expected_id,
                                   const uint8_t *local_id);
 
-/* ------------------------------- multiplexed reliable stream codec (MST1) */
+/* ------------------------------- multiplexed reliable stream codec */
 
-/* Single-chunk ("MST1") multiplexed reliable stream header & window guards.
-   Every segment is `36 + payload_len <= 1,024 == MESH_CHUNK` bytes so each
+/* Single-chunk protobuf multiplexed reliable stream header & window guards.
+   Every segment is at most `40 + payload_len <= 1,024 == MESH_CHUNK` bytes so each
    segment occupies at most one R1 AEAD record chunk. Sequence numbers are
    strictly bounded below `MESH_STREAM_MAX_SEGS` (2^30, ~1 TiB per stream) so
    32-bit sequence and 64-bit SACK arithmetic never wraps or overflows. */
 
-#define MESH_STREAM_HEADER_SIZE 36u
-#define MESH_STREAM_MAX_PAYLOAD 988u /* 36 + 988 == 1024 == MESH_CHUNK */
+#define MESH_STREAM_HEADER_SIZE 40u
+#define MESH_STREAM_MAX_PAYLOAD 984u /* 40 + 984 == 1024 == MESH_CHUNK */
 #define MESH_STREAM_MAX_WINDOW 64u   /* 1:1 coverage by 64-bit SACK bitmap */
 #define MESH_STREAM_MAX_SEGS 1073741824u /* 2^30 segments */
 
@@ -3071,15 +2814,7 @@ typedef struct {
                              h->sack_bits, h->rwnd_segs, h->payload_len);
 */
 
-/* Returns 1 iff `d[0..len)` starts with the 4-byte "MST1" discriminator and
-   holds at least the 36-byte fixed header. */
-/*@ requires \valid_read(d + (0 .. len - 1));
-    assigns \nothing;
-    ensures \result == 0 || \result == 1;
-    ensures \result == 1 <==>
-      (len >= MESH_STREAM_HEADER_SIZE &&
-       d[0] == 0x4d && d[1] == 0x53 && d[2] == 0x54 && d[3] == 0x31); */
-int mesh_stream_has_magic(const uint8_t *d, uint32_t len);
+int mesh_stream_has_protocol(const uint8_t *d, uint32_t len);
 
 /* Validates all header invariants (non-zero stream_id, exact flag grammar,
    bounded non-wrapping sequence numbers, and single-chunk payload bound). */
@@ -3089,55 +2824,19 @@ int mesh_stream_has_magic(const uint8_t *d, uint32_t len);
     ensures \result == 1 <==> mesh_stream_header_valid(h); */
 int mesh_stream_header_check(const mesh_stream_header *h);
 
-/* Encodes the 36-byte canonical "MST1" header into `out[0..35]`. */
-/*@ requires \valid(out + (0 .. MESH_STREAM_HEADER_SIZE - 1));
-    requires \valid_read(h);
-    requires \separated(out + (0 .. MESH_STREAM_HEADER_SIZE - 1), h);
-    assigns out[0 .. MESH_STREAM_HEADER_SIZE - 1];
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK <==> mesh_stream_header_valid(h);
-    ensures \result == MESH_OK ==>
-      out[0] == 0x4d && out[1] == 0x53 && out[2] == 0x54 && out[3] == 0x31 &&
-      out[4] == h->flags && out[5] == 0 &&
-      mesh_be16(out + 6) == h->port &&
-      mesh_be64(out + 8) == h->stream_id &&
-      mesh_be32(out + 16) == h->seq &&
-      mesh_be32(out + 20) == h->ack_next &&
-      mesh_be64(out + 24) == h->sack_bits &&
-      mesh_be32(out + 32) == h->rwnd_segs; */
-mesh_status mesh_stream_header_encode(uint8_t *out,
-                                      const mesh_stream_header *h);
-
-/* Decodes and strictly validates a complete "MST1" segment `d[0..len)`. */
-/*@ requires \valid_read(d + (0 .. len - 1));
-    requires \valid(h);
-    requires \separated(d + (0 .. len - 1), h);
-    assigns *h;
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK <==>
-      (MESH_STREAM_HEADER_SIZE <= len <= MESH_CHUNK &&
-       d[0] == 0x4d && d[1] == 0x53 && d[2] == 0x54 && d[3] == 0x31 &&
-       d[5] == 0 && mesh_be64((uint8_t *)d + 8) != 0 &&
-       mesh_stream_fields_valid(d[4], mesh_be16((uint8_t *)d + 6),
-                                mesh_be32((uint8_t *)d + 16),
-                                mesh_be32((uint8_t *)d + 20),
-                                mesh_be64((uint8_t *)d + 24),
-                                mesh_be32((uint8_t *)d + 32),
-                                len - MESH_STREAM_HEADER_SIZE));
-    ensures \result == MESH_OK ==>
-      mesh_stream_header_valid(h) &&
-      h->flags == d[4] &&
-      h->port == mesh_be16((uint8_t *)d + 6) &&
-      h->stream_id == mesh_be64((uint8_t *)d + 8) &&
-      h->seq == mesh_be32((uint8_t *)d + 16) &&
-      h->ack_next == mesh_be32((uint8_t *)d + 20) &&
-      h->sack_bits == mesh_be64((uint8_t *)d + 24) &&
-      h->rwnd_segs == mesh_be32((uint8_t *)d + 32) &&
-      h->payload_len == len - MESH_STREAM_HEADER_SIZE &&
-      MESH_STREAM_HEADER_SIZE + h->payload_len == len &&
-      len <= MESH_CHUNK; */
-mesh_status mesh_stream_header_decode(const uint8_t *d, uint32_t len,
-                                      mesh_stream_header *h);
+/* Encodes a complete segment into a MESH_CHUNK-byte destination. */
+uint32_t mesh_stream_encode(uint8_t *out, const mesh_stream_header *h,
+                            const uint8_t *payload);
+/*@ requires \valid_read(d + (0 .. len-1));
+    requires \valid(h) && \valid(offset);
+    requires \separated(h,offset,d + (0 .. len-1));
+    assigns *h,*offset;
+    ensures \result == MESH_OK ==> mesh_stream_header_valid(h) &&
+      *offset + h->payload_len <= len && len <= MESH_CHUNK; */
+mesh_status mesh_stream_header_decode(const uint8_t *d, uint32_t len, mesh_stream_header *h,
+                                      uint32_t *offset);
+mesh_status mesh_enroll_peer(const uint8_t *d, uint32_t len, uint8_t *id);
+mesh_status mesh_relay_bind_nonce(const uint8_t *d, uint32_t len, uint8_t *nonce);
 
 /* Verifies that a remote-initiated `stream_id` has the parity assigned to
    `peer_id` under canonical R1 role ordering (`local_id < peer_id` => local

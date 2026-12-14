@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use mesh::service::{MeshEvent, MeshHandle, MeshService, MeshServiceConfig, TransportKind};
-use mesh::store::DurableStore;
-use mesh::stream::{MeshStreamMux, PORT_NORMFS, PORT_WEB, proxy_tcp_listener};
-use mesh::{
+use ncmesh::service::{MeshEvent, MeshHandle, MeshService, MeshServiceConfig, TransportKind};
+use ncmesh::store::DurableStore;
+use ncmesh::stream::{MeshStreamMux, PORT_NORMFS, PORT_WEB, proxy_tcp_listener};
+use ncmesh::{
     EncodedPath, MeshAddress, MonotonicClock, NodeId, PublicKey, RelayState, UDP_CAP,
     decode_b64url, encode_b64url,
 };
@@ -451,7 +451,7 @@ unsafe extern "C" fn napi_derive_address_from_public_key_json(
     let res = (|| -> Result<String, String> {
         let args: DeriveFromPkArgs =
             serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
-        let mut pk_bytes = [0u8; mesh::sys::MESH_PK_SIZE];
+        let mut pk_bytes = [0u8; ncmesh::sys::MESH_PK_SIZE];
         let decoded_len = decode_b64url(&args.public_key_b64_url, &mut pk_bytes)
             .map_err(|e| format!("invalid base64url public key: {e}"))?;
         let pk = PublicKey::try_from_slice(&pk_bytes[..decoded_len])

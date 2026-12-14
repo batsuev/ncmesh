@@ -10,5 +10,5 @@ anyhow = "1.0.105"
 clap = { version = "4.5", features = ["derive"] }
 env_logger = "0.11.12"
 log = { workspace = true }
-mesh.workspace = true
+ncmesh.workspace = true
 tokio = { workspace = true }

@@ -25,9 +25,9 @@ pub const MESH_KEM_DK_SIZE: usize = 2400;
 pub const MESH_KEM_CT_SIZE: usize = 1088;
 pub const MESH_KEM_SS_SIZE: usize = 32;
 
-pub const MESH_RECORD_OVERHEAD: usize = 82;
-pub const MESH_RECORD_MAX_PLAINTEXT: usize = 1118;
-pub const MESH_DATA_HEADER_SIZE: usize = 14;
+pub const MESH_RECORD_OVERHEAD: usize = 85;
+pub const MESH_RECORD_MAX_PLAINTEXT: usize = 1115;
+pub const MESH_DATA_HEADER_SIZE: usize = 19;
 pub const MESH_SESSION_RECORDS: u64 = 16_777_216;
 pub const MESH_REPLAY_WIDTH: usize = 1024;
 
@@ -64,18 +64,16 @@ pub const MESH_RELAY_KIND_TRUNK_FORWARD: u8 = 6;
 
 pub const MESH_RELAY_CIRCUIT_SIZE: usize = 16;
 pub const MESH_RELAY_NONCE_SIZE: usize = 16;
-pub const MESH_RELAY_HELLO_SIZE: usize = 128;
-pub const MESH_RELAY_BIND_SIZE: usize = 176;
-pub const MESH_RELAY_PEERS_HEADER_SIZE: usize = 112;
-pub const MESH_RELAY_CANDIDATE_SIZE: usize = 40;
+pub const MESH_RELAY_HELLO_SIZE: usize = 131;
+pub const MESH_RELAY_BIND_SIZE: usize = 181;
 pub const MESH_RELAY_MAX_CANDIDATES: usize = 4;
-pub const MESH_RELAY_PEERS_MAX_SIZE: usize = 272;
-pub const MESH_RELAY_FORWARD_HEADER_SIZE: usize = 24;
-pub const MESH_RELAY_MAX_INNER: usize = 1176;
+pub const MESH_RELAY_PEERS_MAX_SIZE: usize = 320;
+pub const MESH_RELAY_FORWARD_HEADER_SIZE: usize = 26;
+pub const MESH_RELAY_MAX_INNER: usize = 1174;
 pub const MESH_RELAY_MAX_HOPS: u8 = 4;
 pub const MESH_RELAY_SHORT_ID_SIZE: usize = 8;
-pub const MESH_RELAY_TRUNK_HEADER_SIZE: usize = 28;
-pub const MESH_RELAY_TRUNK_MAX_INNER: usize = 1172;
+pub const MESH_RELAY_TRUNK_HEADER_SIZE: usize = 37;
+pub const MESH_RELAY_TRUNK_MAX_INNER: usize = 1163;
 pub const MESH_RELAY_TTL_MS: u64 = 30_000;
 pub const MESH_RELAY_MAX_SLOTS: u32 = 65_536;
 pub const MESH_RELAY_PKT_COST: u32 = 1_000;
@@ -85,16 +83,14 @@ pub const MESH_ENROLL_KIND_COOKIE: u8 = 2;
 pub const MESH_ENROLL_KIND_PUSH: u8 = 3;
 pub const MESH_ENROLL_KIND_REPLY: u8 = 4;
 pub const MESH_ENROLL_NONCE_SIZE: usize = 16;
-pub const MESH_ENROLL_HELLO_SIZE: usize = 176;
-pub const MESH_ENROLL_PUSH_HEADER_SIZE: usize = 176;
-pub const MESH_ENROLL_REPLY_HEADER_SIZE: usize = 128;
+pub const MESH_ENROLL_HELLO_SIZE: usize = 182;
 pub const MESH_ENROLL_PART_SIZE: usize = 976;
-pub const MESH_ENROLL_PUSH_SIZE: usize = 1152;
-pub const MESH_ENROLL_REPLY_SIZE: usize = 1104;
+pub const MESH_ENROLL_PUSH_SIZE: usize = 1163;
+pub const MESH_ENROLL_REPLY_SIZE: usize = 1103;
 pub const MESH_INVITE_SECRET_SIZE: usize = 32;
 
-pub const MESH_STREAM_HEADER_SIZE: usize = 36;
-pub const MESH_STREAM_MAX_PAYLOAD: usize = 988;
+pub const MESH_STREAM_HEADER_SIZE: usize = 40;
+pub const MESH_STREAM_MAX_PAYLOAD: usize = 984;
 pub const MESH_STREAM_MAX_WINDOW: u32 = 64;
 pub const MESH_STREAM_MAX_SEGS: u32 = 1_073_741_824;
 
@@ -129,6 +125,7 @@ pub struct mesh_data {
     pub index: u8,
     pub count: u8,
     pub payload_len: u16,
+    pub payload_offset: u16,
 }
 
 #[repr(C)]
@@ -459,19 +456,25 @@ unsafe extern "C" {
     pub fn mesh_crypto_kem_encaps(ct: *mut u8, ss: *mut u8, ek: *const u8) -> mesh_status;
     pub fn mesh_crypto_kem_decaps(ss: *mut u8, ct: *const u8, dk: *const u8) -> mesh_status;
 
+    pub fn mesh_tcp_prefix(out: *mut u8, len: u32) -> u32;
+    pub fn mesh_tcp_length(d: *const u8, n: u32) -> u32;
+    pub fn mesh_ffi_data_payload_offset() -> usize;
+    pub fn mesh_packet_kind(d: *const u8, len: u32) -> u32;
+    pub fn mesh_relay_bind_nonce(d: *const u8, len: u32, nonce: *mut u8) -> mesh_status;
+    pub fn mesh_enroll_peer(d: *const u8, len: u32, id: *mut u8) -> mesh_status;
     pub fn mesh_datagram_kind(d: *const u8, len: u32) -> u8;
     pub fn mesh_identity(out: *mut u8, pk: *const u8);
 
-    pub fn mesh_data_header_encode(
+    pub fn mesh_data_encode(
         out: *mut u8,
         base: u64,
+        message: *const u8,
         total: u32,
         index: u32,
         limit: u64,
-        mtu: u32,
-        info: *mut mesh_data,
-    ) -> mesh_status;
-
+    ) -> u32;
+    pub fn mesh_single_chunk(pt: *const u8, len: u32, out: *mut mesh_data) -> mesh_status;
+    pub fn mesh_record_meta(d: *const u8, len: u32, sid: *mut u8, number: *mut u64) -> mesh_status;
     pub fn mesh_data_decode(
         pt: *const u8,
         len: u32,
@@ -839,13 +842,18 @@ unsafe extern "C" {
         local_id: *const u8,
     ) -> mesh_status;
 
-    pub fn mesh_stream_has_magic(d: *const u8, len: u32) -> i32;
+    pub fn mesh_stream_has_protocol(d: *const u8, len: u32) -> i32;
     pub fn mesh_stream_header_check(h: *const mesh_stream_header) -> i32;
-    pub fn mesh_stream_header_encode(out: *mut u8, h: *const mesh_stream_header) -> mesh_status;
+    pub fn mesh_stream_encode(
+        out: *mut u8,
+        h: *const mesh_stream_header,
+        payload: *const u8,
+    ) -> u32;
     pub fn mesh_stream_header_decode(
         d: *const u8,
         len: u32,
         h: *mut mesh_stream_header,
+        offset: *mut u32,
     ) -> mesh_status;
     pub fn mesh_stream_id_remote_ok(local_id: *const u8, peer_id: *const u8, stream_id: u64)
     -> i32;

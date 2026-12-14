@@ -2,6 +2,7 @@ use aws_lc_sys as _;
 
 pub mod address;
 pub mod chunk;
+pub mod protobuf;
 pub mod service;
 pub mod store;
 pub mod stream;
@@ -627,7 +628,21 @@ impl DecodedPath {
     }
 }
 
-/* ------------------------------ Layer-2 untrusted relay & discovery ("MRY\0") */
+pub fn relay_bind_nonce(d: &[u8]) -> Option<[u8; 16]> {
+    let mut nonce = [0; 16];
+    let len = u32::try_from(d.len()).ok()?;
+    let rc = unsafe { sys::mesh_relay_bind_nonce(d.as_ptr(), len, nonce.as_mut_ptr()) };
+    (rc == sys::MESH_OK).then_some(nonce)
+}
+
+fn enrollment_peer(d: &[u8]) -> Option<NodeId> {
+    let mut id = [0; 48];
+    let len = u32::try_from(d.len()).ok()?;
+    let rc = unsafe { sys::mesh_enroll_peer(d.as_ptr(), len, id.as_mut_ptr()) };
+    (rc == sys::MESH_OK).then_some(NodeId(id))
+}
+
+/* ------------------------------ Layer-2 untrusted relay & discovery (relay) */
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayDatagramKind {
@@ -982,11 +997,11 @@ pub fn relay_trunk_step(
     ))
 }
 
-/// Idle timeout for Tier-3 `"MRY\0"`-over-TCP relay streams (`4.5x` the 10s keepalive).
+/// Idle timeout for Tier-3 relay-over-TCP relay streams (`4.5x` the 10s keepalive).
 pub const RELAY_TCP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// Writes a single bounded `"MRY\0"` frame (`5..=1200` B) onto a Tier-3 TCP stream
-/// using a 2-byte big-endian length prefix (`[u16_be len][frame]`).
+/// Writes a single bounded relay frame (`5..=1200` B) onto a Tier-3 TCP stream
+/// using a canonical protobuf varint length prefix (`[varint len][frame]`).
 pub async fn write_relay_tcp_frame<W>(writer: &mut W, frame: &[u8]) -> std::io::Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -999,15 +1014,14 @@ where
             "Tier-3 TCP relay frame must be 5..=1200 bytes",
         ));
     }
-    let len_be = (frame.len() as u16).to_be_bytes();
     let mut combined = [0u8; 2 + UDP_CAP];
-    combined[..2].copy_from_slice(&len_be);
-    combined[2..2 + frame.len()].copy_from_slice(frame);
-    writer.write_all(&combined[..2 + frame.len()]).await?;
+    let n = unsafe { sys::mesh_tcp_prefix(combined.as_mut_ptr(), frame.len() as u32) } as usize;
+    combined[n..n + frame.len()].copy_from_slice(frame);
+    writer.write_all(&combined[..n + frame.len()]).await?;
     Ok(())
 }
 
-/// Reads the next `[u16_be len][frame]` `"MRY\0"` packet from a Tier-3 TCP stream into `buf`.
+/// Reads the next `[varint len][frame]` relay packet from a Tier-3 TCP stream into `buf`.
 /// Returns `Ok(None)` on clean EOF at a frame boundary, or `Err(InvalidData)` if `len`
 /// is outside `5..=1200` (zero dynamic heap allocation).
 pub async fn read_relay_tcp_frame<R>(
@@ -1020,14 +1034,16 @@ where
     use tokio::io::AsyncReadExt;
 
     let mut hdr = [0u8; 2];
-    match reader.read(&mut hdr[..1]).await? {
-        0 => return Ok(None),
-        1 => {
-            reader.read_exact(&mut hdr[1..2]).await?;
-        }
-        _ => unreachable!(),
+    if reader.read(&mut hdr[..1]).await? == 0 {
+        return Ok(None);
     }
-    let frame_len = usize::from(u16::from_be_bytes(hdr));
+    let n = if hdr[0] & 0x80 != 0 {
+        reader.read_exact(&mut hdr[1..]).await?;
+        2
+    } else {
+        1
+    };
+    let frame_len = unsafe { sys::mesh_tcp_length(hdr.as_ptr(), n) } as usize;
     if !(5..=UDP_CAP).contains(&frame_len) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1038,7 +1054,7 @@ where
     Ok(Some(frame_len))
 }
 
-/// Safe, heap-allocated `"MRY\0"` untrusted relay & reflexive discovery state.
+/// Safe, heap-allocated untrusted relay & reflexive discovery state.
 /// Cookie secrets and circuit slots are wiped on drop.
 pub struct RelayState {
     relay: Box<sys::mesh_relay>,
@@ -1276,7 +1292,7 @@ impl RelayState {
         Ok(())
     }
 
-    /// Processes one `"MRY\0"` datagram arriving on `client_path`.
+    /// Processes one relay datagram arriving on `client_path`.
     /// On `Ok`, `out[..written]` holds the response/forwarded packet to send to the returned `EncodedPath`.
     pub fn receive(
         &mut self,
@@ -1426,7 +1442,7 @@ pub struct VerifiedEnrollPush {
     pub pk_part: [u8; ENROLL_PART_SIZE],
 }
 
-/// Stateless rotating cookie issuer/verifier for `"MRP\0"` decentralized key exchange.
+/// Stateless rotating cookie issuer/verifier for enrollment decentralized key exchange.
 pub struct EnrollCookieBox {
     boot_id: [u8; sys::MESH_BOOT_ID_SIZE],
     cookies: sys::mesh_cookie_keys,
@@ -2045,7 +2061,7 @@ impl Hub {
         }
     }
 
-    /// Seals an already-framed DATA record payload (`15..=1038` bytes).
+    /// Seals an already-framed DATA record payload (`1..=1043` bytes).
     pub fn send_raw_data(
         &mut self,
         peer_idx: usize,
@@ -2104,23 +2120,7 @@ impl Hub {
         }
         let base = link.session.slot[cur].send.next;
         let mut framed = [0u8; DATA_HEADER_SIZE + CHUNK_CAP];
-        let mut info = MaybeUninit::<sys::mesh_data>::zeroed();
-        let rc = unsafe {
-            sys::mesh_data_header_encode(
-                framed.as_mut_ptr(),
-                base,
-                message.len() as u32,
-                0,
-                sys::MESH_SESSION_RECORDS,
-                CHUNK_CAP as u32,
-                info.as_mut_ptr(),
-            )
-        };
-        if rc != sys::MESH_OK {
-            return Err(MeshError::Rejected);
-        }
-        let total_len = DATA_HEADER_SIZE + message.len();
-        framed[DATA_HEADER_SIZE..total_len].copy_from_slice(message);
+        let total_len = chunk::encode_message_chunk(base, message, 0, &mut framed)?;
         self.send_raw_data(peer_idx, &framed[..total_len], out, now_ms)
     }
 
@@ -2262,10 +2262,10 @@ impl Hub {
                     LinkEvent::Connected | LinkEvent::Migrated | LinkEvent::Closed(_)
                 ) {
                     true
-                } else if datagram.len() >= 66 && datagram[..5] == [b'M', b'R', b'1', 0, 4] {
+                } else if let Ok((sid, _)) = chunk::record_wire_meta(datagram) {
                     let cur = usize::from(self.links[idx].session.current);
                     cur < usize::from(sys::MESH_NO_SLOT)
-                        && self.links[idx].session.slot[cur].sid == datagram[8..56]
+                        && self.links[idx].session.slot[cur].sid == sid
                 } else {
                     false
                 }
@@ -2283,17 +2283,15 @@ impl Hub {
 
 /// Extracts the payload from a single-chunk 14-byte R1 `DATA` envelope.
 pub fn extract_single_chunk_message(pt: &[u8]) -> Result<&[u8], MeshError> {
-    if pt.len() <= DATA_HEADER_SIZE || pt.len() > DATA_HEADER_SIZE + CHUNK_CAP {
+    let mut meta = MaybeUninit::<sys::mesh_data>::zeroed();
+    let len = u32::try_from(pt.len()).map_err(|_| MeshError::Rejected)?;
+    let rc = unsafe { sys::mesh_single_chunk(pt.as_ptr(), len, meta.as_mut_ptr()) };
+    if rc != sys::MESH_OK {
         return Err(MeshError::Rejected);
     }
-    if pt[0] != 1 || pt[1] != 1 || pt[12] != 0 || pt[13] != 1 {
-        return Err(MeshError::Rejected);
-    }
-    let total = usize::from(u16::from_be_bytes([pt[10], pt[11]]));
-    if DATA_HEADER_SIZE + total != pt.len() {
-        return Err(MeshError::Rejected);
-    }
-    Ok(&pt[DATA_HEADER_SIZE..])
+    let m = unsafe { meta.assume_init() };
+    let start = usize::from(m.payload_offset);
+    Ok(&pt[start..start + usize::from(m.payload_len)])
 }
 
 impl Drop for Hub {
@@ -2320,6 +2318,10 @@ mod tests {
             assert_eq!(align_of::<sys::mesh_path>(), sys::mesh_ffi_alignof_path());
 
             assert_eq!(size_of::<sys::mesh_data>(), sys::mesh_ffi_sizeof_data());
+            assert_eq!(
+                std::mem::offset_of!(sys::mesh_data, payload_offset),
+                sys::mesh_ffi_data_payload_offset()
+            );
             assert_eq!(align_of::<sys::mesh_data>(), sys::mesh_ffi_alignof_data());
 
             assert_eq!(size_of::<sys::mesh_node>(), sys::mesh_ffi_sizeof_node());
@@ -2734,13 +2736,11 @@ mod tests {
                 now + 20,
             )
             .unwrap();
+        let LinkEvent::Data(n) = got.event else {
+            panic!("expected DATA")
+        };
         assert_eq!(
-            got.event,
-            LinkEvent::Data(DATA_HEADER_SIZE + b"direct over rust mesh!".len())
-        );
-        assert_eq!(
-            extract_single_chunk_message(&pt[..DATA_HEADER_SIZE + b"direct over rust mesh!".len()])
-                .unwrap(),
+            extract_single_chunk_message(&pt[..n]).unwrap(),
             b"direct over rust mesh!"
         );
 

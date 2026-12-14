@@ -1,0 +1,162 @@
+syntax = "proto3";
+
+package wire;
+
+// A has the smaller Node ID. Messages appear in send order.
+// A -> B    Probe            M1          M3          READY
+// B -> A           Cookie          M2          M4           READY_ACK
+// M1..M4 travel in Fragment. READY and READY_ACK travel in Record.
+// Rekey runs this exchange alongside the active session.
+
+// A commits to M1 before B allocates reassembly state. Probe and Cookie
+// both occupy 160 bytes to prevent amplification.
+message Probe {
+    bytes nonce      = 1; // 32-byte initiator nonce
+    bytes commitment = 2; // 48-byte M1 commitment
+    bytes padding    = 3; // 71 zero bytes
+}
+
+// B -> A. Echo Probe and return a path-bound cookie. A repeats generation
+// and tag on each M1 fragment so B can check them before reassembly.
+message Cookie {
+    bytes nonce      = 1;
+    bytes commitment = 2;
+    bytes generation = 3; // 8-byte key generation
+    bytes tag        = 4; // 48-byte authenticator
+    bytes padding    = 5; // 11 zero bytes
+}
+
+// Reject a flight whose reassembled length differs from its profile.
+enum Flight {
+    FLIGHT_UNSPECIFIED = 0;
+    FLIGHT_M1          = 1; // 4749 bytes
+    FLIGHT_M2          = 2; // 4537 bytes
+    FLIGHT_M3          = 3; // 3425 bytes
+    FLIGHT_M4          = 4; // 112 bytes
+}
+
+// One part of a handshake flight. Reassemble at index * 1000, checking the
+// flight commitment before parsing. Retransmissions use the identical bytes.
+message Fragment {
+    Flight flight     = 1;
+    uint32 index      = 2; // zero based
+    bytes  nonce      = 3; // A's nonce throughout
+    bytes  commitment = 4; // 48 bytes for this flight
+    bytes  generation = 5; // M1 only
+    bytes  tag        = 6; // M1 only
+    bytes  payload    = 7; // 1000 bytes except the final part
+}
+
+// A signs SHA-384 of the encoded Initiation for M1. Preserve field order
+// and lengths across retransmissions.
+message Initiation {
+    bytes   suite             = 1; // mesh/r1/ML-KEM-768/ML-DSA-65/SHA-384/proto
+    bytes   association       = 2; // 48-byte peer pair identifier
+    bytes   initiator         = 3; // A's 48-byte Node ID
+    bytes   responder         = 4; // B's 48-byte Node ID
+    fixed64 sequence          = 5; // persistent anti-replay counter
+    bytes   nonce             = 6;
+    bytes   encapsulation_key = 7; // ephemeral ML-KEM-768 public key
+}
+
+// B verifies the ML-DSA-65 signature and sequence before encapsulation.
+message M1 {
+    bytes domain     = 1; // mesh/sig
+    bytes initiation = 2; // serialized Initiation
+    bytes signature  = 3;
+}
+
+// B -> A. Encapsulate a shared secret, sign the transcript and confirm B's key.
+message M2 {
+    bytes domain          = 1; // mesh/responder
+    bytes initiator_nonce = 2;
+    bytes responder_nonce = 3;
+    bytes ciphertext      = 4; // ML-KEM-768 ciphertext
+    bytes signature       = 5;
+    bytes finished        = 6; // 48-byte transcript MAC
+}
+
+// A -> B. Confirm A's possession of the shared secret and sign the transcript.
+message M3 {
+    bytes domain    = 1; // mesh/finish
+    bytes session   = 2; // 48-byte session ID
+    bytes signature = 3;
+    bytes finished  = 4;
+}
+
+// After verifying this acknowledgement, A sends READY under the new key.
+message M4 {
+    bytes domain          = 1; // mesh/ack/1
+    bytes session         = 2;
+    bytes acknowledgement = 3;
+}
+
+enum Sender {
+    SENDER_UNSPECIFIED = 0;
+    SENDER_INITIATOR   = 1;
+    SENDER_RESPONDER   = 2;
+}
+
+// READY and READY_ACK activate the session before application data flows.
+enum RecordType {
+    RECORD_UNSPECIFIED    = 0;
+    RECORD_READY          = 1; // A -> B, empty
+    RECORD_READY_ACK      = 2; // B -> A, empty
+    RECORD_DATA           = 3; // dispatch using Channel
+    RECORD_PATH_CHALLENGE = 4; // validate a candidate path
+    RECORD_PATH_RESPONSE  = 5; // echo the challenge on the same path
+    RECORD_REKEY_REQUEST  = 6; // B asks A to restart the handshake, empty
+    RECORD_CLOSE          = 7; // authenticated teardown
+}
+
+// Authenticate every byte from the start of Packet through the length of
+// sealed, including version when present. Keep sealed last. Each direction
+// has a separate key, counter and 1,024-record replay window.
+message Record {
+    RecordType record_type = 1;
+    Sender     sender      = 2;
+    bytes      session     = 3;
+    fixed64    number      = 4;
+    bytes      sealed      = 5; // ChaCha20-Poly1305 ciphertext and 16-byte tag
+}
+
+// Decrypt challenge, response and close records as RecordControl.
+message RecordControl {
+    bytes nonce  = 1; // 32 random bytes for challenge or matching response
+    bytes reason = 2; // one application-defined byte on close
+}
+
+// Field 1 of DATA plaintext selects the reader. Hints and PathSample are
+// defined in control.proto. These values are inside the encrypted record.
+enum Channel {
+    CHANNEL_UNSPECIFIED = 0;
+    CHANNEL_CHUNK       = 1;
+    CHANNEL_HINTS       = 2;
+    CHANNEL_PATH_PING   = 3;
+    CHANNEL_PATH_PONG   = 4;
+}
+
+// One application message occupies 1 to 8 successive DATA records. Reassemble
+// at index * 1024. A single chunk may also contain an encoded Stream segment.
+message Chunk {
+    Channel channel = 1; // CHANNEL_CHUNK
+    fixed64 base    = 2; // first record number
+    uint32  total   = 3; // complete message size in bytes, 1..8192
+    uint32  index   = 4; // zero based, record number must equal base + index
+    bytes   payload = 5; // up to 1024 bytes
+}
+
+// Reliable ordered stream carried in one Chunk. Open with SYN, SYN_ACK|ACK,
+// then ACK. Transfer DATA|ACK, half-close with FIN|ACK or abort with RST.
+// A opens odd stream IDs and B opens even ones. Retransmit missing segments.
+message Stream {
+    fixed32 protocol  = 1; // 0x4e435301 identifies a stream segment
+    uint32  flags     = 2; // SYN 1, SYN_ACK 2, DATA 4, ACK 8, FIN 16, RST 32, window probe 64
+    uint32  port      = 3; // service port during open
+    fixed64 stream_id = 4;
+    fixed32 sequence  = 5;
+    fixed32 ack_next  = 6; // next expected segment
+    fixed64 sack      = 7; // bit i acknowledges ack_next + 1 + i
+    uint32  window    = 8; // receive capacity in segments, 0..64
+    bytes   payload   = 9; // at most 984 bytes
+}

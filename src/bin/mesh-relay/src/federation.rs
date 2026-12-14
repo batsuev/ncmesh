@@ -2,35 +2,36 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use mesh::{
+use ncmesh::{
     CircuitId, KEM_CT_SIZE, KEM_EK_SIZE, KemDecapsKey, NodeId, PublicKey, RELAY_SHORT_ID_SIZE,
     SIG_SIZE, SigningSeed, UDP_CAP, canonicalize_socket_addr, constant_time_eq, enroll_key_check,
     hmac_sha384, kem_decaps, kem_encaps, kem_keygen, random_bytes, sha384,
 };
 
-pub const FED_MAGIC: [u8; 4] = *b"MRF1";
+use ncmesh::protobuf::{self as pb, decode_endpoint, encode_endpoint};
 
-const KIND_PEER_HELLO: u8 = 1;
-const KIND_PEER_COOKIE: u8 = 2;
-const KIND_AUTH_INIT_CHUNK: u8 = 3;
-const KIND_AUTH_RESP_CHUNK: u8 = 4;
-const KIND_MAC_FRAME: u8 = 10;
+const COOKIE: &[u8] = b"mesh/auth/cookie";
+const TRUNK_KEYS: &[u8] = b"mesh/auth/trunk-keys";
+const HRW: &[u8] = b"mesh/rendezvous";
+const INIT: &[u8] = b"mesh/auth/init";
+const RESP: &[u8] = b"mesh/auth/resp";
+const LSA: &[u8] = b"mesh/link-state";
+const PRESENCE: &[u8] = b"mesh/presence";
 
-const INNER_PING: u8 = 1;
-const INNER_PONG: u8 = 2;
-const INNER_GOSSIP_RELAYS: u8 = 3;
-const INNER_PK_CHUNK: u8 = 4;
-const INNER_LSA_CHUNK: u8 = 5;
-const INNER_PRESENCE_CHUNK: u8 = 6;
-const INNER_ROUTE_QUERY: u8 = 7;
+const INNER_PING: u8 = pb::CONTROL_PING as u8;
+const INNER_PONG: u8 = pb::CONTROL_PONG as u8;
+const INNER_GOSSIP_RELAYS: u8 = pb::CONTROL_GOSSIP as u8;
+const INNER_PK_CHUNK: u8 = pb::CONTROL_PUBLIC_KEY as u8;
+const INNER_LSA_CHUNK: u8 = pb::CONTROL_LINK_STATE as u8;
+const INNER_PRESENCE_CHUNK: u8 = pb::CONTROL_PRESENCE as u8;
+const INNER_ROUTE_QUERY: u8 = pb::CONTROL_QUERY as u8;
 
-const HELLO_FRAME_LEN: usize = 128;
 const AUTH_CHUNKS: usize = 7;
-const AUTH_CHUNK_CAP: usize = 940;
+const AUTH_CHUNK_CAP: usize = 980;
 const PK_CHUNKS: usize = 2;
 const PK_CHUNK_SIZE: usize = 976; // 2 * 976 == 1952
 const SIGNED_BLOB_CHUNKS: usize = 4;
-const SIGNED_BLOB_CHUNK_CAP: usize = 940;
+const SIGNED_BLOB_CHUNK_CAP: usize = 1000;
 
 const COOKIE_BUCKET_MS: u64 = 15_000;
 const HANDSHAKE_TTL_MS: u64 = 10_000;
@@ -57,7 +58,14 @@ const MAX_DIRECTORY_HOPS: u8 = (MAX_GRAPH_RELAYS - 1) as u8;
 const MAX_TRUNK_HOPS: u8 = 3; // <= 3 inter-relay hops == <= 4 relays total
 
 pub fn is_federation_packet(datagram: &[u8]) -> bool {
-    datagram.len() >= 8 && datagram.len() <= UDP_CAP && datagram[..4] == FED_MAGIC
+    matches!(
+        pb::packet_kind(datagram),
+        pb::PACKET_NEIGHBOR_HELLO
+            | pb::PACKET_NEIGHBOR_COOKIE
+            | pb::PACKET_AUTH_INIT
+            | pb::PACKET_AUTH_REPLY
+            | pb::PACKET_AUTHENTICATED
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -98,45 +106,62 @@ impl SubnetBucket {
     }
 }
 
-fn encode_opt_addr(buf: &mut Vec<u8>, addr: Option<SocketAddr>) {
-    match addr.map(canonicalize_socket_addr) {
-        None => {
-            buf.push(0);
-            buf.extend_from_slice(&[0u8; 18]);
-        }
-        Some(SocketAddr::V4(v4)) => {
-            buf.push(4);
-            buf.extend_from_slice(&v4.port().to_be_bytes());
-            buf.extend_from_slice(&v4.ip().octets());
-            buf.extend_from_slice(&[0u8; 12]);
-        }
-        Some(SocketAddr::V6(v6)) => {
-            buf.push(6);
-            buf.extend_from_slice(&v6.port().to_be_bytes());
-            buf.extend_from_slice(&v6.ip().octets());
-        }
-    }
+fn node(bytes: &[u8]) -> Option<NodeId> {
+    Some(NodeId(bytes.try_into().ok()?))
 }
 
-fn decode_opt_addr(slice: &[u8]) -> Option<Option<SocketAddr>> {
-    if slice.len() < 19 {
+fn signed(seed: &SigningSeed, message: &[u8], public_key: &[u8]) -> Option<Vec<u8>> {
+    let signature = seed.sign(message).ok()?;
+    Some(
+        pb::Signed {
+            message,
+            signature: &signature,
+            public_key,
+        }
+        .encode(),
+    )
+}
+
+fn verified(pk: &PublicKey, s: &pb::Signed<'_>) -> bool {
+    s.signature
+        .try_into()
+        .is_ok_and(|sig: &[u8; SIG_SIZE]| pk.verify(s.message, sig))
+}
+
+struct AuthenticatedPeer<const N: usize> {
+    key: PublicKey,
+    kem: [u8; N],
+    udp: Option<SocketAddr>,
+    tcp: Option<SocketAddr>,
+}
+
+fn verify_auth<const N: usize>(
+    blob: &[u8],
+    sender: &NodeId,
+    local: &NodeId,
+    nonce: &[u8; 16],
+    reply: Option<&[u8; 16]>,
+) -> Option<AuthenticatedPeer<N>> {
+    let s = pb::Signed::read(blob)?;
+    let a = pb::Auth::read(s.message)?;
+    if a.signer != sender.as_bytes() || a.nonce != nonce {
         return None;
     }
-    let fam = slice[0];
-    let port = u16::from_be_bytes([slice[1], slice[2]]);
-    match fam {
-        0 => Some(None),
-        4 if port != 0 => {
-            let ip = Ipv4Addr::new(slice[3], slice[4], slice[5], slice[6]);
-            Some(Some(SocketAddr::new(IpAddr::V4(ip), port)))
-        }
-        6 if port != 0 => {
-            let mut oct = [0u8; 16];
-            oct.copy_from_slice(&slice[3..19]);
-            Some(Some(SocketAddr::new(IpAddr::V6(oct.into()), port)))
-        }
-        _ => None,
+    match reply {
+        Some(n) if a.domain == RESP && a.peer == local.as_bytes() && a.responder_nonce == n => {}
+        None if a.domain == INIT && a.peer.is_empty() && a.responder_nonce.is_empty() => {}
+        _ => return None,
     }
+    let key = enroll_key_check(s.public_key.try_into().ok()?, sender, local).ok()?;
+    if !verified(&key, &s) {
+        return None;
+    }
+    Some(AuthenticatedPeer {
+        key,
+        kem: a.kem.try_into().ok()?,
+        udp: decode_endpoint(a.udp)?,
+        tcp: decode_endpoint(a.tcp)?,
+    })
 }
 
 struct OutboundHandshake {
@@ -479,7 +504,7 @@ impl FederationEngine {
         seed_tcp_peers: &[SocketAddr],
         allowed_relay_ids: &[NodeId],
         enable_gossip: bool,
-    ) -> Result<Self, mesh::MeshError> {
+    ) -> Result<Self, ncmesh::MeshError> {
         let local_pk = local_seed.public_key()?;
         let local_id = local_pk.node_id();
         let local_short = local_id.short_relay_id();
@@ -677,11 +702,11 @@ impl FederationEngine {
         sender_id: &NodeId,
         init_nonce: &[u8; 16],
     ) -> [u8; 48] {
-        let mut msg = Vec::with_capacity(110);
-        msg.extend_from_slice(b"MRF1-COOKIE-V1\0");
+        let mut msg = Vec::with_capacity(COOKIE.len() + 8 + 1 + 32 + 48 + 16);
+        msg.extend_from_slice(COOKIE);
         msg.extend_from_slice(&bucket.to_be_bytes());
         msg.push(u8::from(ep.is_tcp));
-        encode_opt_addr(&mut msg, Some(ep.addr));
+        msg.extend_from_slice(&encode_endpoint(Some(ep.addr)));
         msg.extend_from_slice(sender_id.as_bytes());
         msg.extend_from_slice(init_nonce);
         hmac_sha384(&self.cookie_secret, &msg)
@@ -736,11 +761,13 @@ impl FederationEngine {
                 resp_parts: Default::default(),
             },
         );
-        let mut pkt = vec![0u8; HELLO_FRAME_LEN];
-        pkt[..4].copy_from_slice(&FED_MAGIC);
-        pkt[4] = KIND_PEER_HELLO;
-        pkt[8..56].copy_from_slice(self.local_id.as_bytes());
-        pkt[56..72].copy_from_slice(&init_nonce);
+        // Pad the first contact to cover the maximum cookie response.
+        let pkt = pb::NeighborHello {
+            node: self.local_id.as_bytes(),
+            nonce: &init_nonce,
+            padding: &[0; 57],
+        }
+        .encode();
         self.outbox.push(OutboundTrunkPacket {
             dst: ep,
             payload: pkt,
@@ -843,8 +870,7 @@ impl FederationEngine {
                 if let Some(n) = self.neighbors.get_mut(&nid) {
                     n.last_ping_ms = now_ms;
                 }
-                let mut body = Vec::with_capacity(8);
-                body.extend_from_slice(&now_ms.to_be_bytes());
+                let body = pb::Ping { sent_ms: now_ms }.encode();
                 self.send_mac_frame_to_neighbor(nid, INNER_PING, &body);
             }
         }
@@ -885,6 +911,25 @@ impl FederationEngine {
         }
     }
 
+    fn sign_presence(
+        &self,
+        client: NodeId,
+        slot: u16,
+        direct: Option<SocketAddr>,
+        sequence: u64,
+    ) -> Option<Vec<u8>> {
+        let message = pb::Presence {
+            domain: PRESENCE,
+            client: client.as_bytes(),
+            home: self.local_id.as_bytes(),
+            slot: slot.into(),
+            direct: &encode_endpoint(direct),
+            sequence,
+        }
+        .encode();
+        signed(&self.local_seed, &message, &[])
+    }
+
     pub fn publish_local_client_presence(
         &mut self,
         client_id: NodeId,
@@ -900,20 +945,9 @@ impl FederationEngine {
         self.local_presence_seq = self.local_presence_seq.saturating_add(1);
         let seq = self.local_presence_seq;
 
-        let mut signed_msg = Vec::with_capacity(140);
-        signed_msg.extend_from_slice(b"MRF1-PRESENCE-V1\0");
-        signed_msg.extend_from_slice(client_id.as_bytes());
-        signed_msg.extend_from_slice(self.local_id.as_bytes());
-        signed_msg.extend_from_slice(&slot_idx.to_be_bytes());
-        encode_opt_addr(&mut signed_msg, direct_addr);
-        signed_msg.extend_from_slice(&seq.to_be_bytes());
-        let Ok(sig) = self.local_seed.sign(&signed_msg) else {
+        let Some(blob) = self.sign_presence(client_id, slot_idx, direct_addr, seq) else {
             return;
         };
-
-        let mut blob = signed_msg;
-        blob.extend_from_slice(&sig);
-
         let shards = self.select_hrw_relays(&client_id, HRW_REPLICAS);
         for shard_id in shards {
             if shard_id == self.local_id {
@@ -947,12 +981,14 @@ impl FederationEngine {
             let Some(&neighbor_id) = self.neighbor_by_ep.get(&hop.neighbor_ep) else {
                 continue;
             };
-            let mut body = Vec::with_capacity(73);
-            body.push(hop.hops);
-            body.extend_from_slice(&shard_short);
-            body.extend_from_slice(&self.local_short);
-            body.extend_from_slice(&query_id.to_be_bytes());
-            body.extend_from_slice(target_client_id.as_bytes());
+            let body = pb::Query {
+                ttl: hop.hops.into(),
+                destination: &shard_short,
+                requester: &self.local_short,
+                id: query_id,
+                target: target_client_id.as_bytes(),
+            }
+            .encode();
             self.send_mac_frame_to_neighbor(neighbor_id, INNER_ROUTE_QUERY, &body);
             sent_any = true;
         }
@@ -973,42 +1009,46 @@ impl FederationEngine {
             addr: canonicalize_socket_addr(ep.addr),
             is_tcp: ep.is_tcp,
         };
-        match datagram[4] {
-            KIND_PEER_HELLO => self.on_peer_hello(ep, datagram, now_ms),
-            KIND_PEER_COOKIE => self.on_peer_cookie(ep, datagram, now_ms),
-            KIND_AUTH_INIT_CHUNK => {
+        match pb::packet_kind(datagram) {
+            pb::PACKET_NEIGHBOR_HELLO => self.on_peer_hello(ep, datagram, now_ms),
+            pb::PACKET_NEIGHBOR_COOKIE => self.on_peer_cookie(ep, datagram, now_ms),
+            pb::PACKET_AUTH_INIT => {
                 self.on_auth_init_chunk(ep, datagram, live_local_clients, now_ms)
             }
-            KIND_AUTH_RESP_CHUNK => {
+            pb::PACKET_AUTH_REPLY => {
                 self.on_auth_resp_chunk(ep, datagram, live_local_clients, now_ms)
             }
-            KIND_MAC_FRAME => self.on_mac_frame(ep, datagram, live_local_clients, now_ms),
+            pb::PACKET_AUTHENTICATED => self.on_mac_frame(ep, datagram, live_local_clients, now_ms),
             _ => {}
         }
     }
 
     fn on_peer_hello(&mut self, ep: TrunkEndpoint, d: &[u8], now_ms: u64) {
-        if d.len() != HELLO_FRAME_LEN {
+        let Some(hello) = pb::NeighborHello::read(d) else {
             return;
-        }
-        let mut sender_arr = [0u8; 48];
-        sender_arr.copy_from_slice(&d[8..56]);
-        let sender_id = NodeId(sender_arr);
+        };
+        let Some(sender_id) = node(hello.node) else {
+            return;
+        };
         if !self.relay_allowed(&sender_id) {
             return;
         }
-        let mut nonce = [0u8; 16];
-        nonce.copy_from_slice(&d[56..72]);
+        let Ok(nonce) = <[u8; 16]>::try_from(hello.nonce) else {
+            return;
+        };
         let bucket = now_ms / COOKIE_BUCKET_MS;
         let tag = self.cookie_tag(bucket, ep, &sender_id, &nonce);
 
-        let mut reply = vec![0u8; HELLO_FRAME_LEN];
-        reply[..4].copy_from_slice(&FED_MAGIC);
-        reply[4] = KIND_PEER_COOKIE;
-        reply[8..56].copy_from_slice(sender_id.as_bytes());
-        reply[56..72].copy_from_slice(&nonce);
-        reply[72..80].copy_from_slice(&bucket.to_be_bytes());
-        reply[80..128].copy_from_slice(&tag);
+        let reply = pb::NeighborCookie {
+            node: hello.node,
+            nonce: &nonce,
+            bucket,
+            cookie: &tag,
+        }
+        .encode();
+        if reply.len() > d.len() {
+            return;
+        }
         self.outbox.push(OutboundTrunkPacket {
             dst: ep,
             payload: reply,
@@ -1016,52 +1056,50 @@ impl FederationEngine {
     }
 
     fn on_peer_cookie(&mut self, ep: TrunkEndpoint, d: &[u8], _now_ms: u64) {
-        if d.len() != HELLO_FRAME_LEN {
+        let Some(cookie) = pb::NeighborCookie::read(d) else {
             return;
-        }
+        };
         let Some(hs) = self.outbound_hs.get(&ep) else {
             return;
         };
-        if &d[8..56] != self.local_id.as_bytes() || d[56..72] != hs.init_nonce {
+        if cookie.node != self.local_id.as_bytes()
+            || cookie.nonce != hs.init_nonce
+            || cookie.cookie.len() != 48
+        {
             return;
         }
-        let mut cookie_bytes = [0u8; 56];
-        cookie_bytes.copy_from_slice(&d[72..128]);
         let init_nonce = hs.init_nonce;
         let ek = hs.ek;
 
-        // Build signed initiator auth blob: pk[1952] || ek[1184] || adv_udp[19] || adv_tcp[19] || sig[3309] = 6483 B
-        let mut transcript = Vec::with_capacity(1300);
-        transcript.extend_from_slice(b"MRF1-AUTH-INIT-V1\0");
-        transcript.extend_from_slice(self.local_id.as_bytes());
-        transcript.extend_from_slice(&init_nonce);
-        transcript.extend_from_slice(&ek);
-        encode_opt_addr(&mut transcript, self.adv_udp);
-        encode_opt_addr(&mut transcript, self.adv_tcp);
-        let Ok(sig) = self.local_seed.sign(&transcript) else {
+        let transcript = pb::Auth {
+            domain: INIT,
+            signer: self.local_id.as_bytes(),
+            nonce: &init_nonce,
+            kem: &ek,
+            udp: &encode_endpoint(self.adv_udp),
+            tcp: &encode_endpoint(self.adv_tcp),
+            ..Default::default()
+        }
+        .encode();
+        let Some(blob) = signed(&self.local_seed, &transcript, self.local_pk.as_bytes()) else {
             return;
         };
-
-        let mut blob = Vec::with_capacity(6500);
-        blob.extend_from_slice(self.local_pk.as_bytes());
-        blob.extend_from_slice(&ek);
-        encode_opt_addr(&mut blob, self.adv_udp);
-        encode_opt_addr(&mut blob, self.adv_tcp);
-        blob.extend_from_slice(&sig);
-
+        if blob.len().div_ceil(AUTH_CHUNK_CAP) != AUTH_CHUNKS {
+            return;
+        }
         for idx in 0..AUTH_CHUNKS {
             let start = idx * AUTH_CHUNK_CAP;
             let end = ((idx + 1) * AUTH_CHUNK_CAP).min(blob.len());
             let part = &blob[start..end];
-            let mut frame = Vec::with_capacity(132 + part.len());
-            frame.extend_from_slice(&FED_MAGIC);
-            frame.push(KIND_AUTH_INIT_CHUNK);
-            frame.push(idx as u8);
-            frame.extend_from_slice(&(part.len() as u16).to_be_bytes());
-            frame.extend_from_slice(self.local_id.as_bytes());
-            frame.extend_from_slice(&init_nonce);
-            frame.extend_from_slice(&cookie_bytes);
-            frame.extend_from_slice(part);
+            let frame = pb::AuthInit {
+                index: idx as u32,
+                node: self.local_id.as_bytes(),
+                nonce: &init_nonce,
+                bucket: cookie.bucket,
+                cookie: cookie.cookie,
+                payload: part,
+            }
+            .encode();
             self.outbox.push(OutboundTrunkPacket {
                 dst: ep,
                 payload: frame,
@@ -1076,25 +1114,30 @@ impl FederationEngine {
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
     ) {
-        if d.len() < 128 {
+        let Some(frame) = pb::AuthInit::read(d) else {
+            return;
+        };
+        let idx = frame.index as usize;
+        if idx >= AUTH_CHUNKS
+            || frame.payload.is_empty()
+            || frame.payload.len() > AUTH_CHUNK_CAP
+            || (idx + 1 < AUTH_CHUNKS && frame.payload.len() != AUTH_CHUNK_CAP)
+        {
             return;
         }
-        let idx = usize::from(d[5]);
-        let part_len = usize::from(u16::from_be_bytes([d[6], d[7]]));
-        if idx >= AUTH_CHUNKS || part_len > AUTH_CHUNK_CAP || d.len() != 128 + part_len {
+        let Some(sender_id) = node(frame.node) else {
             return;
-        }
-        let mut sender_arr = [0u8; 48];
-        sender_arr.copy_from_slice(&d[8..56]);
-        let sender_id = NodeId(sender_arr);
+        };
+        let Ok(init_nonce) = <[u8; 16]>::try_from(frame.nonce) else {
+            return;
+        };
         if !self.relay_allowed(&sender_id) || !self.can_accept_dynamic_subnet(ep, sender_id) {
             return;
         }
-        let mut init_nonce = [0u8; 16];
-        init_nonce.copy_from_slice(&d[56..72]);
-        let bucket = u64::from_be_bytes(d[72..80].try_into().unwrap());
-        let mut ctag = [0u8; 48];
-        ctag.copy_from_slice(&d[80..128]);
+        let bucket = frame.bucket;
+        let Ok(ctag) = <[u8; 48]>::try_from(frame.cookie) else {
+            return;
+        };
         if !self.verify_cookie(bucket, &ctag, ep, &sender_id, &init_nonce, now_ms) {
             return;
         }
@@ -1119,7 +1162,7 @@ impl FederationEngine {
                 self.inbound_hs.len() - 1
             }
         };
-        self.inbound_hs[slot].parts[idx] = Some(d[128..].to_vec());
+        self.inbound_hs[slot].parts[idx] = Some(frame.payload.to_vec());
         if self.inbound_hs[slot].parts.iter().any(Option::is_none) {
             return;
         }
@@ -1128,37 +1171,15 @@ impl FederationEngine {
         for p in completed.parts.into_iter().flatten() {
             blob.extend_from_slice(&p);
         }
-        let expected_len = PublicKey::SIZE + KEM_EK_SIZE + 19 + 19 + SIG_SIZE;
-        if blob.len() != expected_len {
-            return;
-        }
-        let mut raw_pk = [0u8; PublicKey::SIZE];
-        raw_pk.copy_from_slice(&blob[..PublicKey::SIZE]);
-        let Ok(peer_pk) = enroll_key_check(&raw_pk, &sender_id, &self.local_id) else {
-            return;
-        };
-        let mut ek = [0u8; KEM_EK_SIZE];
-        ek.copy_from_slice(&blob[PublicKey::SIZE..PublicKey::SIZE + KEM_EK_SIZE]);
-        let off_addr = PublicKey::SIZE + KEM_EK_SIZE;
-        let Some(peer_adv_udp) = decode_opt_addr(&blob[off_addr..off_addr + 19]) else {
+        let Some(AuthenticatedPeer {
+            key: peer_pk,
+            kem: ek,
+            udp: peer_adv_udp,
+            tcp: peer_adv_tcp,
+        }) = verify_auth::<KEM_EK_SIZE>(&blob, &sender_id, &self.local_id, &init_nonce, None)
+        else {
             return;
         };
-        let Some(peer_adv_tcp) = decode_opt_addr(&blob[off_addr + 19..off_addr + 38]) else {
-            return;
-        };
-        let mut sig = [0u8; SIG_SIZE];
-        sig.copy_from_slice(&blob[off_addr + 38..]);
-
-        let mut transcript = Vec::with_capacity(1300);
-        transcript.extend_from_slice(b"MRF1-AUTH-INIT-V1\0");
-        transcript.extend_from_slice(sender_id.as_bytes());
-        transcript.extend_from_slice(&init_nonce);
-        transcript.extend_from_slice(&ek);
-        transcript.extend_from_slice(&blob[off_addr..off_addr + 38]);
-        if !peer_pk.verify(&transcript, &sig) {
-            return;
-        }
-
         let Ok((ct, ss)) = kem_encaps(&ek) else {
             return;
         };
@@ -1167,40 +1188,36 @@ impl FederationEngine {
             return;
         }
 
-        let mut resp_transcript = Vec::with_capacity(1300);
-        resp_transcript.extend_from_slice(b"MRF1-AUTH-RESP-V1\0");
-        resp_transcript.extend_from_slice(self.local_id.as_bytes());
-        resp_transcript.extend_from_slice(sender_id.as_bytes());
-        resp_transcript.extend_from_slice(&init_nonce);
-        resp_transcript.extend_from_slice(&resp_nonce);
-        resp_transcript.extend_from_slice(&ct);
-        encode_opt_addr(&mut resp_transcript, self.adv_udp);
-        encode_opt_addr(&mut resp_transcript, self.adv_tcp);
-        let Ok(resp_sig) = self.local_seed.sign(&resp_transcript) else {
+        let transcript = pb::Auth {
+            domain: RESP,
+            signer: self.local_id.as_bytes(),
+            peer: sender_id.as_bytes(),
+            nonce: &init_nonce,
+            responder_nonce: &resp_nonce,
+            kem: &ct,
+            udp: &encode_endpoint(self.adv_udp),
+            tcp: &encode_endpoint(self.adv_tcp),
+        }
+        .encode();
+        let Some(resp_blob) = signed(&self.local_seed, &transcript, self.local_pk.as_bytes())
+        else {
             return;
         };
-
-        // Resp blob: pk[1952] || ct[1088] || adv_udp[19] || adv_tcp[19] || sig[3309] = 6387 B
-        let mut resp_blob = Vec::with_capacity(6400);
-        resp_blob.extend_from_slice(self.local_pk.as_bytes());
-        resp_blob.extend_from_slice(&ct);
-        encode_opt_addr(&mut resp_blob, self.adv_udp);
-        encode_opt_addr(&mut resp_blob, self.adv_tcp);
-        resp_blob.extend_from_slice(&resp_sig);
-
+        if resp_blob.len().div_ceil(AUTH_CHUNK_CAP) != AUTH_CHUNKS {
+            return;
+        }
         for r_idx in 0..AUTH_CHUNKS {
             let start = r_idx * AUTH_CHUNK_CAP;
             let end = ((r_idx + 1) * AUTH_CHUNK_CAP).min(resp_blob.len());
             let part = &resp_blob[start..end];
-            let mut frame = Vec::with_capacity(88 + part.len());
-            frame.extend_from_slice(&FED_MAGIC);
-            frame.push(KIND_AUTH_RESP_CHUNK);
-            frame.push(r_idx as u8);
-            frame.extend_from_slice(&(part.len() as u16).to_be_bytes());
-            frame.extend_from_slice(self.local_id.as_bytes());
-            frame.extend_from_slice(&init_nonce);
-            frame.extend_from_slice(&resp_nonce);
-            frame.extend_from_slice(part);
+            let frame = pb::AuthReply {
+                index: r_idx as u32,
+                node: self.local_id.as_bytes(),
+                nonce: &init_nonce,
+                responder_nonce: &resp_nonce,
+                payload: part,
+            }
+            .encode();
             self.outbox.push(OutboundTrunkPacket {
                 dst: ep,
                 payload: frame,
@@ -1230,25 +1247,29 @@ impl FederationEngine {
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
     ) {
-        if d.len() < 88 {
+        let Some(frame) = pb::AuthReply::read(d) else {
+            return;
+        };
+        let idx = frame.index as usize;
+        if idx >= AUTH_CHUNKS
+            || frame.payload.is_empty()
+            || frame.payload.len() > AUTH_CHUNK_CAP
+            || (idx + 1 < AUTH_CHUNKS && frame.payload.len() != AUTH_CHUNK_CAP)
+        {
             return;
         }
-        let idx = usize::from(d[5]);
-        let part_len = usize::from(u16::from_be_bytes([d[6], d[7]]));
-        if idx >= AUTH_CHUNKS || part_len > AUTH_CHUNK_CAP || d.len() != 88 + part_len {
+        let Some(sender_id) = node(frame.node) else {
             return;
-        }
-        let mut sender_arr = [0u8; 48];
-        sender_arr.copy_from_slice(&d[8..56]);
-        let sender_id = NodeId(sender_arr);
+        };
+        let Ok(init_nonce) = <[u8; 16]>::try_from(frame.nonce) else {
+            return;
+        };
         if !self.relay_allowed(&sender_id) || !self.can_accept_dynamic_subnet(ep, sender_id) {
             return;
         }
-        let mut init_nonce = [0u8; 16];
-        init_nonce.copy_from_slice(&d[56..72]);
-        let mut resp_nonce = [0u8; 16];
-        resp_nonce.copy_from_slice(&d[72..88]);
-
+        let Ok(resp_nonce) = <[u8; 16]>::try_from(frame.responder_nonce) else {
+            return;
+        };
         let Some(hs) = self.outbound_hs.get_mut(&ep) else {
             return;
         };
@@ -1263,7 +1284,7 @@ impl FederationEngine {
             hs.resp_sender_id = Some(sender_id);
             hs.resp_nonce = resp_nonce;
         }
-        hs.resp_parts[idx] = Some(d[88..].to_vec());
+        hs.resp_parts[idx] = Some(frame.payload.to_vec());
         if hs.resp_parts.iter().any(Option::is_none) {
             return;
         }
@@ -1273,39 +1294,21 @@ impl FederationEngine {
         for p in completed.resp_parts.into_iter().flatten() {
             blob.extend_from_slice(&p);
         }
-        let expected_len = PublicKey::SIZE + KEM_CT_SIZE + 19 + 19 + SIG_SIZE;
-        if blob.len() != expected_len {
-            return;
-        }
-        let mut raw_pk = [0u8; PublicKey::SIZE];
-        raw_pk.copy_from_slice(&blob[..PublicKey::SIZE]);
-        let Ok(peer_pk) = enroll_key_check(&raw_pk, &sender_id, &self.local_id) else {
-            return;
-        };
-        let mut ct = [0u8; KEM_CT_SIZE];
-        ct.copy_from_slice(&blob[PublicKey::SIZE..PublicKey::SIZE + KEM_CT_SIZE]);
-        let off_addr = PublicKey::SIZE + KEM_CT_SIZE;
-        let Some(peer_adv_udp) = decode_opt_addr(&blob[off_addr..off_addr + 19]) else {
-            return;
-        };
-        let Some(peer_adv_tcp) = decode_opt_addr(&blob[off_addr + 19..off_addr + 38]) else {
+        let Some(AuthenticatedPeer {
+            key: peer_pk,
+            kem: ct,
+            udp: peer_adv_udp,
+            tcp: peer_adv_tcp,
+        }) = verify_auth::<KEM_CT_SIZE>(
+            &blob,
+            &sender_id,
+            &self.local_id,
+            &init_nonce,
+            Some(&resp_nonce),
+        )
+        else {
             return;
         };
-        let mut sig = [0u8; SIG_SIZE];
-        sig.copy_from_slice(&blob[off_addr + 38..]);
-
-        let mut transcript = Vec::with_capacity(1300);
-        transcript.extend_from_slice(b"MRF1-AUTH-RESP-V1\0");
-        transcript.extend_from_slice(sender_id.as_bytes());
-        transcript.extend_from_slice(self.local_id.as_bytes());
-        transcript.extend_from_slice(&init_nonce);
-        transcript.extend_from_slice(&resp_nonce);
-        transcript.extend_from_slice(&ct);
-        transcript.extend_from_slice(&blob[off_addr..off_addr + 38]);
-        if !peer_pk.verify(&transcript, &sig) {
-            return;
-        }
-
         let Ok(ss) = kem_decaps(&completed.dk, &ct) else {
             return;
         };
@@ -1425,31 +1428,28 @@ impl FederationEngine {
     }
 
     fn send_mac_frame_to_neighbor(&mut self, neighbor_id: NodeId, inner_kind: u8, body: &[u8]) {
-        if body.len() + 56 > UDP_CAP {
-            return;
-        }
         let Some(n) = self.neighbors.get_mut(&neighbor_id) else {
             return;
         };
         let seq = n.tx_seq;
         n.tx_seq = n.tx_seq.saturating_add(1);
 
-        let mut frame = Vec::with_capacity(56 + body.len());
-        frame.extend_from_slice(&FED_MAGIC);
-        frame.push(KIND_MAC_FRAME);
-        frame.push(inner_kind);
-        frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        frame.extend_from_slice(&self.local_short);
-        frame.extend_from_slice(&seq.to_be_bytes());
-        frame.extend_from_slice(&[0u8; 32]); // tag placeholder [24..56]
-        frame.extend_from_slice(body);
-
-        let mut mac_in = Vec::with_capacity(24 + body.len());
-        mac_in.extend_from_slice(&frame[..24]);
-        mac_in.extend_from_slice(body);
-        let full_mac = hmac_sha384(&n.tx_key, &mac_in);
-        frame[24..56].copy_from_slice(&full_mac[..32]);
-
+        let message = pb::Control {
+            kind: inner_kind.into(),
+            source: &self.local_short,
+            sequence: seq,
+            body,
+        }
+        .encode();
+        let mac = hmac_sha384(&n.tx_key, &message);
+        let frame = pb::Authenticated {
+            message: &message,
+            mac: &mac[..32],
+        }
+        .encode();
+        if frame.len() > UDP_CAP {
+            return;
+        }
         self.outbox.push(OutboundTrunkPacket {
             dst: n.ep,
             payload: frame,
@@ -1463,37 +1463,37 @@ impl FederationEngine {
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
     ) {
-        if d.len() < 56 {
+        let Some(frame) = pb::Authenticated::read(d) else {
+            return;
+        };
+        if frame.mac.len() != 32 {
             return;
         }
-        let inner_kind = d[5];
-        let body_len = usize::from(u16::from_be_bytes([d[6], d[7]]));
-        if d.len() != 56 + body_len {
+        let Some(message) = pb::Control::read(frame.message) else {
             return;
-        }
+        };
+        let Ok(inner_kind) = u8::try_from(message.kind) else {
+            return;
+        };
         let Some(&neighbor_id) = self.neighbor_by_ep.get(&ep) else {
             return;
         };
-        let seq = u64::from_be_bytes(d[16..24].try_into().unwrap());
-        let wire_tag = &d[24..56];
-        let body = &d[56..];
-
-        let mut mac_in = Vec::with_capacity(24 + body_len);
-        mac_in.extend_from_slice(&d[..24]);
-        mac_in.extend_from_slice(body);
-
+        let seq = message.sequence;
+        let wire_tag = frame.mac;
+        let body = message.body;
+        let mac_in = frame.message;
         let authed = {
             let Some(n) = self.neighbors.get_mut(&neighbor_id) else {
                 return;
             };
-            if d[8..16] != n.short_id {
+            if message.source != n.short_id {
                 return;
             }
-            let cur_mac = hmac_sha384(&n.rx_key, &mac_in);
+            let cur_mac = hmac_sha384(&n.rx_key, mac_in);
             let ok_cur = constant_time_eq(&cur_mac[..32], wire_tag);
             let ok_prev = !ok_cur
                 && n.prev_rx_key.is_some_and(|(pk, exp)| {
-                    now_ms < exp && constant_time_eq(&hmac_sha384(&pk, &mac_in)[..32], wire_tag)
+                    now_ms < exp && constant_time_eq(&hmac_sha384(&pk, mac_in)[..32], wire_tag)
                 });
             if !(ok_cur || ok_prev) || !n.accept_seq(seq) {
                 return;
@@ -1506,11 +1506,13 @@ impl FederationEngine {
         }
 
         match inner_kind {
-            INNER_PING if body.len() == 8 => {
+            INNER_PING if pb::Ping::read(body).is_some() => {
                 self.send_mac_frame_to_neighbor(neighbor_id, INNER_PONG, body);
             }
-            INNER_PONG if body.len() == 8 => {
-                let sent_ms = u64::from_be_bytes(body.try_into().unwrap());
+            INNER_PONG => {
+                let Some(pb::Ping { sent_ms }) = pb::Ping::read(body) else {
+                    return;
+                };
                 let sample =
                     u32::try_from(now_ms.saturating_sub(sent_ms).clamp(1, 10_000)).unwrap_or(10);
                 if let Some(n) = self.neighbors.get_mut(&neighbor_id) {
@@ -1565,13 +1567,28 @@ impl FederationEngine {
             }
         }
 
-        let mut body = Vec::with_capacity(1 + entries.len() * 86);
-        body.push(entries.len() as u8);
-        for (id, u, t) in entries {
-            body.extend_from_slice(id.as_bytes());
-            encode_opt_addr(&mut body, u);
-            encode_opt_addr(&mut body, t);
-        }
+        let advertised: Vec<_> = entries
+            .into_iter()
+            .map(|(id, u, t)| {
+                pb::Advertisement {
+                    relay: id.as_bytes(),
+                    udp: &encode_endpoint(u),
+                    tcp: &encode_endpoint(t),
+                }
+                .encode()
+            })
+            .collect();
+        // Two full IPv6 endpoints can take a twelve-entry batch over the MTU.
+        let mut gossip = pb::Gossip {
+            entries: advertised.iter().map(Vec::as_slice).collect(),
+        };
+        let body = loop {
+            let body = gossip.encode();
+            if body.len() <= UDP_CAP - 64 {
+                break body;
+            }
+            gossip.entries.pop();
+        };
         let nids: Vec<NodeId> = self.neighbors.keys().copied().collect();
         for nid in nids {
             self.send_mac_frame_to_neighbor(nid, INNER_GOSSIP_RELAYS, &body);
@@ -1582,25 +1599,25 @@ impl FederationEngine {
         if !self.enable_gossip || body.is_empty() {
             return;
         }
-        let count = usize::from(body[0]);
-        if count > 16 || body.len() != 1 + count * 86 {
+        let Some(gossip) = pb::Gossip::read(body) else {
+            return;
+        };
+        if gossip.entries.len() > 16 {
             return;
         }
-        for i in 0..count {
+        for entry in gossip.entries {
             if self.targets.len() >= MAX_AUTO_GOSSIP_PEERS {
                 break;
             }
-            let off = 1 + i * 86;
-            let mut rid_arr = [0u8; 48];
-            rid_arr.copy_from_slice(&body[off..off + 48]);
-            let rid = NodeId(rid_arr);
+            let Some(ad) = pb::Advertisement::read(entry) else {
+                continue;
+            };
+            let Some(rid) = node(ad.relay) else { continue };
             if !self.relay_allowed(&rid) || self.neighbors.contains_key(&rid) {
                 continue;
             }
-            let Some(u_opt) = decode_opt_addr(&body[off + 48..off + 67]) else {
-                continue;
-            };
-            let Some(t_opt) = decode_opt_addr(&body[off + 67..off + 86]) else {
+            let (Some(u_opt), Some(t_opt)) = (decode_endpoint(ad.udp), decode_endpoint(ad.tcp))
+            else {
                 continue;
             };
             let Some(primary_key) = u_opt.or(t_opt) else {
@@ -1641,29 +1658,34 @@ impl FederationEngine {
         for idx in 0..PK_CHUNKS {
             let start = idx * PK_CHUNK_SIZE;
             let end = start + PK_CHUNK_SIZE;
-            let mut body = Vec::with_capacity(58 + PK_CHUNK_SIZE);
-            body.extend_from_slice(&msg_id.to_be_bytes());
-            body.push(idx as u8);
-            body.push(PK_CHUNKS as u8);
-            body.extend_from_slice(owner_id.as_bytes());
-            body.extend_from_slice(&pk.as_bytes()[start..end]);
+            let body = pb::Part {
+                id: msg_id,
+                index: idx as u32,
+                total: PK_CHUNKS as u32,
+                owner: owner_id.as_bytes(),
+                payload: &pk.as_bytes()[start..end],
+                ..Default::default()
+            }
+            .encode();
             self.send_mac_frame_to_neighbor(neighbor_id, INNER_PK_CHUNK, &body);
         }
     }
 
     fn on_pk_chunk(&mut self, from_neighbor: NodeId, body: &[u8], now_ms: u64) {
-        if body.len() != 58 + PK_CHUNK_SIZE {
+        let Some(part) = pb::Part::read(body) else {
+            return;
+        };
+        let idx = part.index as usize;
+        let msg_id = part.id;
+        if part.payload.len() != PK_CHUNK_SIZE
+            || part.total as usize != PK_CHUNKS
+            || idx >= PK_CHUNKS
+        {
             return;
         }
-        let msg_id = u64::from_be_bytes(body[..8].try_into().unwrap());
-        let idx = usize::from(body[8]);
-        let total = usize::from(body[9]);
-        if total != PK_CHUNKS || idx >= PK_CHUNKS {
+        let Some(owner_id) = node(part.owner) else {
             return;
-        }
-        let mut owner_arr = [0u8; 48];
-        owner_arr.copy_from_slice(&body[10..58]);
-        let owner_id = NodeId(owner_arr);
+        };
         if !self.relay_allowed(&owner_id) || self.relay_pks.contains_key(&owner_id) {
             return;
         }
@@ -1679,7 +1701,7 @@ impl FederationEngine {
                 created_ms: now_ms,
                 parts: vec![None; PK_CHUNKS],
             });
-        entry.parts[idx] = Some(body[58..].to_vec());
+        entry.parts[idx] = Some(part.payload.to_vec());
         if entry.parts.iter().any(Option::is_none) {
             return;
         }
@@ -1720,13 +1742,16 @@ impl FederationEngine {
             let start = idx * SIGNED_BLOB_CHUNK_CAP;
             let end = ((idx + 1) * SIGNED_BLOB_CHUNK_CAP).min(blob.len());
             let part = &blob[start..end];
-            let mut body = Vec::with_capacity(19 + part.len());
-            body.extend_from_slice(&msg_id.to_be_bytes());
-            body.push(idx as u8);
-            body.push(total as u8);
-            body.push(ctl_ttl);
-            body.extend_from_slice(&dst_short);
-            body.extend_from_slice(part);
+            let body = pb::Part {
+                id: msg_id,
+                index: idx as u32,
+                total: total as u32,
+                ttl: ctl_ttl.into(),
+                destination: &dst_short,
+                payload: part,
+                ..Default::default()
+            }
+            .encode();
             self.send_mac_frame_to_neighbor(neighbor_id, inner_kind, &body);
         }
     }
@@ -1768,23 +1793,28 @@ impl FederationEngine {
             .collect();
         neigh_list.sort_by_key(|(s, _)| *s);
 
-        let mut payload = Vec::with_capacity(110 + neigh_list.len() * 10);
-        payload.extend_from_slice(b"MRF1-LSA-V1\0");
-        payload.extend_from_slice(self.local_id.as_bytes());
-        payload.extend_from_slice(&seq.to_be_bytes());
-        encode_opt_addr(&mut payload, self.adv_udp);
-        encode_opt_addr(&mut payload, self.adv_tcp);
-        payload.push(neigh_list.len() as u8);
-        for (n_short, cost) in &neigh_list {
-            payload.extend_from_slice(n_short);
-            payload.extend_from_slice(&cost.to_be_bytes());
+        let edges: Vec<_> = neigh_list
+            .iter()
+            .map(|(relay, cost)| {
+                pb::Edge {
+                    relay,
+                    cost: u32::from(*cost),
+                }
+                .encode()
+            })
+            .collect();
+        let payload = pb::LinkState {
+            domain: LSA,
+            origin: self.local_id.as_bytes(),
+            sequence: seq,
+            udp: &encode_endpoint(self.adv_udp),
+            tcp: &encode_endpoint(self.adv_tcp),
+            neighbors: edges.iter().map(Vec::as_slice).collect(),
         }
-        let Ok(sig) = self.local_seed.sign(&payload) else {
+        .encode();
+        let Some(blob) = signed(&self.local_seed, &payload, &[]) else {
             return;
         };
-        let mut blob = payload;
-        blob.extend_from_slice(&sig);
-
         let local_id = self.local_id;
         let local_pk = self.local_pk;
         let nids: Vec<NodeId> = self.neighbors.keys().copied().collect();
@@ -1802,16 +1832,19 @@ impl FederationEngine {
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
     ) {
-        if body.len() < 20 {
+        let Some(chunk) = pb::Part::read(body) else {
             return;
-        }
-        let msg_id = u64::from_be_bytes(body[..8].try_into().unwrap());
-        let idx = usize::from(body[8]);
-        let total = usize::from(body[9]);
-        let ctl_ttl = body[10];
-        let mut dst_short = [0u8; RELAY_SHORT_ID_SIZE];
-        dst_short.copy_from_slice(&body[11..19]);
-        let part = &body[19..];
+        };
+        let msg_id = chunk.id;
+        let idx = chunk.index as usize;
+        let total = chunk.total as usize;
+        let Ok(ctl_ttl) = u8::try_from(chunk.ttl) else {
+            return;
+        };
+        let Ok(dst_short) = <[u8; 8]>::try_from(chunk.destination) else {
+            return;
+        };
+        let part = chunk.payload;
         if total == 0
             || total > SIGNED_BLOB_CHUNKS
             || idx >= total
@@ -1871,49 +1904,44 @@ impl FederationEngine {
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
     ) {
-        let min_len = 12 + 48 + 8 + 19 + 19 + 1 + SIG_SIZE;
-        if blob.len() < min_len || &blob[..12] != b"MRF1-LSA-V1\0" {
+        let Some(s) = pb::Signed::read(&blob) else {
+            return;
+        };
+        let Some(lsa) = pb::LinkState::read(s.message) else {
+            return;
+        };
+        if lsa.domain != LSA || lsa.neighbors.len() > 24 {
             return;
         }
-        let mut origin_arr = [0u8; 48];
-        origin_arr.copy_from_slice(&blob[12..60]);
-        let origin_id = NodeId(origin_arr);
-        if !self.relay_allowed(&origin_id) {
+        let Some(origin_id) = node(lsa.origin) else {
             return;
-        }
-        let seq = u64::from_be_bytes(blob[60..68].try_into().unwrap());
-        if self.lsas.get(&origin_id).is_some_and(|old| seq <= old.seq) {
+        };
+        let seq = lsa.sequence;
+        if !self.relay_allowed(&origin_id)
+            || self.lsas.get(&origin_id).is_some_and(|old| seq <= old.seq)
+        {
             return;
         }
         let Some(&origin_pk) = self.relay_pks.get(&origin_id) else {
             return;
         };
-        let Some(adv_udp) = decode_opt_addr(&blob[68..87]) else {
+        if !verified(&origin_pk, &s) {
+            return;
+        }
+        let (Some(adv_udp), Some(adv_tcp)) = (decode_endpoint(lsa.udp), decode_endpoint(lsa.tcp))
+        else {
             return;
         };
-        let Some(adv_tcp) = decode_opt_addr(&blob[87..106]) else {
-            return;
-        };
-        let n_count = usize::from(blob[106]);
-        let payload_len = 107 + n_count * 10;
-        if n_count > 24 || blob.len() != payload_len + SIG_SIZE {
-            return;
+        let mut neighbors = Vec::with_capacity(lsa.neighbors.len());
+        for raw in lsa.neighbors {
+            let Some(edge) = pb::Edge::read(raw) else {
+                return;
+            };
+            let (Ok(id), Ok(cost)) = (edge.relay.try_into(), u16::try_from(edge.cost)) else {
+                return;
+            };
+            neighbors.push((id, cost.max(1)));
         }
-        let mut sig = [0u8; SIG_SIZE];
-        sig.copy_from_slice(&blob[payload_len..]);
-        if !origin_pk.verify(&blob[..payload_len], &sig) {
-            return;
-        }
-
-        let mut neighbors = Vec::with_capacity(n_count);
-        for i in 0..n_count {
-            let off = 107 + i * 10;
-            let mut ns = [0u8; 8];
-            ns.copy_from_slice(&blob[off..off + 8]);
-            let cost = u16::from_be_bytes([blob[off + 8], blob[off + 9]]).max(1);
-            neighbors.push((ns, cost));
-        }
-
         let was_new_relay = !self.lsas.contains_key(&origin_id);
         self.lsas.insert(
             origin_id,
@@ -1953,36 +1981,32 @@ impl FederationEngine {
     }
 
     fn handle_complete_presence(&mut self, blob: Vec<u8>, now_ms: u64) {
-        let payload_len = 17 + 48 + 48 + 2 + 19 + 8; // 142
-        if blob.len() != payload_len + SIG_SIZE || &blob[..17] != b"MRF1-PRESENCE-V1\0" {
-            return;
-        }
-        let mut cli_arr = [0u8; 48];
-        cli_arr.copy_from_slice(&blob[17..65]);
-        let client_id = NodeId(cli_arr);
-        if client_id == NodeId::ZERO {
-            return;
-        }
-        let mut home_arr = [0u8; 48];
-        home_arr.copy_from_slice(&blob[65..113]);
-        let home_relay_id = NodeId(home_arr);
-        if !self.relay_allowed(&home_relay_id) {
-            return;
-        }
-        let Some(&home_pk) = self.relay_pks.get(&home_relay_id) else {
+        let Some(s) = pb::Signed::read(&blob) else {
             return;
         };
-        let slot_idx = u16::from_be_bytes([blob[113], blob[114]]);
-        let Some(direct_addr) = decode_opt_addr(&blob[115..134]) else {
+        let Some(p) = pb::Presence::read(s.message) else {
             return;
         };
-        let seq = u64::from_be_bytes(blob[134..142].try_into().unwrap());
-        let mut sig = [0u8; SIG_SIZE];
-        sig.copy_from_slice(&blob[142..]);
-        if !home_pk.verify(&blob[..payload_len], &sig) {
+        let (Some(client_id), Some(home_relay_id)) = (node(p.client), node(p.home)) else {
+            return;
+        };
+        if p.domain != PRESENCE || client_id == NodeId::ZERO || !self.relay_allowed(&home_relay_id)
+        {
             return;
         }
-
+        let Some(home_pk) = self.relay_pks.get(&home_relay_id) else {
+            return;
+        };
+        if !verified(home_pk, &s) {
+            return;
+        }
+        let Ok(slot_idx) = u16::try_from(p.slot) else {
+            return;
+        };
+        let Some(direct_addr) = decode_endpoint(p.direct) else {
+            return;
+        };
+        let seq = p.sequence;
         let total_records: usize = self.presence_by_client.values().map(Vec::len).sum();
         if total_records >= MAX_PRESENCE_RECORDS
             && !self.presence_by_client.contains_key(&client_id)
@@ -2026,25 +2050,28 @@ impl FederationEngine {
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
     ) {
-        if body.len() != 73 {
+        let Some(mut query) = pb::Query::read(body) else {
             return;
-        }
-        let ctl_ttl = body[0];
-        let mut dst_short = [0u8; 8];
-        dst_short.copy_from_slice(&body[1..9]);
-        let mut requester_short = [0u8; 8];
-        requester_short.copy_from_slice(&body[9..17]);
-        let mut target_arr = [0u8; 48];
-        target_arr.copy_from_slice(&body[25..73]);
-        let target_client_id = NodeId(target_arr);
-
+        };
+        let Ok(ctl_ttl) = u8::try_from(query.ttl) else {
+            return;
+        };
+        let Ok(dst_short) = <[u8; 8]>::try_from(query.destination) else {
+            return;
+        };
+        let Ok(requester_short) = <[u8; 8]>::try_from(query.requester) else {
+            return;
+        };
+        let Some(target_client_id) = node(query.target) else {
+            return;
+        };
         if dst_short != self.local_short {
             if ctl_ttl >= 2
                 && let Some(hop) = self.directory.get(&dst_short).filter(|r| r.hops < ctl_ttl)
                 && let Some(&nid) = self.neighbor_by_ep.get(&hop.neighbor_ep)
             {
-                let mut fwd = body.to_vec();
-                fwd[0] = hop.hops;
+                query.ttl = hop.hops.into();
+                let fwd = query.encode();
                 self.send_mac_frame_to_neighbor(nid, INNER_ROUTE_QUERY, &fwd);
             }
             return;
@@ -2056,16 +2083,7 @@ impl FederationEngine {
             if cid == target_client_id {
                 self.local_presence_seq = self.local_presence_seq.saturating_add(1);
                 let seq = self.local_presence_seq;
-                let mut signed_msg = Vec::with_capacity(142);
-                signed_msg.extend_from_slice(b"MRF1-PRESENCE-V1\0");
-                signed_msg.extend_from_slice(cid.as_bytes());
-                signed_msg.extend_from_slice(self.local_id.as_bytes());
-                signed_msg.extend_from_slice(&slot_idx.to_be_bytes());
-                encode_opt_addr(&mut signed_msg, direct_opt);
-                signed_msg.extend_from_slice(&seq.to_be_bytes());
-                if let Ok(sig) = self.local_seed.sign(&signed_msg) {
-                    let mut blob = signed_msg;
-                    blob.extend_from_slice(&sig);
+                if let Some(blob) = self.sign_presence(cid, slot_idx, direct_opt, seq) {
                     self.send_routed_signed_blob(
                         INNER_PRESENCE_CHUNK,
                         requester_short,
@@ -2146,7 +2164,7 @@ impl FederationEngine {
     }
 
     /// Selects up to `k` `/24` (IPv4) and `/48` (IPv6) subnet-diverse reachable relays
-    /// ordered by Highest Random Weight (`SHA-384("MRF1-HRW-V1" || target_id || relay_id)`).
+    /// ordered by Highest Random Weight (`SHA-384(HRW || target_id || relay_id)`).
     fn select_hrw_relays(&self, target_client_id: &NodeId, k: usize) -> Vec<NodeId> {
         let mut candidates: Vec<(u64, NodeId, Option<SubnetBucket>)> = Vec::new();
 
@@ -2205,10 +2223,11 @@ impl FederationEngine {
 }
 
 fn hrw_score(client_id: &NodeId, relay_id: &NodeId) -> u64 {
-    let mut input = [0u8; 12 + 48 + 48];
-    input[..12].copy_from_slice(b"MRF1-HRW-V1\0");
-    input[12..60].copy_from_slice(client_id.as_bytes());
-    input[60..108].copy_from_slice(relay_id.as_bytes());
+    let mut input = [0u8; HRW.len() + 48 + 48];
+    let (domain, ids) = input.split_at_mut(HRW.len());
+    domain.copy_from_slice(HRW);
+    ids[..48].copy_from_slice(client_id.as_bytes());
+    ids[48..].copy_from_slice(relay_id.as_bytes());
     let digest = sha384(&input);
     u64::from_be_bytes(digest[..8].try_into().unwrap())
 }
@@ -2220,8 +2239,8 @@ fn derive_trunk_keys(
     init_nonce: &[u8; 16],
     resp_nonce: &[u8; 16],
 ) -> ([u8; 32], [u8; 32]) {
-    let mut ctx = Vec::with_capacity(148);
-    ctx.extend_from_slice(b"MRF1-TRUNK-KEYS-V1\0");
+    let mut ctx = Vec::with_capacity(TRUNK_KEYS.len() + 2 * 48 + 2 * 16);
+    ctx.extend_from_slice(TRUNK_KEYS);
     ctx.extend_from_slice(init_id.as_bytes());
     ctx.extend_from_slice(resp_id.as_bytes());
     ctx.extend_from_slice(init_nonce);

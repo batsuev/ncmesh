@@ -3,7 +3,7 @@
      mesh-demo keygen NAME
          writes NAME.seed (secret) and NAME.pub
      mesh-demo relay LOCAL_PORT [SECONDS]
-         runs an untrusted "MRY\0" UDP relay and discovery daemon
+         runs an untrusted UDP relay and discovery daemon
      mesh-demo run [--roam|--wait-roam|--relay HOST:PORT] NAME LOCAL_PORT PEER.pub[@HOST:PORT] ...
          connects to every listed peer on one socket via mesh_hub_receive,
          exchanges a message each way with each peer, and:
@@ -360,6 +360,20 @@ static int route_is_direct(const mesh_link *l)
            mesh_path_decode(p, plen, &dec) == MESH_OK && dec.label_len == 0;
 }
 
+static mesh_status send_message(mesh_link *link, uint8_t *out, uint32_t cap,
+                                uint32_t *written, const uint8_t *message, uint32_t len,
+                                uint64_t now)
+{
+    uint8_t chunk[MESH_DATA_HEADER_SIZE + MESH_CHUNK];
+    if (len > MESH_CHUNK || link->session.current >= MESH_NO_SLOT)
+        return MESH_REJECT;
+    uint64_t base = link->session.slot[link->session.current].send.next;
+    uint32_t n = mesh_data_encode(chunk, base, message, len, 0, MESH_SESSION_RECORDS);
+    if (!n)
+        return MESH_REJECT;
+    return mesh_link_send(link, out, cap, written, chunk, n, now);
+}
+
 static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                    int wait_roam, int use_relay,
                    const struct sockaddr_in *relay_addr, uint64_t seconds)
@@ -580,9 +594,12 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                                            : "");
                                 peers[which].migrated = 1;
                             } else if (event == MESH_LINK_DATA) {
+                                mesh_data chunk;
+                                if (mesh_single_chunk(pt, pt_len, &chunk) != MESH_OK)
+                                    continue;
                                 printf("%s: received from %s: \"%.*s\"\n", name,
-                                       peers[which].label, (int)pt_len,
-                                       (const char *)pt);
+                                       peers[which].label, (int)chunk.payload_len,
+                                       (const char *)pt + chunk.payload_offset);
                                 if (!peers[which].heard) {
                                     peers[which].heard = 1;
                                 } else {
@@ -602,9 +619,8 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                 mesh_link_route(&links[i], path, &path_len) == MESH_OK) {
                 snprintf(message, sizeof message, "hello from %s, over mesh",
                          name);
-                if (mesh_link_send(&links[i], out, sizeof out, &n,
-                                   (const uint8_t *)message,
-                                   (uint32_t)strlen(message), now) == MESH_OK) {
+                if (send_message(&links[i], out, sizeof out, &n, (const uint8_t *)message,
+                                 (uint32_t)strlen(message), now) == MESH_OK) {
                     send_on_path(fd, out, n, path, path_len);
                     peers[i].said = 1;
                 }
@@ -613,9 +629,8 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                        mesh_link_route(&links[i], path, &path_len) == MESH_OK) {
                 snprintf(message, sizeof message, "direct from %s, off relay",
                          name);
-                if (mesh_link_send(&links[i], out, sizeof out, &n,
-                                   (const uint8_t *)message,
-                                   (uint32_t)strlen(message), now) == MESH_OK) {
+                if (send_message(&links[i], out, sizeof out, &n, (const uint8_t *)message,
+                                 (uint32_t)strlen(message), now) == MESH_OK) {
                     send_on_path(fd, out, n, path, path_len);
                     peers[i].post_said = 1;
                 }
@@ -624,9 +639,8 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                        mesh_link_route(&links[i], path, &path_len) == MESH_OK) {
                 snprintf(message, sizeof message, "roamed from %s, over mesh",
                          name);
-                if (mesh_link_send(&links[i], out, sizeof out, &n,
-                                   (const uint8_t *)message,
-                                   (uint32_t)strlen(message), now) == MESH_OK) {
+                if (send_message(&links[i], out, sizeof out, &n, (const uint8_t *)message,
+                                 (uint32_t)strlen(message), now) == MESH_OK) {
                     send_on_path(fd, out, n, path, path_len);
                     peers[i].post_said = 1;
                 }
@@ -635,9 +649,8 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                        mesh_link_route(&links[i], path, &path_len) == MESH_OK) {
                 snprintf(message, sizeof message,
                          "welcome on new port from %s", name);
-                if (mesh_link_send(&links[i], out, sizeof out, &n,
-                                   (const uint8_t *)message,
-                                   (uint32_t)strlen(message), now) == MESH_OK) {
+                if (send_message(&links[i], out, sizeof out, &n, (const uint8_t *)message,
+                                 (uint32_t)strlen(message), now) == MESH_OK) {
                     send_on_path(fd, out, n, path, path_len);
                     peers[i].post_said = 1;
                 }

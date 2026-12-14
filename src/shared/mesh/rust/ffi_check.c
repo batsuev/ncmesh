@@ -19,6 +19,15 @@
 size_t mesh_ffi_sizeof_path(void) { return sizeof(mesh_path); }
 size_t mesh_ffi_alignof_path(void) { return _Alignof(mesh_path); }
 
+/* Largest M1 fragment includes the cookie and a nonzero index. */
+_Static_assert(MESH_FLIGHT_CHUNK + 154 <= MESH_RELAY_TRUNK_MAX_INNER, "handshake trunk MTU");
+_Static_assert(2 * MESH_ENROLL_PART_SIZE == MESH_PK_SIZE, "v0 signing key geometry");
+_Static_assert(MESH_ENROLL_PUSH_SIZE <= MESH_RELAY_TRUNK_MAX_INNER, "enrollment trunk MTU");
+_Static_assert(MESH_DATA_HEADER_SIZE + MESH_CHUNK + MESH_RECORD_OVERHEAD <=
+                   MESH_RELAY_TRUNK_MAX_INNER,
+               "record trunk MTU");
+_Static_assert(MESH_STREAM_HEADER_SIZE + MESH_STREAM_MAX_PAYLOAD == MESH_CHUNK, "stream MTU");
+size_t mesh_ffi_data_payload_offset(void) { return offsetof(mesh_data, payload_offset); }
 size_t mesh_ffi_sizeof_data(void) { return sizeof(mesh_data); }
 size_t mesh_ffi_alignof_data(void) { return _Alignof(mesh_data); }
 

@@ -146,7 +146,7 @@ async function runBench() {
       singleUse: true,
       includeRelays: false,
     });
-    const directUri = `mesh://${stationDirect.nodeId}?direct=${stationDirect.info.listenAddr}&${invDirect.uri.split('?')[1]}`;
+    const directUri = `ncmesh://${stationDirect.nodeId}?direct=${stationDirect.info.listenAddr}&${invDirect.uri.split('?')[1]}`;
 
     cockpitDirect = await MeshClient.start({
       stateDir: path.join(tmpDir, 'ck-direct'),
@@ -199,7 +199,7 @@ async function runBench() {
       .split('&')
       .filter((kv) => !kv.startsWith('direct='))
       .join('&');
-    const relayUri = `mesh://${stationRelay.nodeId}@${relay.listenAddr}?${qNoDirect}`;
+    const relayUri = `ncmesh://${stationRelay.nodeId}@${relay.listenAddr}?${qNoDirect}`;
 
     cockpitRelay = await MeshClient.start({
       stateDir: path.join(tmpDir, 'ck-relay'),

@@ -2,18 +2,15 @@ theory Mesh_Stream
 begin
 
 /*
-  Symbolic security model of the "MST1" multiplexed reliable stream layer
-  (`src/stream.c`, `rust/stream.rs`) carrying NormFS (`PORT_NORMFS = 1`) and
-  Station Web/WebSocket (`PORT_WEB = 2`) byte streams over R1 AEAD sessions:
+  Symbolic model of multiplexed byte streams over R1 AEAD sessions
+  (src/stream.c and rust/stream.rs).
 
   1. Canonical R1 role-parity stream ID ownership (`SideA` owns `'odd'`,
      `SideB` owns `'even'`, enforced by `mesh_stream_id_remote_ok`), preventing
      simultaneous bidirectional `connect()` collisions on the same link.
   2. Strict port-bound `SYN` -> `SYN_ACK` -> `DATA` -> `FIN` state machine
-     running across R1 session rekeys while isolating `PORT_NORMFS` and
-     `PORT_WEB` streams from cross-port, cross-stream, and cross-peer injection
-     (even though `DATA` headers carry only `stream_id` and not `port`, matching
-     the 36-byte `mesh_stream_header` wire layout in `src/stream.c`).
+     across session rekeys. SYN binds a stream ID to a port. DATA carries
+     the stream ID and relies on that binding for delivery.
   3. Closed-stream tombstones (`ServerClosedTombstone`) preventing delayed or
      retransmitted `SYN` segments across a transparent R1 session rekey from
      spawning a duplicate server stream handler (`ServerAcceptedStream`).
@@ -91,7 +88,7 @@ rule Close_R1_Session:
 // -------------------- Stream lifecycle (`SYN` -> `SYN_ACK` -> `DATA` -> `FIN`)
 
 rule Client_Open_Stream_Syn:
-  let hdr = <'MST1_SYN', local_parity, ~sid_num, $port>
+  let hdr = <'stream_SYN', local_parity, ~sid_num, $port>
       tag = mac(<~rec_nonce, hdr>, k_tx)
   in
   [ !Endpoint(Cli, Srv, epoch, local_parity, remote_parity)
@@ -104,7 +101,7 @@ rule Client_Open_Stream_Syn:
   , Out(<~rec_nonce, hdr, tag>) ]
 
 rule Client_Retransmit_Syn:
-  let hdr = <'MST1_SYN', local_parity, ~sid_num, $port>
+  let hdr = <'stream_SYN', local_parity, ~sid_num, $port>
       tag = mac(<~rec_nonce2, hdr>, k_tx)
   in
   [ CanRetransmitSyn(Cli, Srv, epoch, local_parity, ~sid_num, $port)
@@ -115,7 +112,7 @@ rule Client_Retransmit_Syn:
   [ Out(<~rec_nonce2, hdr, tag>) ]
 
 rule Server_Accept_Stream_Syn:
-  let syn_hdr = <'MST1_SYN', remote_parity, sid_num, $port> in
+  let syn_hdr = <'stream_SYN', remote_parity, sid_num, $port> in
   [ !Endpoint(Srv, Cli, epoch, local_parity, remote_parity)
   , !ChannelKey(Cli, Srv, epoch, k_rx)
   , In(sid_num)
@@ -129,7 +126,7 @@ rule Server_Accept_Stream_Syn:
   , ServerPendingSynAck(Srv, Cli, epoch, remote_parity, sid_num, $port) ]
 
 rule Server_Send_SynAck:
-  let synack_hdr = <'MST1_SYN_ACK', remote_parity, sid_num, $port>
+  let synack_hdr = <'stream_SYN_ACK', remote_parity, sid_num, $port>
       synack_tag = mac(<~ack_nonce, synack_hdr>, k_tx)
   in
   [ ServerPendingSynAck(Srv, Cli, epoch, remote_parity, sid_num, $port)
@@ -140,7 +137,7 @@ rule Server_Send_SynAck:
   [ Out(<~ack_nonce, synack_hdr, synack_tag>) ]
 
 rule Client_Complete_Handshake_On_SynAck:
-  let synack_hdr = <'MST1_SYN_ACK', local_parity, ~sid_num, $port> in
+  let synack_hdr = <'stream_SYN_ACK', local_parity, ~sid_num, $port> in
   [ ClientSynSent(Cli, Srv, epoch, local_parity, ~sid_num, $port)
   , !ChannelKey(Srv, Cli, epoch, k_rx)
   , In(<ack_nonce, synack_hdr, synack_tag>) ]
@@ -151,7 +148,7 @@ rule Client_Complete_Handshake_On_SynAck:
   [ ClientStreamOpen(Cli, Srv, epoch, local_parity, ~sid_num, $port) ]
 
 rule Client_Send_Stream_Data:
-  let data_hdr = <'MST1_DATA', local_parity, ~sid_num, 'seq1', ~payload>
+  let data_hdr = <'stream_DATA', local_parity, ~sid_num, 'seq1', ~payload>
       data_tag = mac(<~d_nonce, data_hdr>, k_tx)
   in
   [ ClientStreamOpen(Cli, Srv, epoch, local_parity, ~sid_num, $port)
@@ -163,7 +160,7 @@ rule Client_Send_Stream_Data:
   , Out(<~d_nonce, data_hdr, data_tag>) ]
 
 rule Server_Receive_Stream_Data:
-  let data_hdr = <'MST1_DATA', remote_parity, sid_num, 'seq1', payload> in
+  let data_hdr = <'stream_DATA', remote_parity, sid_num, 'seq1', payload> in
   [ ServerStreamOpen(Srv, Cli, epoch, remote_parity, sid_num, $port)
   , !ChannelKey(Cli, Srv, epoch, k_rx)
   , In(<d_nonce, data_hdr, data_tag>) ]
@@ -175,7 +172,7 @@ rule Server_Receive_Stream_Data:
   , ServerClosedTombstone(Srv, Cli, epoch, remote_parity, sid_num) ]
 
 rule Server_Send_Stream_Reply_And_Fin:
-  let reply_hdr = <'MST1_DATA_FIN', remote_parity, sid_num, 'srv_seq1', ~reply>
+  let reply_hdr = <'stream_DATA_FIN', remote_parity, sid_num, 'srv_seq1', ~reply>
       reply_tag = mac(<~r_nonce, reply_hdr>, k_tx)
   in
   [ ServerReadyToReply(Srv, Cli, epoch, remote_parity, sid_num, $port)
@@ -186,7 +183,7 @@ rule Server_Send_Stream_Reply_And_Fin:
   [ Out(<~r_nonce, reply_hdr, reply_tag>) ]
 
 rule Client_Receive_Stream_Reply_And_Close:
-  let reply_hdr = <'MST1_DATA_FIN', local_parity, ~sid_num, 'srv_seq1', reply> in
+  let reply_hdr = <'stream_DATA_FIN', local_parity, ~sid_num, 'srv_seq1', reply> in
   [ ClientStreamSent(Cli, Srv, epoch, local_parity, ~sid_num, $port)
   , !ChannelKey(Srv, Cli, epoch, k_rx)
   , In(<r_nonce, reply_hdr, reply_tag>) ]
@@ -198,7 +195,7 @@ rule Client_Receive_Stream_Reply_And_Close:
   [ ]
 
 rule Loophole_Reaccept_Without_Tombstone:
-  let syn_hdr = <'MST1_SYN', remote_parity, sid_num, $port> in
+  let syn_hdr = <'stream_SYN', remote_parity, sid_num, $port> in
   [ ServerClosedTombstone(Srv, Cli, epoch, remote_parity, sid_num)
   , !Endpoint(Srv, Cli, epoch, local_parity, remote_parity)
   , !ChannelKey(Cli, Srv, epoch, k_rx)
@@ -213,24 +210,24 @@ rule Loophole_Reaccept_Without_Tombstone:
 
 // ------------------------------------------------------------------ Lemmas
 
-lemma honest_multiplexed_normfs_and_web_streams_exist:
+lemma honest_streams_on_distinct_ports_exist:
   exists-trace
   "Ex Cli Srv epoch s1 s2 d1 d2 r2 #e #o1 #a1 #sa1 #c1 #st1 #sd1 #o2 #a2 #sa2 #c2 #st2 #sd2 #sr2 #cl2.
      R1EpochEstablished(Cli, Srv, epoch) @e
-   & ClientOpenedStream(Cli, Srv, 'odd', s1, 'port_normfs') @o1
-   & ServerAcceptedStream(Srv, Cli, 'odd', s1, 'port_normfs') @a1
-   & ServerSentSynAck(Srv, Cli, 'odd', s1, 'port_normfs') @sa1
-   & ClientConnectedStream(Cli, Srv, 'odd', s1, 'port_normfs') @c1
-   & StreamSentData(Cli, Srv, 'odd', s1, 'port_normfs', 'seq1', d1) @st1
-   & ServerDeliveredData(Srv, Cli, epoch, 'odd', s1, 'port_normfs', 'seq1', d1) @sd1
-   & ClientOpenedStream(Cli, Srv, 'odd', s2, 'port_web') @o2
-   & ServerAcceptedStream(Srv, Cli, 'odd', s2, 'port_web') @a2
-   & ServerSentSynAck(Srv, Cli, 'odd', s2, 'port_web') @sa2
-   & ClientConnectedStream(Cli, Srv, 'odd', s2, 'port_web') @c2
-   & StreamSentData(Cli, Srv, 'odd', s2, 'port_web', 'seq1', d2) @st2
-   & ServerDeliveredData(Srv, Cli, epoch, 'odd', s2, 'port_web', 'seq1', d2) @sd2
-   & StreamSentData(Srv, Cli, 'odd', s2, 'port_web', 'srv_seq1', r2) @sr2
-   & StreamCompletedCleanly(Cli, Srv, epoch, 'odd', s2, 'port_web') @cl2
+   & ClientOpenedStream(Cli, Srv, 'odd', s1, 'port_a') @o1
+   & ServerAcceptedStream(Srv, Cli, 'odd', s1, 'port_a') @a1
+   & ServerSentSynAck(Srv, Cli, 'odd', s1, 'port_a') @sa1
+   & ClientConnectedStream(Cli, Srv, 'odd', s1, 'port_a') @c1
+   & StreamSentData(Cli, Srv, 'odd', s1, 'port_a', 'seq1', d1) @st1
+   & ServerDeliveredData(Srv, Cli, epoch, 'odd', s1, 'port_a', 'seq1', d1) @sd1
+   & ClientOpenedStream(Cli, Srv, 'odd', s2, 'port_b') @o2
+   & ServerAcceptedStream(Srv, Cli, 'odd', s2, 'port_b') @a2
+   & ServerSentSynAck(Srv, Cli, 'odd', s2, 'port_b') @sa2
+   & ClientConnectedStream(Cli, Srv, 'odd', s2, 'port_b') @c2
+   & StreamSentData(Cli, Srv, 'odd', s2, 'port_b', 'seq1', d2) @st2
+   & ServerDeliveredData(Srv, Cli, epoch, 'odd', s2, 'port_b', 'seq1', d2) @sd2
+   & StreamSentData(Srv, Cli, 'odd', s2, 'port_b', 'srv_seq1', r2) @sr2
+   & StreamCompletedCleanly(Cli, Srv, epoch, 'odd', s2, 'port_b') @cl2
    & e < o1 & o1 < a1 & a1 < sa1 & sa1 < c1 & c1 < st1 & st1 < sd1
    & sd1 < o2 & o2 < a2 & a2 < sa2 & sa2 < c2 & c2 < st2 & st2 < sd2 & sd2 < sr2 & sr2 < cl2
    & not (s1 = s2)
@@ -280,14 +277,14 @@ lemma loophole_witness_missing_tombstone_allows_reopen:
   exists-trace
   "Ex Cli Srv epoch sid d #e #o #a1 #sa #c #sd #rk #rt #a2.
      R1EpochEstablished(Cli, Srv, epoch) @e
-   & ClientOpenedStream(Cli, Srv, 'odd', sid, 'port_normfs') @o
-   & ServerAcceptedStream(Srv, Cli, 'odd', sid, 'port_normfs') @a1
-   & ServerSentSynAck(Srv, Cli, 'odd', sid, 'port_normfs') @sa
-   & ClientConnectedStream(Cli, Srv, 'odd', sid, 'port_normfs') @c
-   & ServerDeliveredData(Srv, Cli, epoch, 'odd', sid, 'port_normfs', 'seq1', d) @sd
+   & ClientOpenedStream(Cli, Srv, 'odd', sid, 'port_a') @o
+   & ServerAcceptedStream(Srv, Cli, 'odd', sid, 'port_a') @a1
+   & ServerSentSynAck(Srv, Cli, 'odd', sid, 'port_a') @sa
+   & ClientConnectedStream(Cli, Srv, 'odd', sid, 'port_a') @c
+   & ServerDeliveredData(Srv, Cli, epoch, 'odd', sid, 'port_a', 'seq1', d) @sd
    & R1Rekeyed(Cli, Srv, epoch) @rk
-   & ClientRetransmittedSyn(Cli, Srv, 'odd', sid, 'port_normfs') @rt
-   & ServerAcceptedStream(Srv, Cli, 'odd', sid, 'port_normfs') @a2
+   & ClientRetransmittedSyn(Cli, Srv, 'odd', sid, 'port_a') @rt
+   & ServerAcceptedStream(Srv, Cli, 'odd', sid, 'port_a') @a2
    & e < o & o < a1 & a1 < sa & sa < c & c < sd & sd < rk & rk < rt & rt < a2
    & (All A B e1 e2 #x #y. R1EpochEstablished(A, B, e1) @x & R1EpochEstablished(A, B, e2) @y ==> #x = #y)
    & (All A B p s pt #x. ClientOpenedStream(A, B, p, s, pt) @x ==> #x = #o)

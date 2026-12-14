@@ -1,59 +1,77 @@
-#include "mesh/mesh.h"
+#include "pb.h"
+#include "../gremlin/session.pb.h"
+#include "../gremlin/control.pb.h"
 
-/*@ requires \valid_read(d + (0 .. 3));
-    assigns \nothing;
-    ensures \result == 0 || \result == 1;
-    ensures \result == 1 <==>
-      (d[0] == 0x4d && d[1] == 0x52 && d[2] == 0x31 && d[3] == 0); */
-static int mesh_has_magic(const uint8_t *d)
+uint8_t mesh_datagram_kind(const uint8_t *d, uint32_t len)
 {
-    return d[0] == 0x4d && d[1] == 0x52 && d[2] == 0x31 && d[3] == 0;
-}
-
-/*@ requires \valid(d + (0 .. 3));
-    assigns d[0 .. 3];
-    ensures d[0] == 0x4d && d[1] == 0x52 && d[2] == 0x31 && d[3] == 0; */
-static void mesh_put_magic(uint8_t *d)
-{
-    d[0] = 0x4d;
-    d[1] = 0x52;
-    d[2] = 0x31;
-    d[3] = 0;
-}
-
-/*@ requires from <= to <= 4096;
-    requires \valid(p + (from .. to - 1));
-    assigns p[from .. to - 1];
-    ensures \forall integer i; from <= i < to ==> p[i] == 0; */
-static void mesh_zero_range(uint8_t *p, uint32_t from, uint32_t to)
-{
-    /*@ loop invariant from <= i <= to;
-        loop invariant \forall integer j; from <= j < i ==> p[j] == 0;
-        loop assigns i, p[from .. to - 1];
-        loop variant to - i; */
-    for (uint32_t i = from; i < to; i++) {
-        p[i] = 0;
+    uint32_t k = mesh_packet_kind(d, len);
+    switch (k) {
+    case PACKET_PROBE:
+        return MESH_KIND_PROBE;
+    case PACKET_COOKIE:
+        return MESH_KIND_COOKIE;
+    case PACKET_FRAGMENT:
+        return MESH_KIND_FRAGMENT;
+    case PACKET_RECORD:
+        return MESH_KIND_RECORD;
+    default:
+        return 0;
     }
 }
 
-/*@ requires from <= to <= 4096;
-    requires \valid_read(p + (from .. to - 1));
-    assigns \nothing;
-    ensures \result == 0 || \result == 1;
-    ensures \result == 1 <==>
-      (\forall integer i; from <= i < to ==> p[i] == 0); */
-static int mesh_range_is_zero(const uint8_t *p, uint32_t from, uint32_t to)
+static const uint8_t padding[71] = {0};
+
+void mesh_probe_encode(uint8_t *out, const uint8_t *na, const uint8_t *commitment)
 {
-    /*@ loop invariant from <= i <= to;
-        loop invariant \forall integer j; from <= j < i ==> p[j] == 0;
-        loop assigns i;
-        loop variant to - i; */
-    for (uint32_t i = from; i < to; i++) {
-        if (p[i] != 0) {
-            return 0;
-        }
+    wire_Probe m = {.nonce = PB_BYTES(na, 32),
+                    .commitment = PB_BYTES(commitment, 48),
+                    .padding = PB_BYTES(padding, 71)};
+    (void)packet_write_Probe(&m, out, MESH_PROBE_SIZE);
+}
+
+void mesh_cookie_encode(uint8_t *out, const uint8_t *na, const uint8_t *commitment,
+                        const uint8_t *generation, const uint8_t *tag)
+{
+    wire_Cookie m = {.nonce = PB_BYTES(na, 32),
+                     .commitment = PB_BYTES(commitment, 48),
+                     .generation = PB_BYTES(generation, 8),
+                     .tag = PB_BYTES(tag, 48),
+                     .padding = PB_BYTES(padding, 11)};
+    (void)packet_write_Cookie(&m, out, MESH_PROBE_SIZE);
+}
+
+mesh_status mesh_admission_read(const uint8_t *d, uint32_t len, uint8_t kind,
+                                mesh_admission *out)
+{
+    if (kind == MESH_KIND_PROBE) {
+        wire_Probe_reader r;
+        if (!packet_read_Probe(&r, d, len) ||
+            packet_size(r.src_len, PACKET_PROBE) != MESH_PROBE_SIZE || r.nonce.len != 32 ||
+            r.commitment.len != 48 || !pb_equal(r.padding, padding, 71))
+            return MESH_REJECT;
+        *out = (mesh_admission){r.nonce.data, r.commitment.data, NULL, NULL};
+    } else {
+        wire_Cookie_reader r;
+        if (kind != MESH_KIND_COOKIE || !packet_read_Cookie(&r, d, len) ||
+            packet_size(r.src_len, PACKET_COOKIE) != MESH_PROBE_SIZE || r.nonce.len != 32 ||
+            r.commitment.len != 48 || r.generation.len != 8 || r.tag.len != 48 ||
+            !pb_equal(r.padding, padding, 11))
+            return MESH_REJECT;
+        *out =
+            (mesh_admission){r.nonce.data, r.commitment.data, r.generation.data, r.tag.data};
     }
-    return 1;
+    return MESH_OK;
+}
+
+mesh_status mesh_probe_check(const uint8_t *d, uint32_t len)
+{
+    mesh_admission a;
+    return mesh_admission_read(d, len, MESH_KIND_PROBE, &a);
+}
+mesh_status mesh_cookie_check(const uint8_t *d, uint32_t len)
+{
+    mesh_admission a;
+    return mesh_admission_read(d, len, MESH_KIND_COOKIE, &a);
 }
 
 uint16_t mesh_flight_length(uint8_t flight)
@@ -86,145 +104,56 @@ mesh_status mesh_fragment_geometry(uint32_t total, uint32_t index, uint32_t coun
     return length == want ? MESH_OK : MESH_REJECT;
 }
 
-uint8_t mesh_datagram_kind(const uint8_t *d, uint32_t len)
+mesh_status mesh_fragment_encode(uint8_t *out, uint32_t *written, uint8_t flight,
+                                 uint8_t index, const uint8_t *logical, uint32_t len,
+                                 const uint8_t *na, const uint8_t *commitment,
+                                 const uint8_t *generation, const uint8_t *tag)
 {
-    if (len < 5 || len > MESH_UDP_CAP || !mesh_has_magic(d)) {
-        return 0;
-    }
-    uint8_t kind = d[4];
-    return (kind >= MESH_KIND_PROBE && kind <= MESH_KIND_RECORD) ? kind : 0;
-}
-
-/*@ requires \valid_read(d + (0 .. 159));
-    assigns \nothing;
-    ensures \result == 0 || \result == 1;
-    ensures \result == 1 ==> d[4] == kind && d[5] == 1 &&
-      mesh_be16(d + 6) == 4749; */
-static int mesh_initial_prefix(const uint8_t *d, uint8_t kind)
-{
-    return mesh_has_magic(d) && d[4] == kind && d[5] == 1 &&
-           mesh_get_u16(d + 6) == 4749;
-}
-
-mesh_status mesh_probe_check(const uint8_t *d, uint32_t len)
-{
-    if (len != MESH_PROBE_SIZE || !mesh_initial_prefix(d, MESH_KIND_PROBE)) {
+    uint32_t off = (uint32_t)index * MESH_FLIGHT_CHUNK;
+    if (len != mesh_flight_length(flight) || off >= len)
         return MESH_REJECT;
-    }
-    return mesh_range_is_zero(d, 88, 160) ? MESH_OK : MESH_REJECT;
-}
-
-mesh_status mesh_cookie_check(const uint8_t *d, uint32_t len)
-{
-    if (len != MESH_PROBE_SIZE || !mesh_initial_prefix(d, MESH_KIND_COOKIE)) {
+    uint32_t n = len - off;
+    if (n > MESH_FLIGHT_CHUNK)
+        n = MESH_FLIGHT_CHUNK;
+    wire_Fragment m = {.flight = flight,
+                       .index = index,
+                       .nonce = PB_BYTES(na, 32),
+                       .commitment = PB_BYTES(commitment, 48),
+                       .payload = PB_BYTES(logical + off, n)};
+    if (flight == 1) {
+        m.generation = PB_BYTES(generation, 8);
+        m.tag = PB_BYTES(tag, 48);
+    } else if (!mesh_is_zero(generation, 8) || !mesh_is_zero(tag, 48))
         return MESH_REJECT;
-    }
-    return mesh_range_is_zero(d, 144, 160) ? MESH_OK : MESH_REJECT;
-}
-
-void mesh_probe_encode(uint8_t *out, const uint8_t *na,
-                     const uint8_t *commitment)
-{
-    mesh_put_magic(out);
-    out[4] = MESH_KIND_PROBE;
-    out[5] = 1;
-    mesh_put_u16(out + 6, 4749);
-    mesh_copy(out + MESH_PROBE_NA_OFFSET, na, MESH_NONCE_SIZE);
-    mesh_copy(out + MESH_PROBE_COMMITMENT_OFFSET, commitment, MESH_HASH_SIZE);
-    mesh_zero_range(out, 88, 160);
-}
-
-void mesh_cookie_encode(uint8_t *out, const uint8_t *na,
-                      const uint8_t *commitment, const uint8_t *generation,
-                      const uint8_t *tag)
-{
-    mesh_put_magic(out);
-    out[4] = MESH_KIND_COOKIE;
-    out[5] = 1;
-    mesh_put_u16(out + 6, 4749);
-    mesh_copy(out + MESH_PROBE_NA_OFFSET, na, MESH_NONCE_SIZE);
-    mesh_copy(out + MESH_PROBE_COMMITMENT_OFFSET, commitment, MESH_HASH_SIZE);
-    mesh_copy(out + MESH_COOKIE_GENERATION_OFFSET, generation,
-            MESH_GENERATION_SIZE);
-    mesh_copy(out + MESH_COOKIE_TAG_OFFSET, tag, MESH_HASH_SIZE);
-    mesh_zero_range(out, 144, 160);
+    *written = packet_write_Fragment(&m, out, MESH_FRAGMENT_MAX_SIZE);
+    return *written ? MESH_OK : MESH_REJECT;
 }
 
 mesh_status mesh_fragment_decode(const uint8_t *d, uint32_t len, mesh_fragment *out)
 {
-    if (len < MESH_FRAGMENT_HEADER_SIZE || len > MESH_UDP_CAP ||
-        !mesh_has_magic(d) || d[4] != MESH_KIND_FRAGMENT) {
+    wire_Fragment_reader r;
+    if (len > MESH_FRAGMENT_MAX_SIZE || !packet_read_Fragment(&r, d, len) || r.flight < 1 ||
+        r.flight > 4 || r.nonce.len != 32 || r.commitment.len != 48 ||
+        (r.flight == 1 ? (r.generation.len != 8 || r.tag.len != 48)
+                       : (r.generation.len || r.tag.len)))
         return MESH_REJECT;
-    }
-    uint8_t flight = d[5];
-    uint8_t index = d[6];
-    uint8_t count = d[7];
-    uint16_t total = mesh_get_u16(d + 8);
-    uint16_t length = mesh_get_u16(d + 10);
-    if (flight < 1 || flight > 4 || total != mesh_flight_length(flight)) {
+    uint16_t total = mesh_flight_length((uint8_t)r.flight);
+    uint32_t count = (total + MESH_FLIGHT_CHUNK - 1) / MESH_FLIGHT_CHUNK;
+    if (r.index >= count)
         return MESH_REJECT;
-    }
-    if (len - MESH_FRAGMENT_HEADER_SIZE != length) {
+    uint32_t n = total - r.index * MESH_FLIGHT_CHUNK;
+    if (r.payload.len != (n < MESH_FLIGHT_CHUNK ? n : MESH_FLIGHT_CHUNK))
         return MESH_REJECT;
-    }
-    if (mesh_fragment_geometry(total, index, count, length, MESH_FLIGHT_CAP) !=
-        MESH_OK) {
-        return MESH_REJECT;
-    }
-    if (flight != 1 && !mesh_range_is_zero(d, MESH_FRAGMENT_GENERATION_OFFSET,
-                                           MESH_FRAGMENT_HEADER_SIZE)) {
-        return MESH_REJECT;
-    }
-    out->flight = flight;
-    out->index = index;
-    out->count = count;
-    out->total = total;
-    out->payload_len = length;
-    return MESH_OK;
-}
-
-mesh_status mesh_fragment_header_encode(uint8_t *out, uint8_t flight,
-                                    uint8_t index, const uint8_t *na,
-                                    const uint8_t *commitment,
-                                    const uint8_t *generation,
-                                    const uint8_t *tag, mesh_fragment *info)
-{
-    if (flight < 1 || flight > 4) {
-        return MESH_REJECT;
-    }
-    uint32_t total = mesh_flight_length(flight);
-    uint32_t count = (total + (MESH_CHUNK - 1)) / MESH_CHUNK;
-    if (index >= count) {
-        return MESH_REJECT;
-    }
-    uint32_t rest = total - (uint32_t)index * MESH_CHUNK;
-    uint32_t length = rest < MESH_CHUNK ? rest : MESH_CHUNK;
-    if (flight != 1 && (!mesh_is_zero(generation, MESH_GENERATION_SIZE) ||
-                        !mesh_is_zero(tag, MESH_HASH_SIZE))) {
-        return MESH_REJECT;
-    }
-    info->flight = flight;
-    info->index = index;
-    info->count = (uint8_t)count;
-    info->total = (uint16_t)total;
-    info->payload_len = (uint16_t)length;
-    mesh_put_magic(out);
-    out[4] = MESH_KIND_FRAGMENT;
-    out[5] = flight;
-    out[6] = index;
-    out[7] = (uint8_t)count;
-    mesh_put_u16(out + 8, (uint16_t)total);
-    mesh_put_u16(out + 10, (uint16_t)length);
-    mesh_copy(out + MESH_FRAGMENT_NA_OFFSET, na, MESH_NONCE_SIZE);
-    mesh_copy(out + MESH_FRAGMENT_COMMITMENT_OFFSET, commitment, MESH_HASH_SIZE);
-    mesh_copy(out + MESH_FRAGMENT_GENERATION_OFFSET, generation,
-            MESH_GENERATION_SIZE);
-    mesh_copy(out + MESH_FRAGMENT_TAG_OFFSET, tag, MESH_HASH_SIZE);
-    /*@ assert header_written: out[4] == 3 && out[5] == flight &&
-          out[6] == index && out[7] == count &&
-          mesh_be16(out + 8) == total && mesh_be16(out + 10) == length; */
-    /*@ assert info_kept: info->flight == flight && info->index == index &&
-          info->count == count; */
+    *out = (mesh_fragment){.flight = (uint8_t)r.flight,
+                           .index = (uint8_t)r.index,
+                           .count = (uint8_t)count,
+                           .total = total,
+                           .payload_len = (uint16_t)r.payload.len,
+                           .nonce = r.nonce.data,
+                           .commitment = r.commitment.data,
+                           .generation = r.generation.data,
+                           .tag = r.tag.data,
+                           .payload = r.payload.data};
     return MESH_OK;
 }
 
@@ -251,61 +180,80 @@ mesh_status mesh_record_fields_check(uint8_t type, uint8_t direction,
     if (type == MESH_RECORD_CLOSE) {
         return plaintext_len == 1 ? MESH_OK : MESH_REJECT;
     }
-    return (plaintext_len > MESH_DATA_HEADER_SIZE &&
-            plaintext_len <= MESH_DATA_HEADER_SIZE + MESH_CHUNK)
+    return (plaintext_len > 0 && plaintext_len <= MESH_DATA_HEADER_SIZE + MESH_CHUNK)
                ? MESH_OK
                : MESH_REJECT;
 }
 
-mesh_status mesh_record_header_encode(uint8_t *out, uint8_t type,
-                                  uint8_t direction, const uint8_t *sid,
-                                  uint64_t number, uint32_t plaintext_len,
-                                  uint64_t limit)
+// Leave the last bytes field open so the AEAD writes directly into it.
+uint32_t mesh_record_prefix(uint8_t *out, uint8_t type, uint8_t direction, const uint8_t *sid,
+                            uint64_t number, uint32_t plaintext_len, uint64_t limit)
 {
-    if (mesh_record_fields_check(type, direction, number, plaintext_len,
-                               limit) != MESH_OK) {
+    if (mesh_record_fields_check(type, direction, number, plaintext_len, limit) != MESH_OK)
+        return 0;
+    wire_Record m = {.record_type = (wire_RecordType)type,
+                     .sender = (wire_Sender)(direction + 1u),
+                     .session = PB_BYTES(sid, 48),
+                     .number = number};
+    // Reserve the last field for direct AEAD output. Its size must also
+    // be counted in the enclosing Packet.record length before sealing.
+    uint32_t sealed = plaintext_len + MESH_AEAD_TAG_SIZE + mesh_control_overhead(type);
+    size_t body = wire_Record_size(&m) + 1u + gremlin_varint32_size(sealed) + sealed;
+    if (body + 3u > sealed + MESH_RECORD_HEADER_SIZE)
+        return 0;
+    size_t off = gremlin_varint32_encode_at(out, 0, (PACKET_RECORD << 3) | 2u);
+    off = gremlin_varint32_encode_at(out, off, (uint32_t)body);
+    off = wire_Record_encode_at(&m, out, off);
+    off = gremlin_varint32_encode_at(out, off, (5u << 3) | 2u);
+    return (uint32_t)gremlin_varint32_encode_at(out, off, sealed);
+}
+
+mesh_status mesh_record_read(const uint8_t *d, uint32_t len, mesh_record *out)
+{
+    wire_Record_reader r;
+    if (len > MESH_UDP_CAP || !packet_read_Record(&r, d, len) || r.record_type == 0 ||
+        r.record_type > MESH_RECORD_CLOSE || r.sender < 1 || r.sender > 2 ||
+        r.session.len != 48 || r.sealed.len < MESH_AEAD_TAG_SIZE ||
+        r.sealed.data + r.sealed.len != d + len)
         return MESH_REJECT;
-    }
-    mesh_put_magic(out);
-    out[4] = MESH_KIND_RECORD;
-    out[5] = type;
-    out[6] = direction;
-    out[7] = 0;
-    mesh_copy(out + MESH_RECORD_SID_OFFSET, sid, MESH_SID_SIZE);
-    mesh_put_u64(out + MESH_RECORD_NUMBER_OFFSET, number);
-    mesh_put_u16(out + 64, (uint16_t)plaintext_len);
+    uint32_t overhead = MESH_AEAD_TAG_SIZE + mesh_control_overhead((uint8_t)r.record_type);
+    if (r.sealed.len < overhead)
+        return MESH_REJECT;
+    *out = (mesh_record){.type = (uint8_t)r.record_type,
+                         .direction = (uint8_t)(r.sender - 1u),
+                         .number = r.number,
+                         .plaintext_len = (uint16_t)(r.sealed.len - overhead),
+                         .sid = r.session.data,
+                         .sealed = r.sealed.data};
     return MESH_OK;
 }
 
-mesh_status mesh_record_decode(const uint8_t *d, uint32_t len,
-                           const uint8_t *expected_sid,
-                           uint8_t expected_direction, uint64_t limit,
-                           mesh_record *out)
+mesh_status mesh_record_meta(const uint8_t *d, uint32_t len, uint8_t *sid, uint64_t *number)
 {
-    if (len < MESH_RECORD_OVERHEAD || len > MESH_UDP_CAP || !mesh_has_magic(d) ||
-        d[4] != MESH_KIND_RECORD || d[7] != 0) {
+    mesh_record r;
+    if (mesh_record_read(d, len, &r) != MESH_OK)
         return MESH_REJECT;
-    }
-    uint8_t type = d[5];
-    uint8_t direction = d[6];
-    uint64_t number = mesh_get_u64(d + MESH_RECORD_NUMBER_OFFSET);
-    uint16_t length = mesh_get_u16(d + 64);
-    if (direction != expected_direction ||
-        !mesh_equal(d + MESH_RECORD_SID_OFFSET, expected_sid, MESH_SID_SIZE)) {
-        return MESH_REJECT;
-    }
-    if (len - MESH_RECORD_OVERHEAD != length) {
-        return MESH_REJECT;
-    }
-    if (mesh_record_fields_check(type, direction, number, length, limit) !=
-        MESH_OK) {
-        return MESH_REJECT;
-    }
-    out->type = type;
-    out->direction = direction;
-    out->number = number;
-    out->plaintext_len = length;
+    mesh_copy(sid, r.sid, 48);
+    *number = r.number;
     return MESH_OK;
+}
+
+mesh_status mesh_record_decode(const uint8_t *d, uint32_t len, const uint8_t *expected_sid,
+                               uint8_t expected_direction, uint64_t limit, mesh_record *out)
+{
+    if (mesh_record_read(d, len, out) != MESH_OK || out->direction != expected_direction ||
+        !mesh_equal(out->sid, expected_sid, 48))
+        return MESH_REJECT;
+    return mesh_record_fields_check(out->type, out->direction, out->number,
+                                    out->plaintext_len, limit);
+}
+
+int mesh_is_path_sample(const uint8_t *pt, uint32_t len)
+{
+    wire_PathSample_reader r;
+    return len <= MESH_RECORD_MAX_PLAINTEXT && PB_READ(PathSample, r, pt, len) &&
+           (r.channel == MESH_CHANNEL_PATH_PING || r.channel == MESH_CHANNEL_PATH_PONG) &&
+           r.nonce.len == 16;
 }
 
 void mesh_nonce(uint8_t *out, const uint8_t *iv, uint64_t number)
@@ -328,61 +276,69 @@ void mesh_nonce(uint8_t *out, const uint8_t *iv, uint64_t number)
     }
 }
 
-mesh_status mesh_data_decode(const uint8_t *pt, uint32_t len,
-                         uint64_t packet_number, uint64_t limit, uint32_t mtu,
-                         mesh_data *out)
+mesh_status mesh_data_decode(const uint8_t *pt, uint32_t len, uint64_t packet_number,
+                             uint64_t limit, uint32_t mtu, mesh_data *out)
 {
-    if (len <= MESH_DATA_HEADER_SIZE || len > MESH_DATA_HEADER_SIZE + MESH_CHUNK) {
+    wire_Chunk_reader r;
+    if (len > MESH_DATA_HEADER_SIZE + MESH_CHUNK || !PB_READ(Chunk, r, pt, len) ||
+        r.channel != 1 || !r.total || r.total > MESH_FLIGHT_CAP)
         return MESH_REJECT;
-    }
-    if (pt[0] != 1 || pt[1] != 1) {
+    uint32_t count = (r.total + MESH_CHUNK - 1) / MESH_CHUNK;
+    if (mesh_fragment_geometry(r.total, r.index, count, (uint32_t)r.payload.len, mtu) !=
+            MESH_OK ||
+        r.base >= limit || count > limit - r.base || packet_number < r.base ||
+        packet_number - r.base != r.index)
         return MESH_REJECT;
-    }
-    uint64_t base = mesh_get_u64(pt + 2);
-    uint16_t total = mesh_get_u16(pt + 10);
-    uint8_t index = pt[12];
-    uint8_t count = pt[13];
-    if (mesh_fragment_geometry(total, index, count, len - MESH_DATA_HEADER_SIZE,
-                             mtu) != MESH_OK) {
-        return MESH_REJECT;
-    }
-    if (base >= limit || count > limit - base) {
-        return MESH_REJECT;
-    }
-    if (packet_number < base || packet_number - base != index) {
-        return MESH_REJECT;
-    }
-    out->base = base;
-    out->total = total;
-    out->index = index;
-    out->count = count;
-    out->payload_len = (uint16_t)(len - MESH_DATA_HEADER_SIZE);
+    *out = (mesh_data){.base = r.base,
+                       .total = (uint16_t)r.total,
+                       .index = (uint8_t)r.index,
+                       .count = (uint8_t)count,
+                       .payload_len = (uint16_t)r.payload.len,
+                       .payload_offset = (uint16_t)(r.payload.data - pt)};
     return MESH_OK;
 }
 
-mesh_status mesh_data_header_encode(uint8_t *out, uint64_t base, uint32_t total,
-                                uint32_t index, uint64_t limit, uint32_t mtu,
-                                mesh_data *info)
+uint32_t mesh_data_encode(uint8_t *out, uint64_t base, const uint8_t *message, uint32_t total,
+                          uint32_t index, uint64_t limit)
 {
-    if (total < 1 || total > MESH_FLIGHT_CAP || total > mtu) {
+    if (!total || total > MESH_FLIGHT_CAP || base >= limit)
+        return 0;
+    uint32_t count = (total + MESH_CHUNK - 1) / MESH_CHUNK;
+    if (index >= count || count > limit - base)
+        return 0;
+    uint32_t n = total - index * MESH_CHUNK;
+    wire_Chunk m = {
+        .channel = 1,
+        .base = base,
+        .total = total,
+        .index = index,
+        .payload = PB_BYTES(message + index * MESH_CHUNK, n < MESH_CHUNK ? n : MESH_CHUNK)};
+    return PB_WRITE(Chunk, m, out, MESH_DATA_HEADER_SIZE + MESH_CHUNK);
+}
+
+mesh_status mesh_single_chunk(const uint8_t *pt, uint32_t len, mesh_data *out)
+{
+    wire_Chunk_reader r;
+    if (len > MESH_DATA_HEADER_SIZE + MESH_CHUNK || !PB_READ(Chunk, r, pt, len) ||
+        r.total > MESH_CHUNK)
         return MESH_REJECT;
-    }
-    uint32_t count = (total + (MESH_CHUNK - 1)) / MESH_CHUNK;
-    if (index >= count || base >= limit || count > limit - base) {
-        return MESH_REJECT;
-    }
-    uint32_t rest = total - index * MESH_CHUNK;
-    uint32_t length = rest < MESH_CHUNK ? rest : MESH_CHUNK;
-    out[0] = 1;
-    out[1] = 1;
-    mesh_put_u64(out + 2, base);
-    mesh_put_u16(out + 10, (uint16_t)total);
-    out[12] = (uint8_t)index;
-    out[13] = (uint8_t)count;
-    info->base = base;
-    info->total = (uint16_t)total;
-    info->index = (uint8_t)index;
-    info->count = (uint8_t)count;
-    info->payload_len = (uint16_t)length;
-    return MESH_OK;
+    return mesh_data_decode(pt, len, r.base, UINT64_MAX, MESH_CHUNK, out);
+}
+
+// Canonical protobuf-delimited TCP records need at most two prefix bytes.
+uint32_t mesh_tcp_prefix(uint8_t *out, uint32_t len)
+{
+    if (len < 5 || len > MESH_UDP_CAP)
+        return 0;
+    return (uint32_t)gremlin_varint32_encode_at(out, 0, len);
+}
+uint32_t mesh_tcp_length(const uint8_t *d, uint32_t n)
+{
+    if (n == 0 || n > 2)
+        return 0;
+    struct gremlin_varint32_decode_result r = gremlin_varint32_decode(d, n);
+    if (r.error != GREMLIN_OK || r.consumed != n || gremlin_varint32_size(r.value) != n ||
+        r.value < 5 || r.value > MESH_UDP_CAP)
+        return 0;
+    return r.value;
 }

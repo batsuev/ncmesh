@@ -1,14 +1,16 @@
 [package]
 name = "mesh"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
+license.workspace = true
+description = "Peer-to-peer secure sessions and multiplexed streams over direct UDP and relays"
 
 [lib]
 name = "mesh"
 path = "rust/lib.rs"
 
 [dependencies]
-aws-lc-sys = "0.47.0"
+aws-lc-sys.workspace = true
 log = { workspace = true }
 tokio = { workspace = true }
 

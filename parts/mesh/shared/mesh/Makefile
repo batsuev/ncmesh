@@ -15,10 +15,10 @@ SRC := src/bytes.c src/tuple.c src/wire.c src/flight.c src/keys.c src/handshake.
 BACKEND := src/backend_awslc.c
 HDR := include/mesh/mesh.h include/mesh/crypto.h src/internal.h
 
-# The backend needs AWS-LC, the libcrypto Station ships. `make awslc` builds it
+# The backend needs AWS-LC. `make awslc` builds it
 # from the source that cargo already downloaded for aws-lc-sys; or point
 # CRYPTO_CFLAGS and CRYPTO_LIBS at another build.
-AWSLC_SRC ?= $(lastword $(sort $(wildcard $(or $(CARGO_HOME),$(HOME)/.cargo)/registry/src/*/aws-lc-sys-*/aws-lc)))
+AWSLC_SRC ?= $(lastword $(sort $(wildcard $(or $(CARGO_HOME),$(HOME)/.cargo)/registry/src/*/aws-lc-sys-0.47.0/aws-lc)))
 AWSLC := $(BUILD)/awslc
 CRYPTO_CFLAGS ?= -I$(AWSLC_SRC)/include
 CRYPTO_LIBS ?= $(AWSLC)/crypto/libcrypto.a -lpthread
@@ -71,7 +71,7 @@ test: $(SRC) $(BACKEND) $(HDR) tests/test_mesh.c $(if $(findstring $(AWSLC)/cryp
 		tests/test_mesh.c $(SRC) $(BACKEND) $(CRYPTO_LIBS)
 	$(BUILD)/test_mesh
 
-# AddressSanitizer + UndefinedBehaviorSanitizer suite (used in CI).
+# AddressSanitizer + UndefinedBehaviorSanitizer suite.
 test-asan: $(SRC) $(BACKEND) $(HDR) tests/test_mesh.c $(if $(findstring $(AWSLC)/crypto/libcrypto.a,$(CRYPTO_LIBS)),$(AWSLC)/crypto/libcrypto.a) | $(BUILD)/tmp
 	$(CC) $(CFLAGS) $(CRYPTO_CFLAGS) -O1 -g -fno-omit-frame-pointer \
 		-fsanitize=address,undefined -fno-sanitize-recover=all \

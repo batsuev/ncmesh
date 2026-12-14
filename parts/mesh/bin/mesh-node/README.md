@@ -1,39 +1,47 @@
 # mesh-node
 
-Standalone NormaCore mesh peer binary driving the verified R1 post-quantum
-secure channel (`ML-KEM-768` + `ML-DSA-65` + `ChaCha20-Poly1305`), durable
-atomic sequence/floor persistence, `"MRY\0"` untrusted relay discovery, automatic
-`PATH_CHALLENGE` / `PATH_RESPONSE` direct-UDP upgrade, and `1..=8192`-byte
-multi-chunk `DATA` framing.
+Run a peer with a persistent identity. Each peer needs its own state directory.
+Keep the seed file private. The public key can be shared with another peer.
 
-## Building
+## Run two peers on loopback
 
-```bash
-cargo build --release -p mesh-node
+From the repository root, build the binaries and generate two identities.
+
+```sh
+cargo build --locked -p mesh-node -p mesh-relay
+./target/debug/mesh-node keygen --state-dir target/demo/a --out-pub target/demo/a.pub
+./target/debug/mesh-node keygen --state-dir target/demo/b --out-pub target/demo/b.pub
 ```
 
-## Quick Start (Two Nodes Through a Standalone `mesh-relay`)
+Open two terminals at the repository root. Start the first peer in one.
 
-```bash
-# 1. Generate durable ML-DSA-65 identities
-./target/release/mesh-node keygen --state-dir /tmp/node-a --out-pub /tmp/a.pub
-./target/release/mesh-node keygen --state-dir /tmp/node-b --out-pub /tmp/b.pub
-
-# 2. Start the untrusted relay on a server (Tier-2 UDP + Tier-3 TCP fallback)
-./target/release/mesh-relay --listen 0.0.0.0:47620 --tcp-listen 0.0.0.0:47620
-
-# 3. Start both nodes (Tier 1 Direct UDP > Tier 2 Relayed UDP > Tier 3 Relayed TCP)
-./target/release/mesh-node run \
-  --state-dir /tmp/node-a \
-  --relay 127.0.0.1:47620 \
-  --tcp-relay 127.0.0.1:47620 \
-  --peer /tmp/b.pub \
-  --send-message "hello from node-a"
-
-./target/release/mesh-node run \
-  --state-dir /tmp/node-b \
-  --relay 127.0.0.1:47620 \
-  --tcp-relay 127.0.0.1:47620 \
-  --peer /tmp/a.pub \
-  --send-message "hello from node-b"
+```sh
+./target/debug/mesh-node run --state-dir target/demo/a \
+  --listen 127.0.0.1:47611 --no-default-relays \
+  --peer target/demo/b.pub@127.0.0.1:47612 --send-message "hello from A"
 ```
+
+Start the second in the other terminal.
+
+```sh
+./target/debug/mesh-node run --state-dir target/demo/b \
+  --listen 127.0.0.1:47612 --no-default-relays \
+  --peer target/demo/a.pub@127.0.0.1:47611 --send-message "hello from B"
+```
+
+Look for `transport=Direct(...)` and incoming `MESSAGE` lines on both peers.
+Press Ctrl+C in each terminal when finished. The example uses disposable
+state under `target/`, which Cargo can clean.
+
+## Try a relay
+
+Start a relay in a third terminal.
+
+```sh
+./target/debug/mesh-relay --listen 127.0.0.1:47620
+```
+
+For each peer, remove the `@127.0.0.1:PORT` suffix from its `--peer` value
+and add `--relay 127.0.0.1:47620 --relay-only`. Omit `--relay-only` on both
+peers to let them probe direct paths. The [relay guide](../mesh-relay/README.md)
+also covers TCP and multiple relays.

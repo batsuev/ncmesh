@@ -1,6 +1,6 @@
 # mesh-bench
 
-Reproducible head-to-head benchmark binary comparing NormaCore's post-quantum,
+Reproducible head-to-head benchmark binary comparing post-quantum,
 formally verified **`mesh` (R1)** and **`mesh-relay` (`"MRY\0"`)** against
 **WireGuard (`Noise_IK` + Type-4 `ChaCha20-Poly1305`)** and **Raw Plaintext UDP**
 on the same CPU and `aws-lc-sys 0.47` cryptographic backend.
@@ -53,7 +53,7 @@ cargo run --release -p mesh-bench -- --quick
 
 ## Wire Comparison (`tcpdump` / Wireshark Inspection & Protocol Tradeoffs)
 
-| Property | WireGuard | NormaCore `mesh` + `mesh-relay` |
+| Property | WireGuard | `mesh` + `mesh-relay` |
 |---|---|---|
 | **Wire identification** | 4-byte LE type (`1..4`) | `"MR1\0"` (session/handshake) & `"MRY\0"` (untrusted relay) |
 | **Key exchange & auth** | Classical `X25519` (`Noise_IKpsk2`) | Post-quantum `ML-KEM-768` + `ML-DSA-65` (4-flight signed KEM) |

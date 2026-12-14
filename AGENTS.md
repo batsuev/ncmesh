@@ -1,0 +1,35 @@
+# Mesh development
+
+## Ownership
+
+- Work from the Cargo workspace root. The reusable `mesh` crate lives in
+  `parts/mesh/shared/mesh`. Keep it usable as a path dependency without
+  sibling repositories, app runtimes or CLI dependencies.
+- The C11 core owns wire codecs and protocol state transitions. Rust owns
+  sockets, persistence, async services and stream scheduling. Keep parsing
+  rules in one place. A C ABI change also needs the Rust declarations in
+  `rust/sys.rs`, layout checks in `rust/ffi_check.c` and wrapper tests.
+- Keep command-line tools under `parts/mesh/bin`, language adapters under
+  `bindings` and apps under `clients`. Put client code in `clients/shared`
+  once multiple apps use it. The app directories and `protobufs/mesh` are
+  placeholders.
+- Track `Cargo.lock`. The AWS-LC include path in the core build script is
+  versioned. Check both the Cargo and standalone C builds when changing it.
+
+## Behavior to preserve
+
+- Direct UDP must work with zero relays. Also cover relay bootstrap, switching
+  to a faster path, and recovery after a path fails. In relay-only mode, check
+  that peers send neither direct probes nor direct address hints.
+- Check wire changes against the 1,200-byte UDP limit, relay overhead and
+  the stream receive window. Keep the C and Rust constants in sync.
+- Use temporary state directories for tests. Keep identity seeds, invite
+  secrets and peer metadata out of logs, fixtures and commits.
+
+## Verification
+
+Run the smallest relevant test during development, then `make check` for
+a workspace change. See [CONTRIBUTING.md](CONTRIBUTING.md) for individual
+targets and the separate Frama-C and Tamarin commands. Report which checks
+ran and any skipped proof work. Inspect `git diff --check` and the file list
+before committing.

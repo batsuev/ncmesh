@@ -1,0 +1,11 @@
+/target/
+node_modules/
+.crypto_seed
+.env
+.env.local
+.DS_Store
+*.log
+.store.lock
+identity.pub
+peers/
+__pycache__/

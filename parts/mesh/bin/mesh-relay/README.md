@@ -1,6 +1,6 @@
 # mesh-relay
 
-NormaCore peers use `mesh-relay` for UDP/TCP forwarding and endpoint discovery.
+Mesh peers use `mesh-relay` for UDP/TCP forwarding and endpoint discovery.
 Each relay has its own federation signing key. Pass `--state-dir` to keep its
 relay ID across restarts. Endpoint session keys stay with the two peers.
 
@@ -18,8 +18,7 @@ From the repository root:
 cargo build --release -p mesh-relay
 ```
 
-This produces a single self-contained binary at `target/release/mesh-relay` with
-no camera, hardware, Web UI, or NormFS dependencies.
+This produces a single self-contained binary at `target/release/mesh-relay`.
 
 ## Running
 
@@ -43,7 +42,7 @@ no camera, hardware, Web UI, or NormFS dependencies.
 Open UDP (and optional Tier-3 `--tcp-listen` TCP) port `47620` or `443`
 inbound/outbound in your server firewall. `mesh-relay` bridges asymmetrically
 across UDP and TCP (`TCP <-> mesh-relay <-> UDP`), so a peer on a UDP-blocked
-firewall can communicate directly with a Station on UDP/LTE. Every `"MRY\0"`
+firewall can communicate directly with a peer on UDP/LTE. Every `"MRY\0"`
 control and `"MR1\0"` forwarded datagram fits in `<= 1,200` bytes.
 
 ## Running two federated relays
@@ -65,7 +64,7 @@ neighbors and `trunk_forwards` for forwarded trunk datagrams.
 
 ```ini
 [Unit]
-Description=NormaCore Mesh Untrusted UDP Relay & Discovery Node
+Description=Mesh Untrusted UDP Relay & Discovery Node
 After=network-online.target
 Wants=network-online.target
 

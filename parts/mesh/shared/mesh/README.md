@@ -1,10 +1,9 @@
 # mesh
 
-NormaCore's post-quantum peer-to-peer secure channel. Its first layer
+Mesh provides a post-quantum peer-to-peer secure channel. Its first layer
 (`"MR1\0"`) is an authenticated, encrypted session between two endpoints using
 self-certifying `48`-byte identities (`SHA-384(E("mesh-user-id-v1", "ML-DSA-65", pk))`).
-It is meant for every endpoint that talks to a station directly: another
-station, the cockpit, or the cloud. Its second layer (`"MRY\0"`, over Tier-2 UDP
+Its second layer (`"MRY\0"`, over Tier-2 UDP
 or Tier-3 TCP `[u16_be len]` framing) adds open untrusted relay forwarding,
 multi-hop inter-relay trunk routing (`TRUNK_FORWARD`, up to `4` relays end-to-end
 over post-quantum `ML-KEM-768 + ML-DSA-65` authenticated UDP/TCP trunks),
@@ -18,32 +17,25 @@ The protocol is the R1 signed-KEM session profile: a four-flight handshake
 (ML-KEM-768, ML-DSA-65), ChaCha20-Poly1305 records, and rekeying by replacing
 the whole session with a freshly authenticated one.
 
-**Status: integrated into Station and Cockpit (100% user-space, zero OS `tun`/`tap`).** Endpoints derive a domain-isolated
-`"mesh.signing.mldsa65.v1"` ML-DSA-65 subkey from `<seed_dir>/.crypto_seed`
-(`0600`, `O_CREAT | O_EXCL` shared with NormFS), broadcast their `NodeId`
-presence on known/default open relays, dynamically exchange and verify
-`1,952`-byte public keys without central registries, sample end-to-end RTT across direct UDP and eligible UDP/TCP relay circuits,
-recover from a dead path, rekey, close cleanly, and multiplex reliable ordered
-byte streams (`"MST1"`, `PORT_NORMFS = 1`, `PORT_WEB = 2`) over `1..=8,192`-byte
-messages (`make demo`, `cargo test -p mesh -p mesh-relay -p mesh-node -p mesh-test -p station`,
-and `mesh-test --scenario all`). `rust/` wraps this library as the safe Rust
-`mesh` crate (linking workspace `aws-lc-sys 0.47` directly) with `.crypto_seed`
-subkey derivation & peer persistence (`rust/store.rs`), `mesh://` URI & invite
-encoding (`rust/address.rs`), multi-chunk `DATA` reassembly (`rust/chunk.rs`),
-user-space `"MST1"` stream multiplexing (`rust/stream.rs`), and an async
-multi-peer `MeshService` (`rust/service.rs`). Station embeds `MeshStreamMux`
-directly in-process (`software/station/bin/station/src/mesh_server.rs`) to serve
-NormFS and HTTP/WebSocket with zero open inbound TCP/UDP ports, while
-`../../bindings/mesh-napi` + `../../bindings/node` provide an ABI-stable
-Node-API native addon used by `station-cockpit` (Electron). Four separated
-standalone binaries live under `../../bin/`: `mesh-relay` (open UDP/TCP relay,
-multi-hop trunk federation, OSPF Two-Way signed LSA link-state routing, and
-`K = 3` subnet-diverse HRW rendezvous discovery daemon with per-circuit and
-global Mbps/pps ceilings), `mesh-node`
-(peer daemon with `keygen`, `address`, `run`, `proxy`, and `--relay-only`
-transport policy), `mesh-test` (`8`-scenario
-end-to-end verification runner), and `mesh-bench` (WireGuard, Tier-2 1/2/3-hop UDP,
-Tier-3 TCP, `"MST1"` stream, and `NormFS`-over-`mesh` benchmark suite).
+## Rust interface
+
+The `mesh` crate builds the C11 core against AWS-LC. Each endpoint derives a
+domain-separated signing key from `.crypto_seed`. The [durable store](rust/store.rs)
+persists peers and sequence state, and the [address module](rust/address.rs)
+handles `mesh://` URIs and single-use invites.
+
+[MeshService](rust/service.rs) manages discovery, peer connections and path
+selection. Peers exchange public keys during enrollment and verify them against
+their IDs. [MeshStreamMux](rust/stream.rs) provides reliable, ordered byte
+streams over the same session as [chunked messages](rust/chunk.rs) of 1 to
+8,192 bytes.
+
+The [peer](../../bin/mesh-node/README.md) and [relay](../../bin/mesh-relay/README.md)
+guides cover local use and deployment. The [test runner](../../bin/mesh-test/README.md)
+exercises direct links, relay upgrades and fallback. The [benchmarks](../../bin/mesh-bench/README.md)
+compare protocol costs and end-to-end throughput.
+
+## Path selection
 
 Once both peers advertise RTT sampling in authenticated EndpointHints, each
 compares its active path with one alternate at a time. The alternate must
@@ -111,13 +103,11 @@ active route.
 
 `include/mesh/mesh.h` is the interface: plain C11 with no allocation and no
 I/O. Cryptographic primitives are reached only through the functions of
-`include/mesh/crypto.h`, implemented in `src/backend_awslc.c` on AWS-LC, the
-library Station already links. `make awslc` builds it from the source cargo
+`include/mesh/crypto.h`, implemented in `src/backend_awslc.c` on AWS-LC. `make awslc` builds it from the source cargo
 downloaded for `aws-lc-sys`.
 
 The signing key is a 32-byte ML-DSA-65 seed. A link keeps its own copy until
 `mesh_link_wipe`; the lower-level handshake functions take it per call.
-Nothing depends on NormFS for signing.
 
 | Part | Contents |
 |---|---|
@@ -205,7 +195,7 @@ forged M1s, cross-route M1 replays and cross-peer nonce collisions. For path
 validation: canonical route decode round-trips and tamper checks, off-path
 reflection resistance, live-probe non-eviction under spoofed floods, delayed
 packet anti-rollback watermarks, previous-session isolation, spoofed-source
-`READY` resistance, proactive `mesh_link_probe_path` migration, and rekeying
+`READY` resistance, proactive `mesh_link_probe_path` probes, and rekeying
 over a migrated route. For link controls: side-B soft-limit `REKEY_REQUEST`
 triggering side-A `mesh_link_connect_due` with a four-send retry cap,
 previous-session isolation for `REKEY_REQUEST` and `CLOSE`, and authenticated
@@ -216,7 +206,7 @@ floor.
 generate keys, connect all three pairs over unconnected UDP sockets via
 `mesh_hub_receive`, exchange messages, rebind one peer's UDP socket to a fresh
 ephemeral port mid-session, validate the new route with `PATH_CHALLENGE` /
-`PATH_RESPONSE`, and exchange post-migration messages. Second, two processes
+`PATH_RESPONSE`, and exchange messages on the new route. Second, two processes
 with no initial peer addresses discover each other and bootstrap an R1 session
 through an untrusted `"MRY\0"` relay process, then probe the discovered direct
 UDP route and migrate off the relay onto direct peer-to-peer UDP. They run
@@ -239,16 +229,15 @@ authentication and secrecy over an untrusted relay, and off-path victim safety
 under poisoned discovery. `proofs/lifecycle.spthy` models sequence-floor
 anti-rollback, node-wide multi-key AEAD verification horizons, and suspend-aware
 session expiry. `proofs/enroll.spthy` models `.crypto_seed` subkey isolation
-against sibling `"normfs.signing.mldsa65.v1"` key compromise, `"MRP\0"` cookie
+against compromise of another signing subkey, `"MRP\0"` cookie
 return-routability, self-certifying `NodeId == H(pk)` key-substitution
 resistance (plus the `R2` negative-control witness when the hash check is
 omitted), and single-use invite authentication and burn-after-R1.
-`proofs/stream.spthy` models `"MST1"` stream multiplexing (`PORT_NORMFS = 1`,
-`PORT_WEB = 2`), proving per-stream and per-port data/reply authenticity and
+`proofs/stream.spthy` models `"MST1"` stream multiplexing (ports 1 and 2), proving per-stream and per-port data/reply authenticity and
 isolation, role-parity collision freedom, tombstone duplicate-SYN rejection
 (plus the negative-control witness when tombstones are omitted), and
 post-close delivery blocking. `proofs/federation.spthy` models multi-hop
-inter-relay federation across three relays (`Client A -> R1 -> R2 -> R3 -> Station B`),
+inter-relay federation across three relays (`Client A -> R1 -> R2 -> R3 -> Client B`),
 proving OSPF Two-Way signed LSA route-hijack prevention (plus the one-way LSA
 hijack negative-control witness when mutual two-way adjacency checks are
 omitted), signed client-presence home-relay authenticity, strict `hop_ttl`
@@ -258,8 +247,7 @@ across all 7 theories).
 
 ## Running the checks
 
-Everything is run by hand on a developer machine. Nothing here runs in CI:
-the proof needs more compute than the CI runners have. Run `make test` and
+Run these commands from `parts/mesh/shared/mesh`. Run `make test` and
 `make smoke` before pushing a change to `src/` or `include/`, and
 `make symbolic` after a change to `proofs/`.
 
@@ -267,7 +255,7 @@ Tools, with the versions last used:
 
 | For | Tools |
 |---|---|
-| `make lib`, `make test` | a C11 compiler, CMake, Ninja, and the AWS-LC source that cargo downloads for `aws-lc-sys` (build Station once, or set `AWSLC_SRC`) |
+| `make lib`, `make test` | a C11 compiler, CMake, Ninja, and the AWS-LC source that cargo downloads for `aws-lc-sys` (run `cargo build -p mesh` once, or set `AWSLC_SRC`) |
 | `make prove`, `make smoke` | Frama-C 32.1 with WP, Why3 1.8.2, Alt-Ergo 2.6.3, Z3 4.16.0, cvc5 1.3.4 |
 | `make symbolic` | Tamarin 1.12.0 and Maude 3.5.1 on `PATH`, or `TAMARIN=/path/to/tamarin-prover` |
 
@@ -362,8 +350,8 @@ including the AWS-LC build.
 - The session rules implemented are the ones listed above. Key-permission
   leases, policy epochs and the durable sequence store are not implemented;
   the caller must reserve handshake sequence numbers durably.
-- The DATA envelope is R1's inner-IP adapter kind. Station will need its own
-  message adapter, which is outside the existing protocol models.
+- The DATA envelope is R1's inner-IP adapter kind. Application-specific
+  adapters are outside the existing protocol models.
 
 ## Layout
 
@@ -372,7 +360,7 @@ include/mesh/mesh.h   interface and contracts
 include/mesh/crypto.h the primitives the library calls
 src/                  implementation and loop invariants
 tests/                executable tests
-tools/mesh-demo.c     multi-peer UDP mesh, relay and port migration demo
+tools/mesh-demo.c     multi-peer UDP mesh, relay and port change demo
 proofs/               Tamarin models
 rust/                 safe Rust crate (`mesh`) and C/Rust FFI layout checks
 build.rs              Cargo C11 build against workspace aws-lc-sys headers

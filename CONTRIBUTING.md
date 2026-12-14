@@ -30,3 +30,15 @@ lists the proof tools and expected runtimes. These jobs run separately from
 Describe the observable behavior, compatibility impact and checks you ran.
 When reporting proof results, include the targets and counts. Keep private
 keys, state directories, invite URLs and generated files out of patches.
+
+## GitHub checks
+
+Pull requests and pushes to `main` run the Rust and Node suites on Linux
+x86-64, Linux ARM64 and macOS ARM64. Linux x86-64 also runs lint, the C
+sanitizers and simulator configuration checks. The full container lab and
+proof suites run separately.
+
+The dependency audit checks `Cargo.lock` on dependency changes, pushes to
+`main` and every Monday. Dependabot checks Cargo, pinned GitHub Actions and
+the simulator base image weekly. Add an npm entry when the Node package
+first takes an external dependency.

@@ -1035,10 +1035,7 @@ fn is_valid_relay_hint_addr(addr: SocketAddr, route_ip: Option<IpAddr>) -> bool 
         return false;
     }
     let canon = canonicalize_socket_addr(addr);
-    if route_ip.is_none_or(is_global_wan_ip) && !is_global_wan_ip(canon.ip()) {
-        return false;
-    }
-    true
+    is_global_wan_ip(canon.ip()) || route_ip.is_some_and(|ip| !is_global_wan_ip(ip))
 }
 
 /// Sanitizes a reflexive `direct_addr` reported in `PEERS` by an untrusted relay.

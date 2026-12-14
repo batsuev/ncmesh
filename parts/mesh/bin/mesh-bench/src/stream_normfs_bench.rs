@@ -55,6 +55,8 @@ fn percentile_us(sorted_ns: &[u128], p: f64) -> f64 {
 enum TransportMode {
     DirectUdp,
     UdpRelay,
+    UdpRelay2Hop,
+    UdpRelay3Hop,
     TcpRelay,
 }
 
@@ -68,8 +70,8 @@ struct ConnectedMuxPair {
     mux_b: MeshStreamMux,
     join_b: tokio::task::JoinHandle<()>,
     id_b: mesh::NodeId,
-    relay_stop: Option<oneshot::Sender<()>>,
-    relay_join: Option<tokio::task::JoinHandle<Result<mesh_relay::RelayStatsSnapshot>>>,
+    relay_stops: Vec<oneshot::Sender<()>>,
+    relay_joins: Vec<tokio::task::JoinHandle<Result<mesh_relay::RelayStatsSnapshot>>>,
 }
 
 impl ConnectedMuxPair {
@@ -80,10 +82,10 @@ impl ConnectedMuxPair {
         self.handle_b.shutdown().await;
         let _ = self.join_a.await;
         let _ = self.join_b.await;
-        if let Some(stop) = self.relay_stop {
+        for stop in self.relay_stops {
             let _ = stop.send(());
         }
-        if let Some(rj) = self.relay_join {
+        for rj in self.relay_joins {
             let _ = rj.await;
         }
     }
@@ -107,42 +109,88 @@ fn make_ordered_dirs() -> Result<(TempDir, PublicKey, TempDir, PublicKey)> {
 
 async fn setup_mux_pair(mode: TransportMode) -> Result<ConnectedMuxPair> {
     let (dir_a, pk_a, dir_b, pk_b) = make_ordered_dirs()?;
-    let mut relay_stop = None;
-    let mut relay_join = None;
-    let mut udp_relay_addr = None;
+    let mut relay_stops = Vec::new();
+    let mut relay_joins = Vec::new();
+    let mut udp_relay_a = None;
+    let mut udp_relay_b = None;
     let mut tcp_relay_addr = None;
+
+    let spawn_udp_relay = |peers: Vec<SocketAddr>| async move {
+        let rcfg = RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse()?],
+            tcp_listen_addrs: Vec::new(),
+            peer_relays: peers,
+            enable_gossip: false,
+            stats_interval: Duration::ZERO,
+            ..RelayConfig::default()
+        };
+        let server = RelayServer::bind(rcfg).await?;
+        let addr = server.local_addrs()[0];
+        let stats = server.stats();
+        let (tx, rx) = oneshot::channel();
+        let join = tokio::spawn(async move {
+            server
+                .run(async move {
+                    let _ = rx.await;
+                })
+                .await
+        });
+        Ok::<_, anyhow::Error>((addr, stats, tx, join))
+    };
 
     match mode {
         TransportMode::DirectUdp => {}
         TransportMode::UdpRelay => {
-            let rcfg = RelayConfig {
-                listen_addrs: vec!["127.0.0.1:0".parse()?],
-                tcp_listen_addrs: Vec::new(),
-                ..RelayConfig::default()
-            };
-            let server = RelayServer::bind(rcfg).await?;
-            udp_relay_addr = Some(server.local_addrs()[0]);
-            let (tx, rx) = oneshot::channel();
-            relay_stop = Some(tx);
-            relay_join = Some(tokio::spawn(async move {
-                server
-                    .run(async move {
-                        let _ = rx.await;
-                    })
-                    .await
-            }));
+            let (addr, _st, tx, join) = spawn_udp_relay(Vec::new()).await?;
+            udp_relay_a = Some(addr);
+            udp_relay_b = Some(addr);
+            relay_stops.push(tx);
+            relay_joins.push(join);
+        }
+        TransportMode::UdpRelay2Hop => {
+            let (r2_addr, st2, tx2, j2) = spawn_udp_relay(Vec::new()).await?;
+            let (r1_addr, st1, tx1, j1) = spawn_udp_relay(vec![r2_addr]).await?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while st1.snapshot().active_peer_relays < 1 || st2.snapshot().active_peer_relays < 1 {
+                ensure!(Instant::now() < deadline, "2-relay trunk timed out");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            udp_relay_a = Some(r1_addr);
+            udp_relay_b = Some(r2_addr);
+            relay_stops.extend([tx1, tx2]);
+            relay_joins.extend([j1, j2]);
+        }
+        TransportMode::UdpRelay3Hop => {
+            let (r2_addr, st2, tx2, j2) = spawn_udp_relay(Vec::new()).await?;
+            let (r1_addr, st1, tx1, j1) = spawn_udp_relay(vec![r2_addr]).await?;
+            let (r3_addr, st3, tx3, j3) = spawn_udp_relay(vec![r2_addr]).await?;
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while st1.snapshot().active_peer_relays < 1
+                || st2.snapshot().active_peer_relays < 2
+                || st3.snapshot().active_peer_relays < 1
+            {
+                ensure!(Instant::now() < deadline, "3-relay linear chain timed out");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Allow signed OSPF Two-Way LSAs to flood across R1 <-> R2 <-> R3.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            udp_relay_a = Some(r1_addr);
+            udp_relay_b = Some(r3_addr);
+            relay_stops.extend([tx1, tx3, tx2]);
+            relay_joins.extend([j1, j3, j2]);
         }
         TransportMode::TcpRelay => {
             let rcfg = RelayConfig {
                 listen_addrs: Vec::new(),
                 tcp_listen_addrs: vec!["127.0.0.1:0".parse()?],
+                stats_interval: Duration::ZERO,
                 ..RelayConfig::default()
             };
             let server = RelayServer::bind(rcfg).await?;
             tcp_relay_addr = Some(server.tcp_local_addrs()[0]);
             let (tx, rx) = oneshot::channel();
-            relay_stop = Some(tx);
-            relay_join = Some(tokio::spawn(async move {
+            relay_stops.push(tx);
+            relay_joins.push(tokio::spawn(async move {
                 server
                     .run(async move {
                         let _ = rx.await;
@@ -152,11 +200,16 @@ async fn setup_mux_pair(mode: TransportMode) -> Result<ConnectedMuxPair> {
         }
     }
 
+    let is_multihop = matches!(
+        mode,
+        TransportMode::UdpRelay2Hop | TransportMode::UdpRelay3Hop
+    );
     let mut cfg_b = MeshServiceConfig::new(dir_b.path(), "127.0.0.1:0".parse()?);
     cfg_b.auto_upgrade_direct = false;
+    cfg_b.relay_only = is_multihop;
     cfg_b.tick_interval = Duration::from_millis(10);
     cfg_b.discovery_fast_interval = Duration::from_millis(80);
-    if let Some(r) = udp_relay_addr {
+    if let Some(r) = udp_relay_b {
         cfg_b.relays = vec![r];
     }
     if let Some(tr) = tcp_relay_addr {
@@ -173,11 +226,16 @@ async fn setup_mux_pair(mode: TransportMode) -> Result<ConnectedMuxPair> {
     let (mux_b, mut pass_b) = MeshStreamMux::new(handle_b.clone(), ev_b);
     tokio::spawn(async move { while pass_b.recv().await.is_some() {} });
 
+    if is_multihop {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
     let mut cfg_a = MeshServiceConfig::new(dir_a.path(), "127.0.0.1:0".parse()?);
     cfg_a.auto_upgrade_direct = false;
+    cfg_a.relay_only = is_multihop;
     cfg_a.tick_interval = Duration::from_millis(10);
     cfg_a.discovery_fast_interval = Duration::from_millis(80);
-    if let Some(r) = udp_relay_addr {
+    if let Some(r) = udp_relay_a {
         cfg_a.relays = vec![r];
     }
     if let Some(tr) = tcp_relay_addr {
@@ -207,8 +265,8 @@ async fn setup_mux_pair(mode: TransportMode) -> Result<ConnectedMuxPair> {
         mux_b,
         join_b,
         id_b,
-        relay_stop,
-        relay_join,
+        relay_stops,
+        relay_joins,
     })
 }
 
@@ -369,8 +427,24 @@ pub async fn bench_stream_mux(quick: bool) -> Result<Vec<StreamMuxRow>> {
         )
         .await?,
         bench_one_mux_profile(
-            "MeshStreamMux via Live mesh-relay (Tier-2 UDP)",
+            "MeshStreamMux via Live mesh-relay (1-Relay Tier-2 UDP)",
             TransportMode::UdpRelay,
+            1,
+            rtt_iters,
+            relay_bytes,
+        )
+        .await?,
+        bench_one_mux_profile(
+            "MeshStreamMux via 2-Relay Hop R1->R2 (Tier-2 UDP Trunks)",
+            TransportMode::UdpRelay2Hop,
+            1,
+            rtt_iters,
+            relay_bytes,
+        )
+        .await?,
+        bench_one_mux_profile(
+            "MeshStreamMux via 3-Relay Hop R1->R2->R3 (Zero-State Transit)",
+            TransportMode::UdpRelay3Hop,
             1,
             rtt_iters,
             relay_bytes,
@@ -656,15 +730,23 @@ pub async fn bench_normfs_transports(quick: bool) -> Result<Vec<NormFsBenchRow>>
         normfs.close().await?;
     }
 
-    // 2..4. Station NormFS over mesh (Direct UDP, Tier-2 UDP Relay, Tier-3 TCP Relay)
+    // 2..6. Station NormFS over mesh (Direct UDP, 1/2/3-Relay Multi-Hop UDP, Tier-3 TCP Relay)
     for (label, mode) in [
         (
             "Station NormFS over mesh Direct UDP (PQ R1 + MST1)",
             TransportMode::DirectUdp,
         ),
         (
-            "Station NormFS over mesh Relay (Tier-2 UDP)",
+            "Station NormFS over mesh Relay (1-Relay Tier-2 UDP)",
             TransportMode::UdpRelay,
+        ),
+        (
+            "Station NormFS over mesh 2-Relay Hop R1->R2 (UDP Trunks)",
+            TransportMode::UdpRelay2Hop,
+        ),
+        (
+            "Station NormFS over mesh 3-Relay Hop R1->R2->R3 (Transit)",
+            TransportMode::UdpRelay3Hop,
         ),
         (
             "Station NormFS over mesh Relay (Tier-3 TCP)",

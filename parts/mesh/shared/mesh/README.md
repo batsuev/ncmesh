@@ -6,6 +6,8 @@ self-certifying `48`-byte identities (`SHA-384(E("mesh-user-id-v1", "ML-DSA-65",
 It is meant for every endpoint that talks to a station directly: another
 station, the cockpit, or the cloud. Its second layer (`"MRY\0"`, over Tier-2 UDP
 or Tier-3 TCP `[u16_be len]` framing) adds open untrusted relay forwarding,
+multi-hop inter-relay trunk routing (`TRUNK_FORWARD`, up to `4` relays end-to-end
+over post-quantum `ML-KEM-768 + ML-DSA-65` authenticated UDP/TCP trunks),
 token-bucket bandwidth/packet rate limits, and reflexive endpoint discovery.
 Its enrollment layer (`"MRP\0"`) adds cookie-gated, zero-amplification
 decentralized `1,952`-byte `ML-DSA-65` public-key exchange from shareable
@@ -20,10 +22,8 @@ the whole session with a freshly authenticated one.
 `"mesh.signing.mldsa65.v1"` ML-DSA-65 subkey from `<seed_dir>/.crypto_seed`
 (`0600`, `O_CREAT | O_EXCL` shared with NormFS), broadcast their `NodeId`
 presence on known/default open relays, dynamically exchange and verify
-`1,952`-byte public keys without central registries, continuously search across
-4 connection tiers (Tier 0 LAN UDP > Tier 1 WAN hole-punched UDP > Tier 2
-lowest-RTT UDP relay > Tier 3 lowest-RTT TCP relay) with dead-direct-path
-fallback back to relay, rekey, close cleanly, and multiplex reliable ordered
+`1,952`-byte public keys without central registries, sample end-to-end RTT across direct UDP and eligible UDP/TCP relay circuits,
+recover from a dead path, rekey, close cleanly, and multiplex reliable ordered
 byte streams (`"MST1"`, `PORT_NORMFS = 1`, `PORT_WEB = 2`) over `1..=8,192`-byte
 messages (`make demo`, `cargo test -p mesh -p mesh-relay -p mesh-node -p mesh-test -p station`,
 and `mesh-test --scenario all`). `rust/` wraps this library as the safe Rust
@@ -36,11 +36,33 @@ directly in-process (`software/station/bin/station/src/mesh_server.rs`) to serve
 NormFS and HTTP/WebSocket with zero open inbound TCP/UDP ports, while
 `../../bindings/mesh-napi` + `../../bindings/node` provide an ABI-stable
 Node-API native addon used by `station-cockpit` (Electron). Four separated
-standalone binaries live under `../../bin/`: `mesh-relay` (open UDP/TCP relay &
-discovery daemon with per-circuit and global Mbps/pps ceilings), `mesh-node`
-(peer daemon with `keygen`, `address`, `run`, and `proxy`), `mesh-test` (`8`-scenario
-end-to-end verification runner), and `mesh-bench` (WireGuard, Tier-2 UDP,
+standalone binaries live under `../../bin/`: `mesh-relay` (open UDP/TCP relay,
+multi-hop trunk federation, OSPF Two-Way signed LSA link-state routing, and
+`K = 3` subnet-diverse HRW rendezvous discovery daemon with per-circuit and
+global Mbps/pps ceilings), `mesh-node`
+(peer daemon with `keygen`, `address`, `run`, `proxy`, and `--relay-only`
+transport policy), `mesh-test` (`8`-scenario
+end-to-end verification runner), and `mesh-bench` (WireGuard, Tier-2 1/2/3-hop UDP,
 Tier-3 TCP, `"MST1"` stream, and `NormFS`-over-`mesh` benchmark suite).
+
+Once both peers advertise RTT sampling in authenticated EndpointHints, each
+compares its active path with one alternate at a time. The alternate must
+win two successive pairs of same-path nonce echoes. A win normally requires
+a saving of at least 8 ms and 15%. Direct UDP can replace a relay if its RTT
+is at most 1 ms higher. The same preference applies to a UDP relay compared
+with a TCP relay. A successful path challenge then migrates the session.
+Relay discovery RTT is used during bootstrap, before the peers have a
+session to measure. Each relay forwards using the lowest advertised RTT
+route that fits the remaining trunk hops. Relays rank the entire connected
+relay graph to choose up to three HRW replicas, preferring distinct advertised
+subnets. Presence and lookup messages use minimum-hop routes to the replicas,
+with a decreasing hop budget independent of the three-trunk data limit.
+
+**Compatibility.** Federation-capable peers that lack RTT sampling use the
+tier-based upgrade policy. Pre-federation releases require the reserved
+byte in a client `FORWARD` frame to be zero. Federated relays use that byte
+for the hop budget. Upgrade those older clients and relays together for
+relay bootstrap.
 
 ## Using it
 
@@ -112,7 +134,7 @@ Nothing depends on NormFS for signing.
 | Sealed records | Seal and open with ChaCha20-Poly1305 over the record header |
 | Link | One peer end to end: the pending attempt, one reassembly, the timers, active/probed routes (`PATH_CHALLENGE` / `PATH_RESPONSE`), side-B `REKEY_REQUEST` signalling, authenticated `CLOSE` teardown (`mesh_link_close` / `MESH_LINK_CLOSED`), and the sessions, driven by `mesh_link_receive` and `mesh_link_poll` / `mesh_link_poll_to` |
 | Hub | Several peers on one socket: dispatch by session id, route and association, and a per-route pool of M1 reassemblies (`mesh_hub_receive`) |
-| Relay & discovery | Open untrusted `"MRY\0"` relay and reflexive endpoint discovery (`mesh_relay_receive`): cookie-gated circuit bindings capped per client IP and `(IP, node_id)`, per-circuit and global `FORWARD` packet/byte token-bucket ceilings (`mesh_rate_bucket`, `mesh_relay_set_limits`), candidate circuit and reflexive address discovery, and `24`-byte packet forwarding within `1,200` bytes |
+| Relay & multi-hop trunks | Open untrusted `"MRY\0"` relay and reflexive endpoint discovery (`mesh_relay_receive`): cookie-gated circuit bindings capped per client IP and `(IP, node_id)`, per-circuit and global `FORWARD` packet/byte token-bucket ceilings (`mesh_rate_bucket`, `mesh_relay_set_limits`), `hop_ttl`-bounded `24`-byte `FORWARD` (`1..=4` hops) and zero-state-transit `28`-byte `TRUNK_FORWARD` (`mesh_relay_trunk_*`, `28 + 1,172 == 1,200` bytes with zero fragmentation), plus post-quantum `ML-KEM-768 + ML-DSA-65` inter-relay trunk federation, OSPF Two-Way signed LSAs, `K = 3` `/24` & `/48` subnet-diverse HRW presence, Virtual Bridge Circuits, warm-standby relay failover, and optional relay-only transport |
 | Decentralized enrollment | Cookie-gated, zero-amplification `"MRP\0"` 2-part `1,952`-byte `ML-DSA-65` public-key exchange (`mesh_enroll_*`): `176`-byte `PROBE` / `COOKIE`, `1,152`-byte `PUSH[0..1]` with optional single-use invite HMAC, `1,104`-byte `REPLY[0..1]`, and strict self-certifying `SHA-384` `NodeId == H(pk)` verification (`mesh_enroll_key_check`) |
 | Stream multiplex (`"MST1"`) | User-space reliable stream header (`36` bytes), role-parity stream IDs (`stream_id & 1 == role_is_b`), `64`-slot sliding SACK bitmask, non-wrapping sequence & window membership checks (`mesh_stream_*` in `src/stream.c`, `MeshStreamMux` in `rust/stream.rs`) |
 | Session | Current, candidate and previous sessions; READY activation; rekey with a grace period; deadlines and budgets |
@@ -225,7 +247,14 @@ omitted), and single-use invite authentication and burn-after-R1.
 `PORT_WEB = 2`), proving per-stream and per-port data/reply authenticity and
 isolation, role-parity collision freedom, tombstone duplicate-SYN rejection
 (plus the negative-control witness when tombstones are omitted), and
-post-close delivery blocking (`48 / 48` lemmas verified across all 6 theories).
+post-close delivery blocking. `proofs/federation.spthy` models multi-hop
+inter-relay federation across three relays (`Client A -> R1 -> R2 -> R3 -> Station B`),
+proving OSPF Two-Way signed LSA route-hijack prevention (plus the one-way LSA
+hijack negative-control witness when mutual two-way adjacency checks are
+omitted), signed client-presence home-relay authenticity, strict `hop_ttl`
+transit decrement and termination, and end-to-end R1 authentication and
+forward secrecy across compromised multi-hop relays (`55 / 55` lemmas verified
+across all 7 theories).
 
 ## Running the checks
 
@@ -262,7 +291,7 @@ PATH=$PWD/build/tools/tamarin:$PWD/build/tools/maude:$PATH make symbolic
 | `make prove` | Proves every contract and the absence of runtime errors | about 40 minutes |
 | `make smoke` | The same plus the vacuity checks; this is the one to run before a push | 40 to 60 minutes |
 | `make prove WP_FCT=mesh_slot_open,mesh_session_open` | Proves only the named functions, for work in progress | a minute or two |
-| `make symbolic` | Checks all 6 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `stream`); needs about 16 GB of memory | about 7 minutes |
+| `make symbolic` | Checks all 7 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `stream`, `federation`); needs about 16 GB of memory | about 9 minutes |
 
 The run succeeds only if it ends with `Proved goals: N / N` and exit status
 0. Settings, all overridable on the command line:

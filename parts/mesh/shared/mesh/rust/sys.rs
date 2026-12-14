@@ -18,7 +18,12 @@ pub const MESH_AEAD_NONCE_SIZE: usize = 12;
 pub const MESH_AEAD_TAG_SIZE: usize = 16;
 pub const MESH_BOOT_ID_SIZE: usize = 32;
 pub const MESH_PK_SIZE: usize = 1952;
+pub const MESH_SIG_SIZE: usize = 3309;
 pub const MESH_SEED_SIZE: usize = 32;
+pub const MESH_KEM_EK_SIZE: usize = 1184;
+pub const MESH_KEM_DK_SIZE: usize = 2400;
+pub const MESH_KEM_CT_SIZE: usize = 1088;
+pub const MESH_KEM_SS_SIZE: usize = 32;
 
 pub const MESH_RECORD_OVERHEAD: usize = 82;
 pub const MESH_RECORD_MAX_PLAINTEXT: usize = 1118;
@@ -55,6 +60,7 @@ pub const MESH_RELAY_KIND_CHALLENGE: u8 = 2;
 pub const MESH_RELAY_KIND_BIND: u8 = 3;
 pub const MESH_RELAY_KIND_PEERS: u8 = 4;
 pub const MESH_RELAY_KIND_FORWARD: u8 = 5;
+pub const MESH_RELAY_KIND_TRUNK_FORWARD: u8 = 6;
 
 pub const MESH_RELAY_CIRCUIT_SIZE: usize = 16;
 pub const MESH_RELAY_NONCE_SIZE: usize = 16;
@@ -66,6 +72,10 @@ pub const MESH_RELAY_MAX_CANDIDATES: usize = 4;
 pub const MESH_RELAY_PEERS_MAX_SIZE: usize = 272;
 pub const MESH_RELAY_FORWARD_HEADER_SIZE: usize = 24;
 pub const MESH_RELAY_MAX_INNER: usize = 1176;
+pub const MESH_RELAY_MAX_HOPS: u8 = 4;
+pub const MESH_RELAY_SHORT_ID_SIZE: usize = 8;
+pub const MESH_RELAY_TRUNK_HEADER_SIZE: usize = 28;
+pub const MESH_RELAY_TRUNK_MAX_INNER: usize = 1172;
 pub const MESH_RELAY_TTL_MS: u64 = 30_000;
 pub const MESH_RELAY_MAX_SLOTS: u32 = 65_536;
 pub const MESH_RELAY_PKT_COST: u32 = 1_000;
@@ -397,6 +407,17 @@ pub struct mesh_relay_slot {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct mesh_relay_trunk {
+    pub hop_ttl: u8,
+    pub inner_len: u16,
+    pub src_relay: [u8; MESH_RELAY_SHORT_ID_SIZE],
+    pub dst_relay: [u8; MESH_RELAY_SHORT_ID_SIZE],
+    pub src_slot: u16,
+    pub dst_slot: u16,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct mesh_relay {
     pub boot_id: [u8; MESH_BOOT_ID_SIZE],
@@ -412,12 +433,31 @@ pub struct mesh_relay {
 
 unsafe extern "C" {
     pub fn mesh_crypto_wipe(p: *mut u8, n: u32);
+    pub fn mesh_crypto_equal(a: *const u8, b: *const u8, n: u32) -> i32;
     pub fn mesh_crypto_random(out: *mut u8, n: u32) -> mesh_status;
     pub fn mesh_crypto_sha384(out: *mut u8, data: *const u8, len: u32);
+    pub fn mesh_crypto_hmac_sha384(
+        out: *mut u8,
+        key: *const u8,
+        key_len: u32,
+        data: *const u8,
+        len: u32,
+    );
     pub fn mesh_seed_derive(out_seed: *mut u8, root_seed: *const u8);
     pub fn mesh_cookie_keys_init(k: *mut mesh_cookie_keys);
     pub fn mesh_cookie_keys_refresh(k: *mut mesh_cookie_keys, now: u64) -> mesh_status;
     pub fn mesh_crypto_sign_public_key(pk: *mut u8, seed: *const u8) -> mesh_status;
+    pub fn mesh_crypto_sign(sig: *mut u8, seed: *const u8, msg: *const u8, len: u32)
+    -> mesh_status;
+    pub fn mesh_crypto_verify(
+        pk: *const u8,
+        msg: *const u8,
+        len: u32,
+        sig: *const u8,
+    ) -> mesh_status;
+    pub fn mesh_crypto_kem_keygen(ek: *mut u8, dk: *mut u8) -> mesh_status;
+    pub fn mesh_crypto_kem_encaps(ct: *mut u8, ss: *mut u8, ek: *const u8) -> mesh_status;
+    pub fn mesh_crypto_kem_decaps(ss: *mut u8, ct: *const u8, dk: *const u8) -> mesh_status;
 
     pub fn mesh_datagram_kind(d: *const u8, len: u32) -> u8;
     pub fn mesh_identity(out: *mut u8, pk: *const u8);
@@ -598,6 +638,22 @@ unsafe extern "C" {
         out: *mut mesh_relay_peers,
     ) -> mesh_status;
 
+    pub fn mesh_relay_peers_encode(
+        out: *mut u8,
+        written: *mut u32,
+        msg: *const mesh_relay_peers,
+    ) -> mesh_status;
+
+    pub fn mesh_relay_forward_wrap_ttl(
+        out: *mut u8,
+        cap: u32,
+        written: *mut u32,
+        circuit_id: *const u8,
+        hop_ttl: u8,
+        inner: *const u8,
+        inner_len: u32,
+    ) -> mesh_status;
+
     pub fn mesh_relay_forward_wrap(
         out: *mut u8,
         cap: u32,
@@ -607,12 +663,46 @@ unsafe extern "C" {
         inner_len: u32,
     ) -> mesh_status;
 
+    pub fn mesh_relay_forward_unwrap_ttl(
+        d: *const u8,
+        len: u32,
+        circuit_id: *mut u8,
+        hop_ttl: *mut u8,
+        inner_off: *mut u32,
+        inner_len: *mut u32,
+    ) -> mesh_status;
+
     pub fn mesh_relay_forward_unwrap(
         d: *const u8,
         len: u32,
         circuit_id: *mut u8,
         inner_off: *mut u32,
         inner_len: *mut u32,
+    ) -> mesh_status;
+
+    pub fn mesh_relay_trunk_encode(
+        out: *mut u8,
+        cap: u32,
+        written: *mut u32,
+        hdr: *const mesh_relay_trunk,
+        inner: *const u8,
+        inner_len: u32,
+    ) -> mesh_status;
+
+    pub fn mesh_relay_trunk_decode(
+        d: *const u8,
+        len: u32,
+        hdr: *mut mesh_relay_trunk,
+        inner_off: *mut u32,
+    ) -> mesh_status;
+
+    pub fn mesh_relay_trunk_step(
+        out: *mut u8,
+        cap: u32,
+        written: *mut u32,
+        d: *const u8,
+        len: u32,
+        hdr: *mut mesh_relay_trunk,
     ) -> mesh_status;
 
     pub fn mesh_relay_init(
@@ -651,6 +741,17 @@ unsafe extern "C" {
         out_len: *mut u32,
         dst_path: *mut u8,
         dst_path_len: *mut u32,
+        now: u64,
+    ) -> mesh_status;
+
+    pub fn mesh_relay_charge_path(
+        r: *mut mesh_relay,
+        slots: *mut mesh_relay_slot,
+        slot_count: u32,
+        path: *const u8,
+        path_len: u32,
+        bytes: u32,
+        out_slot_idx: *mut u32,
         now: u64,
     ) -> mesh_status;
 
@@ -773,10 +874,13 @@ unsafe extern "C" {
     pub fn mesh_ffi_alignof_relay_slot() -> usize;
     pub fn mesh_ffi_sizeof_relay() -> usize;
     pub fn mesh_ffi_alignof_relay() -> usize;
+    pub fn mesh_ffi_sizeof_relay_trunk() -> usize;
+    pub fn mesh_ffi_alignof_relay_trunk() -> usize;
     pub fn mesh_ffi_node_offsets(out: *mut usize);
     pub fn mesh_ffi_link_offsets(out: *mut usize);
     pub fn mesh_ffi_relay_offsets(out: *mut usize);
     pub fn mesh_ffi_relay_slot_offsets(out: *mut usize);
+    pub fn mesh_ffi_relay_trunk_offsets(out: *mut usize);
     pub fn mesh_node_set_cookie_limits(
         n: *mut mesh_node,
         capacity: u32,

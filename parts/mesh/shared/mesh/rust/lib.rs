@@ -26,8 +26,17 @@ pub const RELAY_HELLO_SIZE: usize = sys::MESH_RELAY_HELLO_SIZE;
 pub const RELAY_BIND_SIZE: usize = sys::MESH_RELAY_BIND_SIZE;
 pub const RELAY_FORWARD_HEADER_SIZE: usize = sys::MESH_RELAY_FORWARD_HEADER_SIZE;
 pub const RELAY_MAX_INNER: usize = sys::MESH_RELAY_MAX_INNER;
+pub const RELAY_MAX_HOPS: u8 = sys::MESH_RELAY_MAX_HOPS;
+pub const RELAY_SHORT_ID_SIZE: usize = sys::MESH_RELAY_SHORT_ID_SIZE;
+pub const RELAY_TRUNK_HEADER_SIZE: usize = sys::MESH_RELAY_TRUNK_HEADER_SIZE;
+pub const RELAY_TRUNK_MAX_INNER: usize = sys::MESH_RELAY_TRUNK_MAX_INNER;
 pub const RELAY_TTL_MS: u64 = sys::MESH_RELAY_TTL_MS;
 pub const RELAY_MAX_SLOTS: u32 = sys::MESH_RELAY_MAX_SLOTS;
+pub const SIG_SIZE: usize = sys::MESH_SIG_SIZE;
+pub const KEM_EK_SIZE: usize = sys::MESH_KEM_EK_SIZE;
+pub const KEM_DK_SIZE: usize = sys::MESH_KEM_DK_SIZE;
+pub const KEM_CT_SIZE: usize = sys::MESH_KEM_CT_SIZE;
+pub const KEM_SS_SIZE: usize = sys::MESH_KEM_SS_SIZE;
 pub const ENROLL_HELLO_SIZE: usize = sys::MESH_ENROLL_HELLO_SIZE;
 pub const ENROLL_PUSH_SIZE: usize = sys::MESH_ENROLL_PUSH_SIZE;
 pub const ENROLL_REPLY_SIZE: usize = sys::MESH_ENROLL_REPLY_SIZE;
@@ -132,6 +141,112 @@ pub fn random_bytes(out: &mut [u8]) -> Result<(), MeshError> {
     }
 }
 
+pub fn sha384(data: &[u8]) -> [u8; sys::MESH_HASH_SIZE] {
+    let mut out = [0u8; sys::MESH_HASH_SIZE];
+    let dummy = [0u8; 1];
+    let ptr = if data.is_empty() {
+        dummy.as_ptr()
+    } else {
+        data.as_ptr()
+    };
+    let len = u32::try_from(data.len()).expect("sha384 input exceeds u32::MAX");
+    unsafe {
+        sys::mesh_crypto_sha384(out.as_mut_ptr(), ptr, len);
+    }
+    out
+}
+
+pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; sys::MESH_HASH_SIZE] {
+    let mut out = [0u8; sys::MESH_HASH_SIZE];
+    let dummy = [0u8; 1];
+    let kptr = if key.is_empty() {
+        dummy.as_ptr()
+    } else {
+        key.as_ptr()
+    };
+    let dptr = if data.is_empty() {
+        dummy.as_ptr()
+    } else {
+        data.as_ptr()
+    };
+    let klen = u32::try_from(key.len()).expect("hmac key exceeds u32::MAX");
+    let dlen = u32::try_from(data.len()).expect("hmac data exceeds u32::MAX");
+    unsafe {
+        sys::mesh_crypto_hmac_sha384(out.as_mut_ptr(), kptr, klen, dptr, dlen);
+    }
+    out
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.is_empty() {
+        return true;
+    }
+    let Ok(len) = u32::try_from(a.len()) else {
+        return false;
+    };
+    unsafe { sys::mesh_crypto_equal(a.as_ptr(), b.as_ptr(), len) != 0 }
+}
+
+/// Ephemeral ML-KEM-768 decapsulation key; wiped on drop.
+pub struct KemDecapsKey([u8; KEM_DK_SIZE]);
+
+impl Drop for KemDecapsKey {
+    fn drop(&mut self) {
+        unsafe {
+            sys::mesh_crypto_wipe(self.0.as_mut_ptr(), KEM_DK_SIZE as u32);
+        }
+    }
+}
+
+/// Ephemeral ML-KEM-768 shared secret; wiped on drop.
+pub struct KemSharedSecret(pub [u8; KEM_SS_SIZE]);
+
+impl Drop for KemSharedSecret {
+    fn drop(&mut self) {
+        unsafe {
+            sys::mesh_crypto_wipe(self.0.as_mut_ptr(), KEM_SS_SIZE as u32);
+        }
+    }
+}
+
+pub fn kem_keygen() -> Result<([u8; KEM_EK_SIZE], KemDecapsKey), MeshError> {
+    let mut ek = [0u8; KEM_EK_SIZE];
+    let mut dk = KemDecapsKey([0u8; KEM_DK_SIZE]);
+    let rc = unsafe { sys::mesh_crypto_kem_keygen(ek.as_mut_ptr(), dk.0.as_mut_ptr()) };
+    if rc == sys::MESH_OK {
+        Ok((ek, dk))
+    } else {
+        Err(MeshError::Rejected)
+    }
+}
+
+pub fn kem_encaps(
+    ek: &[u8; KEM_EK_SIZE],
+) -> Result<([u8; KEM_CT_SIZE], KemSharedSecret), MeshError> {
+    let mut ct = [0u8; KEM_CT_SIZE];
+    let mut ss = KemSharedSecret([0u8; KEM_SS_SIZE]);
+    let rc =
+        unsafe { sys::mesh_crypto_kem_encaps(ct.as_mut_ptr(), ss.0.as_mut_ptr(), ek.as_ptr()) };
+    if rc == sys::MESH_OK {
+        Ok((ct, ss))
+    } else {
+        Err(MeshError::Rejected)
+    }
+}
+
+pub fn kem_decaps(dk: &KemDecapsKey, ct: &[u8; KEM_CT_SIZE]) -> Result<KemSharedSecret, MeshError> {
+    let mut ss = KemSharedSecret([0u8; KEM_SS_SIZE]);
+    let rc = unsafe { sys::mesh_crypto_kem_decaps(ss.0.as_mut_ptr(), ct.as_ptr(), dk.0.as_ptr()) };
+    if rc == sys::MESH_OK {
+        Ok(ss)
+    } else {
+        Err(MeshError::Rejected)
+    }
+}
+
 fn encode_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     for b in bytes {
         write!(f, "{b:02x}")?;
@@ -199,6 +314,21 @@ impl SigningSeed {
             Err(MeshError::Rejected)
         }
     }
+
+    pub fn sign(&self, msg: &[u8]) -> Result<[u8; SIG_SIZE], MeshError> {
+        if msg.is_empty() {
+            return Err(MeshError::InvalidArgument("cannot sign empty message"));
+        }
+        let len = u32::try_from(msg.len()).map_err(|_| MeshError::Rejected)?;
+        let mut sig = [0u8; SIG_SIZE];
+        let rc =
+            unsafe { sys::mesh_crypto_sign(sig.as_mut_ptr(), self.0.as_ptr(), msg.as_ptr(), len) };
+        if rc == sys::MESH_OK {
+            Ok(sig)
+        } else {
+            Err(MeshError::Rejected)
+        }
+    }
 }
 
 impl Drop for SigningSeed {
@@ -237,6 +367,18 @@ impl PublicKey {
         }
         NodeId(id)
     }
+
+    pub fn verify(&self, msg: &[u8], sig: &[u8; SIG_SIZE]) -> bool {
+        if msg.is_empty() {
+            return false;
+        }
+        let Ok(len) = u32::try_from(msg.len()) else {
+            return false;
+        };
+        let rc =
+            unsafe { sys::mesh_crypto_verify(self.0.as_ptr(), msg.as_ptr(), len, sig.as_ptr()) };
+        rc == sys::MESH_OK
+    }
 }
 
 impl fmt::Debug for PublicKey {
@@ -257,6 +399,14 @@ impl NodeId {
 
     pub fn as_bytes(&self) -> &[u8; sys::MESH_ID_SIZE] {
         &self.0
+    }
+
+    /// 64-bit (`8`-byte) prefix of this `SHA-384` `NodeId`, used as the fixed-size
+    /// relay identifier inside `28`-byte `TRUNK_FORWARD` headers.
+    pub fn short_relay_id(&self) -> [u8; RELAY_SHORT_ID_SIZE] {
+        let mut out = [0u8; RELAY_SHORT_ID_SIZE];
+        out.copy_from_slice(&self.0[..RELAY_SHORT_ID_SIZE]);
+        out
     }
 }
 
@@ -486,6 +636,7 @@ pub enum RelayDatagramKind {
     Bind,
     Peers,
     Forward,
+    TrunkForward,
 }
 
 impl RelayDatagramKind {
@@ -500,6 +651,7 @@ impl RelayDatagramKind {
             sys::MESH_RELAY_KIND_BIND => Some(Self::Bind),
             sys::MESH_RELAY_KIND_PEERS => Some(Self::Peers),
             sys::MESH_RELAY_KIND_FORWARD => Some(Self::Forward),
+            sys::MESH_RELAY_KIND_TRUNK_FORWARD => Some(Self::TrunkForward),
             _ => None,
         }
     }
@@ -617,8 +769,48 @@ pub fn relay_peers_decode(
     })
 }
 
-pub fn relay_forward_wrap(
+pub fn relay_peers_encode(msg: &RelayPeers, out: &mut [u8; UDP_CAP]) -> Result<usize, MeshError> {
+    if msg.candidates.len() > sys::MESH_RELAY_MAX_CANDIDATES {
+        return Err(MeshError::InvalidArgument("too many PEERS candidates"));
+    }
+    let (self_family, self_ip, self_port) = addr_to_raw(msg.self_addr);
+    let mut cands = [sys::mesh_relay_candidate {
+        circuit_id: [0u8; sys::MESH_RELAY_CIRCUIT_SIZE],
+        family: 0,
+        ip: [0u8; 16],
+        port: 0,
+    }; sys::MESH_RELAY_MAX_CANDIDATES];
+    for (i, c) in msg.candidates.iter().enumerate() {
+        let (fam, ip, port) = addr_to_raw(c.direct_addr);
+        cands[i] = sys::mesh_relay_candidate {
+            circuit_id: c.circuit_id.0,
+            family: fam,
+            ip,
+            port,
+        };
+    }
+    let raw = sys::mesh_relay_peers {
+        nonce: msg.nonce,
+        self_circuit: msg.self_circuit.0,
+        self_family,
+        self_ip,
+        self_port,
+        peer_id: msg.peer_id.0,
+        count: msg.candidates.len() as u8,
+        candidates: cands,
+    };
+    let mut written = 0u32;
+    let rc = unsafe { sys::mesh_relay_peers_encode(out.as_mut_ptr(), &mut written, &raw) };
+    if rc == sys::MESH_OK {
+        Ok(written as usize)
+    } else {
+        Err(MeshError::Rejected)
+    }
+}
+
+pub fn relay_forward_wrap_ttl(
     circuit_id: &CircuitId,
+    hop_ttl: u8,
     inner: &[u8],
     out: &mut [u8; UDP_CAP],
 ) -> Result<usize, MeshError> {
@@ -628,11 +820,12 @@ pub fn relay_forward_wrap(
     let ilen = u32::try_from(inner.len()).map_err(|_| MeshError::Rejected)?;
     let mut written = 0u32;
     let rc = unsafe {
-        sys::mesh_relay_forward_wrap(
+        sys::mesh_relay_forward_wrap_ttl(
             out.as_mut_ptr(),
             UDP_CAP as u32,
             &mut written,
             circuit_id.0.as_ptr(),
+            hop_ttl,
             inner.as_ptr(),
             ilen,
         )
@@ -644,19 +837,29 @@ pub fn relay_forward_wrap(
     }
 }
 
-pub fn relay_forward_unwrap(datagram: &[u8]) -> Result<(CircuitId, &[u8]), MeshError> {
+pub fn relay_forward_wrap(
+    circuit_id: &CircuitId,
+    inner: &[u8],
+    out: &mut [u8; UDP_CAP],
+) -> Result<usize, MeshError> {
+    relay_forward_wrap_ttl(circuit_id, RELAY_MAX_HOPS, inner, out)
+}
+
+pub fn relay_forward_unwrap_ttl(datagram: &[u8]) -> Result<(CircuitId, u8, &[u8]), MeshError> {
     if datagram.is_empty() {
         return Err(MeshError::Rejected);
     }
     let len = u32::try_from(datagram.len()).map_err(|_| MeshError::Rejected)?;
     let mut cid = [0u8; sys::MESH_RELAY_CIRCUIT_SIZE];
+    let mut ttl = 0u8;
     let mut off = 0u32;
     let mut ilen = 0u32;
     let rc = unsafe {
-        sys::mesh_relay_forward_unwrap(
+        sys::mesh_relay_forward_unwrap_ttl(
             datagram.as_ptr(),
             len,
             cid.as_mut_ptr(),
+            &mut ttl,
             &mut off,
             &mut ilen,
         )
@@ -666,7 +869,117 @@ pub fn relay_forward_unwrap(datagram: &[u8]) -> Result<(CircuitId, &[u8]), MeshE
     }
     let start = off as usize;
     let end = start + (ilen as usize);
-    Ok((CircuitId(cid), &datagram[start..end]))
+    Ok((CircuitId(cid), ttl, &datagram[start..end]))
+}
+
+pub fn relay_forward_unwrap(datagram: &[u8]) -> Result<(CircuitId, &[u8]), MeshError> {
+    let (cid, _ttl, inner) = relay_forward_unwrap_ttl(datagram)?;
+    Ok((cid, inner))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayTrunkHeader {
+    pub hop_ttl: u8,
+    pub src_relay: [u8; RELAY_SHORT_ID_SIZE],
+    pub dst_relay: [u8; RELAY_SHORT_ID_SIZE],
+    pub src_slot: u16,
+    pub dst_slot: u16,
+}
+
+pub fn relay_trunk_encode(
+    hdr: &RelayTrunkHeader,
+    inner: &[u8],
+    out: &mut [u8; UDP_CAP],
+) -> Result<usize, MeshError> {
+    if inner.is_empty() {
+        return Err(MeshError::Rejected);
+    }
+    let ilen = u32::try_from(inner.len()).map_err(|_| MeshError::Rejected)?;
+    let ilen16 = u16::try_from(inner.len()).map_err(|_| MeshError::Rejected)?;
+    let raw = sys::mesh_relay_trunk {
+        hop_ttl: hdr.hop_ttl,
+        inner_len: ilen16,
+        src_relay: hdr.src_relay,
+        dst_relay: hdr.dst_relay,
+        src_slot: hdr.src_slot,
+        dst_slot: hdr.dst_slot,
+    };
+    let mut written = 0u32;
+    let rc = unsafe {
+        sys::mesh_relay_trunk_encode(
+            out.as_mut_ptr(),
+            UDP_CAP as u32,
+            &mut written,
+            &raw,
+            inner.as_ptr(),
+            ilen,
+        )
+    };
+    if rc == sys::MESH_OK {
+        Ok(written as usize)
+    } else {
+        Err(MeshError::Rejected)
+    }
+}
+
+pub fn relay_trunk_decode(datagram: &[u8]) -> Result<(RelayTrunkHeader, &[u8]), MeshError> {
+    if datagram.is_empty() {
+        return Err(MeshError::Rejected);
+    }
+    let len = u32::try_from(datagram.len()).map_err(|_| MeshError::Rejected)?;
+    let mut raw = sys::mesh_relay_trunk::default();
+    let mut off = 0u32;
+    let rc = unsafe { sys::mesh_relay_trunk_decode(datagram.as_ptr(), len, &mut raw, &mut off) };
+    if rc != sys::MESH_OK {
+        return Err(MeshError::Rejected);
+    }
+    let start = off as usize;
+    let end = start + usize::from(raw.inner_len);
+    Ok((
+        RelayTrunkHeader {
+            hop_ttl: raw.hop_ttl,
+            src_relay: raw.src_relay,
+            dst_relay: raw.dst_relay,
+            src_slot: raw.src_slot,
+            dst_slot: raw.dst_slot,
+        },
+        &datagram[start..end],
+    ))
+}
+
+pub fn relay_trunk_step(
+    datagram: &[u8],
+    out: &mut [u8; UDP_CAP],
+) -> Result<(usize, RelayTrunkHeader), MeshError> {
+    if datagram.is_empty() {
+        return Err(MeshError::Rejected);
+    }
+    let len = u32::try_from(datagram.len()).map_err(|_| MeshError::Rejected)?;
+    let mut raw = sys::mesh_relay_trunk::default();
+    let mut written = 0u32;
+    let rc = unsafe {
+        sys::mesh_relay_trunk_step(
+            out.as_mut_ptr(),
+            UDP_CAP as u32,
+            &mut written,
+            datagram.as_ptr(),
+            len,
+            &mut raw,
+        )
+    };
+    if rc != sys::MESH_OK {
+        return Err(MeshError::Rejected);
+    }
+    Ok((
+        written as usize,
+        RelayTrunkHeader {
+            hop_ttl: raw.hop_ttl,
+            src_relay: raw.src_relay,
+            dst_relay: raw.dst_relay,
+            src_slot: raw.src_slot,
+            dst_slot: raw.dst_slot,
+        },
+    ))
 }
 
 /// Idle timeout for Tier-3 `"MRY\0"`-over-TCP relay streams (`4.5x` the 10s keepalive).
@@ -731,6 +1044,16 @@ pub struct RelayState {
     relay: Box<sys::mesh_relay>,
     slots: Vec<sys::mesh_relay_slot>,
     per_ip: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelaySlotSnapshot {
+    pub slot_idx: u16,
+    pub node_id: NodeId,
+    pub circuit_id: CircuitId,
+    pub direct_addr: SocketAddr,
+    pub client_path: EncodedPath,
+    pub expires_ms: u64,
 }
 
 impl RelayState {
@@ -832,6 +1155,96 @@ impl RelayState {
             .iter()
             .filter(|s| s.active != 0 && now_ms < s.expires)
             .count()
+    }
+
+    fn decode_live_slot(&self, idx: usize, now_ms: u64) -> Option<RelaySlotSnapshot> {
+        let slot_idx = u16::try_from(idx).ok()?;
+        let s = self.slots.get(idx)?;
+        if s.active == 0
+            || now_ms >= s.expires
+            || s.circuit_id == [0u8; sys::MESH_RELAY_CIRCUIT_SIZE]
+            || s.port == 0
+        {
+            return None;
+        }
+        let plen = usize::try_from(s.path_len).ok()?;
+        if plen == 0 || plen > sys::MESH_PATH_MAX_SIZE {
+            return None;
+        }
+        let direct_addr = raw_to_addr(s.family, &s.ip, s.port).ok()?;
+        let client_path = EncodedPath::from_raw(&s.path[..plen]).ok()?;
+        Some(RelaySlotSnapshot {
+            slot_idx,
+            node_id: NodeId(s.node_id),
+            circuit_id: CircuitId(s.circuit_id),
+            direct_addr,
+            client_path,
+            expires_ms: s.expires,
+        })
+    }
+
+    pub fn live_slot(&self, slot_idx: u16, now_ms: u64) -> Option<RelaySlotSnapshot> {
+        self.decode_live_slot(usize::from(slot_idx), now_ms)
+    }
+
+    pub fn find_slot_by_path(
+        &self,
+        client_path: &EncodedPath,
+        now_ms: u64,
+    ) -> Option<RelaySlotSnapshot> {
+        let raw = client_path.as_bytes();
+        for idx in 0..self.slots.len() {
+            let s = &self.slots[idx];
+            if s.active != 0
+                && now_ms < s.expires
+                && usize::try_from(s.path_len).ok() == Some(raw.len())
+                && &s.path[..raw.len()] == raw
+            {
+                return self.decode_live_slot(idx, now_ms);
+            }
+        }
+        None
+    }
+
+    pub fn live_slots(&self, now_ms: u64) -> Vec<RelaySlotSnapshot> {
+        let mut out = Vec::new();
+        for idx in 0..self.slots.len() {
+            if let Some(snap) = self.decode_live_slot(idx, now_ms) {
+                out.push(snap);
+            }
+        }
+        out
+    }
+
+    pub fn has_circuit(&self, cid: &CircuitId, now_ms: u64) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.active != 0 && now_ms < s.expires && s.circuit_id == cid.0)
+    }
+
+    pub fn charge_path(
+        &mut self,
+        client_path: &EncodedPath,
+        bytes: u32,
+        now_ms: u64,
+    ) -> Result<u16, MeshError> {
+        let mut slot_idx = sys::MESH_NO_ENTRY;
+        let rc = unsafe {
+            sys::mesh_relay_charge_path(
+                &mut *self.relay,
+                self.slots.as_mut_ptr(),
+                self.slots.len() as u32,
+                client_path.as_bytes().as_ptr(),
+                client_path.as_bytes().len() as u32,
+                bytes,
+                &mut slot_idx,
+                now_ms,
+            )
+        };
+        if rc != sys::MESH_OK {
+            return Err(MeshError::Rejected);
+        }
+        u16::try_from(slot_idx).map_err(|_| MeshError::Rejected)
     }
 
     /// Configures open-relay per-circuit and global `FORWARD` packet and byte rate limits.
@@ -1947,6 +2360,28 @@ mod tests {
 
             assert_eq!(size_of::<sys::mesh_relay>(), sys::mesh_ffi_sizeof_relay());
             assert_eq!(align_of::<sys::mesh_relay>(), sys::mesh_ffi_alignof_relay());
+
+            assert_eq!(
+                size_of::<sys::mesh_relay_trunk>(),
+                sys::mesh_ffi_sizeof_relay_trunk()
+            );
+            assert_eq!(
+                align_of::<sys::mesh_relay_trunk>(),
+                sys::mesh_ffi_alignof_relay_trunk()
+            );
+            let mut trunk_offs = [0usize; 6];
+            sys::mesh_ffi_relay_trunk_offsets(trunk_offs.as_mut_ptr());
+            assert_eq!(
+                trunk_offs,
+                [
+                    std::mem::offset_of!(sys::mesh_relay_trunk, hop_ttl),
+                    std::mem::offset_of!(sys::mesh_relay_trunk, inner_len),
+                    std::mem::offset_of!(sys::mesh_relay_trunk, src_relay),
+                    std::mem::offset_of!(sys::mesh_relay_trunk, dst_relay),
+                    std::mem::offset_of!(sys::mesh_relay_trunk, src_slot),
+                    std::mem::offset_of!(sys::mesh_relay_trunk, dst_slot),
+                ]
+            );
 
             let mut node_offs = [0usize; 6];
             sys::mesh_ffi_node_offsets(node_offs.as_mut_ptr());

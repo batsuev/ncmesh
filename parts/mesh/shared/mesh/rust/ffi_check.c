@@ -43,6 +43,9 @@ size_t mesh_ffi_alignof_relay_slot(void) { return _Alignof(mesh_relay_slot); }
 size_t mesh_ffi_sizeof_relay(void) { return sizeof(mesh_relay); }
 size_t mesh_ffi_alignof_relay(void) { return _Alignof(mesh_relay); }
 
+size_t mesh_ffi_sizeof_relay_trunk(void) { return sizeof(mesh_relay_trunk); }
+size_t mesh_ffi_alignof_relay_trunk(void) { return _Alignof(mesh_relay_trunk); }
+
 size_t mesh_ffi_sizeof_stream_header(void) { return sizeof(mesh_stream_header); }
 size_t mesh_ffi_alignof_stream_header(void) { return _Alignof(mesh_stream_header); }
 
@@ -88,6 +91,16 @@ void mesh_ffi_relay_slot_offsets(size_t out[7])
     out[4] = offsetof(mesh_relay_slot, node_id);
     out[5] = offsetof(mesh_relay_slot, fwd_pkts);
     out[6] = offsetof(mesh_relay_slot, fwd_bytes);
+}
+
+void mesh_ffi_relay_trunk_offsets(size_t out[6])
+{
+    out[0] = offsetof(mesh_relay_trunk, hop_ttl);
+    out[1] = offsetof(mesh_relay_trunk, inner_len);
+    out[2] = offsetof(mesh_relay_trunk, src_relay);
+    out[3] = offsetof(mesh_relay_trunk, dst_relay);
+    out[4] = offsetof(mesh_relay_trunk, src_slot);
+    out[5] = offsetof(mesh_relay_trunk, dst_slot);
 }
 
 void mesh_ffi_stream_header_offsets(size_t out[8])

@@ -63,6 +63,11 @@ typedef enum { MESH_OK = 0, MESH_REJECT = 1 } mesh_status;
 
 #define MESH_DATA_HEADER_SIZE 14u
 
+/* DATA control v1: channel followed by a 16-byte nonce, echoed on the same path. */
+#define MESH_CHANNEL_PATH_PING 3u
+#define MESH_CHANNEL_PATH_PONG 4u
+#define MESH_PATH_SAMPLE_SIZE 18u
+
 /* Replay window width. The R1 profile value is 1,024; other values exist only
    so that tests can explore small windows exhaustively. */
 #ifndef MESH_REPLAY_WIDTH
@@ -2361,6 +2366,7 @@ mesh_status mesh_hub_receive(mesh_node *n, mesh_link *links, uint32_t count,
 #define MESH_RELAY_KIND_BIND 3u
 #define MESH_RELAY_KIND_PEERS 4u
 #define MESH_RELAY_KIND_FORWARD 5u
+#define MESH_RELAY_KIND_TRUNK_FORWARD 6u
 
 #define MESH_RELAY_CIRCUIT_SIZE 16u
 #define MESH_RELAY_NONCE_SIZE 16u
@@ -2372,9 +2378,22 @@ mesh_status mesh_hub_receive(mesh_node *n, mesh_link *links, uint32_t count,
 #define MESH_RELAY_PEERS_MAX_SIZE 272u
 #define MESH_RELAY_FORWARD_HEADER_SIZE 24u
 #define MESH_RELAY_MAX_INNER 1176u
+#define MESH_RELAY_MAX_HOPS 4u
+#define MESH_RELAY_SHORT_ID_SIZE 8u
+#define MESH_RELAY_TRUNK_HEADER_SIZE 28u
+#define MESH_RELAY_TRUNK_MAX_INNER 1172u
 #define MESH_RELAY_TTL_MS 30000u
 #define MESH_RELAY_MAX_SLOTS 65536u
 #define MESH_RELAY_NO_SLOT 0xffffffffu
+
+typedef struct {
+    uint8_t hop_ttl;
+    uint16_t inner_len;
+    uint8_t src_relay[MESH_RELAY_SHORT_ID_SIZE];
+    uint8_t dst_relay[MESH_RELAY_SHORT_ID_SIZE];
+    uint16_t src_slot;
+    uint16_t dst_slot;
+} mesh_relay_trunk;
 
 typedef struct {
     uint8_t circuit_id[MESH_RELAY_CIRCUIT_SIZE];
@@ -2437,11 +2456,11 @@ typedef struct {
       \valid(slots + (0 .. count - 1)) &&
       (\forall integer i; 0 <= i < count ==> mesh_relay_slot_ok(&slots[i])); */
 
-/* Relay datagram kind (1..5) after checking size and "MRY\0" magic; 0 if not. */
+/* Relay datagram kind (1..6) after checking size and "MRY\0" magic; 0 if not. */
 /*@ requires \valid_read(d + (0 .. len - 1));
     assigns \nothing;
     ensures \result == 0 ||
-      (1 <= \result <= 5 && 5 <= len <= MESH_UDP_CAP &&
+      (1 <= \result <= 6 && 5 <= len <= MESH_UDP_CAP &&
        d[0] == 0x4d && d[1] == 0x52 && d[2] == 0x59 && d[3] == 0 &&
        \result == d[4]); */
 uint8_t mesh_relay_datagram_kind(const uint8_t *d, uint32_t len);
@@ -2517,7 +2536,49 @@ mesh_status mesh_relay_peers_decode(const uint8_t *d, uint32_t len,
                                     const uint8_t *expected_nonce,
                                     mesh_relay_peers *out);
 
-/* Wraps an opaque "MR1\0" datagram in a 24-byte FORWARD header for `circuit_id`. */
+/* Encodes a canonical PEERS reply (`112 + 40 * msg->count` bytes). */
+/*@ requires \valid(out + (0 .. MESH_RELAY_PEERS_MAX_SIZE - 1));
+    requires \valid(written);
+    requires \valid_read(msg);
+    requires \separated(out + (0 .. MESH_RELAY_PEERS_MAX_SIZE - 1), written, msg);
+    assigns out[0 .. MESH_RELAY_PEERS_MAX_SIZE - 1], *written;
+    ensures \result == MESH_OK || \result == MESH_REJECT;
+    ensures \result == MESH_OK ==>
+      msg->count <= MESH_RELAY_MAX_CANDIDATES &&
+      *written == MESH_RELAY_PEERS_HEADER_SIZE +
+                  msg->count * MESH_RELAY_CANDIDATE_SIZE &&
+      *written <= MESH_RELAY_PEERS_MAX_SIZE;
+    ensures \result == MESH_REJECT ==> *written == \old(*written); */
+mesh_status mesh_relay_peers_encode(uint8_t *out, uint32_t *written,
+                                    const mesh_relay_peers *msg);
+
+/* Wraps an opaque "MR1\0" or "MRP\0" datagram in a 24-byte FORWARD header with
+   explicit `hop_ttl` (`0..=MESH_RELAY_MAX_HOPS`). */
+/*@ requires \valid(out + (0 .. cap - 1));
+    requires \valid(written);
+    requires \valid_read(circuit_id + (0 .. MESH_RELAY_CIRCUIT_SIZE - 1));
+    requires \valid_read(inner + (0 .. inner_len - 1));
+    requires \separated(out + (0 .. cap - 1), written,
+                        circuit_id + (0 .. MESH_RELAY_CIRCUIT_SIZE - 1),
+                        inner + (0 .. inner_len - 1));
+    assigns out[0 .. cap - 1], *written;
+    ensures \result == MESH_OK || \result == MESH_REJECT;
+    ensures \result == MESH_OK ==>
+      hop_ttl <= MESH_RELAY_MAX_HOPS &&
+      5 <= inner_len <= MESH_RELAY_MAX_INNER &&
+      out[4] == MESH_RELAY_KIND_FORWARD &&
+      out[5] == hop_ttl &&
+      *written == MESH_RELAY_FORWARD_HEADER_SIZE + inner_len &&
+      *written <= cap && *written <= MESH_UDP_CAP;
+    ensures \result == MESH_REJECT ==> *written == \old(*written); */
+mesh_status mesh_relay_forward_wrap_ttl(uint8_t *out, uint32_t cap,
+                                        uint32_t *written,
+                                        const uint8_t *circuit_id,
+                                        uint8_t hop_ttl, const uint8_t *inner,
+                                        uint32_t inner_len);
+
+/* Wraps an opaque "MR1\0" datagram in a 24-byte FORWARD header for `circuit_id`
+   initialized to `hop_ttl = MESH_RELAY_MAX_HOPS`. */
 /*@ requires \valid(out + (0 .. cap - 1));
     requires \valid(written);
     requires \valid_read(circuit_id + (0 .. MESH_RELAY_CIRCUIT_SIZE - 1));
@@ -2529,6 +2590,7 @@ mesh_status mesh_relay_peers_decode(const uint8_t *d, uint32_t len,
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
       5 <= inner_len <= MESH_RELAY_MAX_INNER &&
+      out[5] == MESH_RELAY_MAX_HOPS &&
       *written == MESH_RELAY_FORWARD_HEADER_SIZE + inner_len &&
       *written <= cap && *written <= MESH_UDP_CAP;
     ensures \result == MESH_REJECT ==> *written == \old(*written); */
@@ -2536,6 +2598,28 @@ mesh_status mesh_relay_forward_wrap(uint8_t *out, uint32_t cap,
                                     uint32_t *written,
                                     const uint8_t *circuit_id,
                                     const uint8_t *inner, uint32_t inner_len);
+
+/* Unwraps a FORWARD datagram including its bounded `hop_ttl` (`0..=4`). */
+/*@ requires \valid_read(d + (0 .. len - 1));
+    requires \valid(circuit_id + (0 .. MESH_RELAY_CIRCUIT_SIZE - 1));
+    requires \valid(hop_ttl);
+    requires \valid(inner_off);
+    requires \valid(inner_len);
+    requires \separated(d + (0 .. len - 1),
+                        circuit_id + (0 .. MESH_RELAY_CIRCUIT_SIZE - 1),
+                        hop_ttl, inner_off, inner_len);
+    assigns circuit_id[0 .. MESH_RELAY_CIRCUIT_SIZE - 1], *hop_ttl, *inner_off,
+            *inner_len;
+    ensures \result == MESH_OK || \result == MESH_REJECT;
+    ensures \result == MESH_OK ==>
+      *hop_ttl == d[5] && *hop_ttl <= MESH_RELAY_MAX_HOPS &&
+      *inner_off == MESH_RELAY_FORWARD_HEADER_SIZE &&
+      5 <= *inner_len <= MESH_RELAY_MAX_INNER &&
+      *inner_off + *inner_len == len && len <= MESH_UDP_CAP; */
+mesh_status mesh_relay_forward_unwrap_ttl(const uint8_t *d, uint32_t len,
+                                          uint8_t *circuit_id, uint8_t *hop_ttl,
+                                          uint32_t *inner_off,
+                                          uint32_t *inner_len);
 
 /* Unwraps a FORWARD datagram, validating the inner "MR1\0" header and copying
    the 16-byte circuit_id. The inner bytes sit at d[*inner_off .. *inner_off + *inner_len). */
@@ -2550,12 +2634,76 @@ mesh_status mesh_relay_forward_wrap(uint8_t *out, uint32_t cap,
             *inner_len;
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
+      d[5] <= MESH_RELAY_MAX_HOPS &&
       *inner_off == MESH_RELAY_FORWARD_HEADER_SIZE &&
       5 <= *inner_len <= MESH_RELAY_MAX_INNER &&
       *inner_off + *inner_len == len && len <= MESH_UDP_CAP; */
 mesh_status mesh_relay_forward_unwrap(const uint8_t *d, uint32_t len,
                                       uint8_t *circuit_id, uint32_t *inner_off,
                                       uint32_t *inner_len);
+
+/* Encodes a 28-byte zero-state-transit TRUNK_FORWARD frame (`28 + inner_len <= 1200`),
+   enforcing `1 <= hop_ttl <= MESH_RELAY_MAX_HOPS`, non-zero 64-bit relay prefixes,
+   and `src_relay != dst_relay`. */
+/*@ requires \valid(out + (0 .. cap - 1));
+    requires \valid(written);
+    requires \valid_read(hdr);
+    requires \valid_read(inner + (0 .. inner_len - 1));
+    requires \separated(out + (0 .. cap - 1), written, hdr,
+                        inner + (0 .. inner_len - 1));
+    assigns out[0 .. cap - 1], *written;
+    ensures \result == MESH_OK || \result == MESH_REJECT;
+    ensures \result == MESH_OK ==>
+      1 <= hdr->hop_ttl <= MESH_RELAY_MAX_HOPS &&
+      5 <= inner_len <= MESH_RELAY_TRUNK_MAX_INNER &&
+      hdr->inner_len == inner_len &&
+      out[4] == MESH_RELAY_KIND_TRUNK_FORWARD &&
+      out[5] == hdr->hop_ttl &&
+      *written == MESH_RELAY_TRUNK_HEADER_SIZE + inner_len &&
+      *written <= cap && *written <= MESH_UDP_CAP;
+    ensures \result == MESH_REJECT ==> *written == \old(*written); */
+mesh_status mesh_relay_trunk_encode(uint8_t *out, uint32_t cap,
+                                    uint32_t *written,
+                                    const mesh_relay_trunk *hdr,
+                                    const uint8_t *inner, uint32_t inner_len);
+
+/* Decodes and strictly validates an inter-relay TRUNK_FORWARD datagram. */
+/*@ requires \valid_read(d + (0 .. len - 1));
+    requires \valid(hdr);
+    requires \valid(inner_off);
+    requires \separated(d + (0 .. len - 1), hdr, inner_off);
+    assigns *hdr, *inner_off;
+    ensures \result == MESH_OK || \result == MESH_REJECT;
+    ensures \result == MESH_OK ==>
+      1 <= hdr->hop_ttl <= MESH_RELAY_MAX_HOPS &&
+      hdr->hop_ttl == d[5] &&
+      5 <= hdr->inner_len <= MESH_RELAY_TRUNK_MAX_INNER &&
+      *inner_off == MESH_RELAY_TRUNK_HEADER_SIZE &&
+      *inner_off + hdr->inner_len == len && len <= MESH_UDP_CAP; */
+mesh_status mesh_relay_trunk_decode(const uint8_t *d, uint32_t len,
+                                    mesh_relay_trunk *hdr,
+                                    uint32_t *inner_off);
+
+/* Intermediate transit relay step: validates `d[0..len)`, enforces `hop_ttl >= 2`
+   (reserving >= 1 hop for final egress delivery), copies `d` to `out`, and
+   strictly decrements `out[5] == d[5] - 1` with zero header growth. */
+/*@ requires \valid(out + (0 .. cap - 1));
+    requires \valid(written);
+    requires \valid_read(d + (0 .. len - 1));
+    requires \valid(hdr);
+    requires \separated(out + (0 .. cap - 1), written, d + (0 .. len - 1), hdr);
+    assigns out[0 .. cap - 1], *written, *hdr;
+    ensures \result == MESH_OK || \result == MESH_REJECT;
+    ensures \result == MESH_OK ==>
+      2 <= d[5] <= MESH_RELAY_MAX_HOPS &&
+      out[5] == d[5] - 1 &&
+      hdr->hop_ttl == out[5] &&
+      1 <= hdr->hop_ttl < MESH_RELAY_MAX_HOPS &&
+      *written == len && len <= cap && len <= MESH_UDP_CAP;
+    ensures \result == MESH_REJECT ==> *written == \old(*written); */
+mesh_status mesh_relay_trunk_step(uint8_t *out, uint32_t cap,
+                                  uint32_t *written, const uint8_t *d,
+                                  uint32_t len, mesh_relay_trunk *hdr);
 
 /*@ requires \valid(r);
     requires \valid_read(boot_id + (0 .. MESH_BOOT_ID_SIZE - 1));
@@ -2630,6 +2778,30 @@ mesh_status mesh_relay_receive(mesh_relay *r, mesh_relay_slot *slots,
                                uint8_t *out, uint32_t *out_len,
                                uint8_t *dst_path, uint32_t *dst_path_len,
                                uint64_t now);
+
+/* Verifies that `path[0..path_len)` owns an active, unexpired local slot with a
+   non-zero circuit_id, charges its per-slot and global FORWARD packet/byte rate
+   buckets for `bytes`, and writes the slot index (`< slot_count`) to `*out_slot_idx`. */
+/*@ requires mesh_relay_valid(r);
+    requires slot_count <= MESH_RELAY_MAX_SLOTS;
+    requires mesh_relay_slots_valid(slots, slot_count);
+    requires 1 <= path_len <= MESH_PATH_MAX_SIZE;
+    requires \valid_read(path + (0 .. path_len - 1));
+    requires \valid(out_slot_idx);
+    requires \separated(r, slots + (0 .. slot_count - 1),
+                        path + (0 .. path_len - 1), out_slot_idx);
+    assigns *r, slots[0 .. slot_count - 1], *out_slot_idx;
+    ensures mesh_relay_valid(r) && mesh_relay_slots_valid(slots, slot_count);
+    ensures \result == MESH_OK || \result == MESH_REJECT;
+    ensures \result == MESH_OK ==>
+      *out_slot_idx < slot_count &&
+      slots[*out_slot_idx].active != 0 &&
+      now < slots[*out_slot_idx].expires;
+    ensures \result == MESH_REJECT ==> *out_slot_idx == \old(*out_slot_idx); */
+mesh_status mesh_relay_charge_path(mesh_relay *r, mesh_relay_slot *slots,
+                                   uint32_t slot_count, const uint8_t *path,
+                                   uint32_t path_len, uint32_t bytes,
+                                   uint32_t *out_slot_idx, uint64_t now);
 
 /* ------------------------------------ decentralized peer key exchange (MRP) */
 

@@ -215,6 +215,8 @@ struct StartClientConfig {
     open_peers: bool,
     max_peers: Option<usize>,
     auto_upgrade_direct: Option<bool>,
+    #[serde(default)]
+    relay_only: bool,
 }
 
 #[derive(Serialize)]
@@ -525,6 +527,10 @@ unsafe extern "C" fn napi_start_client_json(env: napi_env, info: napi_callback_i
             }
             if let Some(auto_up) = cfg.auto_upgrade_direct {
                 svc_cfg.auto_upgrade_direct = auto_up;
+            }
+            if cfg.relay_only {
+                svc_cfg.relay_only = true;
+                svc_cfg.auto_upgrade_direct = false;
             }
 
             let (handle, mux, service_join, drain_task, shareable_uri) =

@@ -75,7 +75,8 @@ uint8_t mesh_relay_datagram_kind(const uint8_t *d, uint32_t len)
         return 0;
     }
     kind = d[4];
-    return (kind >= MESH_RELAY_KIND_HELLO && kind <= MESH_RELAY_KIND_FORWARD)
+    return (kind >= MESH_RELAY_KIND_HELLO &&
+            kind <= MESH_RELAY_KIND_TRUNK_FORWARD)
                ? kind
                : 0;
 }
@@ -218,7 +219,72 @@ mesh_status mesh_relay_peers_decode(const uint8_t *d, uint32_t len,
     return MESH_OK;
 }
 
+mesh_status mesh_relay_peers_encode(uint8_t *out, uint32_t *written,
+                                    const mesh_relay_peers *msg)
+{
+    uint8_t count = msg->count;
+
+    if (count > MESH_RELAY_MAX_CANDIDATES ||
+        (msg->self_family != 4u && msg->self_family != 6u) ||
+        msg->self_port == 0u ||
+        mesh_is_zero(msg->self_circuit, MESH_RELAY_CIRCUIT_SIZE)) {
+        return MESH_REJECT;
+    }
+
+    /*@ loop invariant 0 <= i <= count;
+        loop assigns i;
+        loop variant count - i; */
+    for (uint32_t i = 0; i < count; i++) {
+        if ((msg->candidates[i].family != 4u &&
+             msg->candidates[i].family != 6u) ||
+            msg->candidates[i].port == 0u ||
+            mesh_is_zero(msg->candidates[i].circuit_id,
+                         MESH_RELAY_CIRCUIT_SIZE)) {
+            return MESH_REJECT;
+        }
+    }
+
+    mesh_ry_put_magic(out);
+    out[4] = MESH_RELAY_KIND_PEERS;
+    out[5] = count;
+    out[6] = msg->self_family;
+    out[7] = 0;
+    mesh_copy(out + 8, msg->nonce, MESH_RELAY_NONCE_SIZE);
+    mesh_copy(out + 24, msg->self_circuit, MESH_RELAY_CIRCUIT_SIZE);
+    mesh_copy(out + 40, msg->self_ip, 16);
+    if (msg->self_family == 4u) {
+        mesh_ry_zero_range(out, 44, 56);
+    }
+    mesh_put_u16(out + 56, msg->self_port);
+    mesh_ry_zero_range(out, 58, 64);
+    mesh_copy(out + 64, msg->peer_id, MESH_ID_SIZE);
+
+    /*@ loop invariant 0 <= i <= count;
+        loop assigns i,
+          out[MESH_RELAY_PEERS_HEADER_SIZE .. MESH_RELAY_PEERS_MAX_SIZE - 1];
+        loop variant count - i; */
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off =
+            MESH_RELAY_PEERS_HEADER_SIZE + i * MESH_RELAY_CANDIDATE_SIZE;
+        mesh_copy(out + off, msg->candidates[i].circuit_id,
+                  MESH_RELAY_CIRCUIT_SIZE);
+        out[off + 16] = msg->candidates[i].family;
+        out[off + 17] = 0;
+        mesh_put_u16(out + off + 18, msg->candidates[i].port);
+        mesh_copy(out + off + 20, msg->candidates[i].ip, 16);
+        if (msg->candidates[i].family == 4u) {
+            mesh_ry_zero_range(out, off + 24, off + 36);
+        }
+        mesh_ry_zero_range(out, off + 36, off + 40);
+    }
+
+    *written = MESH_RELAY_PEERS_HEADER_SIZE +
+               (uint32_t)count * MESH_RELAY_CANDIDATE_SIZE;
+    return MESH_OK;
+}
+
 /*@ requires 5 <= inner_len <= MESH_RELAY_MAX_INNER;
+    requires hop_ttl <= MESH_RELAY_MAX_HOPS;
     requires \valid(out + (0 .. MESH_RELAY_FORWARD_HEADER_SIZE + inner_len - 1));
     requires \valid_read(circuit_id + (0 .. MESH_RELAY_CIRCUIT_SIZE - 1));
     requires \valid_read(inner + (0 .. inner_len - 1));
@@ -226,19 +292,40 @@ mesh_status mesh_relay_peers_decode(const uint8_t *d, uint32_t len,
                         circuit_id + (0 .. MESH_RELAY_CIRCUIT_SIZE - 1),
                         inner + (0 .. inner_len - 1));
     assigns out[0 .. MESH_RELAY_FORWARD_HEADER_SIZE + inner_len - 1];
+    ensures out[4] == MESH_RELAY_KIND_FORWARD && out[5] == hop_ttl;
     ensures \forall integer i; 0 <= i < MESH_RELAY_CIRCUIT_SIZE ==>
       out[8 + i] == circuit_id[i];
     ensures \forall integer i; 0 <= i < inner_len ==>
       out[MESH_RELAY_FORWARD_HEADER_SIZE + i] == inner[i]; */
 static void mesh_relay_write_forward(uint8_t *out, const uint8_t *circuit_id,
-                                     const uint8_t *inner, uint32_t inner_len)
+                                     uint8_t hop_ttl, const uint8_t *inner,
+                                     uint32_t inner_len)
 {
     mesh_ry_put_magic(out);
     out[4] = MESH_RELAY_KIND_FORWARD;
-    out[5] = 0;
+    out[5] = hop_ttl;
     mesh_put_u16(out + 6, (uint16_t)inner_len);
     mesh_copy(out + 8, circuit_id, MESH_RELAY_CIRCUIT_SIZE);
     mesh_copy(out + MESH_RELAY_FORWARD_HEADER_SIZE, inner, inner_len);
+}
+
+mesh_status mesh_relay_forward_wrap_ttl(uint8_t *out, uint32_t cap,
+                                        uint32_t *written,
+                                        const uint8_t *circuit_id,
+                                        uint8_t hop_ttl, const uint8_t *inner,
+                                        uint32_t inner_len)
+{
+    if (hop_ttl > MESH_RELAY_MAX_HOPS || inner_len < 5 ||
+        inner_len > MESH_RELAY_MAX_INNER ||
+        cap < MESH_RELAY_FORWARD_HEADER_SIZE + inner_len ||
+        mesh_is_zero(circuit_id, MESH_RELAY_CIRCUIT_SIZE) ||
+        (mesh_datagram_kind(inner, inner_len) == 0 &&
+         mesh_enroll_datagram_kind(inner, inner_len) == 0)) {
+        return MESH_REJECT;
+    }
+    mesh_relay_write_forward(out, circuit_id, hop_ttl, inner, inner_len);
+    *written = MESH_RELAY_FORWARD_HEADER_SIZE + inner_len;
+    return MESH_OK;
 }
 
 mesh_status mesh_relay_forward_wrap(uint8_t *out, uint32_t cap,
@@ -246,33 +333,27 @@ mesh_status mesh_relay_forward_wrap(uint8_t *out, uint32_t cap,
                                     const uint8_t *circuit_id,
                                     const uint8_t *inner, uint32_t inner_len)
 {
-    if (inner_len < 5 || inner_len > MESH_RELAY_MAX_INNER ||
-        cap < MESH_RELAY_FORWARD_HEADER_SIZE + inner_len ||
-        mesh_is_zero(circuit_id, MESH_RELAY_CIRCUIT_SIZE) ||
-        (mesh_datagram_kind(inner, inner_len) == 0 &&
-         mesh_enroll_datagram_kind(inner, inner_len) == 0)) {
-        return MESH_REJECT;
-    }
-    mesh_relay_write_forward(out, circuit_id, inner, inner_len);
-    *written = MESH_RELAY_FORWARD_HEADER_SIZE + inner_len;
-    return MESH_OK;
+    return mesh_relay_forward_wrap_ttl(out, cap, written, circuit_id,
+                                       MESH_RELAY_MAX_HOPS, inner, inner_len);
 }
 
 /*@ ensures \result == MESH_OK ==>
+      *hop_ttl == d[5] && *hop_ttl <= MESH_RELAY_MAX_HOPS &&
       *inner_off == MESH_RELAY_FORWARD_HEADER_SIZE &&
       5 <= *inner_len <= MESH_RELAY_MAX_INNER &&
       len == MESH_RELAY_FORWARD_HEADER_SIZE + *inner_len &&
       (\forall integer i; 0 <= i < MESH_RELAY_CIRCUIT_SIZE ==>
          circuit_id[i] == d[8 + i]); */
-mesh_status mesh_relay_forward_unwrap(const uint8_t *d, uint32_t len,
-                                      uint8_t *circuit_id, uint32_t *inner_off,
-                                      uint32_t *inner_len)
+mesh_status mesh_relay_forward_unwrap_ttl(const uint8_t *d, uint32_t len,
+                                          uint8_t *circuit_id, uint8_t *hop_ttl,
+                                          uint32_t *inner_off,
+                                          uint32_t *inner_len)
 {
     uint32_t pay_len;
 
     if (len < MESH_RELAY_FORWARD_HEADER_SIZE + 5 || len > MESH_UDP_CAP ||
         !mesh_ry_has_magic(d) || d[4] != MESH_RELAY_KIND_FORWARD ||
-        d[5] != 0) {
+        d[5] > MESH_RELAY_MAX_HOPS) {
         return MESH_REJECT;
     }
     pay_len = mesh_get_u16(d + 6);
@@ -284,8 +365,103 @@ mesh_status mesh_relay_forward_unwrap(const uint8_t *d, uint32_t len,
         return MESH_REJECT;
     }
     mesh_copy(circuit_id, d + 8, MESH_RELAY_CIRCUIT_SIZE);
+    *hop_ttl = d[5];
     *inner_off = MESH_RELAY_FORWARD_HEADER_SIZE;
     *inner_len = pay_len;
+    return MESH_OK;
+}
+
+/*@ ensures \result == MESH_OK ==>
+      d[5] <= MESH_RELAY_MAX_HOPS &&
+      *inner_off == MESH_RELAY_FORWARD_HEADER_SIZE &&
+      5 <= *inner_len <= MESH_RELAY_MAX_INNER &&
+      len == MESH_RELAY_FORWARD_HEADER_SIZE + *inner_len &&
+      (\forall integer i; 0 <= i < MESH_RELAY_CIRCUIT_SIZE ==>
+         circuit_id[i] == d[8 + i]); */
+mesh_status mesh_relay_forward_unwrap(const uint8_t *d, uint32_t len,
+                                      uint8_t *circuit_id, uint32_t *inner_off,
+                                      uint32_t *inner_len)
+{
+    uint8_t ttl = 0;
+    return mesh_relay_forward_unwrap_ttl(d, len, circuit_id, &ttl, inner_off,
+                                         inner_len);
+}
+
+mesh_status mesh_relay_trunk_encode(uint8_t *out, uint32_t cap,
+                                    uint32_t *written,
+                                    const mesh_relay_trunk *hdr,
+                                    const uint8_t *inner, uint32_t inner_len)
+{
+    if (hdr->hop_ttl < 1u || hdr->hop_ttl > MESH_RELAY_MAX_HOPS ||
+        inner_len < 5u || inner_len > MESH_RELAY_TRUNK_MAX_INNER ||
+        hdr->inner_len != inner_len ||
+        cap < MESH_RELAY_TRUNK_HEADER_SIZE + inner_len ||
+        mesh_is_zero(hdr->src_relay, MESH_RELAY_SHORT_ID_SIZE) ||
+        mesh_is_zero(hdr->dst_relay, MESH_RELAY_SHORT_ID_SIZE) ||
+        mesh_equal(hdr->src_relay, hdr->dst_relay, MESH_RELAY_SHORT_ID_SIZE) ||
+        (mesh_datagram_kind(inner, inner_len) == 0u &&
+         mesh_enroll_datagram_kind(inner, inner_len) == 0u)) {
+        return MESH_REJECT;
+    }
+    mesh_ry_put_magic(out);
+    out[4] = MESH_RELAY_KIND_TRUNK_FORWARD;
+    out[5] = hdr->hop_ttl;
+    mesh_put_u16(out + 6, (uint16_t)inner_len);
+    mesh_copy(out + 8, hdr->src_relay, MESH_RELAY_SHORT_ID_SIZE);
+    mesh_copy(out + 16, hdr->dst_relay, MESH_RELAY_SHORT_ID_SIZE);
+    mesh_put_u16(out + 24, hdr->src_slot);
+    mesh_put_u16(out + 26, hdr->dst_slot);
+    mesh_copy(out + MESH_RELAY_TRUNK_HEADER_SIZE, inner, inner_len);
+    *written = MESH_RELAY_TRUNK_HEADER_SIZE + inner_len;
+    return MESH_OK;
+}
+
+mesh_status mesh_relay_trunk_decode(const uint8_t *d, uint32_t len,
+                                    mesh_relay_trunk *hdr,
+                                    uint32_t *inner_off)
+{
+    uint32_t pay_len;
+
+    if (len < MESH_RELAY_TRUNK_HEADER_SIZE + 5u || len > MESH_UDP_CAP ||
+        !mesh_ry_has_magic(d) || d[4] != MESH_RELAY_KIND_TRUNK_FORWARD ||
+        d[5] < 1u || d[5] > MESH_RELAY_MAX_HOPS) {
+        return MESH_REJECT;
+    }
+    pay_len = mesh_get_u16(d + 6);
+    if (pay_len < 5u || pay_len > MESH_RELAY_TRUNK_MAX_INNER ||
+        len != MESH_RELAY_TRUNK_HEADER_SIZE + pay_len ||
+        mesh_is_zero(d + 8, MESH_RELAY_SHORT_ID_SIZE) ||
+        mesh_is_zero(d + 16, MESH_RELAY_SHORT_ID_SIZE) ||
+        mesh_equal(d + 8, d + 16, MESH_RELAY_SHORT_ID_SIZE) ||
+        (mesh_datagram_kind(d + MESH_RELAY_TRUNK_HEADER_SIZE, pay_len) == 0u &&
+         mesh_enroll_datagram_kind(d + MESH_RELAY_TRUNK_HEADER_SIZE, pay_len) ==
+             0u)) {
+        return MESH_REJECT;
+    }
+    hdr->hop_ttl = d[5];
+    hdr->inner_len = (uint16_t)pay_len;
+    mesh_copy(hdr->src_relay, d + 8, MESH_RELAY_SHORT_ID_SIZE);
+    mesh_copy(hdr->dst_relay, d + 16, MESH_RELAY_SHORT_ID_SIZE);
+    hdr->src_slot = mesh_get_u16(d + 24);
+    hdr->dst_slot = mesh_get_u16(d + 26);
+    *inner_off = MESH_RELAY_TRUNK_HEADER_SIZE;
+    return MESH_OK;
+}
+
+mesh_status mesh_relay_trunk_step(uint8_t *out, uint32_t cap,
+                                  uint32_t *written, const uint8_t *d,
+                                  uint32_t len, mesh_relay_trunk *hdr)
+{
+    uint32_t inner_off = 0;
+
+    if (mesh_relay_trunk_decode(d, len, hdr, &inner_off) != MESH_OK ||
+        hdr->hop_ttl < 2u || cap < len) {
+        return MESH_REJECT;
+    }
+    mesh_copy(out, d, len);
+    hdr->hop_ttl = (uint8_t)(d[5] - 1u);
+    out[5] = hdr->hop_ttl;
+    *written = len;
     return MESH_OK;
 }
 
@@ -1019,6 +1195,8 @@ static mesh_status mesh_relay_on_bind(const mesh_relay *r,
     ensures \result == MESH_OK ==>
       1 <= *out_len <= MESH_UDP_CAP &&
       1 <= *dst_path_len <= MESH_PATH_MAX_SIZE &&
+      1 <= d[5] <= MESH_RELAY_MAX_HOPS &&
+      out[5] == d[5] - 1 &&
       (\exists integer s, t; 0 <= s < slot_count && 0 <= t < slot_count &&
          s != t &&
          slots[s].active != 0 && now < slots[s].expires &&
@@ -1043,6 +1221,7 @@ static mesh_status mesh_relay_on_forward(mesh_relay *r, mesh_relay_slot *slots,
                                          uint32_t *dst_path_len, uint64_t now)
 {
     uint8_t dst_cid[MESH_RELAY_CIRCUIT_SIZE];
+    uint8_t in_ttl = 0;
     uint32_t inner_off = 0;
     uint32_t inner_len = 0;
     uint32_t src_idx;
@@ -1050,8 +1229,9 @@ static mesh_status mesh_relay_on_forward(mesh_relay *r, mesh_relay_slot *slots,
     uint32_t dlen;
     uint32_t fwd_len;
 
-    if (mesh_relay_forward_unwrap(d, len, dst_cid, &inner_off, &inner_len) !=
-        MESH_OK) {
+    if (mesh_relay_forward_unwrap_ttl(d, len, dst_cid, &in_ttl, &inner_off,
+                                      &inner_len) != MESH_OK ||
+        in_ttl < 1u) {
         return MESH_REJECT;
     }
     src_idx = mesh_relay_find_by_path(slots, slot_count, path, path_len, now);
@@ -1072,8 +1252,8 @@ static mesh_status mesh_relay_on_forward(mesh_relay *r, mesh_relay_slot *slots,
         MESH_OK) {
         return MESH_REJECT;
     }
-    mesh_relay_write_forward(out, slots[src_idx].circuit_id, d + inner_off,
-                             inner_len);
+    mesh_relay_write_forward(out, slots[src_idx].circuit_id,
+                             (uint8_t)(in_ttl - 1u), d + inner_off, inner_len);
     /*@ assert mesh_relay_valid(r) && mesh_relay_slots_valid(slots, slot_count); */
     mesh_relay_put32(r, slots, slot_count, out_len, fwd_len);
     mesh_copy(dst_path, slots[dst_idx].path, dlen);
@@ -1123,4 +1303,24 @@ mesh_status mesh_relay_receive(mesh_relay *r, mesh_relay_slot *slots,
                                      dst_path_len, now);
     }
     return MESH_REJECT;
+}
+
+mesh_status mesh_relay_charge_path(mesh_relay *r, mesh_relay_slot *slots,
+                                   uint32_t slot_count, const uint8_t *path,
+                                   uint32_t path_len, uint32_t bytes,
+                                   uint32_t *out_slot_idx, uint64_t now)
+{
+    uint32_t src_idx =
+        mesh_relay_find_by_path(slots, slot_count, path, path_len, now);
+
+    if (src_idx >= slot_count ||
+        mesh_is_zero(slots[src_idx].circuit_id, MESH_RELAY_CIRCUIT_SIZE)) {
+        return MESH_REJECT;
+    }
+    if (mesh_relay_take_limits(r, slots, slot_count, src_idx, bytes, now) !=
+        MESH_OK) {
+        return MESH_REJECT;
+    }
+    mesh_relay_put32(r, slots, slot_count, out_slot_idx, src_idx);
+    return MESH_OK;
 }

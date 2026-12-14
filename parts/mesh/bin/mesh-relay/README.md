@@ -1,15 +1,14 @@
 # mesh-relay
 
-Standalone `"MRY\0"` untrusted UDP relay and reflexive endpoint discovery server
-for NormaCore peers (Station, cockpit, and cloud endpoints).
+NormaCore peers use `mesh-relay` for UDP/TCP forwarding and endpoint discovery.
+Each relay has its own federation signing key. Pass `--state-dir` to keep its
+relay ID across restarts. Endpoint session keys stay with the two peers.
 
-`mesh-relay` holds **no signing keys and no session keys**. It verifies client
-return-routability with zero-amplification `HELLO` / `CHALLENGE` HMAC-SHA-384
-cookies, maintains a non-evicting table of 30-second circuit bindings capped per
-client IP (`--per-ip`), returns live peer circuits and observed reflexive UDP
-addresses in `PEERS`, and forwards opaque `"MR1\0"` encrypted handshake/session
-datagrams within the `1,200`-byte UDP MTU cap until peers upgrade directly via
-`PATH_CHALLENGE` / `PATH_RESPONSE`.
+A relay verifies client return-routability with `HELLO` / `CHALLENGE` cookies,
+maintains 30-second circuit bindings capped per client IP (`--per-ip`), and
+returns peer circuits and observed UDP addresses in `PEERS`. Federated relays
+use signed link-state advertisements and rendezvous lookups to route opaque
+datagrams across up to three inter-relay trunks within the 1,200-byte cap.
 
 ## Building
 
@@ -46,6 +45,21 @@ inbound/outbound in your server firewall. `mesh-relay` bridges asymmetrically
 across UDP and TCP (`TCP <-> mesh-relay <-> UDP`), so a peer on a UDP-blocked
 firewall can communicate directly with a Station on UDP/LTE. Every `"MRY\0"`
 control and `"MR1\0"` forwarded datagram fits in `<= 1,200` bytes.
+
+## Running two federated relays
+
+Start each command in its own terminal on the same machine.
+
+```bash
+./target/release/mesh-relay --listen 127.0.0.1:47620 --state-dir ./relay-a
+./target/release/mesh-relay --listen 127.0.0.1:47621 --state-dir ./relay-b --peer-relay 127.0.0.1:47620
+```
+
+Configure one mesh node with `--relay 127.0.0.1:47620` and its peer with
+`--relay 127.0.0.1:47621`. Once connected, endpoints can migrate to a faster
+measured path. To exercise the relay chain exclusively, pass `--relay-only`
+to both nodes. The relay's periodic stats show `peer_relays` for established
+neighbors and `trunk_forwards` for forwarded trunk datagrams.
 
 ## Example `systemd` Service
 

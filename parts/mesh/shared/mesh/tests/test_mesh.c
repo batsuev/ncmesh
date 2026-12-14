@@ -1851,6 +1851,29 @@ static void test_path_validation(void)
           tx_len == lba1 && memcmp(tx, pba1, lba1) == 0);
     CHECK(mesh_link_probe_path(&la, pab1, lab1, now) == MESH_REJECT);
 
+    /* Both measurement controls can travel on route 2 while application
+       traffic continues to use route 1 on each end. */
+    {
+        uint8_t sample[MESH_PATH_SAMPLE_SIZE] = {1u, MESH_CHANNEL_PATH_PING};
+        CHECK(mesh_link_send(&la, out, sizeof out, &n, sample, sizeof sample, now) == MESH_OK);
+        CHECK(mesh_hub_receive(&nb, &lb, 1, pool_b, 2, 2, out, n, pba2, lba2, pt,
+                               sizeof pt, &pt_len, reply, &reply_len, &event,
+                               &which, now) == MESH_OK);
+        CHECK(event == MESH_LINK_DATA && lb.probing == 0 &&
+              pt_len == sizeof sample && memcmp(pt, sample, sizeof sample) == 0);
+        sample[1] = MESH_CHANNEL_PATH_PONG;
+        CHECK(mesh_link_send(&lb, out, sizeof out, &n, sample, sizeof sample, now) == MESH_OK);
+        CHECK(mesh_hub_receive(&na, &la, 1, pool_a, 2, 2, out, n, pab2, lab2, pt,
+                               sizeof pt, &pt_len, reply, &reply_len, &event,
+                               &which, now) == MESH_OK);
+        CHECK(event == MESH_LINK_DATA && la.probing == 0 &&
+              pt_len == sizeof sample && memcmp(pt, sample, sizeof sample) == 0);
+        CHECK(mesh_link_route(&la, tx, &tx_len) == MESH_OK &&
+              tx_len == lab1 && memcmp(tx, pab1, lab1) == 0);
+        CHECK(mesh_link_route(&lb, tx, &tx_len) == MESH_OK &&
+              tx_len == lba1 && memcmp(tx, pba1, lba1) == 0);
+    }
+
     /* 1. Off-path source spoofing: an encrypted DATA record forwarded with
        victim source pvic delivers DATA, keeps active_path == pba1, sends at
        most 4 PATH_CHALLENGE probes to pvic, and expires cleanly at 3 s. */
@@ -3115,6 +3138,199 @@ static void test_stream(void)
     CHECK(mesh_stream_sack_seq(UINT32_MAX, 0, UINT32_MAX) == 0);
 }
 
+static void test_relay_multihop(void)
+{
+    uint8_t frag[MESH_UDP_CAP] = {0x4d, 0x52, 0x31, 0x00, MESH_KIND_FRAGMENT};
+    uint8_t hello[MESH_RELAY_HELLO_SIZE] = {0x4d, 0x52, 0x59, 0x00,
+                                            MESH_RELAY_KIND_HELLO};
+    uint8_t fwd[MESH_UDP_CAP], trunk1[MESH_UDP_CAP], trunk2[MESH_UDP_CAP];
+    uint8_t trunk3[MESH_UDP_CAP], out[MESH_UDP_CAP];
+    uint8_t cid_a[16] = {0x11, 0x22}, cid_b[16] = {0x33, 0x44}, cid_out[16];
+    uint8_t boot_r[32] = {0x77, 1};
+    uint8_t id_a[48] = {0x01}, id_b[48] = {0x02};
+    uint8_t sock_r[16] = {0x55}, ip_r[4] = {198, 51, 100, 1};
+    uint8_t ip_a[4] = {203, 0, 113, 10}, ip_b[4] = {203, 0, 113, 20};
+    uint8_t p_ra[MESH_PATH_MAX_SIZE], p_rb[MESH_PATH_MAX_SIZE];
+    uint8_t dst[MESH_PATH_MAX_SIZE];
+    uint32_t l_ra = 0, l_rb = 0, wlen = 0, ioff = 0, ilen = 0;
+    uint32_t out_len = 0, dst_len = 0, charged_slot = 999;
+    uint8_t ttl = 0;
+    mesh_relay_trunk hdr, dec;
+    mesh_relay_peers peers_in, peers_out;
+    mesh_relay relay;
+    mesh_relay_slot slots[4];
+    uint64_t now = 90000;
+
+    for (uint32_t i = 5; i < 1172; i++) {
+        frag[i] = (uint8_t)(i & 0xffu);
+    }
+
+    /* 1. FORWARD default hop_ttl == 4, TTL bounds, and 1-hop decrement. */
+    CHECK(mesh_relay_forward_wrap(fwd, sizeof fwd, &wlen, cid_b, frag, 1172) ==
+          MESH_OK);
+    CHECK(wlen == 1196 && fwd[5] == MESH_RELAY_MAX_HOPS);
+    CHECK(mesh_relay_forward_unwrap_ttl(fwd, wlen, cid_out, &ttl, &ioff,
+                                        &ilen) == MESH_OK);
+    CHECK(ttl == 4 && ioff == 24 && ilen == 1172);
+    CHECK(mesh_relay_forward_wrap_ttl(fwd, sizeof fwd, &wlen, cid_b, 5, frag,
+                                      160) == MESH_REJECT);
+    fwd[5] = 5;
+    CHECK(mesh_relay_forward_unwrap(fwd, 1196, cid_out, &ioff, &ilen) ==
+          MESH_REJECT);
+
+    /* 2. 28-byte TRUNK_FORWARD fits full 1,172-byte R1 fragment in 1,200 B exact,
+          enforces 4-hop ceiling (`4 -> 3 -> 2 -> 1 -> 0`), and rejects loops. */
+    memset(&hdr, 0, sizeof hdr);
+    hdr.hop_ttl = 3;
+    hdr.inner_len = 1172;
+    hdr.src_relay[0] = 0xa1;
+    hdr.dst_relay[0] = 0xb2;
+    hdr.src_slot = 7;
+    hdr.dst_slot = 19;
+
+    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
+                                  1172) == MESH_OK);
+    CHECK(wlen == MESH_UDP_CAP);
+    CHECK(mesh_relay_datagram_kind(trunk1, wlen) ==
+          MESH_RELAY_KIND_TRUNK_FORWARD);
+    CHECK(mesh_relay_trunk_decode(trunk1, wlen, &dec, &ioff) == MESH_OK);
+    CHECK(ioff == 28 && dec.hop_ttl == 3 && dec.inner_len == 1172 &&
+          dec.src_slot == 7 && dec.dst_slot == 19 &&
+          memcmp(trunk1 + ioff, frag, 1172) == 0);
+
+    /* Relay 2 transit step: 3 -> 2. */
+    CHECK(mesh_relay_trunk_step(trunk2, sizeof trunk2, &wlen, trunk1, wlen,
+                                &dec) == MESH_OK);
+    CHECK(wlen == MESH_UDP_CAP && dec.hop_ttl == 2 && trunk2[5] == 2);
+
+    /* Relay 3 transit step: 2 -> 1. */
+    CHECK(mesh_relay_trunk_step(trunk3, sizeof trunk3, &wlen, trunk2, wlen,
+                                &dec) == MESH_OK);
+    CHECK(wlen == MESH_UDP_CAP && dec.hop_ttl == 1 && trunk3[5] == 1);
+
+    /* Relay 4 cannot step to a 5th relay (`hop_ttl == 1 < 2` -> MESH_REJECT),
+       guaranteeing loop-free termination at 4 hops! */
+    CHECK(mesh_relay_trunk_step(out, sizeof out, &out_len, trunk3, wlen,
+                                &dec) == MESH_REJECT);
+
+    /* Egress Relay 4 unwraps `ttl == 1` and delivers `FORWARD(ttl = 0)` to client B. */
+    CHECK(mesh_relay_trunk_decode(trunk3, wlen, &dec, &ioff) == MESH_OK);
+    CHECK(dec.hop_ttl == 1);
+    CHECK(mesh_relay_forward_wrap_ttl(fwd, sizeof fwd, &out_len, cid_a,
+                                      (uint8_t)(dec.hop_ttl - 1u),
+                                      trunk3 + ioff, dec.inner_len) == MESH_OK);
+    CHECK(mesh_relay_forward_unwrap_ttl(fwd, out_len, cid_out, &ttl, &ioff,
+                                        &ilen) == MESH_OK);
+    CHECK(ttl == 0 && ilen == 1172);
+
+    /* Rejections: >1172 inner, self-loop `src_relay == dst_relay`, zero relay id,
+       `hop_ttl == 0`, `hop_ttl == 5`, and nested `"MRY\0"` inside TRUNK_FORWARD. */
+    hdr.inner_len = 1173;
+    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
+                                  1173) == MESH_REJECT);
+    hdr.inner_len = 160;
+    memcpy(hdr.dst_relay, hdr.src_relay, 8);
+    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
+                                  160) == MESH_REJECT);
+    memset(hdr.dst_relay, 0, 8);
+    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
+                                  160) == MESH_REJECT);
+    hdr.dst_relay[0] = 0xb2;
+    hdr.hop_ttl = 0;
+    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
+                                  160) == MESH_REJECT);
+    hdr.hop_ttl = 5;
+    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
+                                  160) == MESH_REJECT);
+    hdr.hop_ttl = 2;
+    hdr.inner_len = sizeof hello;
+    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, hello,
+                                  sizeof hello) == MESH_REJECT);
+
+    /* 3. Client-port `mesh_relay_receive` refuses `TRUNK_FORWARD` and `FORWARD(ttl=0)`,
+          decrements `FORWARD` TTL on 1-hop delivery, and `mesh_relay_charge_path`
+          enforces bound-slot + rate-bucket checks. */
+    CHECK(mesh_path_encode(p_ra, &l_ra, sock_r, 1, 4, ip_r, 3478, ip_a, 41001,
+                           NULL, 0) == MESH_OK);
+    CHECK(mesh_path_encode(p_rb, &l_rb, sock_r, 1, 4, ip_r, 3478, ip_b, 41002,
+                           NULL, 0) == MESH_OK);
+    mesh_relay_init(&relay, boot_r, 32, 10, now);
+    mesh_relay_slots_init(slots, 4);
+    mesh_relay_set_limits(&relay, 2 * MESH_RELAY_PKT_COST, MESH_RELAY_PKT_COST,
+                          4096, 1000, 10 * MESH_RELAY_PKT_COST,
+                          MESH_RELAY_PKT_COST, 65536, 1000, now);
+
+    /* Unbound path cannot charge. */
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                 &charged_slot, now) == MESH_REJECT);
+
+    relay_client_bind(&relay, slots, 4, 2, p_ra, l_ra, id_a, id_b, &peers_out,
+                      now);
+    relay_client_bind(&relay, slots, 4, 2, p_rb, l_rb, id_b, id_a, &peers_in,
+                      now);
+
+    /* Client port refuses raw TRUNK_FORWARD injection. */
+    hdr.hop_ttl = 2;
+    hdr.inner_len = 160;
+    CHECK(mesh_relay_trunk_encode(trunk1, sizeof trunk1, &wlen, &hdr, frag,
+                                  160) == MESH_OK);
+    CHECK(mesh_relay_receive(&relay, slots, 4, 2, trunk1, wlen, p_ra, l_ra,
+                             out, &out_len, dst, &dst_len, now) == MESH_REJECT);
+
+    /* Client port refuses `FORWARD` with `hop_ttl == 0`, and decrements `4 -> 3`. */
+    CHECK(mesh_relay_forward_wrap_ttl(fwd, sizeof fwd, &wlen,
+                                      peers_in.self_circuit, 0, frag,
+                                      160) == MESH_OK);
+    CHECK(mesh_relay_receive(&relay, slots, 4, 2, fwd, wlen, p_ra, l_ra, out,
+                             &out_len, dst, &dst_len, now) == MESH_REJECT);
+
+    CHECK(mesh_relay_forward_wrap(fwd, sizeof fwd, &wlen, peers_in.self_circuit,
+                                  frag, 160) == MESH_OK);
+    CHECK(mesh_relay_receive(&relay, slots, 4, 2, fwd, wlen, p_ra, l_ra, out,
+                             &out_len, dst, &dst_len, now) == MESH_OK);
+    CHECK(out[5] == 3);
+
+    /* `mesh_relay_charge_path` charges the second token in A's 2-pkt burst, then
+       rejects the third within the same millisecond! */
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                 &charged_slot, now) == MESH_OK);
+    CHECK(charged_slot < 4);
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                 &charged_slot, now) == MESH_REJECT);
+
+    /* 4. `mesh_relay_peers_encode` <-> `mesh_relay_peers_decode` canonical round-trip. */
+    memset(&peers_in, 0, sizeof peers_in);
+    peers_in.nonce[0] = 0x99;
+    peers_in.self_circuit[0] = 0x55;
+    peers_in.self_family = 4;
+    memcpy(peers_in.self_ip, ip_a, 4);
+    peers_in.self_port = 41001;
+    memcpy(peers_in.peer_id, id_b, MESH_ID_SIZE);
+    peers_in.count = 2;
+    peers_in.candidates[0].circuit_id[0] = 0xc1;
+    peers_in.candidates[0].family = 4;
+    memcpy(peers_in.candidates[0].ip, ip_b, 4);
+    peers_in.candidates[0].port = 41002;
+    peers_in.candidates[1].circuit_id[0] = 0xc2;
+    peers_in.candidates[1].family = 6;
+    peers_in.candidates[1].ip[0] = 0x20;
+    peers_in.candidates[1].ip[1] = 0x01;
+    peers_in.candidates[1].ip[15] = 0x09;
+    peers_in.candidates[1].port = 47620;
+
+    CHECK(mesh_relay_peers_encode(out, &out_len, &peers_in) == MESH_OK);
+    CHECK(out_len == 112 + 2 * 40);
+    CHECK(mesh_relay_peers_decode(out, out_len, peers_in.nonce, &peers_out) ==
+          MESH_OK);
+    CHECK(peers_out.count == 2 &&
+          peers_out.candidates[0].port == 41002 &&
+          peers_out.candidates[1].family == 6 &&
+          peers_out.candidates[1].ip[15] == 0x09);
+
+    peers_in.count = 5;
+    CHECK(mesh_relay_peers_encode(out, &out_len, &peers_in) == MESH_REJECT);
+}
+
 int main(void)
 {
     test_derive();
@@ -3133,6 +3349,7 @@ int main(void)
     test_security_hardening();
     test_enroll_and_relay_limits();
     test_stream();
+    test_relay_multihop();
     printf("%u checks passed\n", checks);
     return 0;
 }

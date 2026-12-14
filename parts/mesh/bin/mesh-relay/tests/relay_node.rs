@@ -435,3 +435,951 @@ async fn multi_listener_ipv4_and_ipv6_relay_bridge() {
     assert_eq!(final_stats.forwards_sent, 1);
     assert_eq!(final_stats.send_errors, 0);
 }
+
+struct TestTempDir(std::path::PathBuf);
+
+impl TestTempDir {
+    fn new(label: &str) -> Self {
+        let mut rnd = [0u8; 8];
+        random_bytes(&mut rnd).unwrap();
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!(
+            "norma-mesh-relay-test-{label}-{}-{hex}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct SpawnedRelay {
+    id: NodeId,
+    udp_addr: Option<SocketAddr>,
+    tcp_addr: Option<SocketAddr>,
+    stats: std::sync::Arc<mesh_relay::AtomicRelayStats>,
+    stop: Option<oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<mesh_relay::RelayStatsSnapshot>,
+    _dir: Option<TestTempDir>,
+}
+
+impl SpawnedRelay {
+    async fn start(mut cfg: RelayConfig, dir_opt: Option<TestTempDir>) -> Self {
+        if let Some(ref d) = dir_opt {
+            cfg.state_dir = Some(d.path().to_path_buf());
+        }
+        cfg.stats_interval = Duration::ZERO;
+        let server = RelayServer::bind(cfg).await.unwrap();
+        let id = server.local_relay_id();
+        let udp_addr = server.local_addrs().first().copied();
+        let tcp_addr = server.tcp_local_addrs().first().copied();
+        let stats = server.stats();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let join = tokio::spawn(async move {
+            server
+                .run(async move {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .unwrap()
+        });
+        Self {
+            id,
+            udp_addr,
+            tcp_addr,
+            stats,
+            stop: Some(stop_tx),
+            join,
+            _dir: dir_opt,
+        }
+    }
+
+    async fn shutdown(mut self) -> mesh_relay::RelayStatsSnapshot {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        self.join.await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() {
+    use mesh::service::{MeshEvent, MeshService, MeshServiceConfig, TransportKind};
+    use mesh::stream::MeshStreamMux;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Backbone R2 listens on both UDP (for R1) and TCP (for NATed/UDP-blocked edge relay R3).
+    let r2 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            enable_gossip: false, // keep topology strictly linear R1 <-UDP-> R2 <-TCP- R3
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("r2")),
+    )
+    .await;
+    let r2_udp = r2.udp_addr.unwrap();
+    let r2_tcp = r2.tcp_addr.unwrap();
+
+    // Entry relay R1 peers with R2 over UDP trunk.
+    let r1 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_listen_addrs: Vec::new(),
+            peer_relays: vec![r2_udp],
+            enable_gossip: false,
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("r1")),
+    )
+    .await;
+    let r1_udp = r1.udp_addr.unwrap();
+
+    // Exit edge relay R3 has NO UDP trunk to R2; it dials R2 exclusively via outbound Tier-3 TCP trunk!
+    let r3 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_listen_addrs: Vec::new(),
+            peer_tcp_relays: vec![r2_tcp],
+            enable_gossip: false, // keep topology strictly linear R1 <-> R2 <-> R3 (2 trunk hops = 3 relays)
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("r3")),
+    )
+    .await;
+    let r3_udp = r3.udp_addr.unwrap();
+
+    // Wait for R1<->R2 and R3<->R2 authenticated post-quantum trunks to come up.
+    let trunk_deadline = Instant::now() + Duration::from_secs(6);
+    while !(r1.stats.snapshot().active_peer_relays >= 1
+        && r2.stats.snapshot().active_peer_relays >= 2
+        && r3.stats.snapshot().active_peer_relays >= 1)
+    {
+        assert!(
+            Instant::now() < trunk_deadline,
+            "timed out establishing R1<-UDP->R2<-TCP-R3 trunks (r1={}, r2={}, r3={})",
+            r1.stats.snapshot().active_peer_relays,
+            r2.stats.snapshot().active_peer_relays,
+            r3.stats.snapshot().active_peer_relays
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Station B binds ONLY to R3 (`relay_only = true`), and mints a single-use invite WITHOUT relay hints (`include_relays = false`).
+    let dir_b = TestTempDir::new("station-b");
+    let mut cfg_b = MeshServiceConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.relays = vec![r3_udp];
+    cfg_b.relay_only = true;
+    cfg_b.tick_interval = Duration::from_millis(15);
+    cfg_b.discovery_fast_interval = Duration::from_millis(80);
+    let (handle_b, ev_b, join_b) = MeshService::start(cfg_b).await.unwrap();
+    let id_b = handle_b.local_node_id();
+    let invite_uri = handle_b
+        .create_invite(Duration::from_secs(120), true, false)
+        .await
+        .unwrap();
+    assert!(invite_uri.relays.is_empty());
+    assert!(invite_uri.direct_addrs.is_empty());
+
+    let (mux_b, mut pass_b) = MeshStreamMux::new(handle_b.clone(), ev_b);
+    let drain_b = tokio::spawn(async move {
+        while let Some(ev) = pass_b.recv().await {
+            if let MeshEvent::PeerConnected { transport, .. }
+            | MeshEvent::PeerMigrated { transport, .. } = ev
+            {
+                assert!(
+                    matches!(transport, TransportKind::Relayed { relay, .. } if relay == r3_udp),
+                    "Station B must stay strictly on R3 in relay_only mode, got {transport:?}"
+                );
+            }
+        }
+    });
+
+    let mut echo_listener = mux_b.listen(77).await.unwrap();
+    let echo_server = tokio::spawn(async move {
+        if let Some((_peer, mut stream)) = echo_listener.accept().await {
+            let mut payload = Vec::new();
+            stream.read_to_end(&mut payload).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+
+    // Give B one fast tick so R3 publishes B's signed HRW presence across the 3-relay mesh.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Client A binds ONLY to R1 (`relay_only = true`) and dials B's relay-less invite URI!
+    let dir_a = TestTempDir::new("client-a");
+    let mut cfg_a = MeshServiceConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.relays = vec![r1_udp];
+    cfg_a.relay_only = true;
+    cfg_a.peer_addresses = vec![invite_uri];
+    cfg_a.tick_interval = Duration::from_millis(15);
+    cfg_a.discovery_fast_interval = Duration::from_millis(80);
+    let (handle_a, ev_a, join_a) = MeshService::start(cfg_a).await.unwrap();
+    let (mux_a, mut pass_a) = MeshStreamMux::new(handle_a.clone(), ev_a);
+    let drain_a = tokio::spawn(async move {
+        while let Some(ev) = pass_a.recv().await {
+            if let MeshEvent::PeerConnected { transport, .. }
+            | MeshEvent::PeerMigrated { transport, .. } = ev
+            {
+                assert!(
+                    matches!(transport, TransportKind::Relayed { relay, .. } if relay == r1_udp),
+                    "Client A must stay strictly on R1 in relay_only mode, got {transport:?}"
+                );
+            }
+        }
+    });
+
+    // Wait for cold MRP invite enrollment + 4-flight MR1 PQ handshake across A -> R1 -> R2 -> R3 -> B!
+    mux_a
+        .wait_peer_connected(id_b, Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    // Transfer 128 KiB bidirectional reliable stream payload across the 3-relay mixed UDP+TCP chain!
+    let mut stream_a = mux_a.connect(id_b, 77).await.unwrap();
+    let sent: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 37 + 11) & 0xff) as u8)
+        .collect();
+    stream_a.write_all(&sent).await.unwrap();
+    stream_a.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    stream_a.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, sent);
+
+    echo_server.await.unwrap();
+
+    // Verify all 3 relays actively forwarded trunk packets and allocated virtual bridge circuits cleanly.
+    let s1 = r1.stats.snapshot();
+    let s2 = r2.stats.snapshot();
+    let s3 = r3.stats.snapshot();
+    assert!(s1.trunk_forwards_sent > 0, "R1 must emit trunk forwards");
+    assert!(
+        s2.trunk_forwards_sent > 0,
+        "Transit backbone R2 must step and forward multi-hop trunk datagrams"
+    );
+    assert!(
+        s3.trunk_forwards_sent > 0,
+        "R3 must emit return trunk forwards"
+    );
+    assert!(s1.active_bridges >= 1 && s3.active_bridges >= 1);
+    assert_eq!(
+        s2.active_bridges, 0,
+        "Intermediate transit relay R2 must maintain zero per-client bridge state!"
+    );
+
+    mux_a.shutdown().await;
+    mux_b.shutdown().await;
+    handle_a.shutdown().await;
+    handle_b.shutdown().await;
+    let _ = join_a.await;
+    let _ = join_b.await;
+    drain_a.abort();
+    drain_b.abort();
+    let _ = r1.shutdown().await;
+    let _ = r3.shutdown().await;
+    let _ = r2.shutdown().await;
+}
+
+#[tokio::test]
+async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
+    use mesh::service::{MeshService, MeshServiceConfig, PeerConfig, TransportKind};
+    use mesh::store::DurableStore;
+    use mesh::stream::MeshStreamMux;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 4-relay diamond:
+    //      R2
+    //    /    \
+    //  R1      R4
+    //    \    /
+    //      R3
+    // Disable transitive gossip so R1 and R4 never directly peer — traffic between R1 and R4
+    // MUST traverse either transit relay R2 or transit relay R3!
+    let r2 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            enable_gossip: false,
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("diam-r2")),
+    )
+    .await;
+    let r3 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            enable_gossip: false,
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("diam-r3")),
+    )
+    .await;
+    let r2_udp = r2.udp_addr.unwrap();
+    let r3_udp = r3.udp_addr.unwrap();
+
+    let r1 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![r2_udp, r3_udp],
+            enable_gossip: false,
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("diam-r1")),
+    )
+    .await;
+    let r4 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![r2_udp, r3_udp],
+            enable_gossip: false,
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("diam-r4")),
+    )
+    .await;
+    let r1_udp = r1.udp_addr.unwrap();
+    let r4_udp = r4.udp_addr.unwrap();
+
+    let trunk_deadline = Instant::now() + Duration::from_secs(6);
+    while !(r1.stats.snapshot().active_peer_relays >= 2
+        && r4.stats.snapshot().active_peer_relays >= 2)
+    {
+        assert!(
+            Instant::now() < trunk_deadline,
+            "timed out forming diamond trunks"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let dir_a = TestTempDir::new("diam-a");
+    let dir_b = TestTempDir::new("diam-b");
+    let pk_a = DurableStore::open(dir_a.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1;
+    let pk_b = DurableStore::open(dir_b.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1;
+
+    // Server B sits exclusively behind exit relay R4 (`relay_only = true`).
+    let mut cfg_b = MeshServiceConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.relays = vec![r4_udp];
+    cfg_b.relay_only = true;
+    cfg_b.direct_keepalive_interval = Duration::from_millis(300);
+    cfg_b.direct_dead_timeout = Duration::from_millis(900);
+    cfg_b.discovery_keepalive_interval = Duration::from_millis(400);
+    cfg_b.discovery_fast_interval = Duration::from_millis(80);
+    cfg_b.tick_interval = Duration::from_millis(15);
+    cfg_b.peers = vec![PeerConfig {
+        public_key: pk_a,
+        direct_addr: None,
+        name: Some("a".into()),
+    }];
+    let (handle_b, ev_b, join_b) = MeshService::start(cfg_b).await.unwrap();
+    let id_b = handle_b.local_node_id();
+    let (mux_b, mut pass_b) = MeshStreamMux::new(handle_b.clone(), ev_b);
+    let drain_b = tokio::spawn(async move { while pass_b.recv().await.is_some() {} });
+
+    let mut echo_listener = mux_b.listen(90).await.unwrap();
+    let echo_srv = tokio::spawn(async move {
+        while let Some((_pid, mut st)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = st.read(&mut buf).await {
+                    if n == 0 || st.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    let _ = st.flush().await;
+                }
+                let _ = st.shutdown().await;
+            });
+        }
+    });
+
+    // Client A configures R1 (primary) AND R3 (disjoint warm-standby entry relay), `relay_only = true`.
+    let mut cfg_a = MeshServiceConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.relays = vec![r1_udp, r3_udp];
+    cfg_a.relay_only = true;
+    cfg_a.direct_keepalive_interval = Duration::from_millis(300);
+    cfg_a.direct_dead_timeout = Duration::from_millis(900);
+    cfg_a.discovery_keepalive_interval = Duration::from_millis(400);
+    cfg_a.discovery_fast_interval = Duration::from_millis(80);
+    cfg_a.tick_interval = Duration::from_millis(15);
+    cfg_a.peers = vec![PeerConfig {
+        public_key: pk_b,
+        direct_addr: None,
+        name: Some("b".into()),
+    }];
+    let (handle_a, ev_a, join_a) = MeshService::start(cfg_a).await.unwrap();
+    let (mux_a, mut pass_a) = MeshStreamMux::new(handle_a.clone(), ev_a);
+    let drain_a = tokio::spawn(async move { while pass_a.recv().await.is_some() {} });
+
+    mux_a
+        .wait_peer_connected(id_b, Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    // Open a long-lived stream and verify traffic flows initially.
+    let mut stream = mux_a.connect(id_b, 90).await.unwrap();
+    stream.write_all(b"phase-1-before-failures").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut reply1 = [0u8; 23];
+    stream.read_exact(&mut reply1).await.unwrap();
+    assert_eq!(&reply1, b"phase-1-before-failures");
+
+    // Determine which transit relay (R2 or R3) carried more trunk packets if A entered via R1,
+    // and kill R2 first to test transit failover (if A entered via R1->R2->R4, R1 reroutes via R3->R4!).
+    let _ = r2.shutdown().await;
+
+    // Wait for R1 & R4 neighbor timeout / LSA update (or immediate alternate route) while keeping stream alive!
+    // Even during neighbor timeout convergence, MST1's SACK/RTO retransmits seamlessly once Dijkstra switches to R3!
+    stream
+        .write_all(b"phase-2-after-r2-transit-kill")
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    let mut reply2 = [0u8; 29];
+    tokio::time::timeout(Duration::from_secs(20), stream.read_exact(&mut reply2))
+        .await
+        .expect("stream must survive transit relay R2 death via Dijkstra reroute onto R3")
+        .unwrap();
+    assert_eq!(&reply2, b"phase-2-after-r2-transit-kill");
+
+    // Now kill entry relay R1 too! If A was using R1, MeshService's disjoint warm-standby failover
+    // must migrate the active R1 session onto R3 (-> R4 -> B) with zero session drop!
+    let _ = r1.shutdown().await;
+
+    let migrate_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let st = handle_a.peer_status(id_b).await.unwrap();
+        if matches!(st.transport, Some(TransportKind::Relayed { relay, .. }) if relay == r3_udp) {
+            break;
+        }
+        assert!(
+            Instant::now() < migrate_deadline,
+            "Client A failed to migrate onto warm-standby relay R3 after R1 shutdown (got {:?})",
+            st.transport
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    // Verify the SAME already-open MST1 stream continues delivering bytes after entry-relay migration!
+    stream
+        .write_all(b"phase-3-after-r1-entry-failover")
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    let mut reply3 = [0u8; 31];
+    tokio::time::timeout(Duration::from_secs(8), stream.read_exact(&mut reply3))
+        .await
+        .expect("existing MST1 stream must survive entry-relay failover from R1 to R3")
+        .unwrap();
+    assert_eq!(&reply3, b"phase-3-after-r1-entry-failover");
+    let _ = stream.shutdown().await;
+
+    echo_srv.abort();
+    mux_a.shutdown().await;
+    mux_b.shutdown().await;
+    handle_a.shutdown().await;
+    handle_b.shutdown().await;
+    let _ = join_a.await;
+    let _ = join_b.await;
+    drain_a.abort();
+    drain_b.abort();
+    let _ = r3.shutdown().await;
+    let _ = r4.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_allowlist_and_unauthenticated_trunk_spoofing_rejected() {
+    use mesh::{RelayTrunkHeader, relay_trunk_encode};
+
+    let dir_r1 = TestTempDir::new("allow-r1");
+    let dir_r2 = TestTempDir::new("allow-r2");
+    let dir_evil = TestTempDir::new("allow-evil");
+
+    let pk_r2 = mesh::store::DurableStore::open(dir_r2.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1;
+
+    // R1 explicitly allowlists ONLY R2's ML-DSA-65 NodeId!
+    let r1 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            allowed_relay_ids: vec![pk_r2.node_id()],
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(dir_r1),
+    )
+    .await;
+    let r1_udp = r1.udp_addr.unwrap();
+
+    let r2 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![r1_udp],
+            allowed_relay_ids: vec![r1.id],
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(dir_r2),
+    )
+    .await;
+
+    let r_evil = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![r1_udp],
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(dir_evil),
+    )
+    .await;
+
+    // Wait for R1 <-> R2 trunk to form, and verify R_evil is never admitted!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r1.stats.snapshot().active_peer_relays < 1 || r2.stats.snapshot().active_peer_relays < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "authorized R1<->R2 trunk timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r1.stats.snapshot().active_peer_relays, 1);
+    assert_eq!(
+        r_evil.stats.snapshot().active_peer_relays,
+        0,
+        "unauthorized relay must be rejected by --allow-relay-id"
+    );
+
+    // Bind a legitimate client to R1 at slot 0, then blast a forged TRUNK_FORWARD (kind = 6)
+    // from an external unauthenticated UDP socket claiming to target `dst_relay = r1, dst_slot = 0`.
+    let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_id = SigningSeed::generate()
+        .unwrap()
+        .public_key()
+        .unwrap()
+        .node_id();
+    let other_id = SigningSeed::generate()
+        .unwrap()
+        .public_key()
+        .unwrap()
+        .node_id();
+    let _ = bind_client_to_relay(&client_sock, r1_udp, &client_id, &other_id).await;
+
+    let mut r1_short = [0u8; 8];
+    r1_short.copy_from_slice(&r1.id.as_bytes()[..8]);
+    let hdr = RelayTrunkHeader {
+        hop_ttl: 3,
+        src_relay: [0xEE; 8],
+        dst_relay: r1_short,
+        src_slot: 0,
+        dst_slot: 0,
+    };
+    let mut forged = [0u8; UDP_CAP];
+    let flen = relay_trunk_encode(&hdr, b"MR1\0\x01spoofed-trunk-inject!!", &mut forged).unwrap();
+    let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rej_before = r1.stats.snapshot().rejected;
+    attacker.send_to(&forged[..flen], r1_udp).await.unwrap();
+
+    let mut client_rx = [0u8; UDP_CAP];
+    let got = tokio::time::timeout(
+        Duration::from_millis(200),
+        client_sock.recv_from(&mut client_rx),
+    )
+    .await;
+    assert!(
+        got.is_err(),
+        "unauthenticated external TRUNK_FORWARD must never be delivered to a bound client!"
+    );
+    assert!(
+        r1.stats.snapshot().rejected > rej_before,
+        "R1 must reject unauthenticated external TRUNK_FORWARD packets"
+    );
+
+    let _ = r_evil.shutdown().await;
+    let _ = r2.shutdown().await;
+    let _ = r1.shutdown().await;
+}
+
+#[tokio::test]
+async fn double_blind_relay_only_mode_blocks_direct_upgrade_and_direct_packets() {
+    use mesh::service::{MeshService, MeshServiceConfig, PeerConfig, TransportKind};
+    use mesh::store::DurableStore;
+
+    let r2 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("ro-r2")),
+    )
+    .await;
+    let r2_udp = r2.udp_addr.unwrap();
+    let r1 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![r2_udp],
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("ro-r1")),
+    )
+    .await;
+    let r1_udp = r1.udp_addr.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r1.stats.snapshot().active_peer_relays < 1 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let dir_a = TestTempDir::new("ro-a");
+    let dir_b = TestTempDir::new("ro-b");
+    let pk_a = DurableStore::open(dir_a.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1;
+    let pk_b = DurableStore::open(dir_b.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1;
+
+    let mut cfg_b = MeshServiceConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.relays = vec![r2_udp];
+    cfg_b.relay_only = true;
+    cfg_b.tick_interval = Duration::from_millis(15);
+    cfg_b.discovery_fast_interval = Duration::from_millis(60);
+    cfg_b.peers = vec![PeerConfig {
+        public_key: pk_a,
+        direct_addr: None,
+        name: Some("a".into()),
+    }];
+    let (handle_b, mut ev_b, join_b) = MeshService::start(cfg_b).await.unwrap();
+    let addr_b = handle_b.local_addr();
+    let id_b = handle_b.local_node_id();
+    assert!(
+        handle_b
+            .shareable_address(true)
+            .await
+            .unwrap()
+            .direct_addrs
+            .is_empty(),
+        "relay_only node must never expose direct_addrs in shareable URI"
+    );
+
+    // Even when A's config accidentally supplies B's exact loopback direct_addr,
+    // `relay_only = true` must suppress all direct probing, direct packets, and direct upgrade!
+    let mut cfg_a = MeshServiceConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.relays = vec![r1_udp];
+    cfg_a.relay_only = true;
+    cfg_a.tick_interval = Duration::from_millis(15);
+    cfg_a.discovery_fast_interval = Duration::from_millis(60);
+    cfg_a.peers = vec![PeerConfig {
+        public_key: pk_b,
+        direct_addr: Some(addr_b),
+        name: Some("b".into()),
+    }];
+    let (handle_a, mut ev_a, join_a) = MeshService::start(cfg_a).await.unwrap();
+    let id_a = handle_a.local_node_id();
+
+    let conn_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(st) = handle_a.peer_status(id_b).await
+            && st.connected
+        {
+            assert!(
+                matches!(st.transport, Some(TransportKind::Relayed { relay, .. }) if relay == r1_udp),
+                "A must connect strictly through R1, got {:?}",
+                st.transport
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < conn_deadline,
+            "relay_only connect timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Exchange messages and sleep across several ticks to prove it never upgrades to Direct!
+    handle_a
+        .send_message(id_b, b"double-blind-payload".to_vec())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let st_a = handle_a.peer_status(id_b).await.unwrap();
+    let st_b = handle_b.peer_status(id_a).await.unwrap();
+    assert!(
+        matches!(st_a.transport, Some(TransportKind::Relayed { relay, .. }) if relay == r1_udp)
+    );
+    assert!(
+        matches!(st_b.transport, Some(TransportKind::Relayed { relay, .. }) if relay == r2_udp)
+    );
+
+    // Drain events and ensure neither node ever emitted a Direct transport event.
+    while let Ok(ev) = ev_a.try_recv() {
+        if let mesh::service::MeshEvent::PeerConnected { transport, .. }
+        | mesh::service::MeshEvent::PeerMigrated { transport, .. } = ev
+        {
+            assert!(!matches!(transport, TransportKind::Direct(_)));
+        }
+    }
+    while let Ok(ev) = ev_b.try_recv() {
+        if let mesh::service::MeshEvent::PeerConnected { transport, .. }
+        | mesh::service::MeshEvent::PeerMigrated { transport, .. } = ev
+        {
+            assert!(!matches!(transport, TransportKind::Direct(_)));
+        }
+    }
+
+    handle_a.shutdown().await;
+    handle_b.shutdown().await;
+    let _ = join_a.await;
+    let _ = join_b.await;
+    let _ = r1.shutdown().await;
+    let _ = r2.shutdown().await;
+}
+
+#[tokio::test]
+async fn transitive_relay_gossip_auto_discovers_and_forms_direct_shortcut_trunk() {
+    // R1 and R3 initially know ONLY R2; with `enable_gossip = true` (default), R2 gossips
+    // neighbor descriptors and R1 <-> R3 automatically authenticate a direct trunk!
+    let r2 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("gossip-r2")),
+    )
+    .await;
+    let r2_udp = r2.udp_addr.unwrap();
+
+    let r1 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![r2_udp],
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("gossip-r1")),
+    )
+    .await;
+
+    let r3 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![r2_udp],
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("gossip-r3")),
+    )
+    .await;
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !(r1.stats.snapshot().active_peer_relays >= 2
+        && r2.stats.snapshot().active_peer_relays >= 2
+        && r3.stats.snapshot().active_peer_relays >= 2)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for R1<->R3 transitive gossip peering (r1={}, r2={}, r3={})",
+            r1.stats.snapshot().active_peer_relays,
+            r2.stats.snapshot().active_peer_relays,
+            r3.stats.snapshot().active_peer_relays
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let _ = r1.shutdown().await;
+    let _ = r3.shutdown().await;
+    let _ = r2.shutdown().await;
+}
+
+#[tokio::test]
+async fn faster_two_relay_route_replaces_a_live_direct_path() {
+    use mesh::service::{MeshEvent, MeshService, MeshServiceConfig, PeerConfig, TransportKind};
+    use mesh::store::DurableStore;
+    use std::sync::Arc;
+
+    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    // Reserve the relay sockets now and start serving them after the direct handshake.
+    let entry = RelayServer::bind(RelayConfig {
+        listen_addrs: vec![loopback],
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let entry_addr = entry.local_addrs()[0];
+    let exit = RelayServer::bind(RelayConfig {
+        listen_addrs: vec![loopback],
+        peer_relays: vec![entry_addr],
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let exit_addr = exit.local_addrs()[0];
+
+    let slow = Arc::new(UdpSocket::bind(loopback).await.unwrap());
+    let slow_addr = slow.local_addr().unwrap();
+    let dir_a = TestTempDir::new("rtt-a");
+    let dir_b = TestTempDir::new("rtt-b");
+    let identity = |dir: &TestTempDir| {
+        DurableStore::open(dir.path())
+            .unwrap()
+            .load_or_generate_identity()
+            .unwrap()
+            .1
+    };
+    let (pk_a, pk_b) = (identity(&dir_a), identity(&dir_b));
+    let config = |dir: &TestTempDir, relay, peer: mesh::PublicKey| {
+        let mut cfg = MeshServiceConfig::new(dir.path(), loopback);
+        // Peer-scoped relays stay out of EndpointHints, so each peer has its own
+        // local relay. Global relay hints could create a shared relay.
+        cfg.peer_addresses
+            .push(mesh::MeshAddress::new(peer.node_id()).with_relays([relay]));
+        cfg.peers.push(PeerConfig {
+            public_key: peer,
+            direct_addr: Some(slow_addr),
+            name: None,
+        });
+        cfg.direct_keepalive_interval = Duration::from_secs(120);
+        // Keep all direct traffic on the delayed UDP link even after exchanging LAN hints.
+        cfg.auto_upgrade_direct = false;
+        cfg.discovery_keepalive_interval = Duration::from_millis(300);
+        cfg.tick_interval = Duration::from_millis(15);
+        cfg
+    };
+    let (a, _events_a, task_a) = MeshService::start(config(&dir_a, entry_addr, pk_b))
+        .await
+        .unwrap();
+    let (b, mut events_b, task_b) = MeshService::start(config(&dir_b, exit_addr, pk_a))
+        .await
+        .unwrap();
+    let (addr_a, addr_b) = (a.local_addr(), b.local_addr());
+    let direct = tokio::spawn(async move {
+        let mut buf = [0; UDP_CAP];
+        loop {
+            let (n, src) = slow.recv_from(&mut buf).await.unwrap();
+            let dst = if src == addr_a {
+                addr_b
+            } else {
+                assert_eq!(src, addr_b);
+                addr_a
+            };
+            let bytes = buf[..n].to_vec();
+            let socket = slow.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                socket.send_to(&bytes, dst).await.unwrap();
+            });
+        }
+    });
+
+    let timeout = Duration::from_secs(15);
+    tokio::time::timeout(timeout, async {
+        loop {
+            if a.peer_status(pk_b.node_id()).await.is_some_and(|s| {
+                s.connected && s.transport == Some(TransportKind::Direct(slow_addr))
+            }) && b.peer_status(pk_a.node_id()).await.is_some_and(|s| {
+                s.connected && s.transport == Some(TransportKind::Direct(slow_addr))
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("both endpoints establish the delayed direct path");
+
+    let (stop_entry, shutdown_entry) = oneshot::channel::<()>();
+    let (stop_exit, shutdown_exit) = oneshot::channel::<()>();
+    let entry_task = tokio::spawn(entry.run(async {
+        let _ = shutdown_entry.await;
+    }));
+    let exit_task = tokio::spawn(exit.run(async {
+        let _ = shutdown_exit.await;
+    }));
+    tokio::time::timeout(timeout, async {
+        loop {
+            let relayed = |s: mesh::service::PeerStatus, ep| matches!(s.transport, Some(TransportKind::Relayed { relay, .. }) if relay == ep);
+            if a.peer_status(pk_b.node_id()).await.is_some_and(|s| relayed(s, entry_addr))
+                && b.peer_status(pk_a.node_id()).await.is_some_and(|s| relayed(s, exit_addr)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }).await.expect("measured two-relay path must win while direct is healthy");
+    a.send_message(pk_b.node_id(), b"over the faster route".to_vec())
+        .await
+        .unwrap();
+    tokio::time::timeout(timeout, async {
+        while let Some(event) = events_b.recv().await {
+            if let MeshEvent::MessageReceived { peer_id, payload } = event {
+                assert_eq!(peer_id, pk_a.node_id());
+                assert_eq!(payload, b"over the faster route");
+                return;
+            }
+        }
+        panic!("event stream closed before message delivery");
+    })
+    .await
+    .unwrap();
+
+    a.shutdown().await;
+    b.shutdown().await;
+    task_a.await.unwrap();
+    task_b.await.unwrap();
+    direct.abort();
+    stop_entry.send(()).unwrap();
+    stop_exit.send(()).unwrap();
+    assert!(entry_task.await.unwrap().unwrap().trunk_forwards_sent > 0);
+    assert!(exit_task.await.unwrap().unwrap().trunk_forwards_sent > 0);
+}

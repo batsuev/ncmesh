@@ -45,6 +45,7 @@ export interface MeshClientConfig {
   openPeers?: boolean;
   maxPeers?: number;
   autoUpgradeDirect?: boolean;
+  relayOnly?: boolean;
 }
 
 export interface MeshClientInfo {

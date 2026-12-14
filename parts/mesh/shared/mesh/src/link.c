@@ -1698,6 +1698,13 @@ static int mesh_link_observe_path(mesh_link *l, uint8_t what, uint8_t type,
         }
         return 0;
     }
+    /* Path RTT samples are authenticated DATA controls. Measuring a live
+       alternate must not start reciprocal migration or advance active_num. */
+    if (type == MESH_RECORD_DATA && plaintext_len == MESH_PATH_SAMPLE_SIZE &&
+        pt[0] == 1u &&
+        (pt[1] == MESH_CHANNEL_PATH_PING || pt[1] == MESH_CHANNEL_PATH_PONG)) {
+        return 0;
+    }
     if (type == MESH_RECORD_PATH_CHALLENGE &&
         plaintext_len == MESH_NONCE_SIZE) {
         mesh_link_queue_response(l, path, path_len, pt);

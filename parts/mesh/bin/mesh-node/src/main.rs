@@ -143,6 +143,10 @@ enum Commands {
         #[arg(long)]
         no_direct_upgrade: bool,
 
+        /// Use relayed transport and suppress local direct endpoint hints.
+        #[arg(long)]
+        relay_only: bool,
+
         /// Optional UTF-8 payload (`1..=8192` B) to send periodically to connected peers.
         #[arg(long)]
         send_message: Option<String>,
@@ -186,6 +190,10 @@ enum Commands {
         /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`relay*.mesh.normacore.dev`).
         #[arg(long)]
         use_default_relays: bool,
+
+        /// Use relayed transport and suppress local direct endpoint hints.
+        #[arg(long)]
+        relay_only: bool,
 
         /// Target Station `mesh://...` address or single-use invite URI (mutually exclusive with `--peer`).
         #[arg(short = 'c', long = "connect")]
@@ -371,6 +379,7 @@ async fn main() -> Result<()> {
             direct_dead_ms,
             discovery_keepalive_ms,
             no_direct_upgrade,
+            relay_only,
             send_message,
             send_interval_ms,
             exit_after_messages,
@@ -429,6 +438,10 @@ async fn main() -> Result<()> {
             cfg.open_peers = open_peers;
             cfg.max_peers = max_peers.max(1);
             if no_direct_upgrade {
+                cfg.auto_upgrade_direct = false;
+            }
+            if relay_only {
+                cfg.relay_only = true;
                 cfg.auto_upgrade_direct = false;
             }
             if let Some(ms) = direct_keepalive_ms {
@@ -577,6 +590,7 @@ async fn main() -> Result<()> {
             relays,
             tcp_relays,
             use_default_relays,
+            relay_only,
             connect,
             peer,
             normfs_listen,
@@ -638,6 +652,10 @@ async fn main() -> Result<()> {
             cfg.relays = relays;
             cfg.tcp_relays = tcp_relays;
             cfg.use_default_relays = use_default_relays;
+            if relay_only {
+                cfg.relay_only = true;
+                cfg.auto_upgrade_direct = false;
+            }
             cfg.peers = parsed_peers;
             cfg.peer_addresses = parsed_addresses;
 

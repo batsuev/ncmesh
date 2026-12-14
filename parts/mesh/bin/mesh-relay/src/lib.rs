@@ -1,24 +1,41 @@
+pub mod federation;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
+use mesh::store::DurableStore;
 use mesh::{
-    EncodedPath, MonotonicClock, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT, RelayDatagramKind,
-    RelayRateLimits, RelayState, UDP_CAP, canonicalize_socket_addr, random_bytes,
-    read_relay_tcp_frame, write_relay_tcp_frame,
+    EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT,
+    RELAY_TRUNK_HEADER_SIZE, RelayCandidate, RelayDatagramKind, RelayPeers, RelayRateLimits,
+    RelayState, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes,
+    read_relay_tcp_frame, relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode,
+    relay_peers_encode, relay_trunk_decode, relay_trunk_encode, relay_trunk_step,
+    write_relay_tcp_frame,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 
+use crate::federation::{
+    BridgeTable, FederationEngine, OutboundTrunkPacket, PendingBindLookup, TrunkEndpoint,
+    is_federation_packet,
+};
+
 const MAX_TCP_RELAY_CONNECTIONS: usize = 1024;
-const TCP_CLIENT_TX_QUEUE: usize = 64;
+const TCP_CLIENT_TX_QUEUE: usize = 128;
 const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_TRUNK_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const TCP_TRUNK_RECONNECT_DELAY: Duration = Duration::from_millis(800);
+const FEDERATION_TICK_INTERVAL: Duration = Duration::from_millis(100);
+const PENDING_BIND_LOOKUP_TIMEOUT_MS: u64 = 90;
+const MAX_PENDING_BIND_LOOKUPS: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -32,6 +49,20 @@ pub struct RelayConfig {
     pub work_interval_ms: u64,
     pub rate_limits: RelayRateLimits,
     pub stats_interval: Duration,
+    /// Optional state directory for persisting this relay's `ML-DSA-65` federation identity.
+    pub state_dir: Option<PathBuf>,
+    /// Optional public UDP endpoint(s) advertised to peer relays in gossip & LSAs.
+    pub advertise_udp_addrs: Vec<SocketAddr>,
+    /// Optional public TCP endpoint(s) advertised to peer relays in gossip & LSAs.
+    pub advertise_tcp_addrs: Vec<SocketAddr>,
+    /// Seed neighbor relays dialed over UDP trunks (with automatic TCP fallback if also listed).
+    pub peer_relays: Vec<SocketAddr>,
+    /// Seed neighbor relays dialed over Tier-3 TCP trunks (supports NATed/UDP-blocked edge relays).
+    pub peer_tcp_relays: Vec<SocketAddr>,
+    /// Optional operator allowlist of trusted relay `NodeId`s (empty = open `/24` & `/48` diverse mesh).
+    pub allowed_relay_ids: Vec<NodeId>,
+    /// Enable automatic transitive relay discovery and peering via gossip.
+    pub enable_gossip: bool,
 }
 
 impl Default for RelayConfig {
@@ -45,6 +76,13 @@ impl Default for RelayConfig {
             work_interval_ms: 1,
             rate_limits: RelayRateLimits::default(),
             stats_interval: Duration::from_secs(60),
+            state_dir: None,
+            advertise_udp_addrs: Vec::new(),
+            advertise_tcp_addrs: Vec::new(),
+            peer_relays: Vec::new(),
+            peer_tcp_relays: Vec::new(),
+            allowed_relay_ids: Vec::new(),
+            enable_gossip: true,
         }
     }
 }
@@ -76,10 +114,13 @@ pub struct AtomicRelayStats {
     pub challenges_sent: AtomicU64,
     pub peers_sent: AtomicU64,
     pub forwards_sent: AtomicU64,
+    pub trunk_forwards_sent: AtomicU64,
     pub rejected: AtomicU64,
     pub send_errors: AtomicU64,
     pub active_circuits: AtomicU64,
     pub active_tcp_conns: AtomicU64,
+    pub active_peer_relays: AtomicU64,
+    pub active_bridges: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -88,10 +129,13 @@ pub struct RelayStatsSnapshot {
     pub challenges_sent: u64,
     pub peers_sent: u64,
     pub forwards_sent: u64,
+    pub trunk_forwards_sent: u64,
     pub rejected: u64,
     pub send_errors: u64,
     pub active_circuits: u64,
     pub active_tcp_conns: u64,
+    pub active_peer_relays: u64,
+    pub active_bridges: u64,
 }
 
 impl AtomicRelayStats {
@@ -101,10 +145,13 @@ impl AtomicRelayStats {
             challenges_sent: self.challenges_sent.load(Ordering::Relaxed),
             peers_sent: self.peers_sent.load(Ordering::Relaxed),
             forwards_sent: self.forwards_sent.load(Ordering::Relaxed),
+            trunk_forwards_sent: self.trunk_forwards_sent.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
             send_errors: self.send_errors.load(Ordering::Relaxed),
             active_circuits: self.active_circuits.load(Ordering::Relaxed),
             active_tcp_conns: self.active_tcp_conns.load(Ordering::Relaxed),
+            active_peer_relays: self.active_peer_relays.load(Ordering::Relaxed),
+            active_bridges: self.active_bridges.load(Ordering::Relaxed),
         }
     }
 }
@@ -163,6 +210,17 @@ struct TcpClientHandle {
     tx: mpsc::Sender<Box<[u8]>>,
 }
 
+struct OutboundTcpTrunk {
+    tx: mpsc::Sender<Box<[u8]>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct OutboundTcpFrame {
+    peer_addr: SocketAddr,
+    len: usize,
+    buf: [u8; UDP_CAP],
+}
+
 enum InboundEvent {
     UdpPacket {
         sock_idx: usize,
@@ -197,10 +255,17 @@ enum ListenerRef {
 
 pub struct RelayServer {
     config: RelayConfig,
+    _identity_store: Option<DurableStore>,
     sockets: Vec<BoundUdpSocket>,
     tcp_listeners: Vec<BoundTcpListener>,
     tcp_clients: HashMap<(usize, SocketAddr), TcpClientHandle>,
+    outbound_tcp_trunks: HashMap<SocketAddr, OutboundTcpTrunk>,
+    out_tcp_in_tx: mpsc::Sender<OutboundTcpFrame>,
+    out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
     state: RelayState,
+    federation: FederationEngine,
+    bridges: BridgeTable,
+    pending_bind_lookups: Vec<PendingBindLookup>,
     clock: Arc<MonotonicClock>,
     stats: Arc<AtomicRelayStats>,
 }
@@ -320,8 +385,6 @@ fn spawn_tcp_client_worker(
             while let Some(first) = out_rx.recv().await {
                 let batch_res = tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
                     write_relay_tcp_frame(&mut writer, &first).await?;
-                    // Coalesce any already-queued burst frames into a single kernel write
-                    // while flushing immediately when only 1 interactive packet is pending.
                     for _ in 0..31 {
                         let Ok(more) = out_rx.try_recv() else {
                             break;
@@ -369,6 +432,102 @@ fn spawn_tcp_client_worker(
     });
 }
 
+fn spawn_outbound_tcp_trunk(
+    peer_addr: SocketAddr,
+    mut out_rx: mpsc::Receiver<Box<[u8]>>,
+    in_tx: mpsc::Sender<OutboundTcpFrame>,
+) -> tokio::task::JoinHandle<()> {
+    use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+
+    let peer_canon = canonicalize_socket_addr(peer_addr);
+    tokio::spawn(async move {
+        loop {
+            if out_rx.is_closed() {
+                return;
+            }
+            let stream = match tokio::time::timeout(
+                TCP_TRUNK_CONNECT_TIMEOUT,
+                TcpStream::connect(peer_addr),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                _ => {
+                    tokio::time::sleep(TCP_TRUNK_RECONNECT_DELAY).await;
+                    if out_rx.is_closed() {
+                        return;
+                    }
+                    while out_rx.try_recv().is_ok() {}
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+            let (raw_reader, raw_writer) = stream.into_split();
+            let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
+            let mut writer = BufWriter::with_capacity(32 * 1024, raw_writer);
+
+            let (dead_tx, mut dead_rx) = tokio::sync::oneshot::channel::<()>();
+            let in_tx_c = in_tx.clone();
+            let reader_task = tokio::spawn(async move {
+                let mut rx_buf = [0u8; UDP_CAP];
+                while let Ok(Ok(Some(len))) = tokio::time::timeout(
+                    RELAY_TCP_IDLE_TIMEOUT,
+                    read_relay_tcp_frame(&mut reader, &mut rx_buf),
+                )
+                .await
+                {
+                    if in_tx_c
+                        .send(OutboundTcpFrame {
+                            peer_addr: peer_canon,
+                            len,
+                            buf: rx_buf,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return true;
+                    }
+                }
+                let _ = dead_tx.send(());
+                false
+            });
+
+            let mut shutdown_all = false;
+            loop {
+                tokio::select! {
+                    _ = &mut dead_rx => {
+                        break;
+                    }
+                    maybe_pkt = out_rx.recv() => {
+                        let Some(first) = maybe_pkt else {
+                            shutdown_all = true;
+                            break;
+                        };
+                        let write_ok = tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
+                            write_relay_tcp_frame(&mut writer, &first).await?;
+                            for _ in 0..31 {
+                                let Ok(more) = out_rx.try_recv() else {
+                                    break;
+                                };
+                                write_relay_tcp_frame(&mut writer, &more).await?;
+                            }
+                            writer.flush().await
+                        }).await;
+                        if !matches!(write_ok, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                }
+            }
+            reader_task.abort();
+            if shutdown_all {
+                return;
+            }
+            tokio::time::sleep(TCP_TRUNK_RECONNECT_DELAY).await;
+        }
+    })
+}
+
 impl RelayServer {
     pub async fn bind(config: RelayConfig) -> Result<Self> {
         config.validate()?;
@@ -385,6 +544,21 @@ impl RelayServer {
         state
             .set_limits(config.rate_limits, now_ms)
             .context("failed to configure open-relay FORWARD rate limits")?;
+
+        let (identity_store, relay_seed) = if let Some(ref dir) = config.state_dir {
+            let store = DurableStore::open(dir).with_context(|| {
+                format!("failed to open relay state directory {}", dir.display())
+            })?;
+            let (seed, _pk) = store
+                .load_or_generate_identity()
+                .context("failed to load or generate relay ML-DSA-65 identity")?;
+            (Some(store), seed)
+        } else {
+            (
+                None,
+                SigningSeed::generate().context("failed to generate ephemeral relay identity")?,
+            )
+        };
 
         let mut used_ids: Vec<[u8; 16]> =
             Vec::with_capacity(config.listen_addrs.len() + config.tcp_listen_addrs.len());
@@ -422,15 +596,53 @@ impl RelayServer {
             });
         }
 
+        let adv_udp = config.advertise_udp_addrs.first().copied().or_else(|| {
+            sockets
+                .iter()
+                .map(|s| s.local_addr)
+                .find(|a| !a.ip().is_unspecified())
+        });
+        let adv_tcp = config.advertise_tcp_addrs.first().copied().or_else(|| {
+            tcp_listeners
+                .iter()
+                .map(|l| l.local_addr)
+                .find(|a| !a.ip().is_unspecified())
+        });
+
+        let federation = FederationEngine::new(
+            relay_seed,
+            adv_udp,
+            adv_tcp,
+            &config.peer_relays,
+            &config.peer_tcp_relays,
+            &config.allowed_relay_ids,
+            config.enable_gossip,
+        )
+        .context("failed to initialize relay federation engine")?;
+
+        let (out_tcp_in_tx, out_tcp_in_rx) = mpsc::channel(512);
+
         Ok(Self {
             config,
+            _identity_store: identity_store,
             sockets,
             tcp_listeners,
             tcp_clients: HashMap::new(),
+            outbound_tcp_trunks: HashMap::new(),
+            out_tcp_in_tx,
+            out_tcp_in_rx: Some(out_tcp_in_rx),
             state,
+            federation,
+            bridges: BridgeTable::new(),
+            pending_bind_lookups: Vec::new(),
             clock,
             stats: Arc::new(AtomicRelayStats::default()),
         })
+    }
+
+    /// This relay's self-certifying 48-byte `ML-DSA-65` `NodeId`.
+    pub fn local_relay_id(&self) -> NodeId {
+        self.federation.local_node_id()
     }
 
     /// Bound Tier-2 UDP listener addresses.
@@ -480,8 +692,330 @@ impl RelayServer {
             Some(RelayDatagramKind::Forward) => {
                 self.stats.forwards_sent.fetch_add(1, Ordering::Relaxed);
             }
+            Some(RelayDatagramKind::TrunkForward) => {
+                self.stats
+                    .trunk_forwards_sent
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             _ => {}
         }
+    }
+
+    fn collect_live_local_clients(&self, now_ms: u64) -> Vec<(NodeId, u16, Option<SocketAddr>)> {
+        let mut out = Vec::new();
+        for snap in self.state.live_slots(now_ms) {
+            let is_udp = snap
+                .client_path
+                .decode()
+                .ok()
+                .and_then(|d| self.resolve_listener_by_id(&d.socket_id))
+                .is_some_and(|l| matches!(l, ListenerRef::Udp(_)));
+            let direct_opt = is_udp.then_some(snap.direct_addr);
+            out.push((snap.node_id, snap.slot_idx, direct_opt));
+        }
+        out
+    }
+
+    fn ensure_outbound_tcp_connector(&mut self, peer_addr: SocketAddr) {
+        let canon = canonicalize_socket_addr(peer_addr);
+        if self.outbound_tcp_trunks.contains_key(&canon) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<Box<[u8]>>(TCP_CLIENT_TX_QUEUE);
+        let task = spawn_outbound_tcp_trunk(canon, rx, self.out_tcp_in_tx.clone());
+        self.outbound_tcp_trunks
+            .insert(canon, OutboundTcpTrunk { tx, task });
+    }
+
+    async fn send_trunk_bytes(&mut self, dst: TrunkEndpoint, payload: &[u8]) -> bool {
+        let dst_canon = canonicalize_socket_addr(dst.addr);
+        if dst.is_tcp {
+            if let Some(out_conn) = self.outbound_tcp_trunks.get(&dst_canon) {
+                let boxed: Box<[u8]> = payload.into();
+                return out_conn.tx.try_send(boxed).is_ok();
+            }
+            // Fallback: peer relay dialed inbound into one of our Tier-3 TCP listeners!
+            if let Some((_, client)) = self
+                .tcp_clients
+                .iter()
+                .find(|((_, addr), _)| *addr == dst_canon)
+            {
+                let boxed: Box<[u8]> = payload.into();
+                return client.tx.try_send(boxed).is_ok();
+            }
+            self.ensure_outbound_tcp_connector(dst_canon);
+            if let Some(out_conn) = self.outbound_tcp_trunks.get(&dst_canon) {
+                let boxed: Box<[u8]> = payload.into();
+                return out_conn.tx.try_send(boxed).is_ok();
+            }
+            self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+            false
+        } else {
+            let sock_opt = self
+                .sockets
+                .iter()
+                .find(|s| s.local_addr.is_ipv6() == dst_canon.is_ipv6())
+                .or_else(|| self.sockets.first());
+            let Some(sock) = sock_opt else {
+                self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+            match sock.send_to_peer(payload, dst_canon).await {
+                Ok(_) => true,
+                Err(_) => {
+                    self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            }
+        }
+    }
+
+    async fn send_to_listener_client(
+        &self,
+        listener: ListenerRef,
+        remote: SocketAddr,
+        payload: &[u8],
+        kind: Option<RelayDatagramKind>,
+    ) {
+        match listener {
+            ListenerRef::Udp(out_idx) => {
+                match self.sockets[out_idx].send_to_peer(payload, remote).await {
+                    Ok(_) => self.record_sent_stat(kind),
+                    Err(err) => {
+                        self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                        debug!(
+                            "UDP send_to {} via {} failed: {err}",
+                            remote, self.sockets[out_idx].local_addr
+                        );
+                    }
+                }
+            }
+            ListenerRef::Tcp(tcp_idx) => {
+                let remote_canon = canonicalize_socket_addr(remote);
+                if let Some(client) = self.tcp_clients.get(&(tcp_idx, remote_canon)) {
+                    let boxed: Box<[u8]> = payload.into();
+                    match client.tx.try_send(boxed) {
+                        Ok(()) => self.record_sent_stat(kind),
+                        Err(_) => {
+                            self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                            debug!("Tier-3 TCP relay tx queue full/closed for {remote_canon}");
+                        }
+                    }
+                } else {
+                    self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                    debug!("no live Tier-3 TCP session for {remote_canon} on listener {tcp_idx}");
+                }
+            }
+        }
+    }
+
+    fn build_remote_candidates(
+        &mut self,
+        target_peer_id: &NodeId,
+        max_count: usize,
+        now_ms: u64,
+    ) -> Vec<RelayCandidate> {
+        let mut out = Vec::new();
+        if max_count == 0 {
+            return out;
+        }
+        let records = self.federation.cached_presence(target_peer_id, now_ms);
+        let state_ref = &self.state;
+        for rec in records {
+            if out.len() >= max_count {
+                break;
+            }
+            if let Some(bridge) = self.bridges.get_or_insert(
+                rec.home_short,
+                rec.slot_idx,
+                rec.direct_addr,
+                now_ms,
+                |cid| state_ref.has_circuit(cid, now_ms),
+            ) && !out
+                .iter()
+                .any(|c: &RelayCandidate| c.circuit_id == bridge.vcid)
+            {
+                out.push(RelayCandidate {
+                    circuit_id: bridge.vcid,
+                    direct_addr: bridge.direct_addr,
+                });
+            }
+        }
+        out
+    }
+
+    async fn flush_federation_io(&mut self, now_ms: u64) {
+        for tcp_addr in self.federation.drain_needed_tcp_connectors() {
+            self.ensure_outbound_tcp_connector(tcp_addr);
+        }
+        let packets: Vec<OutboundTrunkPacket> = self.federation.drain_outbox();
+        for pkt in packets {
+            let _ = self.send_trunk_bytes(pkt.dst, &pkt.payload).await;
+        }
+        let resolved = self.federation.drain_resolved_clients();
+        if !resolved.is_empty() || !self.pending_bind_lookups.is_empty() {
+            self.complete_ready_bind_lookups(&resolved, now_ms).await;
+        }
+        self.stats.active_peer_relays.store(
+            self.federation.active_neighbor_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.stats
+            .active_bridges
+            .store(self.bridges.active_count(now_ms) as u64, Ordering::Relaxed);
+    }
+
+    async fn complete_ready_bind_lookups(&mut self, newly_resolved: &[NodeId], now_ms: u64) {
+        let mut remaining = Vec::with_capacity(self.pending_bind_lookups.len());
+        let drained = std::mem::take(&mut self.pending_bind_lookups);
+        let mut pkt_buf = [0u8; UDP_CAP];
+
+        for pending in drained {
+            let hit = newly_resolved.contains(&pending.target_peer_id)
+                || !self
+                    .federation
+                    .cached_presence(&pending.target_peer_id, now_ms)
+                    .is_empty();
+            let expired = now_ms >= pending.deadline_ms;
+            if !hit && !expired {
+                remaining.push(pending);
+                continue;
+            }
+            let cands = if hit {
+                self.build_remote_candidates(&pending.target_peer_id, 4, now_ms)
+            } else {
+                Vec::new()
+            };
+            let msg = RelayPeers {
+                nonce: pending.bind_nonce,
+                self_circuit: pending.self_circuit,
+                self_addr: pending.client_addr,
+                peer_id: pending.target_peer_id,
+                candidates: cands,
+            };
+            if let Ok(wlen) = relay_peers_encode(&msg, &mut pkt_buf) {
+                let listener = if pending.client_listener_is_tcp {
+                    ListenerRef::Tcp(pending.client_listener_idx)
+                } else {
+                    ListenerRef::Udp(pending.client_listener_idx)
+                };
+                self.send_to_listener_client(
+                    listener,
+                    pending.client_addr,
+                    &pkt_buf[..wlen],
+                    Some(RelayDatagramKind::Peers),
+                )
+                .await;
+            }
+        }
+        self.pending_bind_lookups = remaining;
+    }
+
+    async fn handle_outbound_tcp_trunk_frame(
+        &mut self,
+        peer_addr: SocketAddr,
+        datagram: &[u8],
+        tx_buf: &mut [u8; UDP_CAP],
+    ) {
+        self.stats.packets_in.fetch_add(1, Ordering::Relaxed);
+        let now = self.now_ms();
+        let trunk_ep = TrunkEndpoint {
+            addr: canonicalize_socket_addr(peer_addr),
+            is_tcp: true,
+        };
+        if is_federation_packet(datagram) {
+            let live = self.collect_live_local_clients(now);
+            self.federation.on_packet(trunk_ep, datagram, &live, now);
+            self.flush_federation_io(now).await;
+            return;
+        }
+        if RelayDatagramKind::classify(datagram) == Some(RelayDatagramKind::TrunkForward) {
+            self.handle_trunk_forward(trunk_ep, datagram, tx_buf, now)
+                .await;
+            return;
+        }
+        self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    async fn handle_trunk_forward(
+        &mut self,
+        src_trunk: TrunkEndpoint,
+        datagram: &[u8],
+        tx_buf: &mut [u8; UDP_CAP],
+        now: u64,
+    ) {
+        if !self.federation.is_authenticated_neighbor(src_trunk) || datagram.len() < 33 {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut dst_short = [0u8; 8];
+        dst_short.copy_from_slice(&datagram[16..24]);
+
+        if dst_short != self.federation.local_short_id() {
+            // Zero-per-flow-state intermediate transit relay step (`hop_ttl >= 2` proved in C11).
+            let Ok((wlen, hdr)) = relay_trunk_step(datagram, tx_buf) else {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let Some(route) = self
+                .federation
+                .next_hop_with_budget(&hdr.dst_relay, hdr.hop_ttl)
+            else {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if route.neighbor_ep == src_trunk {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if self
+                .send_trunk_bytes(route.neighbor_ep, &tx_buf[..wlen])
+                .await
+            {
+                self.record_sent_stat(Some(RelayDatagramKind::TrunkForward));
+            }
+            return;
+        }
+
+        // Egress home relay: unwrap TRUNK_FORWARD and deliver standard 24-byte FORWARD to local client.
+        let Ok((hdr, inner)) = relay_trunk_decode(datagram) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Some(dst_slot) = self.state.live_slot(hdr.dst_slot, now) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Ok(decoded_dst) = dst_slot.client_path.decode() else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Some(target_listener) = self.resolve_listener_by_id(&decoded_dst.socket_id) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let state_ref = &self.state;
+        let Some(rev_bridge) =
+            self.bridges
+                .get_or_insert(hdr.src_relay, hdr.src_slot, None, now, |cid| {
+                    state_ref.has_circuit(cid, now)
+                })
+        else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Ok(wlen) = relay_forward_wrap_ttl(&rev_bridge.vcid, hdr.hop_ttl - 1, inner, tx_buf)
+        else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        self.send_to_listener_client(
+            target_listener,
+            decoded_dst.remote,
+            &tx_buf[..wlen],
+            Some(RelayDatagramKind::Forward),
+        )
+        .await;
     }
 
     async fn handle_datagram(
@@ -496,6 +1030,31 @@ impl RelayServer {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let now = self.now_ms();
+        let is_tcp = matches!(src_listener, ListenerRef::Tcp(_));
+        let peer_canon = canonicalize_socket_addr(peer_addr);
+        let trunk_ep = TrunkEndpoint {
+            addr: peer_canon,
+            is_tcp,
+        };
+
+        // 1. Inter-relay "MRF1" federation control plane (neighbor auth, LSAs, HRW presence).
+        if is_federation_packet(datagram) {
+            let live = self.collect_live_local_clients(now);
+            self.federation.on_packet(trunk_ep, datagram, &live, now);
+            self.flush_federation_io(now).await;
+            return;
+        }
+
+        let in_kind = RelayDatagramKind::classify(datagram);
+
+        // 2. Inter-relay 28-byte TRUNK_FORWARD data plane (authenticated neighbors only).
+        if in_kind == Some(RelayDatagramKind::TrunkForward) {
+            self.handle_trunk_forward(trunk_ep, datagram, tx_buf, now)
+                .await;
+            return;
+        }
+
         let client_path_res = match src_listener {
             ListenerRef::Udp(i) => self.sockets[i].encode_client_path(peer_addr),
             ListenerRef::Tcp(i) => self.tcp_listeners[i].encode_client_path(peer_addr),
@@ -504,8 +1063,58 @@ impl RelayServer {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let now = self.now_ms();
-        let Ok((out_len, dst_path)) = self.state.receive(datagram, &client_path, tx_buf, now)
+
+        // 3. Ingress client FORWARD targeting a multi-hop Virtual Bridge Circuit (`vcid`).
+        if in_kind == Some(RelayDatagramKind::Forward)
+            && let Ok((dst_cid, in_ttl, inner)) = relay_forward_unwrap_ttl(datagram)
+            && let Some(bridge) = self.bridges.lookup_vcid(&dst_cid, now)
+        {
+            if in_ttl < 2 {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let charge_bytes = (RELAY_TRUNK_HEADER_SIZE + inner.len()) as u32;
+            let Ok(src_slot_idx) = self.state.charge_path(&client_path, charge_bytes, now) else {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let Some(route) = self
+                .federation
+                .next_hop_with_budget(&bridge.remote_relay, in_ttl - 1)
+            else {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let hdr = RelayTrunkHeader {
+                hop_ttl: in_ttl - 1,
+                src_relay: self.federation.local_short_id(),
+                dst_relay: bridge.remote_relay,
+                src_slot: src_slot_idx,
+                dst_slot: bridge.remote_slot,
+            };
+            let Ok(wlen) = relay_trunk_encode(&hdr, inner, tx_buf) else {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if self
+                .send_trunk_bytes(route.neighbor_ep, &tx_buf[..wlen])
+                .await
+            {
+                self.record_sent_stat(Some(RelayDatagramKind::TrunkForward));
+            }
+            return;
+        }
+
+        // 4. Local C11 relay engine (`HELLO`, `BIND`, or 1-hop local `FORWARD`).
+        let bind_nonce_opt = if in_kind == Some(RelayDatagramKind::Bind) && datagram.len() >= 72 {
+            let mut n = [0u8; 16];
+            n.copy_from_slice(&datagram[56..72]);
+            Some(n)
+        } else {
+            None
+        };
+
+        let Ok((mut out_len, dst_path)) = self.state.receive(datagram, &client_path, tx_buf, now)
         else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
@@ -523,39 +1132,69 @@ impl RelayServer {
             .unwrap_or(src_listener);
         let kind = RelayDatagramKind::classify(&tx_buf[..out_len]);
 
-        match target_listener {
-            ListenerRef::Udp(out_idx) => {
-                match self.sockets[out_idx]
-                    .send_to_peer(&tx_buf[..out_len], decoded_dst.remote)
-                    .await
+        // 5. On successful client BIND: publish presence to HRW Rendezvous shards and augment
+        //    PEERS with remote multi-hop Virtual Bridge Circuits (or initiate an async HRW query).
+        if let Some(bind_nonce) = bind_nonce_opt {
+            if let Some(slot_snap) = self.state.find_slot_by_path(&client_path, now) {
+                let direct_opt = (!is_tcp).then_some(slot_snap.direct_addr);
+                self.federation.publish_local_client_presence(
+                    slot_snap.node_id,
+                    slot_snap.slot_idx,
+                    direct_opt,
+                    now,
+                );
+            }
+
+            if let Ok(mut peers_msg) = relay_peers_decode(&tx_buf[..out_len], &bind_nonce)
+                && peers_msg.peer_id != NodeId::ZERO
+                && peers_msg.candidates.len() < 4
+            {
+                let room = 4 - peers_msg.candidates.len();
+                let remote_cands = self.build_remote_candidates(&peers_msg.peer_id, room, now);
+                if !remote_cands.is_empty() {
+                    peers_msg.candidates.extend(remote_cands);
+                    if let Ok(new_len) = relay_peers_encode(&peers_msg, tx_buf) {
+                        out_len = new_len;
+                    }
+                } else if peers_msg.candidates.is_empty()
+                    && self.pending_bind_lookups.len() < MAX_PENDING_BIND_LOOKUPS
+                    && self.federation.initiate_route_query(peers_msg.peer_id)
                 {
-                    Ok(_) => self.record_sent_stat(kind),
-                    Err(err) => {
-                        self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
-                        debug!(
-                            "UDP send_to {} via {} failed: {err}",
-                            decoded_dst.remote, self.sockets[out_idx].local_addr
-                        );
-                    }
+                    let (l_is_tcp, l_idx) = match target_listener {
+                        ListenerRef::Udp(i) => (false, i),
+                        ListenerRef::Tcp(i) => (true, i),
+                    };
+                    self.pending_bind_lookups.push(PendingBindLookup {
+                        client_listener_is_tcp: l_is_tcp,
+                        client_listener_idx: l_idx,
+                        client_addr: decoded_dst.remote,
+                        self_circuit: peers_msg.self_circuit,
+                        bind_nonce,
+                        target_peer_id: peers_msg.peer_id,
+                        deadline_ms: now.saturating_add(PENDING_BIND_LOOKUP_TIMEOUT_MS),
+                    });
+                    self.flush_federation_io(now).await;
+                    return;
                 }
             }
-            ListenerRef::Tcp(tcp_idx) => {
-                let remote_canon = canonicalize_socket_addr(decoded_dst.remote);
-                if let Some(client) = self.tcp_clients.get(&(tcp_idx, remote_canon)) {
-                    let boxed: Box<[u8]> = tx_buf[..out_len].into();
-                    match client.tx.try_send(boxed) {
-                        Ok(()) => self.record_sent_stat(kind),
-                        Err(_) => {
-                            self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
-                            debug!("Tier-3 TCP relay tx queue full/closed for {remote_canon}");
-                        }
-                    }
-                } else {
-                    self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
-                    debug!("no live Tier-3 TCP session for {remote_canon} on listener {tcp_idx}");
-                }
-            }
+            self.flush_federation_io(now).await;
         }
+
+        self.send_to_listener_client(
+            target_listener,
+            decoded_dst.remote,
+            &tx_buf[..out_len],
+            kind,
+        )
+        .await;
+    }
+
+    async fn on_federation_tick(&mut self) {
+        let now = self.now_ms();
+        self.bridges.prune(now);
+        let live = self.collect_live_local_clients(now);
+        self.federation.on_tick(&live, now);
+        self.flush_federation_io(now).await;
     }
 
     fn log_periodic_stats(&self) {
@@ -565,16 +1204,28 @@ impl RelayServer {
         self.stats
             .active_tcp_conns
             .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
+        self.stats.active_peer_relays.store(
+            self.federation.active_neighbor_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.stats
+            .active_bridges
+            .store(self.bridges.active_count(now) as u64, Ordering::Relaxed);
         let snap = self.stats.snapshot();
         info!(
-            "mesh-relay stats: active_circuits={}/{} tcp_conns={} packets_in={} challenges={} binds={} forwards={} rejected={} send_errors={}",
+            "mesh-relay stats: id={} active_circuits={}/{} peer_relays={} graph_relays={} bridges={} tcp_conns={} packets_in={} challenges={} binds={} forwards={} trunk_forwards={} rejected={} send_errors={}",
+            &self.local_relay_id().to_string()[..12],
             snap.active_circuits,
             self.config.slots,
+            snap.active_peer_relays,
+            self.federation.known_graph_relays(),
+            snap.active_bridges,
             snap.active_tcp_conns,
             snap.packets_in,
             snap.challenges_sent,
             snap.peers_sent,
             snap.forwards_sent,
+            snap.trunk_forwards_sent,
             snap.rejected,
             snap.send_errors,
         );
@@ -583,23 +1234,29 @@ impl RelayServer {
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<RelayStatsSnapshot> {
         for s in &self.sockets {
             info!(
-                "mesh-relay listening on UDP {} (Tier 2, slots={}, per_ip={}, work_cap={}, work_interval_ms={})",
+                "mesh-relay listening on UDP {} (Tier 2, id={}, slots={}, per_ip={}, peer_relays={})",
                 s.local_addr,
+                &self.local_relay_id().to_string()[..12],
                 self.config.slots,
                 self.config.per_ip,
-                self.config.work_capacity,
-                self.config.work_interval_ms,
+                self.config.peer_relays.len() + self.config.peer_tcp_relays.len(),
             );
         }
         for l in &self.tcp_listeners {
             info!(
-                "mesh-relay listening on TCP {} (Tier 3 fallback, max_conns={MAX_TCP_RELAY_CONNECTIONS})",
+                "mesh-relay listening on TCP {} (Tier 3 fallback, id={}, max_conns={MAX_TCP_RELAY_CONNECTIONS})",
                 l.local_addr,
+                &self.local_relay_id().to_string()[..12],
             );
         }
 
         tokio::pin!(shutdown);
         let mut tx_buf = [0u8; UDP_CAP];
+        let mut out_tcp_rx = self
+            .out_tcp_in_rx
+            .take()
+            .expect("out_tcp_in_rx initialized in bind");
+
         let stats_enabled = !self.config.stats_interval.is_zero();
         let mut stats_ticker = tokio::time::interval(if stats_enabled {
             self.config.stats_interval
@@ -608,11 +1265,26 @@ impl RelayServer {
         });
         stats_ticker.tick().await;
 
-        // Fast path: single UDP listener and zero TCP listeners (zero channel hop).
-        if self.sockets.len() == 1 && self.tcp_listeners.is_empty() {
+        let mut fed_ticker = tokio::time::interval(FEDERATION_TICK_INTERVAL);
+        fed_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        // Trigger initial federation dial on startup if seed peer relays are configured.
+        if !self.config.peer_relays.is_empty() || !self.config.peer_tcp_relays.is_empty() {
+            self.on_federation_tick().await;
+        }
+
+        // Fast path: single UDP listener and zero TCP listeners / outbound TCP seeds (zero channel hop).
+        if self.sockets.len() == 1
+            && self.tcp_listeners.is_empty()
+            && self.config.peer_tcp_relays.is_empty()
+        {
             let sock = Arc::clone(&self.sockets[0].socket);
             let mut rx_buf = [0u8; UDP_CAP + 1];
             loop {
+                let has_fed_activity = !self.config.peer_relays.is_empty()
+                    || self.federation.active_neighbor_count() > 0
+                    || !self.pending_bind_lookups.is_empty()
+                    || !self.outbound_tcp_trunks.is_empty();
                 tokio::select! {
                     biased;
                     _ = &mut shutdown => {
@@ -633,6 +1305,16 @@ impl RelayServer {
                             }
                         }
                     }
+                    Some(frame) = out_tcp_rx.recv(), if !self.outbound_tcp_trunks.is_empty() => {
+                        self.handle_outbound_tcp_trunk_frame(
+                            frame.peer_addr,
+                            &frame.buf[..frame.len],
+                            &mut tx_buf,
+                        ).await;
+                    }
+                    _ = fed_ticker.tick(), if has_fed_activity => {
+                        self.on_federation_tick().await;
+                    }
                     _ = stats_ticker.tick(), if stats_enabled => {
                         self.log_periodic_stats();
                     }
@@ -642,7 +1324,6 @@ impl RelayServer {
             let (ev_tx, mut ev_rx) = mpsc::channel::<InboundEvent>(2048);
             let mut tasks = Vec::new();
 
-            // Spawn Tier-2 UDP reader tasks.
             for (idx, bound) in self.sockets.iter().enumerate() {
                 let sock = Arc::clone(&bound.socket);
                 let sender = ev_tx.clone();
@@ -669,7 +1350,6 @@ impl RelayServer {
                 }));
             }
 
-            // Spawn Tier-3 TCP accept loops (capped per IPv4 /32 & IPv6 /64 BEFORE global semaphore).
             let tcp_sem = Arc::new(Semaphore::new(MAX_TCP_RELAY_CONNECTIONS));
             let tcp_ip_limiter = TcpPerIpLimiter::new(self.config.per_ip);
             let next_conn_id = Arc::new(AtomicU64::new(1));
@@ -768,6 +1448,16 @@ impl RelayServer {
                             None => break,
                         }
                     }
+                    Some(frame) = out_tcp_rx.recv() => {
+                        self.handle_outbound_tcp_trunk_frame(
+                            frame.peer_addr,
+                            &frame.buf[..frame.len],
+                            &mut tx_buf,
+                        ).await;
+                    }
+                    _ = fed_ticker.tick() => {
+                        self.on_federation_tick().await;
+                    }
                     _ = stats_ticker.tick(), if stats_enabled => {
                         self.log_periodic_stats();
                     }
@@ -778,6 +1468,9 @@ impl RelayServer {
             }
         }
 
+        for (_, conn) in self.outbound_tcp_trunks.drain() {
+            conn.task.abort();
+        }
         self.log_periodic_stats();
         info!("mesh-relay shutting down cleanly");
         Ok(self.stats.snapshot())

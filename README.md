@@ -44,6 +44,12 @@ Use one state directory per identity and keep `.crypto_seed` private.
 [MeshStreamMux](src/shared/mesh/rust/stream.rs) opens Tokio byte streams
 over the same connections.
 
+## Use Python
+
+In a virtual environment with Python 3.10 or later, run
+`python -m pip install ./src/bindings/python`. The [asyncio package](src/bindings/python)
+opens and accepts virtual streams using the same Rust service.
+
 ## Development
 
 - Run `make check` for lint, integration tests and C sanitizers.

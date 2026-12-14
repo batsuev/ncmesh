@@ -6,6 +6,7 @@ members = [
   "src/bin/mesh-relay",
   "src/bin/mesh-test",
   "src/bindings/mesh-napi",
+  "src/bindings/python",
   "src/shared/mesh",
 ]
 

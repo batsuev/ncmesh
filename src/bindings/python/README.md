@@ -1,0 +1,39 @@
+# ncmesh for Python
+
+Open encrypted asyncio streams over direct UDP or relays. The native extension
+uses the Rust ncmesh service, including its DNS refresh and path selection.
+Requires Python 3.10+, Rust 1.99+, CMake and a C11 compiler to build from source.
+
+From the repository root, install in a virtual environment with
+`python -m pip install ./src/bindings/python`.
+
+```python
+import asyncio
+from ncmesh import MeshClient, PORT_WEB
+
+async def fetch(address, relay):
+    async with await MeshClient.start(
+        "./client-state", relays=[relay], tcp_relays=[relay],
+    ) as client:
+        async with await client.open_stream(address, PORT_WEB) as stream:
+            await stream.write_all(
+                b"GET / HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n"
+            )
+            while chunk := await stream.read():
+                print(len(chunk))
+
+# asyncio.run(fetch("ncmesh://<mesh-id>", "relay.example.org:443"))
+```
+
+Use one private state directory per running client. Reopening it preserves
+`client.mesh_id` and `client.address`. Keep its seed and peer records private.
+A client can share its connection across multiple virtual ports. For direct
+UDP with no relay pass `direct_addrs=["192.0.2.1:47621"]` to `open_stream`.
+Addresses contain only the case-sensitive base64url Mesh ID. Configure UDP
+and TCP relays separately. Use `relay_only=True` to suppress direct upgrades.
+
+For incoming connections, set `allowed_peers=[peer_mesh_id]` at startup,
+then call `listener = await client.listen(port)` and
+`stream = await listener.accept()`. An empty list denies incoming streams.
+Use one reader per stream. After interrupted frame I/O, close the stream and
+open a fresh one. The client owns its listeners until `await client.aclose()`.

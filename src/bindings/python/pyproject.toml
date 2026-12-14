@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ncmesh"
+dynamic = ["version"]
+requires-python = ">=3.10"
+description = "Asyncio streams over encrypted ncmesh connections"
+license = "MIT"
+readme = "README.md"
+
+[project.urls]
+Repository = "https://github.com/norma-core/ncmesh"
+
+[tool.maturin]
+module-name = "ncmesh._native"
+python-source = "."
+locked = true

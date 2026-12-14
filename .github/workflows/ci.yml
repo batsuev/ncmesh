@@ -41,6 +41,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
       - name: Install Linux build tools
         if: runner.os == 'Linux'
         run: |
@@ -67,7 +71,7 @@ jobs:
         if: matrix.runner == 'ubuntu-24.04'
         run: make lint
 
-      - name: Rust, peer processes and Node bindings
+      - name: Rust, peer processes, Python and Node bindings
         run: make test
 
       - name: C address and undefined behavior sanitizers

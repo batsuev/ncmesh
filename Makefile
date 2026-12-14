@@ -1,6 +1,6 @@
 CORE := src/shared/mesh
 
-.PHONY: build release fmt lint test test-c check
+.PHONY: build release fmt lint test test-python test-c check
 
 build:
 	cargo build --workspace --locked
@@ -18,10 +18,15 @@ lint: check-protobuf
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 
-test: build
+test: build test-python
 	cargo test --workspace --locked
 	cargo run --locked -p mesh-test -- --scenario subprocess-e2e
 	node --test src/bindings/node/test.mjs
+
+test-python:
+	python3 -m venv target/python-test
+	target/python-test/bin/python -m pip install --disable-pip-version-check --no-deps --force-reinstall ./src/bindings/python
+	target/python-test/bin/python -m unittest discover -s src/bindings/python/tests -v
 
 test-c:
 	cargo build --locked -p ncmesh

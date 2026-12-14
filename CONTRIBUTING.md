@@ -2,6 +2,7 @@
 
 Run commands from the repository root. Use Rust 1.99 with rustfmt and Clippy,
 a C11 toolchain, CMake and Make. The Node tests require Node.js 18 or newer.
+The Python binding tests require Python 3.10 or later with venv and pip.
 Install Ninja and Clang with the sanitizer runtimes for the C tests. Network
 tests start local UDP and TCP listeners on loopback.
 
@@ -11,7 +12,8 @@ tests start local UDP and TCP listeners on loopback.
 | `make release` | Optimized peer, relay and end-to-end runner |
 | `make fmt` | Format Rust and protobuf sources with rustfmt and clang-format |
 | `make lint` | Formatting check and Clippy with warnings denied |
-| `make test` | Rust tests, peer processes and Node bindings |
+| `make test` | Rust tests, peer processes, Python and Node bindings |
+| `make test-python` | Build and install the Python package into `target/python-test`, then test real loopback streams |
 | `make test-c` | C tests with address and undefined behavior sanitizers |
 | `make check` | Lint and both test suites |
 | `make protobuf` | Regenerate the bundled Gremlin codecs and Rust bindings from [the schemas](protobufs/mesh/) |

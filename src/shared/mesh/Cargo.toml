@@ -2,6 +2,7 @@
 name = "ncmesh"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository = "https://github.com/norma-core/ncmesh"
 readme = "README.md"
@@ -24,4 +25,4 @@ log = { workspace = true }
 tokio = { workspace = true }
 
 [build-dependencies]
-cc = "1.13"
+cc = "1.12.0"

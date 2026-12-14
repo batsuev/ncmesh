@@ -13,8 +13,8 @@ connections and direct address hints.
 
 ## Try it locally
 
-With Rust 1.99, a C11 compiler and CMake installed, run these commands from
-the repository root.
+Install Rust 1.99 or later, a C11 compiler and CMake. Run the following
+commands from the repository root.
 
 ```sh
 cargo build --locked -p mesh-node -p mesh-relay -p mesh-test

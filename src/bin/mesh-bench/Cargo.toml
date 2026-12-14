@@ -2,6 +2,7 @@
 name = "mesh-bench"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
@@ -9,11 +10,11 @@ publish = false
 anyhow = "1.0.105"
 aws-lc-sys.workspace = true
 bytes = { workspace = true }
-clap = { version = "4.5", features = ["derive"] }
-env_logger = "0.11.12"
+clap.workspace = true
+env_logger.workspace = true
 log = { workspace = true }
 ncmesh.workspace = true
 mesh-relay.workspace = true
 normfs = { workspace = true }
-tempfile = "3"
+tempfile.workspace = true
 tokio = { workspace = true }

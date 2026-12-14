@@ -14,12 +14,13 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUSTUP_TOOLCHAIN: "1.99.0"
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
-    name: ${{ matrix.platform }}
+    name: ${{ matrix.platform }} (Rust ${{ matrix.rust }})
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
@@ -28,10 +29,13 @@ jobs:
         include:
           - platform: Linux x86-64
             runner: ubuntu-24.04
+            rust: stable
           - platform: Linux ARM64
             runner: ubuntu-24.04-arm
+            rust: "1.99.0"
           - platform: macOS ARM64
             runner: macos-15
+            rust: "1.99.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

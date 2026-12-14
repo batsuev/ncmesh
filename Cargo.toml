@@ -12,6 +12,7 @@ members = [
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.99"
 license = "MIT"
 
 [workspace.dependencies]
@@ -19,7 +20,10 @@ ncmesh = { path = "src/shared/mesh" }
 mesh-relay = { path = "src/bin/mesh-relay" }
 # build.rs reads DEP_AWS_LC_0_47_0_INCLUDE from this exact release.
 aws-lc-sys = "=0.47.0"
-bytes = "1.11"
-log = "0.4.28"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = "0.11.12"
+log = "0.4.35"
 normfs = "0.6.0"
-tokio = { version = "1.49", features = ["full"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full"] }

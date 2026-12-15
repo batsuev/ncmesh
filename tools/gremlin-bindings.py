@@ -39,6 +39,10 @@ for typ, (field, tag) in packets.items():
     h.append(f"#define {key} {tag}u")
     rust.append(f"pub const {key}: u32 = {tag};")
     c.append(f"    if (p._has.{field}) return packet_single(&p, p.{field}, {key}) ? {key} : 0;")
+    h.append(r"""/*@ requires \valid(r);
+    requires n == 0 || \valid_read(d + (0 .. n - 1));
+    requires \separated(r, d + (0 .. n - 1));
+    assigns *r; */""")
     h.append(f"""static inline bool packet_read_{typ}(wire_{typ}_reader *r, const uint8_t *d, size_t n)
 {{
     wire_Packet_reader p;
@@ -94,6 +98,9 @@ for name, body in re.findall(r"message\s+(\w+)\s*\{([^{}]*)\}", schema):
     impl{params} {name}{params} {{
         pub fn encode(&self)->Vec<u8> {{
             let mut raw={raw} {{""")
+    # Rust supplies a live Raw value. The size query has no output buffer.
+    c.append(r"""/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */""")
     c.append(f"size_t {enc}(struct {raw} *src,uint8_t *dst,size_t cap) {{\n    wire_{name} m={{0}};")
     for k, (_, rt, _) in fields.items():
         if rt == "Spans":
@@ -117,6 +124,8 @@ for name, body in re.findall(r"message\s+(\w+)\s*\{([^{}]*)\}", schema):
     if(dst==NULL || n>cap) return n;
     return {writer}_encode_at(&{obj},dst,0);
 }}
+/*@ requires \\valid(dst);
+    requires len == 0 || \\valid_read(src + (0 .. len - 1)); */
 bool {dec}(struct {raw} *dst,const uint8_t *src,size_t len) {{
     wire_{name}_reader r;
     if(!{read}) return false;""")

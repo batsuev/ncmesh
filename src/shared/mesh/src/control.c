@@ -29,6 +29,8 @@ struct RawPathSample {
     uint32_t channel;
     struct gremlin_bytes nonce;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_PathSample(struct RawPathSample *src,uint8_t *dst,size_t cap) {
     wire_PathSample m={0};
     m.channel=src->channel;
@@ -37,6 +39,8 @@ size_t mesh_pb_write_PathSample(struct RawPathSample *src,uint8_t *dst,size_t ca
     if(dst==NULL || n>cap) return n;
     return wire_PathSample_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_PathSample(struct RawPathSample *dst,const uint8_t *src,size_t len) {
     wire_PathSample_reader r;
     if(!PB_READ(PathSample,r,src,len)) return false;
@@ -48,6 +52,8 @@ struct RawEndpoint {
     struct gremlin_bytes ip;
     uint32_t port;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Endpoint(struct RawEndpoint *src,uint8_t *dst,size_t cap) {
     wire_Endpoint m={0};
     m.ip=src->ip;
@@ -56,6 +62,8 @@ size_t mesh_pb_write_Endpoint(struct RawEndpoint *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Endpoint_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Endpoint(struct RawEndpoint *dst,const uint8_t *src,size_t len) {
     wire_Endpoint_reader r;
     if(!PB_READ(Endpoint,r,src,len)) return false;
@@ -70,6 +78,8 @@ struct RawHints {
     struct spans udp;
     struct spans tcp;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Hints(struct RawHints *src,uint8_t *dst,size_t cap) {
     wire_Hints m={0};
     m.channel=src->channel;
@@ -84,6 +94,8 @@ size_t mesh_pb_write_Hints(struct RawHints *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Hints_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Hints(struct RawHints *dst,const uint8_t *src,size_t len) {
     wire_Hints_reader r;
     if(!PB_READ(Hints,r,src,len)) return false;
@@ -111,6 +123,8 @@ struct RawNeighborHello {
     struct gremlin_bytes nonce;
     struct gremlin_bytes padding;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_NeighborHello(struct RawNeighborHello *src,uint8_t *dst,size_t cap) {
     wire_NeighborHello m={0};
     m.node=src->node;
@@ -121,6 +135,8 @@ size_t mesh_pb_write_NeighborHello(struct RawNeighborHello *src,uint8_t *dst,siz
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_NeighborHello(struct RawNeighborHello *dst,const uint8_t *src,size_t len) {
     wire_NeighborHello_reader r;
     if(!packet_read_NeighborHello(&r,src,len)) return false;
@@ -135,6 +151,8 @@ struct RawNeighborCookie {
     uint64_t bucket;
     struct gremlin_bytes cookie;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_NeighborCookie(struct RawNeighborCookie *src,uint8_t *dst,size_t cap) {
     wire_NeighborCookie m={0};
     m.node=src->node;
@@ -146,6 +164,8 @@ size_t mesh_pb_write_NeighborCookie(struct RawNeighborCookie *src,uint8_t *dst,s
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_NeighborCookie(struct RawNeighborCookie *dst,const uint8_t *src,size_t len) {
     wire_NeighborCookie_reader r;
     if(!packet_read_NeighborCookie(&r,src,len)) return false;
@@ -163,6 +183,8 @@ struct RawAuthInit {
     uint32_t index;
     struct gremlin_bytes payload;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_AuthInit(struct RawAuthInit *src,uint8_t *dst,size_t cap) {
     wire_AuthInit m={0};
     m.node=src->node;
@@ -176,6 +198,8 @@ size_t mesh_pb_write_AuthInit(struct RawAuthInit *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_AuthInit(struct RawAuthInit *dst,const uint8_t *src,size_t len) {
     wire_AuthInit_reader r;
     if(!packet_read_AuthInit(&r,src,len)) return false;
@@ -194,6 +218,8 @@ struct RawAuthReply {
     uint32_t index;
     struct gremlin_bytes payload;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_AuthReply(struct RawAuthReply *src,uint8_t *dst,size_t cap) {
     wire_AuthReply m={0};
     m.node=src->node;
@@ -206,6 +232,8 @@ size_t mesh_pb_write_AuthReply(struct RawAuthReply *src,uint8_t *dst,size_t cap)
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_AuthReply(struct RawAuthReply *dst,const uint8_t *src,size_t len) {
     wire_AuthReply_reader r;
     if(!packet_read_AuthReply(&r,src,len)) return false;
@@ -226,6 +254,8 @@ struct RawAuth {
     struct gremlin_bytes udp;
     struct gremlin_bytes tcp;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Auth(struct RawAuth *src,uint8_t *dst,size_t cap) {
     wire_Auth m={0};
     m.domain=src->domain;
@@ -240,6 +270,8 @@ size_t mesh_pb_write_Auth(struct RawAuth *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Auth_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Auth(struct RawAuth *dst,const uint8_t *src,size_t len) {
     wire_Auth_reader r;
     if(!PB_READ(Auth,r,src,len)) return false;
@@ -258,6 +290,8 @@ struct RawSigned {
     struct gremlin_bytes signature;
     struct gremlin_bytes public_key;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Signed(struct RawSigned *src,uint8_t *dst,size_t cap) {
     wire_Signed m={0};
     m.message=src->message;
@@ -267,6 +301,8 @@ size_t mesh_pb_write_Signed(struct RawSigned *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Signed_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Signed(struct RawSigned *dst,const uint8_t *src,size_t len) {
     wire_Signed_reader r;
     if(!PB_READ(Signed,r,src,len)) return false;
@@ -279,6 +315,8 @@ struct RawAuthenticated {
     struct gremlin_bytes message;
     struct gremlin_bytes mac;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Authenticated(struct RawAuthenticated *src,uint8_t *dst,size_t cap) {
     wire_Authenticated m={0};
     m.message=src->message;
@@ -288,6 +326,8 @@ size_t mesh_pb_write_Authenticated(struct RawAuthenticated *src,uint8_t *dst,siz
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Authenticated(struct RawAuthenticated *dst,const uint8_t *src,size_t len) {
     wire_Authenticated_reader r;
     if(!packet_read_Authenticated(&r,src,len)) return false;
@@ -301,6 +341,8 @@ struct RawControl {
     uint64_t sequence;
     struct gremlin_bytes body;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Control(struct RawControl *src,uint8_t *dst,size_t cap) {
     wire_Control m={0};
     m.kind=src->kind;
@@ -311,6 +353,8 @@ size_t mesh_pb_write_Control(struct RawControl *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Control_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Control(struct RawControl *dst,const uint8_t *src,size_t len) {
     wire_Control_reader r;
     if(!PB_READ(Control,r,src,len)) return false;
@@ -323,6 +367,8 @@ bool mesh_pb_read_Control(struct RawControl *dst,const uint8_t *src,size_t len) 
 struct RawPing {
     uint64_t sent_ms;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Ping(struct RawPing *src,uint8_t *dst,size_t cap) {
     wire_Ping m={0};
     m.sent_ms=src->sent_ms;
@@ -330,6 +376,8 @@ size_t mesh_pb_write_Ping(struct RawPing *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Ping_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Ping(struct RawPing *dst,const uint8_t *src,size_t len) {
     wire_Ping_reader r;
     if(!PB_READ(Ping,r,src,len)) return false;
@@ -341,6 +389,8 @@ struct RawAdvertisement {
     struct gremlin_bytes udp;
     struct gremlin_bytes tcp;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Advertisement(struct RawAdvertisement *src,uint8_t *dst,size_t cap) {
     wire_Advertisement m={0};
     m.relay=src->relay;
@@ -350,6 +400,8 @@ size_t mesh_pb_write_Advertisement(struct RawAdvertisement *src,uint8_t *dst,siz
     if(dst==NULL || n>cap) return n;
     return wire_Advertisement_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Advertisement(struct RawAdvertisement *dst,const uint8_t *src,size_t len) {
     wire_Advertisement_reader r;
     if(!PB_READ(Advertisement,r,src,len)) return false;
@@ -361,6 +413,8 @@ bool mesh_pb_read_Advertisement(struct RawAdvertisement *dst,const uint8_t *src,
 struct RawGossip {
     struct spans entries;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Gossip(struct RawGossip *src,uint8_t *dst,size_t cap) {
     wire_Gossip m={0};
     if (src->entries.count>24) return 0;
@@ -369,6 +423,8 @@ size_t mesh_pb_write_Gossip(struct RawGossip *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Gossip_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Gossip(struct RawGossip *dst,const uint8_t *src,size_t len) {
     wire_Gossip_reader r;
     if(!PB_READ(Gossip,r,src,len)) return false;
@@ -388,6 +444,8 @@ struct RawPart {
     struct gremlin_bytes destination;
     struct gremlin_bytes payload;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Part(struct RawPart *src,uint8_t *dst,size_t cap) {
     wire_Part m={0};
     m.id=src->id;
@@ -401,6 +459,8 @@ size_t mesh_pb_write_Part(struct RawPart *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Part_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Part(struct RawPart *dst,const uint8_t *src,size_t len) {
     wire_Part_reader r;
     if(!PB_READ(Part,r,src,len)) return false;
@@ -417,6 +477,8 @@ struct RawEdge {
     struct gremlin_bytes relay;
     uint32_t cost;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Edge(struct RawEdge *src,uint8_t *dst,size_t cap) {
     wire_Edge m={0};
     m.relay=src->relay;
@@ -425,6 +487,8 @@ size_t mesh_pb_write_Edge(struct RawEdge *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Edge_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Edge(struct RawEdge *dst,const uint8_t *src,size_t len) {
     wire_Edge_reader r;
     if(!PB_READ(Edge,r,src,len)) return false;
@@ -440,6 +504,8 @@ struct RawLinkState {
     struct gremlin_bytes tcp;
     struct spans neighbors;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_LinkState(struct RawLinkState *src,uint8_t *dst,size_t cap) {
     wire_LinkState m={0};
     m.domain=src->domain;
@@ -453,6 +519,8 @@ size_t mesh_pb_write_LinkState(struct RawLinkState *src,uint8_t *dst,size_t cap)
     if(dst==NULL || n>cap) return n;
     return wire_LinkState_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_LinkState(struct RawLinkState *dst,const uint8_t *src,size_t len) {
     wire_LinkState_reader r;
     if(!PB_READ(LinkState,r,src,len)) return false;
@@ -476,6 +544,8 @@ struct RawPresence {
     struct gremlin_bytes direct;
     uint64_t sequence;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Presence(struct RawPresence *src,uint8_t *dst,size_t cap) {
     wire_Presence m={0};
     m.domain=src->domain;
@@ -488,6 +558,8 @@ size_t mesh_pb_write_Presence(struct RawPresence *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Presence_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Presence(struct RawPresence *dst,const uint8_t *src,size_t len) {
     wire_Presence_reader r;
     if(!PB_READ(Presence,r,src,len)) return false;
@@ -506,6 +578,8 @@ struct RawQuery {
     uint64_t id;
     struct gremlin_bytes target;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Query(struct RawQuery *src,uint8_t *dst,size_t cap) {
     wire_Query m={0};
     m.ttl=src->ttl;
@@ -517,6 +591,8 @@ size_t mesh_pb_write_Query(struct RawQuery *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Query_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Query(struct RawQuery *dst,const uint8_t *src,size_t len) {
     wire_Query_reader r;
     if(!PB_READ(Query,r,src,len)) return false;
@@ -532,6 +608,8 @@ struct RawProbe {
     struct gremlin_bytes commitment;
     struct gremlin_bytes padding;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Probe(struct RawProbe *src,uint8_t *dst,size_t cap) {
     wire_Probe m={0};
     m.nonce=src->nonce;
@@ -542,6 +620,8 @@ size_t mesh_pb_write_Probe(struct RawProbe *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Probe(struct RawProbe *dst,const uint8_t *src,size_t len) {
     wire_Probe_reader r;
     if(!packet_read_Probe(&r,src,len)) return false;
@@ -559,6 +639,8 @@ struct RawFragment {
     struct gremlin_bytes tag;
     struct gremlin_bytes payload;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Fragment(struct RawFragment *src,uint8_t *dst,size_t cap) {
     wire_Fragment m={0};
     m.flight=src->flight;
@@ -573,6 +655,8 @@ size_t mesh_pb_write_Fragment(struct RawFragment *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Fragment(struct RawFragment *dst,const uint8_t *src,size_t len) {
     wire_Fragment_reader r;
     if(!packet_read_Fragment(&r,src,len)) return false;
@@ -592,6 +676,8 @@ struct RawRecord {
     uint64_t number;
     struct gremlin_bytes sealed;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Record(struct RawRecord *src,uint8_t *dst,size_t cap) {
     wire_Record m={0};
     m.record_type=src->record_type;
@@ -604,6 +690,8 @@ size_t mesh_pb_write_Record(struct RawRecord *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Record(struct RawRecord *dst,const uint8_t *src,size_t len) {
     wire_Record_reader r;
     if(!packet_read_Record(&r,src,len)) return false;
@@ -621,6 +709,8 @@ struct RawChunk {
     uint32_t index;
     struct gremlin_bytes payload;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Chunk(struct RawChunk *src,uint8_t *dst,size_t cap) {
     wire_Chunk m={0};
     m.channel=src->channel;
@@ -632,6 +722,8 @@ size_t mesh_pb_write_Chunk(struct RawChunk *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Chunk_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Chunk(struct RawChunk *dst,const uint8_t *src,size_t len) {
     wire_Chunk_reader r;
     if(!PB_READ(Chunk,r,src,len)) return false;
@@ -653,6 +745,8 @@ struct RawStream {
     uint32_t window;
     struct gremlin_bytes payload;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Stream(struct RawStream *src,uint8_t *dst,size_t cap) {
     wire_Stream m={0};
     m.protocol=src->protocol;
@@ -668,6 +762,8 @@ size_t mesh_pb_write_Stream(struct RawStream *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Stream_encode_at(&m,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Stream(struct RawStream *dst,const uint8_t *src,size_t len) {
     wire_Stream_reader r;
     if(!PB_READ(Stream,r,src,len)) return false;
@@ -687,6 +783,8 @@ struct RawHello {
     struct gremlin_bytes nonce;
     struct gremlin_bytes padding;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Hello(struct RawHello *src,uint8_t *dst,size_t cap) {
     wire_Hello m={0};
     m.node=src->node;
@@ -697,6 +795,8 @@ size_t mesh_pb_write_Hello(struct RawHello *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Hello(struct RawHello *dst,const uint8_t *src,size_t len) {
     wire_Hello_reader r;
     if(!packet_read_Hello(&r,src,len)) return false;
@@ -711,6 +811,8 @@ struct RawChallenge {
     struct gremlin_bytes generation;
     struct gremlin_bytes tag;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Challenge(struct RawChallenge *src,uint8_t *dst,size_t cap) {
     wire_Challenge m={0};
     m.node=src->node;
@@ -722,6 +824,8 @@ size_t mesh_pb_write_Challenge(struct RawChallenge *src,uint8_t *dst,size_t cap)
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Challenge(struct RawChallenge *dst,const uint8_t *src,size_t len) {
     wire_Challenge_reader r;
     if(!packet_read_Challenge(&r,src,len)) return false;
@@ -738,6 +842,8 @@ struct RawBind {
     struct gremlin_bytes tag;
     struct gremlin_bytes peer;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Bind(struct RawBind *src,uint8_t *dst,size_t cap) {
     wire_Bind m={0};
     m.node=src->node;
@@ -750,6 +856,8 @@ size_t mesh_pb_write_Bind(struct RawBind *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Bind(struct RawBind *dst,const uint8_t *src,size_t len) {
     wire_Bind_reader r;
     if(!packet_read_Bind(&r,src,len)) return false;
@@ -767,6 +875,8 @@ struct RawForward {
     struct gremlin_bytes via;
     uint32_t tcp_mask;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Forward(struct RawForward *src,uint8_t *dst,size_t cap) {
     wire_Forward m={0};
     m.ttl=src->ttl;
@@ -779,6 +889,8 @@ size_t mesh_pb_write_Forward(struct RawForward *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Forward(struct RawForward *dst,const uint8_t *src,size_t len) {
     wire_Forward_reader r;
     if(!packet_read_Forward(&r,src,len)) return false;
@@ -799,6 +911,8 @@ struct RawTrunk {
     struct gremlin_bytes via;
     uint32_t tcp_mask;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Trunk(struct RawTrunk *src,uint8_t *dst,size_t cap) {
     wire_Trunk m={0};
     m.ttl=src->ttl;
@@ -814,6 +928,8 @@ size_t mesh_pb_write_Trunk(struct RawTrunk *src,uint8_t *dst,size_t cap) {
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_Trunk(struct RawTrunk *dst,const uint8_t *src,size_t len) {
     wire_Trunk_reader r;
     if(!packet_read_Trunk(&r,src,len)) return false;
@@ -833,6 +949,8 @@ struct RawEnrollProbe {
     struct gremlin_bytes target;
     struct gremlin_bytes padding;
 };
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_EnrollProbe(struct RawEnrollProbe *src,uint8_t *dst,size_t cap) {
     wire_EnrollProbe m={0};
     m.nonce=src->nonce;
@@ -844,6 +962,8 @@ size_t mesh_pb_write_EnrollProbe(struct RawEnrollProbe *src,uint8_t *dst,size_t 
     if(dst==NULL || n>cap) return n;
     return wire_Packet_encode_at(&p,dst,0);
 }
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
 bool mesh_pb_read_EnrollProbe(struct RawEnrollProbe *dst,const uint8_t *src,size_t len) {
     wire_EnrollProbe_reader r;
     if(!packet_read_EnrollProbe(&r,src,len)) return false;

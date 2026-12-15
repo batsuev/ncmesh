@@ -2,12 +2,11 @@
 //! is outside the AEAD and can never authorize a peer or a path.
 use crate::{
     RELAY_MAX_HOPS, RELAY_SHORT_ID_SIZE, UDP_CAP,
-    protobuf::{Forward, Record, Trunk},
+    protobuf::{Forward, Trunk},
 };
 use std::fmt;
 
 const LIMIT: usize = RELAY_MAX_HOPS as usize;
-const SHORT_RECORD: usize = 256;
 
 /// The relay's routing ID and transport into that relay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,6 +45,15 @@ impl fmt::Debug for RelayTrace {
 }
 
 impl RelayTrace {
+    /// The same wire check is used for one-hop delivery and trunk forwarding.
+    /// Even the smallest application and stream ACK records are excluded.
+    pub fn eligible(inner: &[u8]) -> bool {
+        inner.len() <= UDP_CAP
+            && unsafe {
+                crate::sys::mesh_relay_trace_record(inner.as_ptr(), inner.len() as u32) != 0
+            }
+    }
+
     pub fn hops(&self) -> impl ExactSizeIterator<Item = RelayHop> + '_ {
         self.ids[..self.count]
             .iter()
@@ -93,12 +101,15 @@ impl RelayTrace {
     /// leave the enclosing packet and its forwarding decision intact.
     pub fn from_forward(raw: &[u8]) -> Option<Self> {
         let f = Forward::read(raw)?;
+        if !Self::eligible(f.inner) {
+            return None;
+        }
         Self::read(f.ttl, f.via, f.tcp_mask)
     }
 }
 
 impl RelayHop {
-    /// Add this relay to the short record emitted by the C forwarding
+    /// Add this relay to the control record emitted by the C forwarding
     /// engine. Only a trunk from the authenticated previous relay can
     /// contribute a prefix. A client starts with an empty prefix.
     pub fn report(
@@ -110,7 +121,7 @@ impl RelayHop {
         let Some(out) = packet.get(..len) else {
             return 0;
         };
-        if len > SHORT_RECORD + crate::RELAY_TRUNK_HEADER_SIZE {
+        if len > 256 + crate::RELAY_TRUNK_HEADER_SIZE {
             return len;
         }
         let Some(encoded) = self.stamp(previous, out) else {
@@ -143,7 +154,7 @@ impl RelayHop {
         let via = path.ids[..path.count].as_flattened();
         let ttl = (LIMIT - path.count) as u32;
         if let Some(t) = Trunk::read(out) {
-            if ttl != t.ttl || t.inner.len() > SHORT_RECORD || Record::read(t.inner).is_none() {
+            if ttl != t.ttl || !RelayTrace::eligible(t.inner) {
                 return None;
             }
             return Some(
@@ -156,7 +167,7 @@ impl RelayHop {
             );
         }
         let f = Forward::read(out)?;
-        if ttl != f.ttl || f.inner.len() > SHORT_RECORD || Record::read(f.inner).is_none() {
+        if ttl != f.ttl || !RelayTrace::eligible(f.inner) {
             return None;
         }
         Some(
@@ -173,16 +184,72 @@ impl RelayHop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protobuf::{self, Record};
     use crate::{CircuitId, relay_forward_unwrap_ttl};
+
+    #[test]
+    fn small_data_and_stream_acks_never_receive_hops() {
+        let hop = RelayHop {
+            id: [1; 8],
+            tcp: true,
+        };
+        for (kind, sealed_len, trace) in [
+            (protobuf::RECORD_READY, 16, true),
+            (protobuf::RECORD_READY_ACK, 16, true),
+            (protobuf::RECORD_PATH_CHALLENGE, 50, true),
+            (protobuf::RECORD_PATH_RESPONSE, 50, true),
+            (protobuf::RECORD_DATA, 17, false),
+            (protobuf::RECORD_DATA, 50, false),
+            (protobuf::RECORD_DATA, 160, false),
+            (protobuf::RECORD_REKEY_REQUEST, 16, false),
+            (protobuf::RECORD_CLOSE, 19, false),
+        ] {
+            let inner = Record {
+                record_type: kind,
+                sender: 1,
+                session: &[7; 48],
+                number: 123,
+                sealed: &vec![42; sealed_len],
+            }
+            .encode();
+            assert!(inner.len() <= 256);
+            for raw in [
+                Forward {
+                    ttl: 3,
+                    circuit: &[8; 16],
+                    inner: &inner,
+                    ..Default::default()
+                }
+                .encode(),
+                Trunk {
+                    ttl: 3,
+                    source: &hop.id,
+                    destination: &[2; 8],
+                    inner: &inner,
+                    ..Default::default()
+                }
+                .encode(),
+            ] {
+                let mut packet = [0; UDP_CAP];
+                packet[..raw.len()].copy_from_slice(&raw);
+                let len = hop.report(None, &mut packet, raw.len());
+                if trace {
+                    assert!(len > raw.len());
+                } else {
+                    assert_eq!(&packet[..len], raw);
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_a_complete_report_is_visible_and_a_bad_report_cannot_break_delivery() {
         let inner = Record {
-            record_type: crate::protobuf::RECORD_DATA,
+            record_type: protobuf::RECORD_PATH_RESPONSE,
             sender: 1,
-            session: &[7; 16],
+            session: &[7; 48],
             number: 123,
-            sealed: &[42; 33],
+            sealed: &[42; 50],
         }
         .encode();
         let via: Vec<u8> = (1..=4).flat_map(|i| [i; 8]).collect();
@@ -222,8 +289,9 @@ mod tests {
     #[test]
     fn a_gap_or_wrong_neighbor_cannot_turn_into_a_shorter_trace() {
         let inner = Record {
-            record_type: crate::protobuf::RECORD_READY,
-            session: &[2; 16],
+            record_type: protobuf::RECORD_READY,
+            sender: 1,
+            session: &[2; 48],
             sealed: &[1; 16],
             ..Default::default()
         }

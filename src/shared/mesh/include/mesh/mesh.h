@@ -326,6 +326,9 @@ uint32_t mesh_record_prefix(uint8_t *out, uint8_t type, uint8_t direction, const
 mesh_status mesh_record_read(const uint8_t *d, uint32_t len, mesh_record *out);
 mesh_status mesh_record_meta(const uint8_t *d, uint32_t len, uint8_t *sid, uint64_t *number);
 int mesh_is_path_sample(const uint8_t *pt, uint32_t len);
+
+/* Only session activation and route checks transport relay diagnostics. */
+int mesh_relay_trace_record(const uint8_t *record, uint32_t len);
 mesh_status mesh_record_decode(const uint8_t *d, uint32_t len,
                            const uint8_t *expected_sid,
                            uint8_t expected_direction, uint64_t limit,

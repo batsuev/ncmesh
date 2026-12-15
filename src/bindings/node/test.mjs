@@ -152,7 +152,14 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
     assert.equal(tunnelAgain.webListenAddr, tunnel.webListenAddr);
     assert.equal(tunnelAgain.tunnelId, tunnel.tunnelId);
 
-    const statuses = await cockpit.peerStatuses();
+    // The initiator can open its tunnel after M4, before READY_ACK
+    // brings back the first inbound relay report.
+    const deadline = Date.now() + 3000;
+    let statuses = await cockpit.peerStatuses();
+    while (!statuses[0]?.relayHops.length && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      statuses = await cockpit.peerStatuses();
+    }
     assert.equal(statuses.length, 1);
     assert.equal(statuses[0].connected, true);
     assert.equal(statuses[0].relayHops.length, 1);

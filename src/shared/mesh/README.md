@@ -122,12 +122,15 @@ TCP link. The local transport supplies the last link and nearest relay
 address. The return route can differ. The Go, Python and Node bindings
 expose this list as `RelayHops`, `relay_hops` and `relayHops`.
 
-Relays attach reports only to records of at most 256 bytes. A new receiver
-uses a report only on the active circuit after authenticating the inner
-record. A missing, incomplete or malformed report leaves the path unknown.
+Relays attach reports only to READY, READY_ACK, PATH_CHALLENGE and
+PATH_RESPONSE. Application data and stream ACKs carry zero trace bytes.
+A busy circuit can change routes without changing its endpoints. The Rust
+peer sends a path check after 10 seconds without a report, or 15 seconds
+on the other side. Go already checks the active path. The receiver uses
+a report only on the active circuit after authenticating the inner record. A missing, incomplete or malformed report leaves the path unknown.
 Relays can misreport their own path. These IDs are for diagnostics and
-carry no authority. The additional fields leave full-size data packets,
-handshakes and the 1,200-byte limit unchanged.
+carry no authority. The additional fields leave the four handshake flights and
+the 1,200-byte limit unchanged.
 
 ## Using it
 

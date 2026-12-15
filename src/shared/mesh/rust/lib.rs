@@ -2072,6 +2072,39 @@ impl Hub {
         }
     }
 
+    // Check an existing circuit without arming a migration. The random
+    // nonce is independent of the pending probe token, if there is one.
+    fn seal_route_check(
+        &mut self,
+        peer_idx: usize,
+        out: &mut [u8; UDP_CAP],
+        now_ms: u64,
+    ) -> Result<usize, MeshError> {
+        let link = self.links.get_mut(peer_idx).ok_or(MeshError::Rejected)?;
+        let mut nonce = [0; sys::MESH_NONCE_SIZE];
+        random_bytes(&mut nonce)?;
+        let mut written = 0;
+        // The current session is exclusively borrowed from the hub. The
+        // nonce, output buffer and length are live and non-overlapping.
+        let rc = unsafe {
+            sys::mesh_session_seal(
+                &mut link.session,
+                out.as_mut_ptr(),
+                UDP_CAP as u32,
+                &mut written,
+                protobuf::RECORD_PATH_CHALLENGE as u8,
+                nonce.as_ptr(),
+                nonce.len() as u32,
+                now_ms,
+            )
+        };
+        if rc == sys::MESH_OK {
+            Ok(written as usize)
+        } else {
+            Err(MeshError::Rejected)
+        }
+    }
+
     /// Seals an already-framed DATA record payload (`1..=1043` bytes).
     pub fn send_raw_data(
         &mut self,

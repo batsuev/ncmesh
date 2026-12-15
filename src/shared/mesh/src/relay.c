@@ -187,6 +187,24 @@ static int valid_inner(const uint8_t *d, uint32_t n)
     return n >= 5 && (mesh_datagram_kind(d, n) || mesh_enroll_datagram_kind(d, n));
 }
 
+/*@ assigns \nothing;
+    ensures \result == 0 || \result == 1;
+    ensures \result == 1 <==> type == 1 || type == 2 || type == 4 || type == 5;
+    ensures type == MESH_RECORD_DATA ==> \result == 0; */
+static int mesh_relay_trace_type(uint32_t type)
+{
+    return type == MESH_RECORD_READY || type == MESH_RECORD_READY_ACK ||
+           type == MESH_RECORD_PATH_CHALLENGE || type == MESH_RECORD_PATH_RESPONSE;
+}
+
+int mesh_relay_trace_record(const uint8_t *record, uint32_t len)
+{
+    mesh_record r;
+    return len <= 256 && mesh_record_read(record, len, &r) == MESH_OK &&
+           mesh_relay_trace_type(r.type);
+}
+
+/*@ requires relay == \null || \valid_read(relay); */
 static uint32_t mesh_relay_write_forward(const mesh_relay *relay,
                                          uint8_t *out, uint32_t cap,
                                          const uint8_t *circuit_id, uint8_t hop_ttl,
@@ -197,9 +215,9 @@ static uint32_t mesh_relay_write_forward(const mesh_relay *relay,
                       .inner = PB_BYTES(inner, inner_len)};
     /* Build a fresh report before charging the sender for the encoded size.
      * Never copy the client's claimed prefix into a local delivery. */
-    if (relay && hop_ttl == MESH_RELAY_MAX_HOPS - 1 && inner_len <= 256 &&
+    if (relay && hop_ttl == MESH_RELAY_MAX_HOPS - 1 &&
         !mesh_is_zero(relay->trace_id, MESH_RELAY_SHORT_ID_SIZE) &&
-        mesh_packet_kind(inner, inner_len) == PACKET_RECORD) {
+        mesh_relay_trace_record(inner, inner_len)) {
         m.via = PB_BYTES(relay->trace_id, MESH_RELAY_SHORT_ID_SIZE);
         m.tcp_mask = relay->trace_tcp != 0;
     }

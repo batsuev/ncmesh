@@ -674,6 +674,7 @@ struct PeerRuntime {
     attempt_counter: usize,
     direct_attempt: usize,
     trace: Option<(EncodedPath, crate::RelayTrace)>,
+    last_trace_check_ms: u64,
     measurements: PathMeasurements,
     last_inbound_ms: u64,
     last_keepalive_probe_ms: u64,
@@ -1340,6 +1341,7 @@ impl MeshService {
                 attempt_counter: 0,
                 direct_attempt: 0,
                 trace: None,
+                last_trace_check_ms: 0,
                 measurements: PathMeasurements::default(),
                 last_inbound_ms: now_init,
                 last_keepalive_probe_ms: 0,
@@ -1415,6 +1417,7 @@ impl MeshService {
                     attempt_counter: 0,
                     direct_attempt: 0,
                     trace: None,
+                    last_trace_check_ms: 0,
                     measurements: PathMeasurements::default(),
                     last_inbound_ms: now_init,
                     last_keepalive_probe_ms: 0,
@@ -2324,6 +2327,7 @@ impl MeshService {
             attempt_counter: 0,
             direct_attempt: 0,
             trace: None,
+            last_trace_check_ms: 0,
             measurements: PathMeasurements::default(),
             last_inbound_ms: now,
             last_keepalive_probe_ms: 0,
@@ -3041,6 +3045,23 @@ impl MeshService {
                     }
                 }
                 Some(TransportKind::Relayed { .. } | TransportKind::RelayedTcp { .. }) => {
+                    // A relay can reroute a busy circuit without changing
+                    // either edge address. Refresh it even if no DATA goes
+                    // idle. Only one side normally needs to send a check.
+                    let interval = if self.hub.link_is_a(idx).unwrap_or(false) {
+                        10_000
+                    } else {
+                        15_000
+                    };
+                    if now.saturating_sub(self.peers[idx].last_trace_check_ms) >= interval
+                        && let Ok(Some(active)) = self.hub.route(idx)
+                    {
+                        self.peers[idx].last_trace_check_ms = now;
+                        let mut out = [0u8; UDP_CAP];
+                        if let Ok(n) = self.hub.seal_route_check(idx, &mut out, now) {
+                            self.send_on_path(&out[..n], &active).await;
+                        }
+                    }
                     let active_rel = self.active_relay_endpoint(idx);
 
                     // 0. Active relay health monitor + disjoint warm-standby failover (Valve SDR model).
@@ -3326,13 +3347,14 @@ impl MeshService {
             let changed = matches!(outcome.event, LinkEvent::Connected | LinkEvent::Migrated);
             if changed {
                 self.peers[idx].trace = None;
+                self.peers[idx].last_trace_check_ms = now;
             }
             if (changed || outcome.on_current_session)
-                && record_meta.is_some()
-                && datagram.len() <= 256
                 && let Some(raw) = forward
+                && crate::RelayTrace::eligible(datagram)
                 && self.hub.route(idx).ok().flatten().as_ref() == Some(in_path)
             {
+                self.peers[idx].last_trace_check_ms = now;
                 self.peers[idx].trace =
                     crate::RelayTrace::from_forward(raw).map(|trace| (*in_path, trace));
             }

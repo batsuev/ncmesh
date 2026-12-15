@@ -1086,9 +1086,9 @@ impl RelayServer {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            // Reserve room for all four hops even when the path changes in transit.
-            let overhead = if inner.len() <= 256 {
-                4 * ncmesh::RELAY_SHORT_ID_SIZE + 4
+            // Only activation and path checks can grow along the trunk.
+            let overhead = if ncmesh::RelayTrace::eligible(inner) {
+                ncmesh::RELAY_MAX_HOPS as usize * ncmesh::RELAY_SHORT_ID_SIZE + 4
             } else {
                 0
             };

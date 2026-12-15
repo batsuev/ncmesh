@@ -183,8 +183,12 @@ func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte, report *w.For
 				return
 			}
 			// An alternate's trace must not replace the active circuit's.
-			if s == p.current && r == p.primary && report != nil && len(raw) <= 256 {
-				p.trace = reportedHops(report)
+			if s == p.current && r == p.primary && report != nil {
+				switch v.RecordType {
+				case w.RecordType_RECORD_READY, w.RecordType_RECORD_READY_ACK,
+					w.RecordType_RECORD_PATH_CHALLENGE, w.RecordType_RECORD_PATH_RESPONSE:
+					p.trace = reportedHops(report)
+				}
 			}
 			// Sampling traffic must not refresh application liveness or turn
 			// an incoming probe into another candidate and return challenge.

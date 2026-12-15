@@ -577,6 +577,18 @@ unsafe extern "C" {
         now: u64,
     ) -> mesh_status;
 
+    pub fn mesh_relay_trace_record(record: *const u8, len: u32) -> i32;
+    pub fn mesh_session_seal(
+        session: *mut mesh_session,
+        out: *mut u8,
+        cap: u32,
+        written: *mut u32,
+        record_type: u8,
+        pt: *const u8,
+        pt_len: u32,
+        now: u64,
+    ) -> mesh_status;
+
     pub fn mesh_link_send(
         l: *mut mesh_link,
         out: *mut u8,

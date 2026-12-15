@@ -146,10 +146,11 @@ message Part {
     bytes   payload     = 7;
 }
 
-// The route cost is the sum of the advertised link RTTs along the path.
+// Sum link costs for data routes. Each missed two-second probe contributes
+// to a 1/16 loss EWMA, priced at 5 ms per percentage point.
 message Edge {
     bytes  relay = 1; // 8-byte neighbor ID
-    uint32 cost  = 2; // smoothed RTT, 1..10000 ms
+    uint32 cost  = 2; // smoothed RTT plus loss penalty, 1..10000 ms
 }
 
 // Flood the newest signed update per origin. Each advertises up to 24

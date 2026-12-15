@@ -75,21 +75,33 @@ route is promoted in the peer store after the session authenticates it.
 
 ## Path selection
 
-Once both peers advertise RTT sampling in authenticated Hints, each
-compares its active path with one alternate at a time. The alternate must
-win two successive pairs of same-path nonce echoes. A win normally requires
-a saving of at least 8 ms and 15%. Direct UDP can replace a relay if its RTT
-is at most 1 ms higher. The same preference applies to a UDP relay compared
-with a TCP relay. A successful path challenge then migrates the session.
-Relay discovery RTT is used during bootstrap, before the peers have a
-session to measure. Each relay forwards using the lowest advertised RTT
-route that fits the remaining trunk hops. Relays rank the entire connected
-relay graph to choose up to three HRW replicas, preferring distinct advertised
-subnets. Presence and lookup messages use minimum-hop routes to the replicas,
-with a decreasing hop budget independent of the three-trunk data limit.
+Peers compare the active path and one alternate using authenticated
+round-trip probes. Each score is the measured RTT plus 5 ms per percentage
+point of smoothed probe loss. Each reply or two-second timeout contributes
+1/16 of the new loss estimate. A timeout counts only against its path.
+This estimates failed round trips, including excessive delay. It cannot
+distinguish which direction dropped a packet or reveal TCP retransmissions.
 
-Peers without RTT sampling use the tier-based upgrade policy. All participants
-use protobuf framing, including the hop budget on forwarded packets.
+The challenger must save at least 8 ms and 15% in two consecutive complete
+comparisons, then pass a return-path challenge. A tie keeps the current
+path. Direct UDP and UDP or TCP relays compete under the same rule.
+Before a session exists, bootstrap uses configured addresses and discovery.
+If the peer lacks sampling support, keep a healthy path. A dead path can
+still fail over without waiting for two successful comparisons.
+
+Each relay advertises the same loss penalty added to its smoothed trunk RTT.
+Routing uses the higher of the two advertised costs for a link and sums the
+link costs along each feasible route. The lowest total wins within three
+inter-relay hops (four relays). Fewer hops break a tie. Presence and lookup
+messages take minimum-hop control routes to up to three HRW directory
+replicas, preferring distinct advertised subnets.
+
+The Rust service and relay call the C functions `mesh_path_loss_update`
+and `mesh_path_score_ms`. The service uses `mesh_path_wins` for the
+switching threshold. The [C contracts](include/mesh/mesh.h) cover these
+calculations. The [Go tests](../meshgo/parity_test.go) compare the independent
+Go calculations against C. These checks do not prove network convergence
+or the behavior of the complete route search.
 
 ## Using it
 

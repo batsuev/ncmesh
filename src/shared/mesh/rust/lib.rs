@@ -4,6 +4,7 @@ pub mod address;
 pub mod chunk;
 pub mod dns;
 pub mod protobuf;
+pub mod quality;
 pub mod service;
 pub mod store;
 pub mod stream;

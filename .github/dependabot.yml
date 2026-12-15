@@ -16,6 +16,24 @@ updates:
       rust-minor-and-patch:
         update-types: [minor, patch]
 
+  - package-ecosystem: gomod
+    directories: ["/", "/src/shared/meshgo"]
+    schedule:
+      interval: weekly
+      timezone: Europe/Madrid
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 14
+      semver-major-days: 30
+    commit-message:
+      prefix: deps
+      include: scope
+    ignore:
+      - dependency-name: "github.com/norma-core/norma-core/shared/gremlin_go*"
+    groups:
+      go-minor-and-patch:
+        update-types: [minor, patch]
+
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

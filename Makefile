@@ -1,6 +1,10 @@
 CORE := src/shared/mesh
+GO_MODULES := python3 tools/go-workspace.py
+GO_LIVE = NCMESH_PYTHON="$(CURDIR)/target/python-test/bin/python" \
+          NCMESH_RELAY="$(CURDIR)/target/debug/mesh-relay" \
+          NCMESH_NODE="$(CURDIR)/target/debug/mesh-node"
 
-.PHONY: build release fmt lint test test-python test-c check
+.PHONY: build release fmt lint test test-python test-c test-go test-go-parity protobuf-go check
 
 build:
 	cargo build --workspace --locked
@@ -9,22 +13,27 @@ release:
 	cargo build --release --locked -p mesh-node -p mesh-relay -p mesh-test
 
 fmt:
+	gofmt -w src
 	cargo fmt --all
 	clang-format -i protobufs/mesh/*.proto
 
 lint: check-protobuf
+	@files="$$(gofmt -l src)" && { test -z "$$files" || { echo "$$files"; exit 1; }; }
+	CGO_ENABLED=0 $(GO_MODULES) go vet ./...
+	$(GO_MODULES) env GOWORK=off go mod tidy -diff
 	clang-format --dry-run -Werror protobufs/mesh/*.proto
 	python3 -BS src/sim/python/test_wire.py
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 
-test: build test-python
+test: build test-python test-go
 	cargo test --workspace --locked
 	cargo run --locked -p mesh-test -- --scenario subprocess-e2e
 	node --test src/bindings/node/test.mjs
 
 test-python:
-	python3 -m venv target/python-test
+	# Rebuild the test venv if the Rust target cache restored a partial copy.
+	python3 -m venv --clear target/python-test
 	target/python-test/bin/python -m pip install --disable-pip-version-check --no-deps --force-reinstall ./src/bindings/python
 	target/python-test/bin/python -m unittest discover -s src/bindings/python/tests -v
 
@@ -32,7 +41,19 @@ test-c:
 	cargo build --locked -p ncmesh
 	$(MAKE) -C $(CORE) test-asan CC=clang
 
-check: lint test test-c
+test-go: build test-python
+	$(GO_LIVE) CGO_ENABLED=0 $(GO_MODULES) go test -count=1 ./...
+
+# Only the differential tests link the reference implementation.
+test-go-parity:
+	cargo build --locked -p ncmesh
+	$(MAKE) -C $(CORE) build/libmesh.a
+	CGO_ENABLED=1 $(GO_MODULES) go test -race -tags mesh_c_test -count=1 ./...
+
+protobuf-go: check-protobuf
+	CGO_ENABLED=0 $(GO_MODULES) go generate ./...
+
+check: lint test test-c test-go-parity
 
 GREMLIN_DIR ?= ../gremlin.c
 GREMLIN_REV := e24fa7e098a76e75f40418eea040a7284cfdb7d7

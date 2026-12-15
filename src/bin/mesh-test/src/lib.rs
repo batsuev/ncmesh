@@ -323,7 +323,13 @@ async fn scenario_relay_upgrade() -> Result<()> {
         ..RelayConfig::default()
     })
     .await?;
-    let relay_addr = relay.local_addrs()[0];
+    // A reachable direct path only wins when it measurably improves on the relay.
+    let (relay_addr, _delay_stop, _delay_task) = spawn_udp_proxy(
+        relay.local_addrs()[0],
+        Duration::from_millis(8),
+        Default::default(),
+    )
+    .await?;
     let relay_stats = relay.stats();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let relay_task = tokio::spawn(async move {
@@ -623,6 +629,13 @@ async fn scenario_subprocess_e2e() -> Result<()> {
     // Keep draining stderr in background so pipe never blocks.
     tokio::spawn(async move { while let Ok(Some(_)) = stderr_lines.next_line().await {} });
 
+    let (delayed, _delay_stop, _delay_task) = spawn_udp_proxy(
+        relay_addr.parse()?,
+        Duration::from_millis(8),
+        Default::default(),
+    )
+    .await?;
+    let relay_addr = delayed.to_string();
     let spawn_node = |state_dir: &Path, peer_pub: &Path, msg: &str| {
         Command::new(&node_bin)
             .args([
@@ -640,7 +653,7 @@ async fn scenario_subprocess_e2e() -> Result<()> {
                 "--send-interval-ms",
                 "150",
                 "--exit-after-messages",
-                "2",
+                "6",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -854,7 +867,13 @@ async fn scenario_security_regressions() -> Result<()> {
     };
     let relay_srv = RelayServer::bind(relay_cfg).await?;
     let relay_v4 = relay_srv.local_addrs()[0];
-    let relay_v6 = relay_srv.local_addrs()[1];
+    // A reachable direct path only wins when it measurably improves on the relay.
+    let (relay_v6, _delay_stop, _delay_task) = spawn_udp_proxy(
+        relay_srv.local_addrs()[1],
+        Duration::from_millis(8),
+        Default::default(),
+    )
+    .await?;
     let (relay_stop_tx, relay_stop_rx) = oneshot::channel::<()>();
     let relay_task = tokio::spawn(async move {
         relay_srv
@@ -928,7 +947,7 @@ async fn scenario_security_regressions() -> Result<()> {
 
     // Despite relay slots 0 & 1 being squatted by blackhole sockets for `id_resp`,
     // `h_init` must deprioritize the dead squatted circuits, connect to honest `h_resp`,
-    // and upgrade to `h_resp`'s true direct UDP address (`127.0.0.2:*`)!
+    // and upgrade to `h_resp`'s true direct UDP address on IPv6 loopback.
     let direct_peer = wait_for_direct(&h_init, id_resp, Duration::from_secs(12)).await?;
     ensure!(
         direct_peer == h_resp.local_addr(),
@@ -2087,7 +2106,12 @@ async fn spawn_udp_proxy(
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let bind_addr = if target.is_ipv4() {
+        "127.0.0.1:0"
+    } else {
+        "[::1]:0"
+    };
+    let front = Arc::new(tokio::net::UdpSocket::bind(bind_addr).await?);
     let proxy_addr = front.local_addr()?;
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
@@ -2106,7 +2130,7 @@ async fn spawn_udp_proxy(
                     let back = if let Some(existing) = back_by_client.get(&client_addr) {
                         Arc::clone(existing)
                     } else {
-                        let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+                        let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
                             continue;
                         };
                         let sock = Arc::new(sock);
@@ -2244,7 +2268,13 @@ async fn scenario_decentralized_discovery() -> Result<()> {
         ..RelayConfig::default()
     })
     .await?;
-    let relay_private_addr = relay_private.local_addrs()[0];
+    // A reachable direct path only wins when it measurably improves on the relay.
+    let (relay_private_addr, _delay_stop, _delay_task) = spawn_udp_proxy(
+        relay_private.local_addrs()[0],
+        Duration::from_millis(8),
+        Default::default(),
+    )
+    .await?;
     let (priv_stop_tx, priv_stop_rx) = oneshot::channel::<()>();
     let priv_relay_task = tokio::spawn(async move {
         relay_private

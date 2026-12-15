@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::dns::{Dns, Endpoints, Hosts};
+use crate::quality::ProbeLoss;
 use log::{debug, info, warn};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
@@ -38,7 +39,6 @@ const PROBING_FAILOVER_MS: u64 = 1_200;
 const ENROLL_RETRY_MS: u64 = 600;
 const ENROLL_ENTRY_TTL_MS: u64 = 10_000;
 const PROVISIONAL_PEER_TTL_MS: u64 = 15_000;
-const RELAY_SWITCH_MIN_SAVING_MS: u64 = 15;
 const HINTS_REFRESH_MS: u64 = 30_000;
 const MIN_INBOUND_HINTS_UPDATE_MS: u64 = 5_000;
 const MIN_INBOUND_HINTS_PONG_MS: u64 = 100;
@@ -515,7 +515,6 @@ struct PathSample {
 struct PathRound {
     active: PathSample,
     alternate: PathSample,
-    prefer_on_tie: bool,
 }
 
 #[derive(Default)]
@@ -526,9 +525,44 @@ struct PathMeasurements {
     cursor: usize,
     round: Option<PathRound>,
     confirming: Option<(EncodedPath, EncodedPath)>,
+    loss: Vec<(EncodedPath, ProbeLoss)>,
 }
 
 impl PathMeasurements {
+    fn candidates_changed(&mut self) {
+        if self.round.is_none() && self.supported == Some(true) {
+            self.next_ms = 0;
+        }
+    }
+
+    fn observe(&mut self, sample: &PathSample) -> u32 {
+        let index = match self.loss.iter().position(|(path, _)| *path == sample.path) {
+            Some(i) => i,
+            None => {
+                self.loss.push((sample.path, ProbeLoss::default()));
+                self.loss.len() - 1
+            }
+        };
+        let loss = &mut self.loss[index].1;
+        loss.observe(sample.rtt_ms.is_some());
+        loss.score_ms(sample.rtt_ms.unwrap_or(PATH_SAMPLE_TIMEOUT_MS) as u32)
+    }
+
+    // Only completed pairs can win. Charge each missing echo to its own
+    // path once, even when the other path answered on time.
+    fn expire_round(&mut self, now: u64) {
+        if let Some(round) = self.round.take() {
+            for probe in [&round.active, &round.alternate] {
+                if probe.rtt_ms.is_some()
+                    || now.saturating_sub(probe.sent_ms) >= PATH_SAMPLE_TIMEOUT_MS
+                {
+                    self.observe(probe);
+                }
+            }
+            self.confirming = None;
+        }
+    }
+
     // A round has two probes. Allow both replies together and bound return traffic.
     fn allow_pong(&mut self, now: u64) -> bool {
         if now < self.pong_available_ms[0] {
@@ -553,12 +587,13 @@ impl PathMeasurements {
             return None;
         }
         sample.rtt_ms = Some(elapsed);
-        let active = round.active.rtt_ms?;
-        let alternate = round.alternate.rtt_ms?;
+        round.active.rtt_ms?;
+        round.alternate.rtt_ms?;
+        let round = self.round.take()?;
         let pair = (round.active.path, round.alternate.path);
-        let wins = (alternate.saturating_add(8) <= active && alternate * 100 <= active * 85)
-            || (round.prefer_on_tie && alternate <= active.saturating_add(1));
-        self.round = None;
+        let active = self.observe(&round.active);
+        let alternate = self.observe(&round.alternate);
+        let wins = crate::quality::wins(active, alternate);
         let confirmed = wins && self.confirming == Some(pair);
         self.confirming = (wins && !confirmed).then_some(pair);
         if self.confirming.is_some() {
@@ -589,11 +624,6 @@ struct PeerRuntime {
     reassembler: MessageReassembler,
     attempt_counter: usize,
     direct_attempt: usize,
-    direct_probe_cursor: usize,
-    last_direct_probe_ms: u64,
-    direct_probes_sent: u32,
-    upgrade_cooldown_until_ms: u64,
-    last_relay_switch_probe_ms: u64,
     measurements: PathMeasurements,
     last_inbound_ms: u64,
     last_keepalive_probe_ms: u64,
@@ -1258,11 +1288,6 @@ impl MeshService {
                 reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
                 attempt_counter: 0,
                 direct_attempt: 0,
-                direct_probe_cursor: 0,
-                last_direct_probe_ms: 0,
-                direct_probes_sent: 0,
-                upgrade_cooldown_until_ms: 0,
-                last_relay_switch_probe_ms: 0,
                 measurements: PathMeasurements::default(),
                 last_inbound_ms: now_init,
                 last_keepalive_probe_ms: 0,
@@ -1337,11 +1362,6 @@ impl MeshService {
                     reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
                     attempt_counter: 0,
                     direct_attempt: 0,
-                    direct_probe_cursor: 0,
-                    last_direct_probe_ms: 0,
-                    direct_probes_sent: 0,
-                    upgrade_cooldown_until_ms: 0,
-                    last_relay_switch_probe_ms: 0,
                     measurements: PathMeasurements::default(),
                     last_inbound_ms: now_init,
                     last_keepalive_probe_ms: 0,
@@ -1653,8 +1673,7 @@ impl MeshService {
                 }
             }
             let tcp_to_open = p.extra_tcp_relays.clone();
-            p.direct_probes_sent = 0;
-            p.upgrade_cooldown_until_ms = 0;
+            p.measurements.candidates_changed();
             self.gc_unused_dynamic_tcp_connectors();
             for tr in tcp_to_open {
                 self.ensure_peer_tcp_connector(tr);
@@ -1873,10 +1892,6 @@ impl MeshService {
                 .outbound_enrolls
                 .values()
                 .any(|e| !e.extra_relays.is_empty() || !e.extra_tcp_relays.is_empty())
-    }
-
-    fn relay_rtt(&self, relay: RelayEndpointKey) -> u64 {
-        self.relay_rtt_ms.get(&relay).copied().unwrap_or(500)
     }
 
     /// Broadcasts this node's self-certifying `NodeId` on global operator relays for all targets,
@@ -2213,11 +2228,6 @@ impl MeshService {
             reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
             attempt_counter: 0,
             direct_attempt: 0,
-            direct_probe_cursor: 0,
-            last_direct_probe_ms: 0,
-            direct_probes_sent: 0,
-            upgrade_cooldown_until_ms: 0,
-            last_relay_switch_probe_ms: 0,
             measurements: PathMeasurements::default(),
             last_inbound_ms: now,
             last_keepalive_probe_ms: 0,
@@ -2776,7 +2786,7 @@ impl MeshService {
                 if let Ok(path) = self.encode_path(addr, &[])
                     && path != active
                 {
-                    alternatives.push((path, active_relay.is_some()));
+                    alternatives.push(path);
                 }
             }
         }
@@ -2787,16 +2797,15 @@ impl MeshService {
                 c.relay.is_tcp,
             ) && path != active
             {
-                let prefer_on_tie = active_relay.is_some_and(|(r, _)| r.is_tcp && !c.relay.is_tcp);
-                alternatives.push((path, prefer_on_tie));
+                alternatives.push(path);
             }
         }
         let tracker = &mut self.peers[idx].measurements;
         tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
-        if tracker.round.take().is_some() {
-            // At least one echo timed out. A later round must qualify afresh.
-            tracker.confirming = None;
-        }
+        tracker.expire_round(now);
+        tracker
+            .loss
+            .retain(|(path, _)| *path == active || alternatives.contains(path));
         if alternatives.is_empty() {
             tracker.confirming = None;
             return;
@@ -2805,9 +2814,9 @@ impl MeshService {
             alternatives
                 .iter()
                 .copied()
-                .find(|(p, _)| previous == active && *p == candidate)
+                .find(|p| previous == active && *p == candidate)
         });
-        let (alternate, prefer_on_tie) = confirm.unwrap_or_else(|| {
+        let alternate = confirm.unwrap_or_else(|| {
             tracker.confirming = None;
             let next = alternatives[tracker.cursor % alternatives.len()];
             tracker.cursor = tracker.cursor.wrapping_add(1);
@@ -2837,7 +2846,6 @@ impl MeshService {
                 nonce: alternate_nonce,
                 rtt_ms: None,
             },
-            prefer_on_tie,
         });
     }
 
@@ -2988,73 +2996,13 @@ impl MeshService {
                             self.peers[idx].keepalive_unanswered.saturating_add(1);
                     }
 
-                    // Peers advertising path sampling use the paired measurements for
-                    // upgrades. Older peers keep their original tier-based policy.
-                    if supports_rtt == Some(true)
-                        || (supports_rtt.is_none() && now < self.peers[idx].measurements.next_ms)
-                    {
-                        continue;
-                    }
-                    // 1. Periodic direct upgrade search (Tier 0 LAN -> Tier 1 WAN hole-punch).
-                    if self.config.auto_upgrade_direct {
-                        if self.peers[idx].direct_probes_sent >= 8
-                            && self.peers[idx].upgrade_cooldown_until_ms == 0
-                        {
-                            self.peers[idx].upgrade_cooldown_until_ms =
-                                now.saturating_add(retry_upgrade_ms);
-                        }
-                        if self.peers[idx].upgrade_cooldown_until_ms != 0
-                            && now >= self.peers[idx].upgrade_cooldown_until_ms
-                        {
-                            self.peers[idx].upgrade_cooldown_until_ms = 0;
-                            self.peers[idx].direct_probes_sent = 0;
-                        }
-
-                        let targets = self.upgrade_targets(idx, active_rel);
-                        if !targets.is_empty()
-                            && self.peers[idx].direct_probes_sent < 8
-                            && (self.peers[idx].last_direct_probe_ms == 0
-                                || now.saturating_sub(self.peers[idx].last_direct_probe_ms)
-                                    >= 1_200)
-                        {
-                            let cursor = self.peers[idx].direct_probe_cursor % targets.len();
-                            let d_addr = targets[cursor];
-                            if let Ok(direct_path) = self.encode_path(d_addr, &[])
-                                && self.hub.probe_path(idx, &direct_path, now).is_ok()
-                            {
-                                self.peers[idx].direct_probe_cursor =
-                                    self.peers[idx].direct_probe_cursor.wrapping_add(1);
-                                self.peers[idx].last_direct_probe_ms = now;
-                                self.peers[idx].direct_probes_sent += 1;
-                                continue;
-                            }
-                        }
-                    }
-
-                    // 2. Relay-to-Better-Relay migration (Tier 3 TCP -> Tier 2 UDP, or lower-RTT relay with hysteresis).
-                    if let Some((cur_rel, _cur_cid)) = active_rel
-                        && (self.peers[idx].last_relay_switch_probe_ms == 0
-                            || now.saturating_sub(self.peers[idx].last_relay_switch_probe_ms)
-                                >= 5_000)
-                        && let Some((best_rel, best_cid, best_rtt)) =
-                            self.best_live_relay_candidate(idx, now)
-                        && best_rel != cur_rel
-                    {
-                        let cur_rtt = self.relay_rtt(cur_rel);
-                        let tier_upgrade = cur_rel.is_tcp && !best_rel.is_tcp;
-                        let rtt_hysteresis_win = cur_rel.is_tcp == best_rel.is_tcp
-                            && cur_rtt >= best_rtt.saturating_add(RELAY_SWITCH_MIN_SAVING_MS)
-                            && best_rtt.saturating_mul(4) <= cur_rtt.saturating_mul(3);
-                        if (tier_upgrade || rtt_hysteresis_win)
-                            && let Ok(better_path) = self.encode_path_with_transport(
-                                best_rel.addr,
-                                best_cid.as_bytes(),
-                                best_rel.is_tcp,
-                            )
-                            && self.hub.probe_path(idx, &better_path, now).is_ok()
-                        {
-                            self.peers[idx].last_relay_switch_probe_ms = now;
-                        }
+                    // Reachability alone is insufficient to displace a healthy
+                    // route. Ask again for sampling support instead of blindly
+                    // promoting a direct or UDP candidate.
+                    if supports_rtt != Some(true) && now >= self.peers[idx].measurements.next_ms {
+                        self.peers[idx].measurements.next_ms =
+                            now.saturating_add(retry_upgrade_ms.max(1000));
+                        self.send_endpoint_hints(idx, now).await;
                     }
                 }
                 None => {}
@@ -3139,9 +3087,7 @@ impl MeshService {
                                 }
                             }
                             if changed {
-                                p.direct_probes_sent = 0;
-                                p.last_direct_probe_ms = 0;
-                                p.upgrade_cooldown_until_ms = 0;
+                                p.measurements.candidates_changed();
                             }
                         } else if let Some(out_e) =
                             self.outbound_enrolls.get_mut(&peers_msg.peer_id)
@@ -3336,9 +3282,7 @@ impl MeshService {
                         MAX_PEER_LAN_HINTS,
                     )
                 {
-                    self.peers[idx].direct_probes_sent = 0;
-                    self.peers[idx].last_direct_probe_ms = 0;
-                    self.peers[idx].upgrade_cooldown_until_ms = 0;
+                    self.peers[idx].measurements.candidates_changed();
                 }
             }
 
@@ -3367,9 +3311,7 @@ impl MeshService {
                         }
                         return;
                     }
-                    self.peers[idx].direct_probes_sent = 0;
-                    self.peers[idx].last_direct_probe_ms = 0;
-                    self.peers[idx].upgrade_cooldown_until_ms = 0;
+                    self.peers[idx].measurements.candidates_changed();
                     if let Some(transport) = self.classify_transport(idx) {
                         if let Some((relay_ep, cid)) = self.active_relay_endpoint(idx) {
                             self.peers[idx].mark_candidate_succeeded(relay_ep, cid);
@@ -3402,8 +3344,6 @@ impl MeshService {
                     tracker.round = None;
                     tracker.confirming = None;
                     tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
-                    self.peers[idx].direct_probes_sent = 0;
-                    self.peers[idx].upgrade_cooldown_until_ms = 0;
                     if let Some(transport) = self.classify_transport(idx) {
                         info!(
                             "mesh peer {} migrated route ({:?})",
@@ -3501,9 +3441,7 @@ impl MeshService {
                                     }
                                 }
                                 if changed {
-                                    self.peers[idx].direct_probes_sent = 0;
-                                    self.peers[idx].last_direct_probe_ms = 0;
-                                    self.peers[idx].upgrade_cooldown_until_ms = 0;
+                                    self.peers[idx].measurements.candidates_changed();
                                 }
                                 if changed || new_relay {
                                     self.peers[idx].last_hints_update_ms = now.max(1);
@@ -3913,7 +3851,6 @@ mod tests {
                 nonce: [2; 16],
                 rtt_ms: None,
             },
-            prefer_on_tie: false,
         };
         let mut tracker = PathMeasurements::default();
         for start in [0, 300, 600, 900] {
@@ -3931,6 +3868,49 @@ mod tests {
             None
         );
         assert!(tracker.round.as_ref().unwrap().active.rtt_ms.is_none());
+    }
+
+    #[test]
+    fn loss_can_outweigh_latency_in_either_direction() {
+        let local = SocketAddr::from(([127, 0, 0, 1], 1111));
+        let peer = SocketAddr::from(([127, 0, 0, 1], 2222));
+        let direct = EncodedPath::from_sockets(&[1; 16], 1, local, peer, &[]).unwrap();
+        let relay = EncodedPath::from_sockets(&[1; 16], 1, local, peer, &[2; 16]).unwrap();
+        for (active, alternate) in [(direct, relay), (relay, direct)] {
+            let round = |sent_ms| PathRound {
+                active: PathSample {
+                    path: active,
+                    nonce: [1; 16],
+                    sent_ms,
+                    rtt_ms: None,
+                },
+                alternate: PathSample {
+                    path: alternate,
+                    nonce: [2; 16],
+                    sent_ms,
+                    rtt_ms: None,
+                },
+            };
+            let mut tracker = PathMeasurements::default();
+            for start in [0, 300] {
+                tracker.round = Some(round(start));
+                assert_eq!(tracker.on_echo(&active, &[1; 16], start + 10), None);
+                assert_eq!(tracker.on_echo(&alternate, &[2; 16], start + 10), None);
+            }
+            // One missed active echo. The next two clean rounds still favor
+            // a reliable 20 ms path over an intermittently lossy 10 ms path.
+            tracker.round = Some(round(600));
+            tracker.on_echo(&alternate, &[2; 16], 620);
+            tracker.expire_round(3600);
+            for start in [3600, 3900] {
+                tracker.round = Some(round(start));
+                tracker.on_echo(&active, &[1; 16], start + 10);
+                assert_eq!(
+                    tracker.on_echo(&alternate, &[2; 16], start + 20),
+                    (start == 3900).then_some(alternate)
+                );
+            }
+        }
     }
 
     #[test]

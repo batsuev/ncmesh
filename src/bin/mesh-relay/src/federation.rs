@@ -9,6 +9,7 @@ use ncmesh::{
 };
 
 use ncmesh::protobuf::{self as pb, decode_endpoint, encode_endpoint};
+use ncmesh::quality::ProbeLoss;
 
 const COOKIE: &[u8] = b"mesh/auth/cookie";
 const TRUNK_KEYS: &[u8] = b"mesh/auth/trunk-keys";
@@ -182,6 +183,46 @@ struct InboundAuthAssembly {
     parts: [Option<Vec<u8>>; AUTH_CHUNKS],
 }
 
+// A single outstanding ping per authenticated neighbor. Only a matching,
+// timely echo may update RTT and clear the pending loss sample.
+struct TrunkQuality {
+    rtt_ms: u32,
+    loss: ProbeLoss,
+    pending: Option<u64>,
+}
+
+impl TrunkQuality {
+    fn new(initial_ms: u32) -> Self {
+        Self {
+            rtt_ms: initial_ms.clamp(1, 10_000),
+            loss: ProbeLoss::default(),
+            pending: None,
+        }
+    }
+
+    fn ping(&mut self, now_ms: u64) {
+        if self.pending.replace(now_ms).is_some() {
+            self.loss.observe(false);
+        }
+    }
+
+    fn pong(&mut self, sent_ms: u64, now_ms: u64) {
+        let Some(elapsed) = now_ms.checked_sub(sent_ms) else {
+            return;
+        };
+        if self.pending != Some(sent_ms) || elapsed >= PING_INTERVAL_MS {
+            return;
+        }
+        self.pending = None;
+        self.loss.observe(true);
+        self.rtt_ms = ((self.rtt_ms * 7 + elapsed.max(1) as u32) / 8).max(1);
+    }
+
+    fn cost_ms(&self) -> u32 {
+        self.loss.score_ms(self.rtt_ms)
+    }
+}
+
 struct AuthenticatedNeighbor {
     relay_id: NodeId,
     short_id: [u8; RELAY_SHORT_ID_SIZE],
@@ -194,7 +235,7 @@ struct AuthenticatedNeighbor {
     tx_seq: u64,
     highest_rx_seq: u64,
     rx_window_mask: u64,
-    ewma_rtt_ms: u32,
+    quality: TrunkQuality,
     last_rx_ms: u64,
     last_ping_ms: u64,
 }
@@ -255,7 +296,8 @@ pub struct SignedPresence {
 #[derive(Clone, Copy, Debug)]
 pub struct RouteNextHop {
     pub neighbor_ep: TrunkEndpoint,
-    pub total_rtt_ms: u32,
+    /// Sum of link RTTs and smoothed probe-loss penalties, in milliseconds.
+    pub total_cost_ms: u32,
     pub hops: u8,
 }
 
@@ -264,6 +306,10 @@ type RoutingTable = HashMap<RelayShortId, RouteNextHop>;
 
 /// Layer i contains the cheapest paths using at most i+1 trunks. A more
 /// expensive prefix may be the only one with enough hops left to reach a peer.
+/// The first layer contains every usable direct link. For each larger budget,
+/// a path either already fits in the preceding layer or extends one of its
+/// prefixes by one edge. Replacing that prefix with the preceding layer's
+/// cheapest one cannot increase cost or exceed the new budget.
 fn bounded_routes(
     local: RelayShortId,
     neighbors: RoutingTable,
@@ -281,10 +327,10 @@ fn bounded_routes(
                 }
                 let candidate = RouteNextHop {
                     neighbor_ep: prefix.neighbor_ep,
-                    total_rtt_ms: prefix.total_rtt_ms.saturating_add(cost),
+                    total_cost_ms: prefix.total_cost_ms.saturating_add(cost),
                     hops: prefix.hops + 1,
                 };
-                let rank = |r: &RouteNextHop| (r.total_rtt_ms, r.hops, r.neighbor_ep);
+                let rank = |r: &RouteNextHop| (r.total_cost_ms, r.hops, r.neighbor_ep);
                 if next.get(&v).is_none_or(|old| rank(&candidate) < rank(old)) {
                     next.insert(v, candidate);
                 }
@@ -317,7 +363,7 @@ fn directory_routes(
             {
                 slot.insert(RouteNextHop {
                     neighbor_ep: prefix.neighbor_ep,
-                    total_rtt_ms: prefix.total_rtt_ms.saturating_add(cost),
+                    total_cost_ms: prefix.total_cost_ms.saturating_add(cost),
                     hops: prefix.hops + 1,
                 });
                 queue.push_back(v);
@@ -702,7 +748,7 @@ impl FederationEngine {
         live.sort_by_key(|p| {
             self.reachable_relays()
                 .get(&p.home_short)
-                .map_or(u32::MAX, |r| r.total_rtt_ms)
+                .map_or(u32::MAX, |r| r.total_cost_ms)
         });
         live
     }
@@ -898,7 +944,7 @@ impl FederationEngine {
             }
         }
 
-        // Send periodic neighbor PINGs for EWMA RTT tracking.
+        // Close the previous sample and send one new authenticated probe.
         let neighbor_ids: Vec<NodeId> = self.neighbors.keys().copied().collect();
         for nid in neighbor_ids {
             let should_ping = self
@@ -908,6 +954,7 @@ impl FederationEngine {
             if should_ping {
                 if let Some(n) = self.neighbors.get_mut(&nid) {
                     n.last_ping_ms = now_ms;
+                    n.quality.ping(now_ms);
                 }
                 let body = pb::Ping { sent_ms: now_ms }.encode();
                 self.send_mac_frame_to_neighbor(nid, INNER_PING, &body);
@@ -1419,7 +1466,7 @@ impl FederationEngine {
                 tx_seq: 1,
                 highest_rx_seq: 0,
                 rx_window_mask: 0,
-                ewma_rtt_ms: init_rtt_ms.max(1),
+                quality: TrunkQuality::new(init_rtt_ms),
                 last_rx_ms: now_ms,
                 last_ping_ms: now_ms,
             },
@@ -1552,10 +1599,8 @@ impl FederationEngine {
                 let Some(pb::Ping { sent_ms }) = pb::Ping::read(body) else {
                     return;
                 };
-                let sample =
-                    u32::try_from(now_ms.saturating_sub(sent_ms).clamp(1, 10_000)).unwrap_or(10);
                 if let Some(n) = self.neighbors.get_mut(&neighbor_id) {
-                    n.ewma_rtt_ms = ((n.ewma_rtt_ms * 7 + sample) / 8).max(1);
+                    n.quality.pong(sent_ms, now_ms);
                 }
             }
             INNER_GOSSIP_RELAYS => self.on_gossip_relays(body),
@@ -1826,7 +1871,7 @@ impl FederationEngine {
             .map(|n| {
                 (
                     n.short_id,
-                    u16::try_from(n.ewma_rtt_ms.clamp(1, 10_000)).unwrap_or(10_000),
+                    u16::try_from(n.quality.cost_ms()).unwrap_or(10_000),
                 )
             })
             .collect();
@@ -2153,11 +2198,11 @@ impl FederationEngine {
         }
     }
 
-    /// Hop-constrained shortest-RTT routing over two-way links in verified `ML-DSA-65`-signed LSAs.
+    /// Hop-constrained minimum-cost routing over two-way links in verified `ML-DSA-65`-signed LSAs.
     fn recompute_routes(&mut self, now_ms: u64) {
         let mut declared: HashMap<([u8; 8], [u8; 8]), u32> = HashMap::new();
         for n in self.neighbors.values() {
-            declared.insert((self.local_short, n.short_id), n.ewma_rtt_ms.max(1));
+            declared.insert((self.local_short, n.short_id), n.quality.cost_ms());
         }
         for lsa in self.lsas.values() {
             if now_ms.saturating_sub(lsa.received_ms) > LSA_TTL_MS {
@@ -2192,7 +2237,7 @@ impl FederationEngine {
                     n.short_id,
                     RouteNextHop {
                         neighbor_ep: n.ep,
-                        total_rtt_ms: reverse.max(n.ewma_rtt_ms).max(1),
+                        total_cost_ms: reverse.max(n.quality.cost_ms()),
                         hops: 1,
                     },
                 )
@@ -2422,13 +2467,13 @@ mod routing_tests {
         // S--10--J--1--D--1--E; S--1--X--1--J.
         // E is reachable only if the more expensive one-trunk route to J survives.
         let (s, x, j, d, e) = ([1; 8], [2; 8], [3; 8], [4; 8], [5; 8]);
-        let direct = |port, total_rtt_ms| RouteNextHop {
+        let direct = |port, total_cost_ms| RouteNextHop {
             neighbor_ep: TrunkEndpoint {
                 addr: SocketAddr::from(([127, 0, 0, 1], port)),
                 is_tcp: false,
             },
             hops: 1,
-            total_rtt_ms,
+            total_cost_ms,
         };
         let via_x = direct(1, 1);
         let via_j = direct(2, 10);
@@ -2447,8 +2492,105 @@ mod routing_tests {
             (3, e, 12, via_j),
         ] {
             let route = routes[budget - 1][&dst];
-            assert_eq!(route.total_rtt_ms, ms);
+            assert_eq!(route.total_cost_ms, ms);
             assert_eq!(route.neighbor_ep, first.neighbor_ep);
         }
+    }
+
+    #[test]
+    fn bounded_search_matches_every_simple_path_on_four_relays() {
+        // With positive costs a cycle cannot help. Enumerate all five simple
+        // paths from S to D independently of the routing table algorithm.
+        let [s, x, y, d] = [[0; 8], [1; 8], [2; 8], [3; 8]];
+        let ep = |id: RelayShortId| TrunkEndpoint {
+            addr: SocketAddr::from(([127, 0, 0, 1], u16::from(id[0]))),
+            is_tcp: false,
+        };
+        // Each of the six undirected edges is missing, cheap, twice as
+        // expensive (ties), or subject to a 31 ms loss penalty.
+        for graph in 0..4096_u32 {
+            let [sx, sy, sd, xy, xd, yd] =
+                std::array::from_fn(|i| [0, 5, 10, 36][((graph >> (2 * i)) & 3) as usize]);
+            let mut direct = HashMap::new();
+            for (id, cost) in [(x, sx), (y, sy), (d, sd)] {
+                if cost > 0 {
+                    direct.insert(
+                        id,
+                        RouteNextHop {
+                            neighbor_ep: ep(id),
+                            hops: 1,
+                            total_cost_ms: cost,
+                        },
+                    );
+                }
+            }
+            let mut edges = HashMap::<_, Vec<_>>::new();
+            for (u, v, cost) in [(x, y, xy), (x, d, xd), (y, d, yd)] {
+                if cost > 0 {
+                    edges.entry(u).or_default().push((v, cost));
+                    edges.entry(v).or_default().push((u, cost));
+                }
+            }
+            let paths: [(_, &[u32]); 5] = [
+                (d, &[sd]),
+                (x, &[sx, xd]),
+                (y, &[sy, yd]),
+                (x, &[sx, xy, yd]),
+                (y, &[sy, xy, xd]),
+            ];
+            for (layer, routes) in bounded_routes(s, direct, &edges).iter().enumerate() {
+                let expected = paths
+                    .iter()
+                    .filter(|(_, costs)| costs.len() <= layer + 1 && !costs.contains(&0))
+                    .map(|&(via, costs)| (costs.iter().sum::<u32>(), costs.len(), ep(via)))
+                    .min();
+                let actual = routes
+                    .get(&d)
+                    .map(|r| (r.total_cost_ms, usize::from(r.hops), r.neighbor_ep));
+                assert_eq!(actual, expected, "graph {graph:#x}, layer {layer}");
+            }
+        }
+    }
+
+    #[test]
+    fn lossy_shortcut_loses_to_two_clean_trunks_and_recovers() {
+        let (s, x, d) = ([1; 8], [2; 8], [3; 8]);
+        let direct = |port, cost| RouteNextHop {
+            neighbor_ep: TrunkEndpoint {
+                addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                is_tcp: false,
+            },
+            total_cost_ms: cost,
+            hops: 1,
+        };
+        let choose = |cost| {
+            let routes = bounded_routes(
+                s,
+                HashMap::from([(x, direct(1, 12)), (d, direct(2, cost))]),
+                &HashMap::from([(x, vec![(d, 12)])]),
+            );
+            assert_eq!(routes[0][&d].hops, 1);
+            routes[1][&d].hops
+        };
+        let mut link = TrunkQuality::new(10);
+        assert_eq!(choose(link.cost_ms()), 1);
+        assert_eq!(choose(24), 1); // Equal score, fewer trunks.
+        link.ping(0);
+        link.pong(1, 2); // Wrong timestamp.
+        link.pong(0, PING_INTERVAL_MS); // Too late.
+        link.ping(PING_INTERVAL_MS);
+        assert_eq!(link.cost_ms(), 41);
+        assert_eq!(choose(link.cost_ms()), 2);
+        link.pong(0, PING_INTERVAL_MS + 1);
+        assert_eq!(link.cost_ms(), 41);
+        for i in 1..=16 {
+            let sent = i * PING_INTERVAL_MS;
+            link.pong(sent, sent + 10);
+            let cost = link.cost_ms();
+            link.pong(sent, sent + 300); // No double credit.
+            assert_eq!(cost, link.cost_ms());
+            link.ping(sent + PING_INTERVAL_MS);
+        }
+        assert_eq!(choose(link.cost_ms()), 1);
     }
 }

@@ -1780,6 +1780,25 @@ static void test_hub(void)
    of live probes, reordered old-packet watermark, previous-session isolation,
    spoofed-source READY, proactive mesh_link_probe_path, and rekey over the
    newly validated route. */
+static void test_path_quality(void)
+{
+    uint32_t loss = mesh_path_loss_update(0, 0);
+    CHECK(loss == 625);
+    CHECK(mesh_path_score_ms(10, loss) == 41);
+    CHECK(mesh_path_wins(41, 20) == 1);
+    CHECK(mesh_path_wins(20, 20) == 0);
+    CHECK(mesh_path_wins(20, 13) == 0);
+    CHECK(mesh_path_wins(20, 12) == 1);
+    CHECK(mesh_path_wins(100, 86) == 0);
+    CHECK(mesh_path_wins(100, 85) == 1);
+    CHECK(mesh_path_wins(UINT32_MAX, UINT32_MAX) == 0);
+    CHECK(mesh_path_wins(UINT32_MAX, 0) == 1);
+    CHECK(mesh_path_score_ms(UINT32_MAX, UINT32_MAX) == 10000);
+    CHECK(mesh_path_loss_update(UINT32_MAX, 0) == 10000);
+    CHECK(mesh_path_loss_update(loss, 1) == 585);
+    CHECK(mesh_path_score_ms(0, 10000) == 500);
+}
+
 static void test_path_validation(void)
 {
     static mesh_link la, lb;
@@ -3363,6 +3382,7 @@ int main(void)
     test_retransmit();
     test_link();
     test_hub();
+    test_path_quality();
     test_path_validation();
     test_relay();
     test_link_controls();

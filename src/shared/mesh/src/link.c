@@ -8,6 +8,29 @@ static uint64_t mesh_after(uint64_t now, uint64_t ms)
     return now > UINT64_MAX - ms ? UINT64_MAX : now + ms;
 }
 
+uint32_t mesh_path_loss_update(uint32_t previous_bp, uint8_t received)
+{
+    uint32_t loss = previous_bp > 10000u ? 10000u : previous_bp;
+    uint32_t sample = received == 0u ? 10000u : 0u;
+    return (15u * loss + sample) / 16u;
+}
+
+uint32_t mesh_path_score_ms(uint32_t rtt_ms, uint32_t loss_bp)
+{
+    if (rtt_ms >= 10000u)
+        return 10000u;
+    uint32_t loss = loss_bp > 10000u ? 10000u : loss_bp;
+    uint32_t cost = rtt_ms + (loss + 10u) / 20u;
+    return cost > 10000u ? 10000u : cost;
+}
+
+uint8_t mesh_path_wins(uint32_t active_ms, uint32_t alternate_ms)
+{
+    uint64_t active = active_ms;
+    uint64_t alternate = alternate_ms;
+    return (uint8_t)(alternate + 8u <= active && alternate * 100u <= active * 85u);
+}
+
 void mesh_node_init(mesh_node *n, const uint8_t *local_pk,
                     const uint8_t *boot_id, uint32_t work_capacity,
                     uint64_t work_interval_ms, uint64_t failure_limit,

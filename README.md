@@ -42,12 +42,12 @@ or [connect two relays](src/bin/mesh-relay/README.md#running-two-federated-relay
 
 ## Use the Rust crate
 
-For the published release, add `ncmesh` to `Cargo.toml`. To test the routing
-changes in this checkout, use a path dependency on `src/shared/mesh`.
+Use a path dependency on `src/shared/mesh` to build from this checkout.
+For the 0.0.4 release, use the following dependency in `Cargo.toml`.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.3"
+ncmesh = "0.0.4"
 ```
 
 [MeshService](src/shared/mesh/rust/service.rs) manages connections and messages.

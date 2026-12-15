@@ -7,7 +7,7 @@ begin
   Scope: one handshake between two endpoints whose signing keys were pinned
   out of band, for any number of endpoints and concurrent runs, against a
   network attacker who may also reveal long-term signing keys, ephemeral KEM
-  secrets and established session roots.
+  secrets, established session roots and individual traffic keys.
 
   Not modelled: sequence numbers and admission, retransmission caches,
   cookies and fragmentation, the session lifecycle after completion, records.
@@ -106,8 +106,11 @@ rule Responder_M4:
 rule Initiator_Complete:
   [ InitiatorFinal(na, A, B, sid, root)
   , In(<'m4', sid, mac(<'accepted', sid>, kdf(root, 'confirm-B', sid))>) ]
-  --[ CompleteA(A, B, sid, na, root) ]->
-  [ ]
+  --[ CompleteA(A, B, sid, na, root)
+    , Traffic(A, B, sid, na, 'traffic-A-to-B', kdf(root, 'traffic-A-to-B', sid))
+    , Traffic(A, B, sid, na, 'traffic-B-to-A', kdf(root, 'traffic-B-to-A', sid)) ]->
+  [ !TrafficKey(sid, 'traffic-A-to-B', kdf(root, 'traffic-A-to-B', sid))
+  , !TrafficKey(sid, 'traffic-B-to-A', kdf(root, 'traffic-B-to-A', sid)) ]
 
 // ---------------------------------------------------------------- compromise
 
@@ -120,6 +123,12 @@ rule Reveal_Responder_Ephemeral:
 rule Reveal_Session:
   [ !SessionRoot(sid, root) ] --[ RevealSession(sid) ]-> [ Out(root) ]
 
+// Separate exposure of one direction from exposure of the entire root.
+rule Reveal_Traffic_Key:
+  [ !TrafficKey(sid, direction, key) ]
+  --[ RevealTraffic(sid, direction) ]->
+  [ Out(key) ]
+
 // -------------------------------------------------------------------- lemmas
 
 // The protocol can run to completion with no compromise at all.
@@ -130,7 +139,8 @@ lemma honest_run_exists:
     & not (Ex X #r. RevealIdentity(X) @r)
     & not (Ex n #r. RevealEphemeralA(n) @r)
     & not (Ex s #r. RevealEphemeralB(s) @r)
-    & not (Ex s #r. RevealSession(s) @r)"
+    & not (Ex s #r. RevealSession(s) @r)
+    & not (Ex s d #r. RevealTraffic(s, d) @r)"
 
 // The initiator accepts M2 only if that responder produced this transcript.
 lemma initiator_authenticates_responder:
@@ -160,7 +170,7 @@ lemma initiator_key_confirmation:
 
 // Forward secrecy: the root stays secret even if both signing keys leak after
 // the initiator accepted, unless this run's own secrets are revealed.
-lemma session_root_secrecy:
+lemma session_root_secrecy [reuse]:
   "All A B sid na k #i #j. Secret(A, B, sid, na, k) @i & K(k) @j ==>
       (Ex #r. RevealIdentity(B) @r & r < i)
     | (Ex #r. RevealEphemeralA(na) @r)
@@ -189,5 +199,29 @@ lemma control_late_identity_reveal_is_possible:
   "Ex A B sid na k #i #r #s.
       CompleteA(A, B, sid, na, k) @i
     & RevealIdentity(A) @r & i < r & RevealIdentity(B) @s & i < s"
+
+// The labels match mesh_traffic_derive. Revealing other sessions or
+// the opposite traffic key of this session does not suffice.
+lemma directional_traffic_key_secrecy:
+  "All A B sid na direction key #i #j.
+     Traffic(A, B, sid, na, direction, key) @i & K(key) @j ==>
+      (Ex #r. RevealIdentity(B) @r & r < i)
+    | (Ex #r. RevealEphemeralA(na) @r)
+    | (Ex #r. RevealEphemeralB(sid) @r)
+    | (Ex #r. RevealSession(sid) @r)
+    | (Ex #r. RevealTraffic(sid, direction) @r & r < j)"
+
+// A leak limited to one traffic direction is possible even with no
+// identity, ephemeral or session-root compromise.
+lemma control_directional_key_reveal:
+  exists-trace
+  "Ex A B sid na k #i #r #j.
+      Traffic(A, B, sid, na, 'traffic-B-to-A', k) @i
+    & RevealTraffic(sid, 'traffic-B-to-A') @r & K(k) @j & i < r & r < j
+    & not (Ex #u. RevealTraffic(sid, 'traffic-A-to-B') @u)
+    & not (Ex x #u. RevealIdentity(x) @u)
+    & not (Ex x #u. RevealSession(x) @u)
+    & not (Ex x #u. RevealEphemeralA(x) @u)
+    & not (Ex x #u. RevealEphemeralB(x) @u)"
 
 end

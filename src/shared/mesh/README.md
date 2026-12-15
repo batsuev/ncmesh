@@ -274,9 +274,13 @@ against AWS-LC 0.47.
 **Symbolic models (`make symbolic`).** `proofs/handshake.spthy` models the
 four-flight handshake in Tamarin for any number of endpoints and concurrent
 runs, against a network attacker who can also reveal signing keys, ephemeral
-secrets and session roots. Proved: each side authenticates the other, the
-initiator gets key confirmation, a responder completes a session once, and the
-session root stays secret even if both signing keys leak later.
+secrets, session roots and individual traffic keys. The model checks mutual
+authentication, key confirmation, unique completion by the responder and
+secrecy of the session root even if both signing keys leak later. It also
+checks the two traffic keys derived by `mesh_traffic_derive`. Given the
+handshake secrecy assumptions, revealing traffic keys from other sessions
+or the reverse direction of this session does not reveal the selected key.
+A control trace demonstrates a leak confined to one direction.
 `proofs/path.spthy` models post-handshake path validation over explicit routes
 against source spoofing, route eavesdropping, wormhole relays and session-key
 compromise, proving challenge-token secrecy, peer challenge-response

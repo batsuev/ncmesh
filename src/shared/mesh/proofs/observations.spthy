@@ -1,0 +1,123 @@
+theory Mesh_Observations
+begin
+
+/*
+  One inbound direction of each established session. As in stream.spthy,
+  the handshake has supplied independent directional keys. The attacker
+  can establish other sessions with the same receiver, reveal any subset
+  of their keys, read the diagnostics and replace the unprotected relay
+  report. A CLOSE reads the last observation on that channel.
+
+  A sealed tuple models an authenticated record with its type and session
+  bound to it. The public session ID is distinct from the server's public
+  connection ID. Public names stand for close codes and reports (hop lists,
+  link types and observed addresses). This model omits loss, time,
+  admission, key rotation, replay windows and persistence.
+*/
+
+builtins: symmetric-encryption
+
+restriction Distinct:
+  "All x #i. Neq(x, x) @i ==> F"
+
+rule Establish:
+  [ Fr(~sid), Fr(~key), Fr(~connection) ]
+  --[ Neq($peer, $server), Established($peer, $server, ~sid, ~connection) ]->
+  [ !Channel($peer, $server, ~sid, ~key, ~connection)
+  , Current(~sid, 'unknown')
+  , Out(<~sid, ~connection, $peer, $server>) ]
+
+rule Reveal_Channel:
+  [ !Channel(peer, server, sid, key, cid) ]
+  --[ Revealed(peer, server, sid) ]->
+  [ Out(key) ]
+
+// READY, READY_ACK, PATH_CHALLENGE or PATH_RESPONSE. The forwarded
+// report is outside the protected record. Send_Check models the packet
+// after forwarding, when a relay has attached its observation.
+rule Send_Check:
+  let record = senc(<'check', sid, ~nonce>, key) in
+  [ !Channel(peer, server, sid, key, cid), Fr(~nonce) ]
+  --[ SentCheck(peer, server, sid, ~nonce, $report) ]->
+  [ Out(<sid, record, $report>) ]
+
+rule Observe_Check:
+  let record = senc(<'check', sid, nonce>, key) in
+  [ !Channel(peer, server, sid, key, cid)
+  , Current(sid, old)
+  , In(<sid, record, $report>) ]
+  --[ Observed(peer, server, sid, cid, nonce, $report) ]->
+  [ Current(sid, $report)
+  , Out(<'path', cid, peer, server, $report>) ]
+
+rule Send_Data:
+  [ !Channel(peer, server, sid, key, cid), Fr(~data) ]
+  --[ SentData(peer, server, sid, ~data) ]->
+  [ Out(<sid, senc(<'data', sid, ~data>, key)>) ]
+
+rule Send_Close:
+  let record = senc(<'close', sid, ~nonce, $code>, key) in
+  [ !Channel(peer, server, sid, key, cid), Fr(~nonce) ]
+  --[ SentClose(peer, server, sid, ~nonce, $code) ]->
+  [ Out(<sid, record>) ]
+
+// CLOSE carries no route. The last report remains advisory even when
+// the peer's close code is authentic.
+rule Receive_Close:
+  let record = senc(<'close', sid, nonce, $code>, key) in
+  [ !Channel(peer, server, sid, key, cid)
+  , Current(sid, last)
+  , In(<sid, record>) ]
+  --[ Closed(peer, server, sid, cid, nonce, $code, last) ]->
+  [ Out(<'disconnected', cid, peer, server, $code, last>) ]
+
+lemma check_requires_target_channel:
+  "All A B sid cid n via #i.
+     Observed(A, B, sid, cid, n, via) @i
+     ==> (Ex original #s. SentCheck(A, B, sid, n, original) @s & s < i)
+       | (Ex #r. Revealed(A, B, sid) @r & r < i)"
+
+lemma close_requires_target_channel:
+  "All A B sid cid n code via #i.
+     Closed(A, B, sid, cid, n, code, via) @i
+     ==> (Ex #s. SentClose(A, B, sid, n, code) @s & s < i)
+       | (Ex #r. Revealed(A, B, sid) @r & r < i)"
+
+lemma other_channels_and_reports_do_not_reveal_data:
+  "All A B sid payload #i #j.
+     SentData(A, B, sid, payload) @i & K(payload) @j
+     ==> (Ex #r. Revealed(A, B, sid) @r & r < j)"
+
+lemma disconnect_uses_last_report_for_this_connection:
+  "All A B sid cid n code via #i.
+     Closed(A, B, sid, cid, n, code, via) @i
+     ==> (via = 'unknown' & not (Ex u v #t.
+            Observed(A, B, sid, cid, u, v) @t & t < i))
+      | (Ex m #j. Observed(A, B, sid, cid, m, via) @j & j < i
+         & not (Ex u v #k. Observed(A, B, sid, cid, u, v) @k & j < k & k < i))"
+
+// The compromised peer can have its own session with B. Even an
+// authentic close may be logged with a relay's substituted hop list.
+lemma control_third_peer_and_substituted_report:
+  exists-trace
+  "Ex A B C sid other cid n m code sent shown #r #s #t #i.
+     Revealed(C, B, other) @r & not (A = C)
+   & SentCheck(A, B, sid, m, sent) @s
+   & Observed(A, B, sid, cid, m, shown) @t & not (shown = sent)
+   & Closed(A, B, sid, cid, n, code, shown) @i
+   & r < s & s < t & t < i
+   & not (Ex #j. Revealed(A, B, sid) @j)"
+
+lemma control_target_key_can_forge_close:
+  exists-trace
+  "Ex A B sid cid n code via #r #i.
+     Revealed(A, B, sid) @r & Closed(A, B, sid, cid, n, code, via) @i
+   & r < i & not (Ex #s. SentClose(A, B, sid, n, code) @s)"
+
+lemma control_target_key_can_reveal_data:
+  exists-trace
+  "Ex A B sid payload #s #r #j.
+     SentData(A, B, sid, payload) @s & Revealed(A, B, sid) @r
+   & K(payload) @j & s < r & r < j"
+
+end

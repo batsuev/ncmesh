@@ -213,13 +213,14 @@ static uint32_t mesh_relay_write_forward(const mesh_relay *relay,
     wire_Forward m = {.ttl = hop_ttl,
                       .circuit = PB_BYTES(circuit_id, 16),
                       .inner = PB_BYTES(inner, inner_len)};
+    const uint32_t tcp_mask = relay && relay->trace_tcp != 0;
     /* Build a fresh report before charging the sender for the encoded size.
      * Never copy the client's claimed prefix into a local delivery. */
     if (relay && hop_ttl == MESH_RELAY_MAX_HOPS - 1 &&
         !mesh_is_zero(relay->trace_id, MESH_RELAY_SHORT_ID_SIZE) &&
         mesh_relay_trace_record(inner, inner_len)) {
         m.via = PB_BYTES(relay->trace_id, MESH_RELAY_SHORT_ID_SIZE);
-        m.tcp_mask = relay->trace_tcp != 0;
+        m.tcp_mask = tcp_mask;
     }
     return packet_write_Forward(&m, out, cap);
 }

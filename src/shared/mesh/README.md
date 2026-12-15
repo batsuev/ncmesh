@@ -301,8 +301,16 @@ proving OSPF Two-Way signed LSA route-hijack prevention (plus the one-way LSA
 hijack negative-control witness when mutual two-way adjacency checks are
 omitted), signed client-presence home-relay authenticity, strict `hop_ttl`
 transit decrement and termination, and end-to-end R1 authentication and
-forward secrecy across compromised multi-hop relays (`55 / 55` lemmas verified
-across all 7 theories).
+forward secrecy across compromised multi-hop relays.
+
+`proofs/observations.spthy` starts with established, independent inbound
+session keys. An attacker can read the connection diagnostics and compromise
+other peers on the same server. An accepted path check or close still needs
+the target channel, and the protected data stays secret unless that key leaks.
+A close uses the last observation on its own connection. The model also
+demonstrates how a relay can replace the hop list on a genuine check.
+Use the authenticated peer ID for access decisions. The hop list, socket
+addresses and close codes are public diagnostics in this model.
 
 ## Running the checks
 
@@ -338,7 +346,7 @@ PATH=$PWD/build/tools/tamarin:$PWD/build/tools/maude:$PATH make symbolic
 | `make prove` | Proves every contract and the absence of runtime errors | about 40 minutes |
 | `make smoke` | The same plus the vacuity checks; this is the one to run before a push | 40 to 60 minutes |
 | `make prove WP_FCT=mesh_slot_open,mesh_session_open` | Proves only the named functions, for work in progress | a minute or two |
-| `make symbolic` | Checks all 7 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `stream`, `federation`); needs about 16 GB of memory | about 9 minutes |
+| `make symbolic` | Checks all 8 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `stream`, `observations`, `federation`). Needs about 16 GB of memory | about 9 minutes |
 
 The run succeeds only if it ends with `Proved goals: N / N` and exit status
 0. Settings, all overridable on the command line:

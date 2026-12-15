@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ncmesh import MeshClient, parse_address
+from ncmesh import MeshClient, PeerStatus, parse_address
 
 
 class Streams(unittest.IsolatedAsyncioTestCase):
@@ -31,6 +31,23 @@ class Streams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(incoming.peer_id, self.client.mesh_id)
         self.assertEqual(outgoing.peer_id, self.host.mesh_id)
         return outgoing, incoming
+
+    async def test_peer_status(self):
+        with self.assertRaises(ValueError):
+            await self.client.peer_status("invalid")
+        self.assertIsNone(await self.client.peer_status(self.host.mesh_id))
+        outgoing, _ = await self.pair(104)
+        status = await self.client.peer_status(outgoing.peer_id)
+        self.assertIsInstance(status, PeerStatus)
+        self.assertTrue(status.connected)
+        self.assertEqual(status.mesh_id, self.host.mesh_id)
+        self.assertEqual(status.transport, "direct")
+        self.assertEqual(status.endpoint, self.host.local_addr)
+        reverse = await self.host.peer_status(self.client.mesh_id)
+        self.assertNotEqual(status.is_initiator, reverse.is_initiator)
+        await self.client.aclose()
+        with self.assertRaises(ConnectionError):
+            await self.client.peer_status(self.host.mesh_id)
 
     async def test_duplex_and_multiplex(self):
         async def round_trip(pair, size):

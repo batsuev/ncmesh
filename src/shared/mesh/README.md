@@ -17,7 +17,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.4"
+ncmesh = "0.0.5"
 ```
 
 ```rust
@@ -81,6 +81,12 @@ point of smoothed probe loss. Each reply or two-second timeout contributes
 1/16 of the new loss estimate. A timeout counts only against its path.
 This estimates failed round trips, including excessive delay. It cannot
 distinguish which direction dropped a packet or reveal TCP retransmissions.
+
+When both sets have alternatives, peers take turns sampling a direct
+address and a relay circuit. Each set rotates independently. The normal
+interval is three seconds. A first win schedules the same comparison
+250 ms after both replies arrive. A new discovery result respects this
+delay so the peer can reply to both probes again.
 
 The challenger must save at least 8 ms and 15% in two consecutive complete
 comparisons, then pass a return-path challenge. A tie keeps the current

@@ -96,6 +96,8 @@ export interface LocalRelayHandle {
   stop(): Promise<{ stopped: boolean }>;
 }
 
+/** Open the local web or NormFS tunnel with TCP_NODELAY. */
+export declare function connectTunnel(listenAddr: string | null): import('node:net').Socket;
 export declare function parseAddress(uri: string): ParsedMeshAddress;
 export declare function deriveAddressFromSeedDir(options: DeriveFromSeedOptions): DerivedMeshIdentity;
 export declare function deriveAddressFromPublicKey(options: DeriveFromPublicKeyOptions): ParsedMeshAddress;

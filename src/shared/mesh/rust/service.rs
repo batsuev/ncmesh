@@ -522,7 +522,10 @@ struct PathMeasurements {
     supported: Option<bool>,
     pong_available_ms: [u64; 2],
     next_ms: u64,
-    cursor: usize,
+    earliest_ms: u64,
+    direct_cursor: usize,
+    relay_cursor: usize,
+    relay_turn: bool,
     round: Option<PathRound>,
     confirming: Option<(EncodedPath, EncodedPath)>,
     loss: Vec<(EncodedPath, ProbeLoss)>,
@@ -530,9 +533,43 @@ struct PathMeasurements {
 
 impl PathMeasurements {
     fn candidates_changed(&mut self) {
+        // A late discovery reply can wake an idle sampler. It must leave an
+        // in-flight pair intact and respect the peer's two-pong rate limit.
         if self.round.is_none() && self.supported == Some(true) {
-            self.next_ms = 0;
+            self.next_ms = self.earliest_ms;
         }
+    }
+
+    fn next_alternate(
+        &mut self,
+        active: EncodedPath,
+        paths: &[EncodedPath],
+        direct_count: usize,
+    ) -> Option<EncodedPath> {
+        if let Some((previous, candidate)) = self.confirming
+            && previous == active
+            && paths.contains(&candidate)
+        {
+            return Some(candidate);
+        }
+        self.confirming = None;
+        if paths.is_empty() {
+            return None;
+        }
+
+        // Give both sets regular turns even when one has many addresses.
+        // This only schedules probes. Both paths still compete on RTT and loss.
+        let (direct, relays) = paths.split_at(direct_count);
+        let relay = direct.is_empty() || (self.relay_turn && !relays.is_empty());
+        self.relay_turn = !relay;
+        let (choices, cursor) = if relay {
+            (relays, &mut self.relay_cursor)
+        } else {
+            (direct, &mut self.direct_cursor)
+        };
+        let index = *cursor % choices.len();
+        *cursor = index + 1;
+        Some(choices[index])
     }
 
     fn observe(&mut self, sample: &PathSample) -> u32 {
@@ -596,8 +633,9 @@ impl PathMeasurements {
         let wins = crate::quality::wins(active, alternate);
         let confirmed = wins && self.confirming == Some(pair);
         self.confirming = (wins && !confirmed).then_some(pair);
+        self.earliest_ms = now.saturating_add(PATH_CONFIRM_INTERVAL_MS);
         if self.confirming.is_some() {
-            self.next_ms = now.saturating_add(PATH_CONFIRM_INTERVAL_MS);
+            self.next_ms = self.earliest_ms;
         }
         confirmed.then_some(pair.1)
     }
@@ -1153,7 +1191,8 @@ pub struct MeshService {
     peers: Vec<PeerRuntime>,
     peer_by_id: HashMap<NodeId, usize>,
     pending_queries: Vec<PendingRelayQuery>,
-    last_discovery_ms: u64,
+    last_discovery_ms: Option<u64>,
+    retry_registration: bool,
     cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<MeshEvent>,
 }
@@ -1420,7 +1459,8 @@ impl MeshService {
             peers,
             peer_by_id,
             pending_queries: Vec::new(),
-            last_discovery_ms: 0,
+            last_discovery_ms: None,
+            retry_registration: false,
             cmd_rx,
             event_tx,
         };
@@ -1904,7 +1944,6 @@ impl MeshService {
         self.pending_queries
             .retain(|q| now.saturating_sub(q.sent_at_ms) < 5_000);
 
-        let local_id = self.hub.local_node_id();
         let mut global_targets: Vec<NodeId> =
             Vec::with_capacity(self.peers.len() + self.outbound_enrolls.len() + 1);
         for p in &self.peers {
@@ -1917,7 +1956,8 @@ impl MeshService {
                 global_targets.push(tid);
             }
         }
-        if global_targets.is_empty() {
+        self.retry_registration = global_targets.is_empty();
+        if self.retry_registration {
             global_targets.push(NodeId::ZERO);
         }
 
@@ -2004,6 +2044,12 @@ impl MeshService {
             }
         }
 
+        self.send_relay_queries(query_pairs, now).await;
+        self.last_discovery_ms = Some(now);
+    }
+
+    async fn send_relay_queries(&mut self, query_pairs: Vec<(RelayEndpointKey, NodeId)>, now: u64) {
+        let local_id = self.hub.local_node_id();
         let mut hello = [0u8; RELAY_HELLO_SIZE];
         for (relay, target_peer_id) in query_pairs {
             let mut nonce = [0u8; 16];
@@ -2019,7 +2065,6 @@ impl MeshService {
             });
             self.raw_send_relay(&hello, relay).await;
         }
-        self.last_discovery_ms = now;
     }
 
     async fn maybe_refresh_discovery(&mut self, now: u64) {
@@ -2055,14 +2100,29 @@ impl MeshService {
                 }
                 false
             });
+        let fast = u64::try_from(self.config.discovery_fast_interval.as_millis()).unwrap_or(400);
         let interval_ms = if needs_fast {
-            u64::try_from(self.config.discovery_fast_interval.as_millis()).unwrap_or(400)
+            fast
         } else {
             u64::try_from(self.config.discovery_keepalive_interval.as_millis()).unwrap_or(10_000)
         };
-        if self.last_discovery_ms == 0 || now.saturating_sub(self.last_discovery_ms) >= interval_ms
-        {
+        let Some(last) = self.last_discovery_ms else {
+            return self.send_relay_hellos(now).await;
+        };
+        let elapsed = now.saturating_sub(last);
+        if elapsed >= interval_ms {
             self.send_relay_hellos(now).await;
+        } else if self.retry_registration && elapsed >= fast {
+            // With no outbound lookup an idle listener otherwise stays invisible
+            // for a full keepalive interval after a lost registration.
+            self.retry_registration = false;
+            let missing = self
+                .pending_queries
+                .iter()
+                .filter(|q| q.sent_at_ms == last && q.target_peer_id == NodeId::ZERO)
+                .map(|q| (q.relay, NodeId::ZERO))
+                .collect();
+            self.send_relay_queries(missing, now).await;
         }
     }
 
@@ -2790,6 +2850,7 @@ impl MeshService {
                 }
             }
         }
+        let direct_count = alternatives.len();
         for c in &self.peers[idx].candidates {
             if let Ok(path) = self.encode_path_with_transport(
                 c.relay.addr,
@@ -2806,22 +2867,9 @@ impl MeshService {
         tracker
             .loss
             .retain(|(path, _)| *path == active || alternatives.contains(path));
-        if alternatives.is_empty() {
-            tracker.confirming = None;
+        let Some(alternate) = tracker.next_alternate(active, &alternatives, direct_count) else {
             return;
-        }
-        let confirm = tracker.confirming.and_then(|(previous, candidate)| {
-            alternatives
-                .iter()
-                .copied()
-                .find(|p| previous == active && *p == candidate)
-        });
-        let alternate = confirm.unwrap_or_else(|| {
-            tracker.confirming = None;
-            let next = alternatives[tracker.cursor % alternatives.len()];
-            tracker.cursor = tracker.cursor.wrapping_add(1);
-            next
-        });
+        };
         let mut active_nonce = [0; 16];
         let mut alternate_nonce = [0; 16];
         if random_bytes(&mut active_nonce).is_err() || random_bytes(&mut alternate_nonce).is_err() {
@@ -3002,7 +3050,7 @@ impl MeshService {
                     if supports_rtt != Some(true) && now >= self.peers[idx].measurements.next_ms {
                         self.peers[idx].measurements.next_ms =
                             now.saturating_add(retry_upgrade_ms.max(1000));
-                        self.send_endpoint_hints(idx, now).await;
+                        self.send_endpoint_hints_with_ping(idx, true, now).await;
                     }
                 }
                 None => {}
@@ -3774,6 +3822,31 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn idle_registration_retries_only_unanswered_relays_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let lost = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let answered = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cfg.relays = vec![lost.local_addr().unwrap(), answered.local_addr().unwrap()];
+        let (_, _, mut service) = MeshService::prepare(cfg).await.unwrap();
+        service.maybe_refresh_discovery(0).await;
+        assert_eq!(service.pending_queries.len(), 2);
+        // A matching PEERS response removes the answered request.
+        service
+            .pending_queries
+            .retain(|q| q.relay.addr == lost.local_addr().unwrap());
+        service.maybe_refresh_discovery(399).await;
+        assert_eq!(service.pending_queries.len(), 1);
+        service.maybe_refresh_discovery(400).await;
+        service.maybe_refresh_discovery(800).await;
+        let pending = &service.pending_queries;
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].relay, pending[1].relay);
+        assert_ne!(pending[0].nonce, pending[1].nonce);
+        assert_eq!(pending[1].sent_at_ms, 400);
+    }
+
+    #[tokio::test]
     async fn dns_rotation_replaces_peers_and_connectors_without_losing_pinned_relays() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
@@ -3830,6 +3903,80 @@ mod tests {
         for c in s.tcp_connectors.values() {
             c.task.abort();
         }
+    }
+
+    #[test]
+    fn discovery_respects_the_pong_budget_and_confirmation_pair() {
+        let local = SocketAddr::from(([127, 0, 0, 1], 1111));
+        let peer = SocketAddr::from(([127, 0, 0, 1], 2222));
+        let active = EncodedPath::from_sockets(&[1; 16], 1, local, peer, &[1; 16]).unwrap();
+        let direct = EncodedPath::from_sockets(&[1; 16], 1, local, peer, &[]).unwrap();
+        let relay = EncodedPath::from_sockets(&[1; 16], 1, local, peer, &[2; 16]).unwrap();
+        let mut tracker = PathMeasurements {
+            supported: Some(true),
+            next_ms: PATH_SAMPLE_INTERVAL_MS,
+            ..Default::default()
+        };
+        tracker.candidates_changed();
+        assert_eq!(tracker.next_ms, 0);
+        assert_eq!(tracker.next_alternate(active, &[direct], 1), Some(direct));
+        let mut responder = PathMeasurements::default();
+        for start in [0, 70 + PATH_CONFIRM_INTERVAL_MS] {
+            tracker.next_ms = start + PATH_SAMPLE_INTERVAL_MS;
+            tracker.round = Some(PathRound {
+                active: PathSample {
+                    path: active,
+                    sent_ms: start,
+                    nonce: [1; 16],
+                    rtt_ms: None,
+                },
+                alternate: PathSample {
+                    path: direct,
+                    sent_ms: start,
+                    nonce: [2; 16],
+                    rtt_ms: None,
+                },
+            });
+            assert!(responder.allow_pong(start + 1));
+            assert!(responder.allow_pong(start + 35));
+            assert_eq!(tracker.on_echo(&direct, &[2; 16], start + 2), None);
+            tracker.candidates_changed();
+            assert_eq!(tracker.next_ms, start + PATH_SAMPLE_INTERVAL_MS);
+            let winner = tracker.on_echo(&active, &[1; 16], start + 70);
+            assert_eq!(winner, (start > 0).then_some(direct));
+            // A relay answer arriving just after the pair must not trigger
+            // an early second pair or consume the next relay's turn.
+            tracker.candidates_changed();
+            assert_eq!(tracker.next_ms, start + 70 + PATH_CONFIRM_INTERVAL_MS);
+            assert_eq!(
+                tracker.next_alternate(active, &[direct, relay], 1),
+                Some(if start == 0 { direct } else { relay })
+            );
+        }
+    }
+
+    #[test]
+    fn direct_and_relay_probes_rotate_independently() {
+        let local = SocketAddr::from(([127, 0, 0, 1], 1111));
+        let peer = SocketAddr::from(([127, 0, 0, 1], 2222));
+        let path =
+            |label: &[u8]| EncodedPath::from_sockets(&[1; 16], 1, local, peer, label).unwrap();
+        let active = path(&[42; 16]);
+        let direct = path(&[]);
+        let mut paths = vec![direct];
+        paths.extend((1..=16).map(|id| path(&[id; 16])));
+        let mut tracker = PathMeasurements::default();
+        for relay in &paths[1..] {
+            assert_eq!(tracker.next_alternate(active, &paths, 1), Some(direct));
+            assert_eq!(tracker.next_alternate(active, &paths, 1), Some(*relay));
+        }
+        tracker.confirming = Some((active, direct));
+        assert_eq!(
+            tracker.next_alternate(active, &paths[1..], 0),
+            Some(paths[1])
+        );
+        assert!(tracker.confirming.is_none());
+        assert_eq!(tracker.next_alternate(active, &[], 0), None);
     }
 
     #[test]

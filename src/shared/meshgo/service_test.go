@@ -365,6 +365,111 @@ func FuzzWire(f *testing.F) {
 	})
 }
 
+func TestIdleRegistrationRetriesOnce(t *testing.T) {
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	addr := relay.LocalAddr().(*net.UDPAddr).AddrPort()
+	e := testPeer(t, Config{Relays: []string{addr.String()}, Timers: Timers{DiscoveryFastInterval: time.Second, DiscoveryKeepaliveInterval: time.Minute}})
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r := e.relays[route{addr: addr}]
+	if len(r.pending) != 1 {
+		t.Fatal("missing initial registration")
+	}
+	due := r.retryRegistration
+	e.refresh(r, due.Add(-time.Millisecond))
+	if len(r.pending) != 1 {
+		t.Fatal("early retry")
+	}
+	e.refresh(r, due)
+	e.refresh(r, due.Add(time.Second))
+	if len(r.pending) != 2 {
+		t.Fatal("expected exactly one retry")
+	}
+	e.refresh(r, r.next)
+	due = r.retryRegistration
+	for nonce := range r.pending {
+		e.relayPacket(r, &w.Packet{Peers: &w.Peers{Nonce: nonce[:], Circuit: make([]byte, 16), Peer: make([]byte, 48)}})
+	}
+	e.refresh(r, due)
+	if len(r.pending) != 0 {
+		t.Fatal("acknowledged registration retried")
+	}
+}
+
+func TestDiscoveryPreservesProbeDeadline(t *testing.T) {
+	active := route{addr: netip.MustParseAddrPort("192.0.2.1:443"), circuit: [16]byte{1}}
+	direct := route{addr: netip.MustParseAddrPort("192.0.2.2:2345")}
+	relay := route{addr: active.addr, circuit: [16]byte{2}}
+	now := time.Now()
+	p := peer{samples: measurements{enabled: true, next: now.Add(pathSampleInterval)}, routes: make(map[route]time.Time)}
+	m := &p.samples
+	p.addRoute(direct, now.Add(time.Minute))
+	if m.next.After(now) {
+		t.Fatal("first candidate should wake an idle sampler")
+	}
+	if got, ok := m.nextAlternate(active, []route{direct}, 1); !ok || got != direct {
+		t.Fatal("expected a direct challenger")
+	}
+	var responder measurements
+	for round := range 2 {
+		a, b := random(16), random(16)
+		m.next = now.Add(pathSampleInterval)
+		m.pair = [2]pathProbe{{path: active, nonce: a, sent: now}, {path: direct, nonce: b, sent: now}}
+		if !responder.allowPong(now.Add(time.Millisecond)) || !responder.allowPong(now.Add(35*time.Millisecond)) {
+			t.Fatal("second pair was sent before the peer could reply")
+		}
+		m.echo(direct, b, now.Add(2*time.Millisecond))
+		m.candidatesChanged()
+		if m.next != now.Add(pathSampleInterval) {
+			t.Fatal("in-flight sample interrupted")
+		}
+		end := now.Add(70 * time.Millisecond)
+		winner, ok := m.echo(active, a, end)
+		if round == 1 {
+			if !ok || winner != direct {
+				t.Fatal("missing confirmation")
+			}
+			break
+		}
+		p.addRoute(relay, now.Add(time.Minute))
+		if ok || m.next != end.Add(pathConfirmInterval) {
+			t.Fatal("new relay interrupted the confirmation interval")
+		}
+		if got, ok := m.nextAlternate(active, []route{direct, relay}, 1); !ok || got != direct {
+			t.Fatal("confirmation used another candidate")
+		}
+		now = m.next
+	}
+}
+
+func TestIndependentProbeRotation(t *testing.T) {
+	active := route{addr: netip.MustParseAddrPort("192.0.2.1:443"), circuit: [16]byte{42}}
+	direct := route{addr: netip.MustParseAddrPort("192.0.2.2:2345")}
+	paths := []route{direct}
+	for id := 1; id <= 16; id++ {
+		paths = append(paths, route{addr: active.addr, circuit: [16]byte{byte(id)}})
+	}
+	var m measurements
+	for _, relay := range paths[1:] {
+		for _, want := range []route{direct, relay} {
+			if got, ok := m.nextAlternate(active, paths, 1); !ok || got != want {
+				t.Fatal("direct and relay candidates must rotate independently")
+			}
+		}
+	}
+	m.confirming = [2]route{active, direct}
+	if got, ok := m.nextAlternate(active, paths[1:], 0); !ok || got != paths[1] || m.confirming != [2]route{} {
+		t.Fatal("retired direct path remained eligible for confirmation")
+	}
+	if _, ok := m.nextAlternate(active, nil, 0); ok {
+		t.Fatal("no paths to measure")
+	}
+}
+
 func TestPairedPathMeasurements(t *testing.T) {
 	active := route{addr: netip.MustParseAddrPort("192.0.2.1:443"), circuit: [16]byte{1}}
 	alternate := route{addr: netip.MustParseAddrPort("192.0.2.2:443")}

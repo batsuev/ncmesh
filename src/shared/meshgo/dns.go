@@ -271,6 +271,7 @@ func (e *Endpoint) updateRoutes() {
 		for r := range direct {
 			p.routes[r] = time.Time{}
 			if !p.resolved[r] {
+				p.samples.candidatesChanged()
 				if p.current.valid() {
 					e.challenge(p, r)
 				} else if p.waiters > 0 || p.auto {

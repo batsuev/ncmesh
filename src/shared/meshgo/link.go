@@ -1,0 +1,348 @@
+package ncmesh
+
+import (
+	"bytes"
+	"net/netip"
+	"time"
+
+	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
+)
+
+type challenge struct {
+	nonce []byte
+	sent  time.Time
+}
+
+func (e *Endpoint) tick(p *peer, now time.Time) {
+	if !p.pinned && p.waiters == 0 && p.hs == nil && p.current == nil && now.Sub(p.lastHeard) > 15*time.Second {
+		delete(e.peers, p.id)
+		if len(p.targets) > 0 {
+			e.reconfigure()
+		}
+		return
+	}
+	for id, tomb := range p.closed {
+		if now.After(tomb.until) {
+			delete(p.closed, id)
+		}
+	}
+	if p.err != nil {
+		return
+	}
+	for r, exp := range p.routes {
+		if !exp.IsZero() && now.After(exp) && r != p.primary {
+			delete(p.routes, r)
+			delete(p.challenges, r)
+			delete(p.rtt, r)
+		}
+	}
+	if p.old != nil && now.After(p.grace) {
+		p.old = nil
+	}
+	if p.current != nil && !p.current.valid() {
+		e.disconnect(p, 0)
+	}
+	if p.hs != nil {
+		if now.Sub(p.hs.started) > 12*time.Second {
+			p.hs = nil
+			p.pending = nil
+		} else if now.Sub(p.hs.sent) > 450*time.Millisecond {
+			e.retry(p)
+		}
+	}
+	if p.current == nil {
+		if !p.auto && p.waiters == 0 && p.hs == nil {
+			return
+		}
+		if now.Sub(p.lastEnroll) > 700*time.Millisecond && p.hs == nil {
+			e.enroll(p)
+			if p.key != nil && initiator(e.ID(), p.id) {
+				e.startHandshake(p, p.primary)
+			}
+		}
+		return
+	}
+	if p.hs == nil && (p.rekey || now.Sub(p.current.created) > 120*time.Second || p.current.sent >= recordLimit/2) {
+		if p.current.role == w.Sender_SENDER_INITIATOR {
+			e.startHandshake(p, p.primary)
+		} else if now.Sub(p.lastTry) > time.Second {
+			e.transmit(p.primary, p.current.seal(w.RecordType_RECORD_REKEY_REQUEST, nil))
+			p.lastTry = now
+		}
+	}
+	if now.Sub(p.lastHint) > 30*time.Second {
+		e.hints(p, true)
+	}
+	e.measure(p, now)
+	dead := now.Sub(p.lastHeard) > e.timers.DirectDeadTimeout
+	pingInterval := min(e.timers.DirectKeepaliveInterval, e.timers.DirectDeadTimeout/2)
+	if now.Sub(p.lastPing) > pingInterval {
+		p.lastPing = now
+		if p.primary.addr.IsValid() {
+			e.challenge(p, p.primary)
+		}
+		retry := now.Sub(p.lastUpgrade) > e.timers.UpgradeRetryInterval
+		if retry {
+			p.lastUpgrade = now
+		}
+		if dead || retry && !p.samples.enabled {
+			for path := range p.routes {
+				if path != p.primary {
+					e.challenge(p, path)
+				}
+			}
+		}
+		if dead && now.Sub(p.lastHeard) > max(6*time.Second, e.timers.DirectDeadTimeout) && !p.lastHeard.IsZero() {
+			e.enroll(p)
+			if p.hs == nil && p.current.role == w.Sender_SENDER_INITIATOR {
+				e.startHandshake(p, p.primary)
+			}
+		}
+	}
+}
+
+func (e *Endpoint) activate(p *peer, r route) {
+	if !e.commitPeer(p) {
+		p.hs = nil
+		p.pending = nil
+		return
+	}
+	fresh := p.current == nil
+	p.rekey = false
+	p.samples = measurements{}
+	p.lastUpdate = time.Time{}
+	p.grace = time.Now().Add(10 * time.Second)
+	p.old = p.current
+	p.current = p.pending
+	p.pending = nil
+	p.hs = nil
+	p.primary = r
+	p.lastHeard = time.Now()
+	p.addRoute(r, time.Now().Add(30*time.Second))
+	p.rtt = make(map[route]time.Duration)
+	p.challenges = make(map[route]challenge)
+	if fresh {
+		e.emit(p, PeerConnected, nil, 0)
+	}
+	e.signal()
+}
+
+func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte) {
+	for _, p := range e.peers {
+		for _, s := range []*session{p.pending, p.current, p.old} {
+			if s == nil || !bytes.Equal(s.sid, v.Session) {
+				continue
+			}
+			plain, ok := s.openLimited(v, raw, &e.remaining)
+			if !ok {
+				return
+			}
+			if s == p.pending {
+				if v.RecordType != w.RecordType_RECORD_READY && v.RecordType != w.RecordType_RECORD_READY_ACK {
+					return
+				}
+				e.activate(p, r)
+				if p.current != s {
+					return
+				}
+				if s.role == w.Sender_SENDER_RESPONDER {
+					e.transmit(r, s.seal(w.RecordType_RECORD_READY_ACK, nil))
+				}
+				e.hints(p, true)
+				return
+			}
+			if s == p.old && time.Now().After(p.grace) {
+				return
+			}
+			if r == p.primary {
+				p.lastHeard = time.Now()
+			}
+			if s == p.current && r != p.primary && v.RecordType != w.RecordType_RECORD_PATH_RESPONSE && (!e.noUpgrade || r.relayed() || !p.primary.relayed()) {
+				p.addRoute(r, time.Now().Add(30*time.Second))
+				if !p.samples.enabled || !p.primary.addr.IsValid() {
+					e.challenge(p, r)
+				}
+			}
+			switch v.RecordType {
+			case w.RecordType_RECORD_READY:
+				e.transmit(r, s.seal(w.RecordType_RECORD_READY_ACK, nil))
+			case w.RecordType_RECORD_DATA:
+				e.receiveData(p, s, r, v.Number, plain)
+			case w.RecordType_RECORD_PATH_CHALLENGE:
+				e.transmit(r, s.seal(w.RecordType_RECORD_PATH_RESPONSE, plain))
+			case w.RecordType_RECORD_PATH_RESPONSE:
+				if s == p.current {
+					old := p.primary
+					p.confirm(r, plain, e.timers.DirectDeadTimeout)
+					if old != p.primary {
+						e.emit(p, PeerMigrated, nil, 0)
+					}
+				}
+			case w.RecordType_RECORD_REKEY_REQUEST:
+				if s == p.current && p.hs == nil {
+					e.startHandshake(p, p.primary)
+				}
+			case w.RecordType_RECORD_CLOSE:
+				if s == p.current {
+					e.disconnect(p, plain[0])
+				}
+			}
+			return
+		}
+	}
+}
+
+func (e *Endpoint) tryDirect(p *peer, addr netip.AddrPort) {
+	if e.relayOnly || e.noUpgrade || !validEndpoint(addr) || addr == e.LocalAddr() || addr.Addr().Is4() != e.LocalAddr().Addr().Is4() {
+		return
+	}
+	path := route{addr: addr}
+	p.addRoute(path, time.Now().Add(40*time.Second))
+	if !p.samples.enabled {
+		e.challenge(p, path)
+	}
+}
+
+func (e *Endpoint) challenge(p *peer, r route) {
+	if !p.current.valid() {
+		return
+	}
+	if _, ok := p.routes[r]; !ok {
+		return
+	}
+	if c, ok := p.challenges[r]; ok && time.Since(c.sent) < time.Second {
+		return
+	}
+	c := challenge{random(32), time.Now()}
+	p.challenges[r] = c
+	e.transmit(r, p.current.seal(w.RecordType_RECORD_PATH_CHALLENGE, c.nonce))
+}
+
+func (p *peer) confirm(r route, nonce []byte, dead time.Duration) {
+	c, ok := p.challenges[r]
+	if !ok || !bytes.Equal(c.nonce, nonce) || time.Since(c.sent) > 4*time.Second {
+		return
+	}
+	delete(p.challenges, r)
+	sample := time.Since(c.sent)
+	if prev := p.rtt[r]; prev != 0 {
+		sample = (3*prev + sample) / 4
+	}
+	p.rtt[r] = sample
+	primary := p.rtt[p.primary]
+	if time.Since(p.lastHeard) > dead || p.samples.qualified == r || !p.samples.enabled && primary != 0 && (sample < primary*4/5 || !r.relayed() && p.primary.relayed() && sample <= primary+time.Millisecond) {
+		p.primary = r
+		p.samples = measurements{enabled: p.samples.enabled, next: time.Now().Add(3 * time.Second)}
+		p.lastHeard = time.Now()
+	}
+}
+
+func (e *Endpoint) hints(p *peer, request bool) {
+	if !p.current.valid() {
+		return
+	}
+	v := &w.Hints{Channel: w.Channel_CHANNEL_HINTS, Flags: 2}
+	if request {
+		v.Flags |= 1
+	}
+	if !e.relayOnly {
+		add := func(ap netip.AddrPort) {
+			if validEndpoint(ap) && len(v.Direct) < 8 {
+				ep := &w.Endpoint{Ip: ap.Addr().AsSlice(), Port: uint32(ap.Port())}
+				v.Direct = append(v.Direct, ep.Marshal())
+			}
+		}
+		for _, ap := range e.localHints() {
+			add(ap)
+		}
+		for _, r := range e.relays {
+			if !r.scope[ID{}] {
+				continue
+			}
+			ep := (&w.Endpoint{Ip: r.addr.Addr().AsSlice(), Port: uint32(r.addr.Port())}).Marshal()
+			if !r.tcp {
+				add(r.observed)
+				if len(v.Udp) < 8 {
+					v.Udp = append(v.Udp, ep)
+				}
+			} else if len(v.Tcp) < 8 {
+				v.Tcp = append(v.Tcp, ep)
+			}
+		}
+	}
+	p.lastHint = time.Now()
+	e.transmit(p.primary, p.current.seal(w.RecordType_RECORD_DATA, v.Marshal()))
+}
+
+func (e *Endpoint) receiveData(p *peer, s *session, r route, n uint64, data []byte) {
+	if len(data) < 2 || data[0] != 8 {
+		return
+	}
+	switch w.Channel(data[1]) {
+	case w.Channel_CHANNEL_CHUNK:
+		payload := s.join(n, data)
+		if payload == nil {
+			return
+		}
+		if seg := readSegment(payload); seg != nil {
+			e.receiveSegment(p, seg)
+		} else {
+			e.emit(p, MessageReceived, payload, 0)
+		}
+	case w.Channel_CHANNEL_HINTS:
+		v, ok := decode(data, w.NewHintsReader())
+		if !ok || v.Channel != w.Channel_CHANNEL_HINTS || len(v.Direct) > 8 || len(v.Udp) > 8 || len(v.Tcp) > 8 {
+			return
+		}
+		if p.current != s {
+			return
+		}
+		p.samples.enabled = v.Flags&2 != 0
+		if !e.relayOnly && time.Since(p.lastUpdate) > 5*time.Second {
+			p.lastUpdate = time.Now()
+			for _, d := range v.Direct {
+				if ep, valid := decode(d, w.NewEndpointReader()); valid {
+					if addr := hostPort(ep.Ip, ep.Port); safeHint(addr, r.addr, false) {
+						e.tryDirect(p, addr)
+					}
+				}
+			}
+			next := targets{}
+			for kind, list := range map[string][][]byte{"relay": v.Udp, "tcp": v.Tcp} {
+				for _, d := range list {
+					if ep, valid := decode(d, w.NewEndpointReader()); valid {
+						addr := hostPort(ep.Ip, ep.Port)
+						if safeHint(addr, r.addr, true) && e.relays[route{addr: addr, tcp: kind == "tcp"}] == nil {
+							_ = next.add(addr.String(), kind)
+						}
+					}
+				}
+			}
+			if len(next) > 0 {
+				p.learned = next
+				e.updateRoutes()
+			}
+		}
+		if v.Flags&1 != 0 && time.Since(p.lastPong) >= 100*time.Millisecond {
+			p.lastPong = time.Now()
+			e.hints(p, false)
+		}
+	case w.Channel_CHANNEL_PATH_PING, w.Channel_CHANNEL_PATH_PONG:
+		sample, ok := decode(data, w.NewPathSampleReader())
+		if !ok || sample.Channel != w.Channel(data[1]) || len(sample.Nonce) != 16 || s != p.current || !p.current.valid() {
+			return
+		}
+		if sample.Channel == w.Channel_CHANNEL_PATH_PONG {
+			if alt, ok := p.samples.echo(r, sample.Nonce, time.Now()); ok {
+				delete(p.challenges, alt)
+				e.challenge(p, alt)
+			}
+			return
+		}
+		if !p.samples.allowPong(time.Now()) {
+			return
+		}
+		sample.Channel = w.Channel_CHANNEL_PATH_PONG
+		e.transmit(r, p.current.seal(w.RecordType_RECORD_DATA, sample.Marshal()))
+	}
+}

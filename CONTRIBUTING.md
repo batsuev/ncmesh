@@ -1,7 +1,7 @@
 # Contributing to Mesh
 
 Run commands from the repository root. Use Rust 1.99 with rustfmt and Clippy,
-a C11 toolchain, CMake and Make. The Node tests require Node.js 18 or newer.
+Go 1.26 or newer, a C11 toolchain, CMake and Make. The Node tests require Node.js 18 or newer.
 The Python binding tests require Python 3.10 or later with venv and pip.
 Install Ninja and Clang with the sanitizer runtimes for the C tests. Network
 tests start local UDP and TCP listeners on loopback.
@@ -10,13 +10,16 @@ tests start local UDP and TCP listeners on loopback.
 | --- | --- |
 | `make build` | All workspace packages in debug mode |
 | `make release` | Optimized peer, relay and end-to-end runner |
-| `make fmt` | Format Rust and protobuf sources with rustfmt and clang-format |
-| `make lint` | Formatting check and Clippy with warnings denied |
-| `make test` | Rust tests, peer processes, Python and Node bindings |
+| `make fmt` | Format Go, Rust and protobuf sources with rustfmt and clang-format |
+| `make lint` | Formatting, go vet, Go module consistency and Clippy with warnings denied |
+| `make test` | Rust tests, Go peers, peer processes, Python and Node bindings |
 | `make test-python` | Build and install the Python package into `target/python-test`, then test real loopback streams |
+| `make test-go` | Pure Go peer against loopback Go and Rust peers and the UDP/TCP relay |
+| `make test-go-parity` | Go race detector and cgo differential tests against the C archive |
 | `make test-c` | C tests with address and undefined behavior sanitizers |
-| `make check` | Lint and both test suites |
+| `make check` | Lint and all test suites |
 | `make protobuf` | Regenerate the bundled Gremlin codecs and Rust bindings from [the schemas](protobufs/mesh/) |
+| `make protobuf-go` | Regenerate the Go codecs with the pinned Gremlin Go compiler |
 | `make protobuf-py` | Regenerate the simulator’s Python relay messages using Gremlin |
 | `make prove-protobuf` | Check generated readers and writers using the Gremlin proof drivers |
 | `cargo test --locked -p mesh-relay --test relay_node` | Live relay routing, failover and transport policies |
@@ -34,16 +37,16 @@ lists the proof tools and expected runtimes. These jobs run separately from
 
 Describe the observable behavior, compatibility impact and checks you ran.
 When reporting proof results, include the targets and counts. Keep private
-keys, state directories, invite URLs and generated files out of patches.
+keys, state directories, invite URLs and temporary build files out of patches.
 
 ## GitHub checks
 
-Pull requests and pushes to `main` run the Rust and Node suites on Linux
-x86-64, Linux ARM64 and macOS ARM64. Linux x86-64 also runs lint, the C
+Pull requests and pushes to `main` run the Rust, Go, Python and Node suites on Linux
+x86-64, Linux ARM64 and macOS ARM64. Linux x86-64 also runs lint, Go/C parity, the C
 sanitizers and simulator configuration checks. The full container lab and
 proof suites run separately.
 
 The dependency audit checks `Cargo.lock` on dependency changes, pushes to
-`main` and every Monday. Dependabot checks Cargo, pinned GitHub Actions and
+`main` and every Monday. Dependabot checks Go, Cargo, pinned GitHub Actions and
 the simulator base image weekly. Add an npm entry when the Node package
 first takes an external dependency.

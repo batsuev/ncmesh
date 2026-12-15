@@ -1,0 +1,428 @@
+package ncmesh
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
+)
+
+func waitFor(t *testing.T, ctx context.Context, f func() bool) {
+	t.Helper()
+	for !f() {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func event(t *testing.T, ctx context.Context, e *Endpoint, kind EventKind) Event {
+	t.Helper()
+	for {
+		select {
+		case v, ok := <-e.Events():
+			if !ok {
+				t.Fatal("endpoint closed")
+			}
+			if v.Kind == kind {
+				return v
+			}
+		case <-ctx.Done():
+			t.Fatalf("waiting for event %d: %v", kind, ctx.Err())
+		}
+	}
+}
+
+func TestDNS(t *testing.T) {
+	a := netip.MustParseAddr("127.0.0.1")
+	b := netip.MustParseAddr("127.0.0.2")
+	v6 := netip.IPv6Loopback()
+	e := testPeer(t, Config{})
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var err error
+	e.names, err = relayNames([]string{"udp://ONE.test:443", "two.test:443", "one.test:443"}, nil, e.LocalAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e.peerFor(ID{1}, true)
+	if err = p.targets.add("one.test:9999", "direct"); err != nil {
+		t.Fatal(err)
+	}
+	e.reconfigure()
+	e.applyAnswers("one.test", []netip.Addr{a, b, b, v6})
+	e.applyAnswers("two.test", []netip.Addr{b})
+	e.updateRoutes()
+	if len(e.answers["one.test"]) != 3 || len(e.relays) != 2 || len(p.routes) != 2 {
+		t.Fatal("answer set or family filtering")
+	}
+	e.applyAnswers("one.test", nil)
+	e.applyAnswers("one.test", []netip.Addr{{}, netip.IPv4Unspecified()})
+	if len(e.answers["one.test"]) != 3 {
+		t.Fatal("lost last good answer")
+	}
+	p.primary = route{addr: netip.AddrPortFrom(b, 9999)}
+	e.applyAnswers("one.test", []netip.Addr{a})
+	e.updateRoutes()
+	if len(e.relays) != 2 || len(p.routes) != 1 || p.primary.addr.IsValid() {
+		t.Fatal("shared relay or retired direct address")
+	}
+	e.applyAnswers("two.test", []netip.Addr{a})
+	e.updateRoutes()
+	if len(e.relays) != 1 {
+		t.Fatal("stale relay")
+	}
+	e.names = targets{}
+	e.reconfigure()
+	if len(e.answers) != 1 || len(e.relays) != 0 {
+		t.Fatal("stale name")
+	}
+	for _, bad := range []string{"127.0.0.1:0", "0.0.0.0:80", "1.2.3.400:1", "-bad.test:123", "not a name:10", "a..test:1", "[::1]:90"} {
+		if _, err := relayNames([]string{bad}, nil, e.LocalAddr()); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	for _, raw := range []string{"127.0.0.1:1", "10.0.0.2:1", "169.254.169.254:1", "100.73.0.2:1", "[fe80::1]:1", "[::1]:2"} {
+		if safeHint(netip.MustParseAddrPort(raw), netip.MustParseAddrPort("192.0.2.20:1"), true) {
+			t.Errorf("unsafe relay candidate %s", raw)
+		}
+	}
+}
+
+func TestInviteAndReopen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	dirA, dirB := t.TempDir(), t.TempDir()
+	a := testPeer(t, Config{StateDir: dirA})
+	b := testPeer(t, Config{StateDir: dirB})
+	invite, err := b.CreateInvite(time.Minute, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.Connect(ctx, invite); err != nil {
+		t.Fatal(err)
+	}
+	third := testPeer(t, Config{})
+	expired, err := b.CreateInvite(time.Nanosecond, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, uri := range []string{invite, expired} {
+		short, stop := context.WithTimeout(ctx, 150*time.Millisecond)
+		_, err = third.Connect(short, uri)
+		stop()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unexpected invite result: %v", err)
+		}
+	}
+	if len(third.AllStatuses()) != 0 {
+		t.Fatal("abandoned dial pinned a peer")
+	}
+	if err = a.ClosePeer(b.ID(), 42); err != nil {
+		t.Fatal(err)
+	}
+	if event(t, ctx, b, PeerClosed).Reason != 42 {
+		t.Fatal("close reason")
+	}
+	a.Close()
+	b.Close()
+	aa := testPeer(t, Config{StateDir: dirA})
+	bb := testPeer(t, Config{StateDir: dirB})
+	if aa.ID() != a.ID() || bb.ID() != b.ID() || !bytes.Equal(aa.PublicKey(), a.PublicKey()) {
+		t.Fatal("identity changed")
+	}
+	roundTrip(t, aa, bb, 1, strings.Replace(bb.LocalAddr().String(), "127.0.0.1", "localhost", 1))
+}
+
+func TestMessageRekeyAndClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	a := testPeer(t, Config{})
+	b := testPeer(t, Config{Peers: []PeerConfig{{PublicKey: a.PublicKey()}}})
+	l, err := b.Listen(77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	context.AfterFunc(ctx, func() { l.Close() })
+	c, err := a.Dial(ctx, b.Address(), 77, b.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	d, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	until, _ := ctx.Deadline()
+	d.SetDeadline(until)
+	before := event(t, ctx, b, PeerConnected)
+	if !before.Peer.Connected || before.Peer.Transport != Direct {
+		t.Fatal("status")
+	}
+	if err = a.SendBatch(b.ID(), [][]byte{{1}, nil}); err == nil {
+		t.Fatal("accepted empty message")
+	}
+	if err = a.SendMessage(b.ID(), make([]byte, 8193)); err == nil {
+		t.Fatal("excess payload")
+	}
+	data := random(8192)
+	if err = a.SendBatch(b.ID(), [][]byte{data, {2}}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(event(t, ctx, b, MessageReceived).Payload, data) || !bytes.Equal(event(t, ctx, b, MessageReceived).Payload, []byte{2}) {
+		t.Fatal("message order or contents")
+	}
+	for _, local := range []*Endpoint{a, b} {
+		remote := b
+		if local == b {
+			remote = a
+		}
+		sid := func() []byte {
+			local.mu.Lock()
+			defer local.mu.Unlock()
+			p := local.peers[remote.ID()]
+			if p.current == nil {
+				return nil
+			}
+			return p.current.sid
+		}
+		old := sid()
+		if err = local.RekeyPeer(remote.ID()); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, ctx, func() bool { return len(sid()) != 0 && !bytes.Equal(sid(), old) })
+		if _, err = c.Write([]byte("X")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.ReadFull(d, data[:1]); err != nil || data[0] != 'X' {
+			t.Fatal("stream after rekey", err)
+		}
+	}
+	if err = b.ClosePeer(a.ID(), 7); err != nil {
+		t.Fatal(err)
+	}
+	if event(t, ctx, a, PeerClosed).Reason != 7 {
+		t.Fatal("close reason")
+	}
+	if _, err = c.Read(data); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("read after peer close: %v", err)
+	}
+}
+
+func TestChunkReassembly(t *testing.T) {
+	s := session{}
+	data := random(8192)
+	for _, i := range []int{4, 5, 0, 3, 7, 2, 6, 1} {
+		part := encodeChunk(12, data, i)
+		if s.join(44, part) != nil {
+			t.Fatal("wrong record accepted")
+		}
+		got := s.join(uint64(12+i), part)
+		if i != 1 && got != nil || i == 1 && !bytes.Equal(got, data) {
+			t.Fatal("reassembly")
+		}
+	}
+}
+
+func TestLoss(t *testing.T) {
+	// Forward traffic only through this socket. Lose an M2 fragment and a
+	// stream record, then duplicate a ciphertext during recovery.
+	a := testPeer(t, Config{DisableDirectUpgrade: true})
+	b := testPeer(t, Config{DisableDirectUpgrade: true, AllowPeers: []ID{a.ID()}})
+	proxy, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	type faults struct{ flight, stream, duplicate bool }
+	result := make(chan faults, 1)
+	go func() {
+		var f faults
+		defer func() { result <- f }()
+		for {
+			var raw [mtu]byte
+			n, from, err := proxy.ReadFromUDPAddrPort(raw[:])
+			if err != nil {
+				return
+			}
+			dst := a.LocalAddr()
+			if from == dst {
+				dst = b.LocalAddr()
+			}
+			v := packet(raw[:n])
+			if v == nil {
+				continue
+			}
+			if !f.flight && v.Fragment != nil && v.Fragment.Flight == 2 {
+				f.flight = true
+				continue
+			}
+			if v.Record != nil && v.Record.RecordType == 3 && n > 950 {
+				if !f.stream {
+					f.stream = true
+					continue
+				}
+				if !f.duplicate {
+					proxy.WriteToUDPAddrPort(raw[:n], dst)
+					f.duplicate = true
+				}
+			}
+			proxy.WriteToUDPAddrPort(raw[:n], dst)
+		}
+	}()
+	roundTrip(t, a, b, 1, proxy.LocalAddr().String())
+	proxy.Close()
+	if f := <-result; f != (faults{true, true, true}) {
+		t.Fatalf("faults not applied %+v", f)
+	}
+}
+
+func TestRuntimeRelays(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	udp, tcp := rustRelay(t, ctx)
+	a := testPeer(t, Config{RelayOnly: true})
+	b := testPeer(t, Config{RelayOnly: true, AllowPeers: []ID{a.ID()}})
+	if err := a.SetRelays([]string{udp}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddRelay(udp, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Connect(ctx, b.Address()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(a.ShareableAddress(true), "direct=") {
+		t.Fatal("direct hint in relay-only URI")
+	}
+	for _, e := range []*Endpoint{a, b} {
+		e.mu.Lock()
+		for _, p := range e.peers {
+			for path := range p.routes {
+				if !path.relayed() {
+					t.Error("direct peer probe in relay-only mode")
+				}
+			}
+		}
+		e.mu.Unlock()
+	}
+	if err := a.SetRelays(nil, []string{tcp}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, ctx, func() bool { s, _ := a.PeerStatus(b.ID()); return s.Transport == RelayedTCP })
+	roundTrip(t, a, b, 3)
+}
+
+func TestRelayUpgrade(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 14*time.Second)
+	defer cancel()
+	udp, _ := rustRelay(t, ctx)
+	a := testPeer(t, Config{Relays: []string{udp}})
+	b := testPeer(t, Config{Relays: []string{udp}, AllowPeers: []ID{a.ID()}})
+	if _, err := a.Connect(ctx, b.Address()); err != nil {
+		t.Fatal(err)
+	}
+	if event(t, ctx, a, PeerConnected).Peer.Transport != Relayed {
+		t.Fatal("expected relay bootstrap")
+	}
+	waitFor(t, ctx, func() bool { s, _ := a.PeerStatus(b.ID()); return s.Transport == Direct })
+	for _, e := range []*Endpoint{a, b} {
+		// Simulate network policy dropping all direct traffic.
+		e.mu.Lock()
+		e.relayOnly = true
+		e.mu.Unlock()
+	}
+	waitFor(t, ctx, func() bool { s, _ := a.PeerStatus(b.ID()); return s.Transport == Relayed })
+	roundTrip(t, a, b, 2)
+}
+
+func FuzzWire(f *testing.F) {
+	f.Add([]byte{0x08, 0x00, 0x12, 0xff})
+	f.Add((&w.Packet{Forward: &w.Forward{Circuit: make([]byte, 16), Inner: []byte{0x80}}}).Marshal())
+	f.Fuzz(func(t *testing.T, b []byte) {
+		if len(b) > mtu {
+			return
+		}
+		p := packet(b)
+		if p != nil && !slices.Equal(p.Marshal(), b) && !slices.Equal(append([]byte{8, 0}, p.Marshal()...), b) {
+			t.Fatal("packet changed")
+		}
+		_ = readSegment(b)
+		_ = new(session).join(0, b)
+	})
+}
+
+func TestPairedPathMeasurements(t *testing.T) {
+	active := route{addr: netip.MustParseAddrPort("192.0.2.1:443"), circuit: [16]byte{1}}
+	alternate := route{addr: netip.MustParseAddrPort("192.0.2.2:443")}
+	now := time.Now()
+	m := measurements{}
+	for round := range 2 {
+		a, b := random(16), random(16)
+		m.pair = [2]pathProbe{{path: active, nonce: a, sent: now}, {path: alternate, nonce: b, sent: now}}
+		if _, ok := m.echo(alternate, a, now.Add(time.Millisecond)); ok || m.pair[1].rtt != 0 {
+			t.Fatal("nonce accepted from another path")
+		}
+		if _, ok := m.echo(active, a, now.Add(30*time.Millisecond)); ok {
+			t.Fatal("single sample was sufficient")
+		}
+		path, ok := m.echo(alternate, b, now.Add(5*time.Millisecond))
+		if ok != (round == 1) || ok && path != alternate {
+			t.Fatal("paired result")
+		}
+		now = now.Add(time.Second)
+	}
+}
+
+func TestMalformedPackets(t *testing.T) {
+	raw := (&w.Packet{Probe: &w.Probe{Nonce: random(32), Commitment: random(48), Padding: make([]byte, 71)}}).Marshal()
+	if packet(raw) == nil || packet(append([]byte{8, 0}, raw...)) == nil {
+		t.Fatal("version zero")
+	}
+	for _, bad := range [][]byte{append([]byte{8, 1}, raw...), append(bytes.Clone(raw), raw...), raw[:len(raw)-1], make([]byte, 1201), {0xff, 0xff}, {8, 0}} {
+		if packet(bad) != nil {
+			t.Fatal("accepted malformed packet")
+		}
+	}
+}
+
+func TestWrongInviteDoesNotConsumeToken(t *testing.T) {
+	a := testPeer(t, Config{})
+	b := testPeer(t, Config{})
+	invite, err := b.CreateInvite(time.Minute, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, err := parseDestination(invite, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest.secret[0] ^= 1
+	invalid := strings.Replace(invite, strings.Split(strings.Split(invite, "invite=")[1], "&")[0], base64.RawURLEncoding.EncodeToString(dest.secret), 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if _, err = a.Connect(ctx, invalid); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if len(b.AllStatuses()) != 0 {
+		t.Fatal("invalid invitation created an authorized peer")
+	}
+	retry, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	if _, err = a.Connect(retry, invite); err != nil {
+		t.Fatal("invalid attempt consumed valid invite", err)
+	}
+}

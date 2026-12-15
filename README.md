@@ -1,6 +1,6 @@
 # ncmesh
 
-ncmesh is a Rust library for encrypted peer-to-peer communication. Each peer
+ncmesh provides encrypted peer-to-peer communication for Rust and Go. Each peer
 has a stable identity and a shareable `ncmesh://` address.
 
 Send a best-effort message of up to 8 KiB or open an ordered byte stream
@@ -43,6 +43,12 @@ ncmesh = "0.0.3"
 Use one state directory per identity and keep `.crypto_seed` private.
 [MeshStreamMux](src/shared/mesh/rust/stream.rs) opens Tokio byte streams
 over the same connections.
+
+## Use Go
+
+The [native Go peer](src/shared/meshgo) exposes `net.Conn`, `net.Listener`
+and best-effort messages. It builds with `CGO_ENABLED=0` and uses the same
+packet schemas as the C core. See the [Go examples and checks](src/shared/meshgo/README.md).
 
 ## Use Python
 

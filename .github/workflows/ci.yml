@@ -41,6 +41,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: src/shared/meshgo/go.mod
+          cache-dependency-path: src/shared/meshgo/go.sum
+
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
@@ -67,12 +72,22 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Rust and protobuf checks
+      - name: Verify generated Go protobuf codecs
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          make protobuf-go
+          test -z "$(git status --porcelain -- src/shared/meshgo/internal/wire)"
+
+      - name: Rust, Go and protobuf checks
         if: matrix.runner == 'ubuntu-24.04'
         run: make lint
 
-      - name: Rust, peer processes, Python and Node bindings
+      - name: Rust and pure Go peers, Python and Node bindings
         run: make test
+
+      - name: Go race detector and C interoperability
+        if: matrix.runner == 'ubuntu-24.04'
+        run: make test-go-parity
 
       - name: C address and undefined behavior sanitizers
         if: matrix.runner == 'ubuntu-24.04'

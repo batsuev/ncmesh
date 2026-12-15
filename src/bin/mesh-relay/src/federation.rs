@@ -306,6 +306,10 @@ type RoutingTable = HashMap<RelayShortId, RouteNextHop>;
 
 /// Layer i contains the cheapest paths using at most i+1 trunks. A more
 /// expensive prefix may be the only one with enough hops left to reach a peer.
+/// The first layer contains every usable direct link. For each larger budget,
+/// a path either already fits in the preceding layer or extends one of its
+/// prefixes by one edge. Replacing that prefix with the preceding layer's
+/// cheapest one cannot increase cost or exceed the new budget.
 fn bounded_routes(
     local: RelayShortId,
     neighbors: RoutingTable,
@@ -2492,6 +2496,62 @@ mod routing_tests {
             assert_eq!(route.neighbor_ep, first.neighbor_ep);
         }
     }
+
+    #[test]
+    fn bounded_search_matches_every_simple_path_on_four_relays() {
+        // With positive costs a cycle cannot help. Enumerate all five simple
+        // paths from S to D independently of the routing table algorithm.
+        let [s, x, y, d] = [[0; 8], [1; 8], [2; 8], [3; 8]];
+        let ep = |id: RelayShortId| TrunkEndpoint {
+            addr: SocketAddr::from(([127, 0, 0, 1], u16::from(id[0]))),
+            is_tcp: false,
+        };
+        // Each of the six undirected edges is missing, cheap, twice as
+        // expensive (ties), or subject to a 31 ms loss penalty.
+        for graph in 0..4096_u32 {
+            let [sx, sy, sd, xy, xd, yd] =
+                std::array::from_fn(|i| [0, 5, 10, 36][((graph >> (2 * i)) & 3) as usize]);
+            let mut direct = HashMap::new();
+            for (id, cost) in [(x, sx), (y, sy), (d, sd)] {
+                if cost > 0 {
+                    direct.insert(
+                        id,
+                        RouteNextHop {
+                            neighbor_ep: ep(id),
+                            hops: 1,
+                            total_cost_ms: cost,
+                        },
+                    );
+                }
+            }
+            let mut edges = HashMap::<_, Vec<_>>::new();
+            for (u, v, cost) in [(x, y, xy), (x, d, xd), (y, d, yd)] {
+                if cost > 0 {
+                    edges.entry(u).or_default().push((v, cost));
+                    edges.entry(v).or_default().push((u, cost));
+                }
+            }
+            let paths: [(_, &[u32]); 5] = [
+                (d, &[sd]),
+                (x, &[sx, xd]),
+                (y, &[sy, yd]),
+                (x, &[sx, xy, yd]),
+                (y, &[sy, xy, xd]),
+            ];
+            for (layer, routes) in bounded_routes(s, direct, &edges).iter().enumerate() {
+                let expected = paths
+                    .iter()
+                    .filter(|(_, costs)| costs.len() <= layer + 1 && !costs.contains(&0))
+                    .map(|&(via, costs)| (costs.iter().sum::<u32>(), costs.len(), ep(via)))
+                    .min();
+                let actual = routes
+                    .get(&d)
+                    .map(|r| (r.total_cost_ms, usize::from(r.hops), r.neighbor_ep));
+                assert_eq!(actual, expected, "graph {graph:#x}, layer {layer}");
+            }
+        }
+    }
+
     #[test]
     fn lossy_shortcut_loses_to_two_clean_trunks_and_recovers() {
         let (s, x, d) = ([1; 8], [2; 8], [3; 8]);

@@ -84,7 +84,8 @@ relay still sees its clients' network addresses. `DisableDirectUpgrade`
 disables automatic hole punching while leaving explicit direct connections
 available. [Path selection](../mesh/README.md#path-selection)
 prices each percentage point of smoothed probe loss at 5 ms. A healthy path
-changes only after two better paired scores and a return-path challenge. Timers are configurable through `Config.Timers`.
+changes only after two better paired scores and a return-path challenge.
+Timers are configurable through `Config.Timers`.
 
 ## Interoperability checks
 
@@ -93,7 +94,7 @@ Run these commands at the repository root.
 | Command | What it checks |
 | --- | --- |
 | `make test-go` | Pure Go builds and live streams against the Rust endpoint through its Python binding, direct UDP and the Rust UDP/TCP relay. Also exercises federated relays, shared state across restarts, invites and 8 KiB messages in both directions. |
-| `make test-go-parity` | Race detector and a test-only cgo bridge to the C core. Checks identity, M1–M4 in both roles, all seven record types, replay handling, TCP framing, fragments, chunks, invite tags and stream grammar. |
+| `make test-go-parity` | Race detector and a test-only cgo bridge to the C core. Checks identity, M1–M4 in both roles, all seven record types, replay handling, TCP framing, fragments, chunks, invite tags, stream grammar and path scoring. |
 | `make protobuf-go` | Regenerate the four Gremlin codecs from the shared schemas using the pinned Go tool. |
 
 The Go implementation owns its socket, timers, congestion control and

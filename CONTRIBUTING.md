@@ -10,7 +10,7 @@ tests start local UDP and TCP listeners on loopback.
 | --- | --- |
 | `make build` | All workspace packages in debug mode |
 | `make release` | Optimized peer, relay and end-to-end runner |
-| `make fmt` | Format Go, Rust and protobuf sources with rustfmt and clang-format |
+| `make fmt` | Format Go, Rust and protobuf sources with gofmt, rustfmt and clang-format |
 | `make lint` | Formatting, go vet, Go module consistency and Clippy with warnings denied |
 | `make test` | Rust tests, Go peers, peer processes, Python and Node bindings |
 | `make test-python` | Build and install the Python package into `target/python-test`, then test real loopback streams |
@@ -24,13 +24,22 @@ tests start local UDP and TCP listeners on loopback.
 | `make prove-protobuf` | Check generated readers and writers using the Gremlin proof drivers |
 | `cargo test --locked -p mesh-relay --test relay_node` | Live relay routing, failover and transport policies |
 
+The root Go module runs public API tests in `src/sim/go`. The peer in
+`src/shared/meshgo` has its own `go.mod` for library consumers. Register new
+modules with `go work use ./path/to/module` and add them to the Go directories
+in `.github/dependabot.yml`. The Go targets read `go.work` to check every
+module. Running `go test ./...` at the root alone skips nested modules.
+Use `GOWORK=off go test ./...` in a module directory to test it independently.
+
 For a routing change, exercise the affected path with a real pair of peers.
 The [network simulator](src/sim/README.md) covers separate subnets,
 NAT, UDP blocking and packet loss.
 
 For changes to C contracts or implementations, run
 `make -C src/shared/mesh smoke` to check the Frama-C proofs and their
-assumptions. For changes to the protocol models, run
+assumptions. To check just the three C path scoring functions, run
+`make -C src/shared/mesh smoke WP_FCT=mesh_path_loss_update,mesh_path_score_ms,mesh_path_wins`.
+For changes to the protocol models, run
 `make -C src/shared/mesh symbolic`. The [core guide](src/shared/mesh/README.md#running-the-checks)
 lists the proof tools and expected runtimes. These jobs run separately from
 `make check`.

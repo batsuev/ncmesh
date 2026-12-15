@@ -1,5 +1,5 @@
 CORE := src/shared/mesh
-GO_PEER := src/shared/meshgo
+GO_MODULES := python3 tools/go-workspace.py
 GO_LIVE = NCMESH_PYTHON="$(CURDIR)/target/python-test/bin/python" \
           NCMESH_RELAY="$(CURDIR)/target/debug/mesh-relay" \
           NCMESH_NODE="$(CURDIR)/target/debug/mesh-node"
@@ -13,12 +13,14 @@ release:
 	cargo build --release --locked -p mesh-node -p mesh-relay -p mesh-test
 
 fmt:
-	cd $(GO_PEER) && gofmt -w *.go internal/cref
+	gofmt -w src
 	cargo fmt --all
 	clang-format -i protobufs/mesh/*.proto
 
 lint: check-protobuf
-	cd $(GO_PEER) && test -z "$$(gofmt -l .)" && CGO_ENABLED=0 go vet ./... && go mod tidy -diff
+	@files="$$(gofmt -l src)" && { test -z "$$files" || { echo "$$files"; exit 1; }; }
+	CGO_ENABLED=0 $(GO_MODULES) go vet ./...
+	$(GO_MODULES) env GOWORK=off go mod tidy -diff
 	clang-format --dry-run -Werror protobufs/mesh/*.proto
 	python3 -BS src/sim/python/test_wire.py
 	cargo fmt --all -- --check
@@ -30,7 +32,8 @@ test: build test-python test-go
 	node --test src/bindings/node/test.mjs
 
 test-python:
-	python3 -m venv target/python-test
+	# Rebuild the test venv if the Rust target cache restored a partial copy.
+	python3 -m venv --clear target/python-test
 	target/python-test/bin/python -m pip install --disable-pip-version-check --no-deps --force-reinstall ./src/bindings/python
 	target/python-test/bin/python -m unittest discover -s src/bindings/python/tests -v
 
@@ -39,16 +42,16 @@ test-c:
 	$(MAKE) -C $(CORE) test-asan CC=clang
 
 test-go: build test-python
-	cd $(GO_PEER) && $(GO_LIVE) CGO_ENABLED=0 go test -count=1 ./...
+	$(GO_LIVE) CGO_ENABLED=0 $(GO_MODULES) go test -count=1 ./...
 
 # Only the differential tests link the reference implementation.
 test-go-parity:
 	cargo build --locked -p ncmesh
 	$(MAKE) -C $(CORE) build/libmesh.a
-	cd $(GO_PEER) && CGO_ENABLED=1 go test -race -tags mesh_c_test -count=1 ./...
+	CGO_ENABLED=1 $(GO_MODULES) go test -race -tags mesh_c_test -count=1 ./...
 
 protobuf-go: check-protobuf
-	cd $(GO_PEER) && CGO_ENABLED=0 go generate .
+	CGO_ENABLED=0 $(GO_MODULES) go generate ./...
 
 check: lint test test-c test-go-parity
 

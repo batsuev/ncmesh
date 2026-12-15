@@ -1,16 +1,25 @@
 # ncmesh
 
-ncmesh provides encrypted peer-to-peer communication for Rust and Go. Each peer
-has a stable identity and a shareable `ncmesh://` address.
+ncmesh connects Rust, Python, Node.js and Go applications over encrypted
+peer-to-peer links. Each peer has a stable identity and a shareable
+`ncmesh://` address.
+
+| Language | API | What you can build |
+| --- | --- | --- |
+| [Rust](src/shared/mesh) | `MeshService`, `MeshStreamMux` | Tokio peers with messages and bidirectional streams |
+| [Python](src/bindings/python) | `MeshClient` | asyncio clients and servers on virtual ports |
+| [Node.js and Electron](src/bindings/node) | `MeshClient`, `startLocalRelay` | Local TCP tunnels, invites, peer status and embedded relays |
+| [Go](src/shared/meshgo) | `Endpoint`, `net.Conn`, `net.Listener` | Pure Go peers with messages and bidirectional streams |
 
 Send a best-effort message of up to 8 KiB or open an ordered byte stream
 that retransmits missing data.
 
 Peers can connect directly over UDP without a relay. They can also discover
-each other through relays and switch paths as latency and probe loss change. A route
-can use up to four relays over UDP or TCP. [Path selection](src/shared/mesh/README.md#path-selection)
-favors the lowest combined cost. Use `--relay-only` to disable direct
-connections and direct address hints.
+each other through relays and switch paths as latency and probe loss change.
+A route can use up to four relays over UDP or TCP. A fast relay can beat
+a direct link, and two clean links can beat a lossy shortcut. See
+[path selection](src/shared/mesh/README.md#path-selection) for the scoring
+rules. Use `--relay-only` to disable direct connections and direct address hints.
 
 Use hostnames or IPs for UDP relays, TCP fallback and direct hints. A domain
 can return multiple addresses. ncmesh refreshes them every 60 seconds and keeps
@@ -33,7 +42,8 @@ or [connect two relays](src/bin/mesh-relay/README.md#running-two-federated-relay
 
 ## Use the Rust crate
 
-Add `ncmesh` to `Cargo.toml`.
+For the published release, add `ncmesh` to `Cargo.toml`. To test the routing
+changes in this checkout, use a path dependency on `src/shared/mesh`.
 
 ```toml
 [dependencies]
@@ -49,13 +59,36 @@ over the same connections.
 
 The [native Go peer](src/shared/meshgo) exposes `net.Conn`, `net.Listener`
 and best-effort messages. It builds with `CGO_ENABLED=0` and uses the same
-packet schemas as the C core. See the [Go examples and checks](src/shared/meshgo/README.md).
+packet schemas as the C core. Run the [example](src/shared/meshgo/example_test.go)
+from the workspace root with Go 1.26 or later.
+
+```sh
+CGO_ENABLED=0 go test -run ExampleEndpoint -v ./src/shared/meshgo
+```
+
+Import `github.com/norma-core/ncmesh/src/shared/meshgo` as `ncmesh`.
+The [Go guide](src/shared/meshgo/README.md) covers admission, discovery and streams.
 
 ## Use Python
 
 In a virtual environment with Python 3.10 or later, run
 `python -m pip install ./src/bindings/python`. The [asyncio package](src/bindings/python)
 opens and accepts virtual streams using the same Rust service.
+
+## Use Node.js or Electron
+
+Build the private [`@normacore/mesh-node` package](src/bindings/node) from
+source with Node.js 18 or later and the Rust toolchain above.
+
+```sh
+cargo build --locked -p mesh-napi
+node --test src/bindings/node/test.mjs
+```
+
+Use `src/bindings/node/index.mjs` for ES modules or
+`require('./src/bindings/node')` for CommonJS. The package includes
+[TypeScript declarations](src/bindings/node/index.d.ts) and loads the
+Rust Node-API addon.
 
 ## Development
 

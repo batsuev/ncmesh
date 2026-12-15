@@ -17,7 +17,7 @@ updates:
         update-types: [minor, patch]
 
   - package-ecosystem: gomod
-    directory: "/src/shared/meshgo"
+    directories: ["/", "/src/shared/meshgo"]
     schedule:
       interval: weekly
       timezone: Europe/Madrid

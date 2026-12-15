@@ -330,7 +330,7 @@ func TestRelayUpgrade(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 14*time.Second)
 	defer cancel()
 	udp, _ := rustRelay(t, ctx)
-	a := testPeer(t, Config{Relays: []string{delayedRelay(t, udp)}})
+	a := testPeer(t, Config{Relays: []string{delayedUDP(t, udp)}})
 	b := testPeer(t, Config{Relays: []string{udp}, AllowPeers: []ID{a.ID()}})
 	if _, err := a.Connect(ctx, b.Address()); err != nil {
 		t.Fatal(err)
@@ -427,9 +427,8 @@ func TestWrongInviteDoesNotConsumeToken(t *testing.T) {
 	}
 }
 
-// Give one client a measurably slower path through the relay. The other
-// client connects to the relay directly so no routing shortcut is assumed.
-func delayedRelay(t *testing.T, server string) string {
+// Add 15 ms in each direction without changing the forwarded packets.
+func delayedUDP(t *testing.T, server string) string {
 	t.Helper()
 	target := netip.MustParseAddrPort(server)
 	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -491,4 +490,33 @@ func TestLossScoring(t *testing.T) {
 			m.expireRound(now)
 		}
 	}
+}
+
+// A responsive direct link can lose the paired comparison to a quicker relay.
+func TestFasterRelayBeatsDirect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 14*time.Second)
+	defer cancel()
+	udp, _ := rustRelay(t, ctx)
+	cfg := Config{DisableDirectUpgrade: true, Timers: Timers{
+		DirectDeadTimeout: time.Minute, DiscoveryKeepaliveInterval: 500 * time.Millisecond,
+	}}
+	a := testPeer(t, cfg)
+	cfg.AllowPeers = []ID{a.ID()}
+	b := testPeer(t, cfg)
+	slow := delayedUDP(t, b.LocalAddr().String())
+	if _, err := a.Connect(ctx, b.Address(), slow); err != nil {
+		t.Fatal(err)
+	}
+	if got := event(t, ctx, a, PeerConnected).Peer; got.Transport != Direct || got.Endpoint.String() != slow {
+		t.Fatalf("expected direct bootstrap, got %v", got.Transport)
+	}
+	for _, p := range []*Endpoint{a, b} {
+		if err := p.AddRelay(udp, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := event(t, ctx, a, PeerMigrated).Peer; got.Transport != Relayed {
+		t.Fatalf("expected faster relay, got %v", got.Transport)
+	}
+	roundTrip(t, a, b, 19)
 }

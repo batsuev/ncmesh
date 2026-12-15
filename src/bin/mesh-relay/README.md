@@ -10,6 +10,20 @@ returns peer circuits and observed UDP addresses in `PEERS`. Federated relays
 use signed link-state advertisements and rendezvous lookups to route opaque
 datagrams across up to three inter-relay trunks within the 1,200-byte cap.
 
+## How a relay chooses the next hop
+
+For data, the relay computes the lowest total cost for each destination with
+one, two or three trunks available. It keeps a table for each remaining hop
+budget so a cheap detour cannot strand a packet. Each trunk costs its smoothed
+RTT plus 5 ms per percentage point of smoothed probe loss. The relay uses
+the higher cost when both ends report a link. Fewer hops break a tie.
+
+For example, one missed probe on a previously clean 10 ms link adds 31 ms.
+Two clean 12 ms trunks then win with a combined cost of 24 ms. Successful
+probes lower the penalty as the link recovers. Directory lookups and
+presence announcements still use minimum-hop routes. Peers separately
+[compare end-to-end paths](../../shared/mesh/README.md#path-selection).
+
 ## Building
 
 From the repository root:

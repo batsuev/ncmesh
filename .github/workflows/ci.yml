@@ -43,8 +43,11 @@ jobs:
 
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version-file: src/shared/meshgo/go.mod
-          cache-dependency-path: src/shared/meshgo/go.sum
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.work
+            go.sum
+            **/go.sum
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:

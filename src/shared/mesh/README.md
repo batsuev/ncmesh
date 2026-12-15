@@ -96,6 +96,13 @@ inter-relay hops (four relays). Fewer hops break a tie. Presence and lookup
 messages take minimum-hop control routes to up to three HRW directory
 replicas, preferring distinct advertised subnets.
 
+The Rust service and relay call the C functions `mesh_path_loss_update`
+and `mesh_path_score_ms`. The service uses `mesh_path_wins` for the
+switching threshold. The [C contracts](include/mesh/mesh.h) cover these
+calculations. The [Go tests](../meshgo/parity_test.go) compare the independent
+Go calculations against C. These checks do not prove network convergence
+or the behavior of the complete route search.
+
 ## Using it
 
 A `mesh_link` is one peer. It does no I/O and has no clock: the caller owns

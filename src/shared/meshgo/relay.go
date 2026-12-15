@@ -16,11 +16,12 @@ import (
 type relay struct {
 	scope map[ID]bool
 	route
-	pending  map[[16]byte]lookup
-	next     time.Time
-	observed netip.AddrPort
-	out      chan []byte
-	cancel   context.CancelFunc
+	pending           map[[16]byte]lookup
+	next              time.Time
+	retryRegistration time.Time
+	observed          netip.AddrPort
+	out               chan []byte
+	cancel            context.CancelFunc
 }
 
 type lookup struct {
@@ -40,14 +41,22 @@ func (e *Endpoint) query(r *relay, id ID) {
 func (e *Endpoint) discover(p *peer) {
 	for _, r := range e.relays {
 		e.query(r, p.id)
+		r.retryRegistration = time.Time{}
 		r.next = time.Now().Add(e.timers.DiscoveryFastInterval)
 	}
 }
 
 func (e *Endpoint) refresh(r *relay, now time.Time) {
 	if now.Before(r.next) {
+		// Retry one unanswered listener registration without increasing
+		// the steady-state discovery rate on working relays.
+		if !r.retryRegistration.IsZero() && !now.Before(r.retryRegistration) {
+			r.retryRegistration = time.Time{}
+			e.query(r, ID{})
+		}
 		return
 	}
+	r.retryRegistration = time.Time{}
 	for nonce, q := range r.pending {
 		if now.Sub(q.start) > 5*time.Second {
 			delete(r.pending, nonce)
@@ -65,8 +74,9 @@ func (e *Endpoint) refresh(r *relay, now time.Time) {
 		e.query(r, id)
 		sent = true
 	}
-	if !sent {
+	if !sent && r.scope[ID{}] {
 		e.query(r, ID{})
+		r.retryRegistration = now.Add(e.timers.DiscoveryFastInterval)
 	}
 	r.next = now.Add(interval)
 }
@@ -101,6 +111,9 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 		return
 	}
 	delete(r.pending, key)
+	if q.id == (ID{}) {
+		r.retryRegistration = time.Time{}
+	}
 	r.observed = hostPort(m.Ip, m.Port)
 	p := e.peers[q.id]
 	if p == nil {

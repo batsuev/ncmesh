@@ -38,14 +38,50 @@ func pathWins(active, alternate uint32) bool {
 	return uint64(alternate)+8 <= uint64(active) && uint64(alternate)*100 <= uint64(active)*85
 }
 
+const (
+	pathSampleInterval  = 3 * time.Second
+	pathConfirmInterval = 250 * time.Millisecond
+)
+
 type measurements struct {
-	loss                  map[route]probeLoss
-	enabled               bool
-	cursor                int
-	next                  time.Time
-	pair                  [2]pathProbe
-	confirming, qualified route
-	pong                  [2]time.Time
+	loss                      map[route]probeLoss
+	enabled                   bool
+	directCursor, relayCursor int
+	relayTurn                 bool
+	next, earliest            time.Time
+	pair                      [2]pathProbe
+	confirming                [2]route
+	qualified                 route
+	pong                      [2]time.Time
+}
+
+// New routes can wake an idle sampler, but each pair consumes both replies
+// in the peer's pong budget. Leave pending samples and challenges alone.
+func (m *measurements) candidatesChanged() {
+	if m.enabled && m.pair[0].nonce == nil && !m.qualified.addr.IsValid() {
+		m.next = m.earliest
+	}
+}
+
+// Probe direct and relayed candidates in turn. Only the score and the
+// return-path challenge determine which route will carry application data.
+func (m *measurements) nextAlternate(active route, choices []route, directCount int) (route, bool) {
+	if m.confirming[0] == active && slices.Contains(choices, m.confirming[1]) {
+		return m.confirming[1], true
+	}
+	m.confirming = [2]route{}
+	if len(choices) == 0 {
+		return route{}, false
+	}
+	relay := directCount == 0 || m.relayTurn && directCount < len(choices)
+	m.relayTurn = !relay
+	paths, cursor := choices[:directCount], &m.directCursor
+	if relay {
+		paths, cursor = choices[directCount:], &m.relayCursor
+	}
+	i := *cursor % len(paths)
+	*cursor = i + 1
+	return paths[i], true
 }
 
 func (m *measurements) observe(v pathProbe) uint32 {
@@ -68,14 +104,14 @@ func (m *measurements) expireRound(now time.Time) {
 		}
 	}
 	m.pair = [2]pathProbe{}
-	m.confirming = route{}
+	m.confirming = [2]route{}
 }
 
 func (m *measurements) allowPong(now time.Time) bool {
 	if now.Before(m.pong[0]) {
 		return false
 	}
-	m.pong = [2]time.Time{m.pong[1], now.Add(250 * time.Millisecond)}
+	m.pong = [2]time.Time{m.pong[1], now.Add(pathConfirmInterval)}
 	return true
 }
 
@@ -84,7 +120,7 @@ func (e *Endpoint) measure(p *peer, now time.Time) {
 	if !m.enabled || now.Before(m.next) || !p.primary.addr.IsValid() {
 		return
 	}
-	m.next = now.Add(3 * time.Second)
+	m.next = now.Add(pathSampleInterval)
 	m.expireRound(now)
 	for r := range m.loss {
 		if _, present := p.routes[r]; !present && r != p.primary {
@@ -93,15 +129,15 @@ func (e *Endpoint) measure(p *peer, now time.Time) {
 	}
 	m.qualified = route{}
 	var choices []route
+	directCount := 0
 	for path := range p.routes {
 		if path == p.primary || !path.relayed() && (e.noUpgrade || e.relayOnly) {
 			continue
 		}
+		if !path.relayed() {
+			directCount++
+		}
 		choices = append(choices, path)
-	}
-	if len(choices) == 0 {
-		m.confirming = route{}
-		return
 	}
 	// Stable rotation avoids starving candidates when several relays share an IP.
 	slices.SortFunc(choices, func(a, b route) int {
@@ -122,11 +158,9 @@ func (e *Endpoint) measure(p *peer, now time.Time) {
 		}
 		return bytes.Compare(a.circuit[:], b.circuit[:])
 	})
-	alt := choices[m.cursor%len(choices)]
-	if slices.Contains(choices, m.confirming) {
-		alt = m.confirming
-	} else {
-		m.cursor++
+	alt, ok := m.nextAlternate(p.primary, choices, directCount)
+	if !ok {
+		return
 	}
 	for i, path := range []route{p.primary, alt} {
 		sample := &w.PathSample{Channel: w.Channel_CHANNEL_PATH_PING, Nonce: random(16)}
@@ -150,15 +184,17 @@ func (m *measurements) echo(path route, nonce []byte, now time.Time) (route, boo
 	m.pair = [2]pathProbe{}
 	active, alternate := m.observe(a), m.observe(b)
 	wins := pathWins(active, alternate)
-	twice := wins && m.confirming == b.path
-	m.confirming = route{}
+	m.earliest = now.Add(pathConfirmInterval)
+	pair := [2]route{a.path, b.path}
+	twice := wins && m.confirming == pair
+	m.confirming = [2]route{}
 	if twice {
 		m.qualified = b.path
 		return b.path, true
 	}
 	if wins {
-		m.confirming = b.path
-		m.next = now.Add(250 * time.Millisecond)
+		m.confirming = pair
+		m.next = m.earliest
 	}
 	return route{}, false
 }

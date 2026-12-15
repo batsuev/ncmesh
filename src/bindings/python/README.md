@@ -32,6 +32,11 @@ UDP with no relay pass `direct_addrs=["192.0.2.1:47621"]` to `open_stream`.
 Addresses contain only the case-sensitive base64url Mesh ID. Configure UDP
 and TCP relays separately. Use `relay_only=True` to suppress direct upgrades.
 
+Inspect the active path with `status = await client.peer_status(stream.peer_id)`.
+For a connected peer, `status.transport` is `direct`, `relay-udp` or `relay-tcp`.
+`status.endpoint` names the next hop, which is the relay on a relayed path.
+The method returns `None` for an unknown peer. Query again after a path change.
+
 For incoming connections, set `allowed_peers=[peer_mesh_id]` at startup,
 then call `listener = await client.listen(port)` and
 `stream = await listener.accept()`. An empty list denies incoming streams.

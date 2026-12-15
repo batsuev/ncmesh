@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import {
   MeshClient,
+  connectTunnel,
   deriveAddressFromPublicKey,
   deriveAddressFromSeedDir,
   parseAddress,
@@ -19,16 +19,14 @@ function percentileUs(sortedMs, p) {
 }
 
 async function measureSocketRtt(hostPort, iters, payloadLen = 64, concurrency = 1) {
-  const [host, portStr] = hostPort.split(':');
-  const port = Number(portStr);
   const msg = Buffer.alloc(payloadLen, 0x61);
   const rttsMs = [];
 
   await Promise.all(
     Array.from({ length: concurrency }, () =>
       new Promise((resolve, reject) => {
-        const sock = net.createConnection({ host, port }, () => {
-          sock.setNoDelay(true);
+        const sock = connectTunnel(hostPort);
+        sock.once('connect', () => {
           let step = -1; // -1 = warmup
           let got = 0;
           let t0 = 0;
@@ -69,13 +67,11 @@ async function measureSocketRtt(hostPort, iters, payloadLen = 64, concurrency = 
 }
 
 function echoBulkOne(hostPort, totalBytes, chunkBuf) {
-  const [host, portStr] = hostPort.split(':');
-  const port = Number(portStr);
   return new Promise((resolve, reject) => {
     let sent = 0;
     let received = 0;
-    const sock = net.createConnection({ host, port }, () => {
-      sock.setNoDelay(true);
+    const sock = connectTunnel(hostPort);
+    sock.once('connect', () => {
       const pump = () => {
         while (sent < totalBytes) {
           const take = Math.min(chunkBuf.length, totalBytes - sent);

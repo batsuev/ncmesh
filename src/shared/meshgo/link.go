@@ -157,6 +157,13 @@ func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte) {
 			if s == p.old && time.Now().After(p.grace) {
 				return
 			}
+			// Sampling traffic must not refresh application liveness or turn
+			// an incoming probe into another candidate and return challenge.
+			if v.RecordType == w.RecordType_RECORD_DATA && len(plain) >= 2 && plain[0] == 8 &&
+				(w.Channel(plain[1]) == w.Channel_CHANNEL_PATH_PING || w.Channel(plain[1]) == w.Channel_CHANNEL_PATH_PONG) {
+				e.receiveData(p, s, r, v.Number, plain)
+				return
+			}
 			if r == p.primary {
 				p.lastHeard = time.Now()
 			}
@@ -234,7 +241,10 @@ func (p *peer) confirm(r route, nonce []byte, dead time.Duration) {
 	p.rtt[r] = sample
 	if time.Since(p.lastHeard) > dead || p.samples.qualified == r {
 		p.primary = r
-		p.samples = measurements{enabled: p.samples.enabled, loss: p.samples.loss, next: time.Now().Add(3 * time.Second)}
+		p.samples.pair = [2]pathProbe{}
+		p.samples.confirming = [2]route{}
+		p.samples.qualified = route{}
+		p.samples.next = time.Now().Add(pathSampleInterval)
 		p.lastHeard = time.Now()
 	}
 }

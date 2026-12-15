@@ -5,13 +5,27 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 from . import _native
 from ._native import PORT_NORMFS, PORT_WEB, parse_address
 
 __all__ = [
-    "MeshClient", "MeshListener", "MeshStream", "PORT_NORMFS", "PORT_WEB", "parse_address",
+    "MeshClient", "MeshListener", "MeshStream", "PeerStatus", "PORT_NORMFS", "PORT_WEB", "parse_address",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class PeerStatus:
+    """Snapshot of the active peer or relay endpoint. No new connection is made."""
+
+    mesh_id: str
+    connected: bool
+    is_initiator: bool
+    floor: int
+    transport: Literal["direct", "relay-udp", "relay-tcp"] | None
+    endpoint: str | None
 
 
 class MeshStream:
@@ -96,6 +110,13 @@ class MeshClient:
         return cls(await _native.start(
             state_dir, listen, relays, tcp_relays, relay_only, allowed_peers,
         ))
+
+    async def peer_status(self, mesh_id: str) -> PeerStatus | None:
+        """Return the last known route, or None if this peer is unknown."""
+        if self._shutdown is not None:
+            raise ConnectionError("Mesh client closed")
+        status = await self._endpoint.peer_status(mesh_id)
+        return PeerStatus(*status) if status is not None else None
 
     async def open_stream(
         self,

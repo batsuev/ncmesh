@@ -14,8 +14,11 @@ func (p *peer) addRoute(r route, expiry time.Time) {
 	if !r.addr.IsValid() {
 		return
 	}
-	if _, ok := p.routes[r]; !ok && len(p.routes) >= 32 {
-		return
+	if _, ok := p.routes[r]; !ok {
+		if len(p.routes) >= 32 {
+			return
+		}
+		p.samples.candidatesChanged()
 	}
 	if !p.resolved[r] {
 		p.routes[r] = expiry

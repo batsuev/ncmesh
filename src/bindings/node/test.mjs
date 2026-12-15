@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 import {
   MeshClient,
+  connectTunnel,
   deriveAddressFromPublicKey,
   deriveAddressFromSeedDir,
   parseAddress,
@@ -15,14 +15,13 @@ import {
 } from './index.mjs';
 
 function sendAndReceiveExact(hostPort, payload) {
-  const [host, portStr] = hostPort.split(':');
-  const port = Number(portStr);
   return new Promise((resolve, reject) => {
     const chunks = [];
     let received = 0;
-    const sock = net.createConnection({ host, port }, () => {
-      sock.setNoDelay(true);
-      sock.write(payload);
+    const sock = connectTunnel(hostPort);
+    sock.once('connect', () => {
+      sock.write(payload.subarray(0, 8));
+      sock.write(payload.subarray(8));
     });
     sock.on('data', (chunk) => {
       chunks.push(chunk);
@@ -37,6 +36,12 @@ function sendAndReceiveExact(hostPort, payload) {
     sock.on('error', reject);
   });
 }
+
+test('tunnel sockets accept only bound loopback addresses', () => {
+  for (const address of [null, 'example.org:443', '127.0.0.1:0', '127.0.0.1:65536', '127.0.0.1:80/path']) {
+    assert.throws(() => connectTunnel(address), /local Mesh tunnel/);
+  }
+});
 
 test('deterministic address derivation from seed & public key, and invite hygiene', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-napi-seed-'));

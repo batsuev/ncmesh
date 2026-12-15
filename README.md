@@ -43,11 +43,11 @@ or [connect two relays](src/bin/mesh-relay/README.md#running-two-federated-relay
 ## Use the Rust crate
 
 Use a path dependency on `src/shared/mesh` to build from this checkout.
-For the 0.0.4 release, use the following dependency in `Cargo.toml`.
+For the 0.0.5 release, use the following dependency in `Cargo.toml`.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.4"
+ncmesh = "0.0.5"
 ```
 
 [MeshService](src/shared/mesh/rust/service.rs) manages connections and messages.
@@ -88,7 +88,10 @@ node --test src/bindings/node/test.mjs
 Use `src/bindings/node/index.mjs` for ES modules or
 `require('./src/bindings/node')` for CommonJS. The package includes
 [TypeScript declarations](src/bindings/node/index.d.ts) and loads the
-Rust Node-API addon.
+Rust Node-API addon. Use `connectTunnel(tunnel.normfsListenAddr)` or
+`connectTunnel(tunnel.webListenAddr)` for a local `net.Socket` with
+`TCP_NODELAY` enabled. For framed messages, group header and payload writes
+with `socket.cork()` and `socket.uncork()`.
 
 ## Development
 

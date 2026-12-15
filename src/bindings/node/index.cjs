@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 
 function candidateLibNames() {
@@ -80,6 +81,16 @@ function deriveAddressFromSeedDir(options) {
 function deriveAddressFromPublicKey(options) {
   const native = loadNativeAddon();
   return JSON.parse(native.deriveAddressFromPublicKeyJson(JSON.stringify(options)));
+}
+
+// The addon sets TCP_NODELAY on its accepted socket. The caller's side also
+// needs it so a short header cannot hold up the rest of a request.
+function connectTunnel(listenAddr) {
+  const match = typeof listenAddr === 'string' && /^127\.0\.0\.1:([1-9]\d{0,4})$/.exec(listenAddr);
+  if (!match || Number(match[1]) > 65535) {
+    throw new TypeError('Expected a local Mesh tunnel address');
+  }
+  return net.createConnection({ host: '127.0.0.1', port: Number(match[1]), noDelay: true });
 }
 
 async function startLocalRelay(listenAddr = '127.0.0.1:0') {
@@ -206,6 +217,7 @@ class MeshClient {
 
 module.exports = {
   MeshClient,
+  connectTunnel,
   parseAddress,
   deriveAddressFromSeedDir,
   deriveAddressFromPublicKey,

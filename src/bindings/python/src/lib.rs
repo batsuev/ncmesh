@@ -1,6 +1,6 @@
 //! Asyncio bindings for ncmesh multiplexed streams.
 use ncmesh::dns::Hosts;
-use ncmesh::service::{MeshService, MeshServiceConfig};
+use ncmesh::service::{MeshService, MeshServiceConfig, TransportKind};
 use ncmesh::stream::{MeshStream, MeshStreamListener, MeshStreamMux, PORT_NORMFS, PORT_WEB};
 use ncmesh::{MeshAddress, MeshError, NodeId};
 use pyo3::exceptions::{PyConnectionError, PyTimeoutError, PyValueError};
@@ -112,6 +112,31 @@ impl Endpoint {
     #[getter]
     fn local_addr(&self) -> String {
         self.mux.handle().local_addr().to_string()
+    }
+
+    fn peer_status<'py>(&self, py: Python<'py>, mesh_id: &str) -> PyResult<Bound<'py, PyAny>> {
+        let id = peer_id(mesh_id)?;
+        let handle = self.mux.handle().clone();
+        future_into_py(py, async move {
+            Ok(handle.peer_status(id).await.map(|status| {
+                let (transport, endpoint) = match status.transport {
+                    Some(TransportKind::Direct(addr)) => (Some("direct"), Some(addr)),
+                    Some(TransportKind::Relayed { relay, .. }) => (Some("relay-udp"), Some(relay)),
+                    Some(TransportKind::RelayedTcp { relay, .. }) => {
+                        (Some("relay-tcp"), Some(relay))
+                    }
+                    None => (None, None),
+                };
+                (
+                    status.peer_id.to_b64url(),
+                    status.connected,
+                    status.is_initiator,
+                    status.floor,
+                    transport,
+                    endpoint.map(|addr| addr.to_string()),
+                )
+            }))
+        })
     }
 
     fn connect<'py>(

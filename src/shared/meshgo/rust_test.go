@@ -20,7 +20,7 @@ func TestRustPeer(t *testing.T) {
 	if python == "" {
 		t.Skip("set NCMESH_PYTHON to the interpreter with ncmesh installed")
 	}
-	for _, mode := range []string{"direct", "udp", "tcp"} {
+	for _, mode := range []string{"direct", "udp", "tcp", "upgrade"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
@@ -28,8 +28,10 @@ func TestRustPeer(t *testing.T) {
 			cfg := Config{AllowAll: true, Listen: "127.0.0.1:0"}
 			if mode != "direct" {
 				udp, tcp = rustRelay(t, ctx)
-				cfg.RelayOnly = true
-				if mode == "udp" {
+				cfg.RelayOnly = mode != "upgrade"
+				if mode == "upgrade" {
+					cfg.Relays = []string{delayedUDP(t, udp)}
+				} else if mode == "udp" {
 					cfg.Relays = []string{udp}
 				} else {
 					cfg.TCPRelays = []string{tcp}
@@ -72,6 +74,14 @@ func TestRustPeer(t *testing.T) {
 			defer first.Close()
 			deadline, _ := ctx.Deadline()
 			first.SetDeadline(deadline)
+			if mode == "upgrade" {
+				if event(t, ctx, a, PeerConnected).Peer.Transport != Relayed {
+					t.Fatal("expected a relayed connection before probing")
+				}
+				if event(t, ctx, a, PeerMigrated).Peer.Transport != Direct {
+					t.Fatal("expected the direct path to win")
+				}
+			}
 			request := random(65536)
 			if _, err = first.Write(request); err != nil {
 				t.Fatal(err)

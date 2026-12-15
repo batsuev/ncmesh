@@ -5,6 +5,7 @@ const pkg = require('./index.cjs');
 
 export const {
   MeshClient,
+  connectTunnel,
   parseAddress,
   deriveAddressFromSeedDir,
   deriveAddressFromPublicKey,

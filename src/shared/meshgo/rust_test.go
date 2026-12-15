@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
@@ -117,11 +118,16 @@ func TestRustPeer(t *testing.T) {
 
 func rustRelay(t *testing.T, ctx context.Context, args ...string) (string, string) {
 	t.Helper()
+	return rustRelayWithTCP(t, ctx, "127.0.0.1:0", args...)
+}
+
+func rustRelayWithTCP(t *testing.T, ctx context.Context, tcp string, args ...string) (string, string) {
+	t.Helper()
 	bin := os.Getenv("NCMESH_RELAY")
 	if bin == "" {
 		t.Skip("set NCMESH_RELAY to a built mesh-relay executable")
 	}
-	cmd := exec.CommandContext(ctx, bin, append([]string{"--listen", "127.0.0.1:0", "--tcp-listen", "127.0.0.1:0", "--state-dir", t.TempDir()}, args...)...)
+	cmd := exec.CommandContext(ctx, bin, append([]string{"--listen", "127.0.0.1:0", "--tcp-listen", tcp, "--state-dir", t.TempDir()}, args...)...)
 	cmd.Env = append(os.Environ(), "RUST_LOG=info")
 	logs, err := cmd.StderrPipe()
 	if err != nil {
@@ -132,7 +138,7 @@ func rustRelay(t *testing.T, ctx context.Context, args ...string) (string, strin
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
 	addresses := make(map[string]string)
-	pattern := regexp.MustCompile(`listening on (UDP|TCP) (127\.0\.0\.1:[0-9]+)`)
+	pattern := regexp.MustCompile(`listening on (UDP|TCP) ((?:127\.0\.0\.1|\[::1\]):[0-9]+)`)
 	scan := bufio.NewScanner(logs)
 	for scan.Scan() {
 		if v := pattern.FindStringSubmatch(scan.Text()); v != nil {
@@ -277,20 +283,77 @@ func handoff(t *testing.T, node string, goFirst bool) {
 }
 
 func TestFederatedRelays(t *testing.T) {
+	for _, mode := range []string{"ip", "hostname"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			first, _ := rustRelay(t, ctx, "--no-relay-gossip")
+			seed := first
+			if mode == "hostname" {
+				_, port, err := net.SplitHostPort(first)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seed = net.JoinHostPort("localhost", port)
+			}
+			second, _ := rustRelay(t, ctx, "--no-relay-gossip", "--peer-relay", seed)
+			checkFederatedStreams(t, ctx, first, second)
+		})
+	}
+}
+
+func TestSharedDNSRelayPool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	first, _ := rustRelay(t, ctx)
-	second, _ := rustRelay(t, ctx, "--peer-relay", first)
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v4, v6 bool
+	for _, ip := range ips {
+		v4 = v4 || ip.IP.Equal(net.IPv4(127, 0, 0, 1))
+		v6 = v6 || ip.IP.Equal(net.IPv6loopback)
+	}
+	if !v4 || !v6 {
+		t.Skip("requires IPv4 and IPv6 localhost answers")
+	}
+
+	// Each relay sees itself and its neighbor under one name and port.
+	// Bind separate IPs on that port and leave gossip and direct paths off.
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := net.JoinHostPort("localhost", port)
+	first, _ := rustRelayWithTCP(t, ctx, net.JoinHostPort("127.0.0.1", port), "--no-relay-gossip", "--peer-tcp-relay", seed)
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := rustRelayWithTCP(t, ctx, net.JoinHostPort("::1", port), "--no-relay-gossip", "--peer-tcp-relay", seed)
+	checkFederatedStreams(t, ctx, first, second)
+}
+
+func checkFederatedStreams(t *testing.T, ctx context.Context, first, second string) {
+	t.Helper()
+	if first == second {
+		t.Fatal("expected distinct relay listeners")
+	}
 	a := testPeer(t, Config{RelayOnly: true, Relays: []string{first}})
 	b := testPeer(t, Config{RelayOnly: true, Relays: []string{second}, AllowPeers: []ID{a.ID()}})
 	if _, err := a.Connect(ctx, b.Address()); err != nil {
 		t.Fatal(err)
 	}
 	roundTrip(t, a, b, 15)
-	for _, p := range []*Endpoint{a, b} {
-		status := p.AllStatuses()
-		if len(status) != 1 || status[0].Transport != Relayed {
-			t.Fatal("missing relayed connection")
+	roundTrip(t, b, a, 16)
+	for endpoint, want := range map[*Endpoint]string{a: first, b: second} {
+		status := endpoint.AllStatuses()
+		if len(status) != 1 || !status[0].Connected || status[0].Transport != Relayed || status[0].Endpoint.String() != want {
+			t.Fatalf("expected a relayed session through %s", want)
 		}
 	}
 }

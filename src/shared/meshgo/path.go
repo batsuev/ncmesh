@@ -17,13 +17,58 @@ type pathProbe struct {
 	rtt   time.Duration
 }
 
+// Match the C path scoring API in src/link.c. Keep the 1/16 EWMA in basis points, then
+// charge 5 ms per percentage point of unanswered round trips.
+type probeLoss uint32
+
+func (loss *probeLoss) observe(received bool) {
+	var sample probeLoss
+	if !received {
+		sample = 10000
+	}
+	*loss = (15*min(*loss, 10000) + sample) / 16
+}
+
+func (loss probeLoss) scoreMS(rtt uint32) uint32 {
+	penalty := uint32((min(loss, 10000) + 10) / 20)
+	return min(10000, min(10000, rtt)+penalty)
+}
+
+func pathWins(active, alternate uint32) bool {
+	return uint64(alternate)+8 <= uint64(active) && uint64(alternate)*100 <= uint64(active)*85
+}
+
 type measurements struct {
+	loss                  map[route]probeLoss
 	enabled               bool
 	cursor                int
 	next                  time.Time
 	pair                  [2]pathProbe
 	confirming, qualified route
 	pong                  [2]time.Time
+}
+
+func (m *measurements) observe(v pathProbe) uint32 {
+	if m.loss == nil {
+		m.loss = make(map[route]probeLoss)
+	}
+	loss := m.loss[v.path]
+	loss.observe(v.rtt > 0)
+	m.loss[v.path] = loss
+	return loss.scoreMS(uint32(v.rtt.Milliseconds()))
+}
+
+func (m *measurements) expireRound(now time.Time) {
+	if m.pair[0].nonce == nil {
+		return
+	}
+	for _, v := range m.pair {
+		if v.rtt > 0 || now.Sub(v.sent) >= 2*time.Second {
+			m.observe(v)
+		}
+	}
+	m.pair = [2]pathProbe{}
+	m.confirming = route{}
 }
 
 func (m *measurements) allowPong(now time.Time) bool {
@@ -40,10 +85,12 @@ func (e *Endpoint) measure(p *peer, now time.Time) {
 		return
 	}
 	m.next = now.Add(3 * time.Second)
-	if m.pair[0].nonce != nil {
-		m.confirming = route{}
+	m.expireRound(now)
+	for r := range m.loss {
+		if _, present := p.routes[r]; !present && r != p.primary {
+			delete(m.loss, r)
+		}
 	}
-	m.pair = [2]pathProbe{}
 	m.qualified = route{}
 	var choices []route
 	for path := range p.routes {
@@ -101,8 +148,8 @@ func (m *measurements) echo(path route, nonce []byte, now time.Time) (route, boo
 		return route{}, false
 	}
 	m.pair = [2]pathProbe{}
-	prefer := a.path.relayed() && (!b.path.relayed() || a.path.tcp && !b.path.tcp)
-	wins := b.rtt+8*time.Millisecond <= a.rtt && b.rtt*100 <= a.rtt*85 || prefer && b.rtt <= a.rtt+time.Millisecond
+	active, alternate := m.observe(a), m.observe(b)
+	wins := pathWins(active, alternate)
 	twice := wins && m.confirming == b.path
 	m.confirming = route{}
 	if twice {

@@ -85,7 +85,10 @@ func (e *Endpoint) tick(p *peer, now time.Time) {
 		if retry {
 			p.lastUpgrade = now
 		}
-		if dead || retry && !p.samples.enabled {
+		if retry && !p.samples.enabled {
+			e.hints(p, true)
+		}
+		if dead {
 			for path := range p.routes {
 				if path != p.primary {
 					e.challenge(p, path)
@@ -229,10 +232,9 @@ func (p *peer) confirm(r route, nonce []byte, dead time.Duration) {
 		sample = (3*prev + sample) / 4
 	}
 	p.rtt[r] = sample
-	primary := p.rtt[p.primary]
-	if time.Since(p.lastHeard) > dead || p.samples.qualified == r || !p.samples.enabled && primary != 0 && (sample < primary*4/5 || !r.relayed() && p.primary.relayed() && sample <= primary+time.Millisecond) {
+	if time.Since(p.lastHeard) > dead || p.samples.qualified == r {
 		p.primary = r
-		p.samples = measurements{enabled: p.samples.enabled, next: time.Now().Add(3 * time.Second)}
+		p.samples = measurements{enabled: p.samples.enabled, loss: p.samples.loss, next: time.Now().Add(3 * time.Second)}
 		p.lastHeard = time.Now()
 	}
 }

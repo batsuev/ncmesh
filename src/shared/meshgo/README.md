@@ -82,8 +82,9 @@ answers preserve the last usable set. Successful changes retire removed IPs.
 `RelayOnly` disables direct peer traffic and endpoint advertisements. The
 relay still sees its clients' network addresses. `DisableDirectUpgrade`
 disables automatic hole punching while leaving explicit direct connections
-available. Path selection compares paired RTT samples and challenges a
-winning route. Timers are configurable through `Config.Timers`.
+available. [Path selection](../mesh/README.md#path-selection)
+prices each percentage point of smoothed probe loss at 5 ms. A healthy path
+changes only after two better paired scores and a return-path challenge. Timers are configurable through `Config.Timers`.
 
 ## Interoperability checks
 

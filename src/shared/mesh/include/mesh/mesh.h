@@ -1219,6 +1219,34 @@ mesh_status mesh_assembly_start(mesh_assembly *a, uint8_t flight,
 mesh_status mesh_assembly_add(mesh_assembly *a, const uint8_t *d, uint32_t len,
                               uint64_t now);
 
+/* Keep one loss estimate per path, initially zero. Account for each probe
+   once, after its matching echo or timeout. Values are basis points. */
+/*@ assigns \nothing;
+    ensures \result <= 10000;
+    ensures \result == (15 * (previous_bp > 10000 ? 10000 : previous_bp)
+                         + (received == 0 ? 10000 : 0)) / 16;
+    ensures received != 0 ==> \result <= previous_bp;
+    ensures received == 0 && previous_bp <= 10000 ==> \result >= previous_bp; */
+uint32_t mesh_path_loss_update(uint32_t previous_bp, uint8_t received);
+
+/* RTT plus 5 ms per percentage point of smoothed loss, rounded to the
+   nearest millisecond. Cap at the link-state advertisement limit. */
+/*@ assigns \nothing;
+    ensures \result <= 10000;
+    ensures \result == \min(10000, rtt_ms + (\min(10000, loss_bp) + 10) / 20);
+    ensures rtt_ms <= 10000 ==> \result >= rtt_ms;
+    ensures loss_bp == 0 && rtt_ms <= 10000 ==> \result == rtt_ms; */
+uint32_t mesh_path_score_ms(uint32_t rtt_ms, uint32_t loss_bp);
+
+/* One completed comparison. Require two wins for the same pair and verify
+   the alternate with mesh_link_probe_path before moving a live session. */
+/*@ assigns \nothing;
+    ensures \result == 0 || \result == 1;
+    ensures \result == 1 <==>
+        alternate_ms + 8 <= active_ms && alternate_ms * 100 <= active_ms * 85;
+    ensures alternate_ms >= active_ms ==> \result == 0; */
+uint8_t mesh_path_wins(uint32_t active_ms, uint32_t alternate_ms);
+
 /* The route a datagram really took, as the cookie binds it:
    E("mesh-path-r1", socket_id[16], interface[4], local_address,
      local_port[2], remote_address, remote_port[2], relay_label).

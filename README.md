@@ -7,8 +7,9 @@ Send a best-effort message of up to 8 KiB or open an ordered byte stream
 that retransmits missing data.
 
 Peers can connect directly over UDP without a relay. They can also discover
-each other through relays and switch paths as latency changes. A route can
-use up to four relays over UDP or TCP. Use `--relay-only` to disable direct
+each other through relays and switch paths as latency and probe loss change. A route
+can use up to four relays over UDP or TCP. [Path selection](src/shared/mesh/README.md#path-selection)
+favors the lowest combined cost. Use `--relay-only` to disable direct
 connections and direct address hints.
 
 Use hostnames or IPs for UDP relays, TCP fallback and direct hints. A domain

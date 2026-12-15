@@ -209,3 +209,32 @@ func TestCInviteAndChunks(t *testing.T) {
 		}
 	}
 }
+
+func TestCPathScoring(t *testing.T) {
+	// Cover every loss state, both outcomes, saturation and both edges of
+	// the hysteresis interval for every representable advertised cost.
+	check := func(n uint32) {
+		for _, received := range []bool{false, true} {
+			state := probeLoss(n)
+			state.observe(received)
+			if uint32(state) != cref.LossUpdate(n, received) {
+				t.Fatalf("loss=%d received=%t", n, received)
+			}
+		}
+		for _, rtt := range []uint32{0, 1, 55, 9499, 9500, 9999, 10000, ^uint32(0)} {
+			if probeLoss(n).scoreMS(rtt) != cref.PathScore(rtt, n) {
+				t.Fatalf("loss=%d rtt=%d", n, rtt)
+			}
+		}
+		bound := uint32(uint64(n) * 85 / 100)
+		for _, alt := range []uint32{0, n, n - 8, n - 7, bound, bound + 1, ^uint32(0)} {
+			if pathWins(n, alt) != cref.PathWins(n, alt) {
+				t.Fatalf("active=%d alternate=%d", n, alt)
+			}
+		}
+	}
+	for n := range uint32(10001) {
+		check(n)
+	}
+	check(^uint32(0))
+}

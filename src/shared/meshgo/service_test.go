@@ -330,7 +330,7 @@ func TestRelayUpgrade(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 14*time.Second)
 	defer cancel()
 	udp, _ := rustRelay(t, ctx)
-	a := testPeer(t, Config{Relays: []string{udp}})
+	a := testPeer(t, Config{Relays: []string{delayedRelay(t, udp)}})
 	b := testPeer(t, Config{Relays: []string{udp}, AllowPeers: []ID{a.ID()}})
 	if _, err := a.Connect(ctx, b.Address()); err != nil {
 		t.Fatal(err)
@@ -424,5 +424,71 @@ func TestWrongInviteDoesNotConsumeToken(t *testing.T) {
 	defer stop()
 	if _, err = a.Connect(retry, invite); err != nil {
 		t.Fatal("invalid attempt consumed valid invite", err)
+	}
+}
+
+// Give one client a measurably slower path through the relay. The other
+// client connects to the relay directly so no routing shortcut is assumed.
+func delayedRelay(t *testing.T, server string) string {
+	t.Helper()
+	target := netip.MustParseAddrPort(server)
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sock.Close() })
+	go func() {
+		var client netip.AddrPort
+		for {
+			var data [mtu]byte
+			n, from, err := sock.ReadFromUDPAddrPort(data[:])
+			if err != nil {
+				return
+			}
+			dst := target
+			if from == target {
+				dst = client
+			} else {
+				if client.IsValid() && from != client {
+					continue
+				}
+				client = from
+			}
+			time.AfterFunc(15*time.Millisecond, func() { sock.WriteToUDPAddrPort(data[:n], dst) })
+		}
+	}()
+	return sock.LocalAddr().String()
+}
+
+func TestLossScoring(t *testing.T) {
+	var loss probeLoss
+	for i, want := range []uint32{0, 31, 61, 57, 53} {
+		loss.observe(i == 0 || i > 2)
+		if got := loss.scoreMS(0); got != want {
+			t.Fatalf("step %d got %v", i, got)
+		}
+	}
+	relay := route{addr: netip.MustParseAddrPort("192.0.2.1:443"), circuit: [16]byte{1}}
+	direct := route{addr: netip.MustParseAddrPort("192.0.2.2:2345")}
+	for _, paths := range [][2]route{{direct, relay}, {relay, direct}} {
+		m := measurements{}
+		now := time.Now()
+		for i := range 5 {
+			a, b := random(16), random(16)
+			m.pair = [2]pathProbe{{path: paths[0], nonce: a, sent: now}, {path: paths[1], nonce: b, sent: now}}
+			if i != 2 {
+				m.echo(paths[0], a, now.Add(10*time.Millisecond))
+			}
+			delay := 10 * time.Millisecond
+			if i >= 2 {
+				delay = 20 * time.Millisecond
+			}
+			path, ok := m.echo(paths[1], b, now.Add(delay))
+			if ok != (i == 4) || ok && path != paths[1] {
+				t.Fatalf("wrong path choice at round %d", i)
+			}
+			now = now.Add(3 * time.Second)
+			m.expireRound(now)
+		}
 	}
 }

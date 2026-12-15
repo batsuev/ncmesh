@@ -484,6 +484,10 @@ unsafe extern "C" {
         out: *mut mesh_data,
     ) -> mesh_status;
 
+    pub fn mesh_path_loss_update(previous_bp: u32, received: u8) -> u32;
+    pub fn mesh_path_score_ms(rtt_ms: u32, loss_bp: u32) -> u32;
+    pub fn mesh_path_wins(active_ms: u32, alternate_ms: u32) -> u8;
+
     pub fn mesh_path_encode(
         out: *mut u8,
         written: *mut u32,

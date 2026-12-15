@@ -146,3 +146,17 @@ func Data(base uint64, data []byte, index int) []byte {
 	n := C.mesh_data_encode(ptr(out), C.uint64_t(base), ptr(data), C.uint32_t(len(data)), C.uint32_t(index), C.MESH_SESSION_RECORDS)
 	return out[:n]
 }
+
+func LossUpdate(previous uint32, received bool) uint32 {
+	var echo C.uint8_t
+	if received {
+		echo = 1
+	}
+	return uint32(C.mesh_path_loss_update(C.uint32_t(previous), echo))
+}
+func PathScore(rtt, loss uint32) uint32 {
+	return uint32(C.mesh_path_score_ms(C.uint32_t(rtt), C.uint32_t(loss)))
+}
+func PathWins(active, alternate uint32) bool {
+	return C.mesh_path_wins(C.uint32_t(active), C.uint32_t(alternate)) != 0
+}

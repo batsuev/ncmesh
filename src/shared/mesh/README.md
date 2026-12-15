@@ -17,7 +17,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.5"
+ncmesh = "0.0.6"
 ```
 
 ```rust
@@ -108,6 +108,26 @@ switching threshold. The [C contracts](include/mesh/mesh.h) cover these
 calculations. The [Go tests](../meshgo/parity_test.go) compare the independent
 Go calculations against C. These checks do not prove network convergence
 or the behavior of the complete route search.
+
+### Observing the selected route
+
+`MeshHandle::peer_status` and `all_statuses` report the selected transport,
+the latest measured RTT in milliseconds and smoothed probe loss in basis
+points when measured. Loss counts missed round trips, including timeouts.
+An unsampled path has no loss estimate.
+
+For a relayed path, `relay_trace.hops()` lists the short relay IDs in order
+from the peer towards this endpoint. Each hop records its incoming UDP or
+TCP link. The local transport supplies the last link and nearest relay
+address. The return route can differ. The Go, Python and Node bindings
+expose this list as `RelayHops`, `relay_hops` and `relayHops`.
+
+Relays attach reports only to records of at most 256 bytes. A new receiver
+uses a report only on the active circuit after authenticating the inner
+record. A missing, incomplete or malformed report leaves the path unknown.
+Relays can misreport their own path. These IDs are for diagnostics and
+carry no authority. The additional fields leave full-size data packets,
+handshakes and the 1,200-byte limit unchanged.
 
 ## Using it
 

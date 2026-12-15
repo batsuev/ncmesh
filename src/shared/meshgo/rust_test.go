@@ -355,5 +355,13 @@ func checkFederatedStreams(t *testing.T, ctx context.Context, first, second stri
 		if len(status) != 1 || !status[0].Connected || status[0].Transport != Relayed || status[0].Endpoint.String() != want {
 			t.Fatalf("expected a relayed session through %s", want)
 		}
+		hops := status[0].RelayHops
+		if len(hops) != 2 || hops[0].ID == hops[1].ID || hops[0].TCP {
+			t.Fatalf("missing or incorrect two-hop report: %+v", hops)
+		}
+		hops[0].ID = [8]byte{}
+		if again := endpoint.AllStatuses()[0].RelayHops; len(again) != 2 || again[0].ID == [8]byte{} {
+			t.Fatal("status aliased the live path")
+		}
 	}
 }

@@ -2235,6 +2235,9 @@ typedef struct {
     uint32_t slot_pkt_per_ms;
     uint32_t slot_byte_cap;
     uint32_t slot_byte_per_ms;
+    /* Optional single-hop report. Zero ID disables it. */
+    uint8_t trace_id[MESH_RELAY_SHORT_ID_SIZE];
+    uint8_t trace_tcp;
 } mesh_relay;
 
 /*@ predicate mesh_relay_valid{L}(mesh_relay *r) =

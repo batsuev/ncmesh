@@ -1409,6 +1409,8 @@ const (
 	wireForward_Ttl     gremlin.ProtoWireNumber = 1
 	wireForward_Circuit gremlin.ProtoWireNumber = 2
 	wireForward_Inner   gremlin.ProtoWireNumber = 3
+	wireForward_Via     gremlin.ProtoWireNumber = 4
+	wireForward_TcpMask gremlin.ProtoWireNumber = 5
 )
 
 type ForwardReader struct {
@@ -1417,14 +1419,20 @@ type ForwardReader struct {
 	dataTtl     uint32
 	dataCircuit []byte
 	dataInner   []byte
+	dataVia     []byte
+	dataTcpMask uint32
 
 	offsetTtl     int
 	offsetCircuit int
 	offsetInner   int
+	offsetVia     int
+	offsetTcpMask int
 
 	parsedTtl     bool
 	parsedCircuit bool
 	parsedInner   bool
+	parsedVia     bool
+	parsedTcpMask bool
 }
 
 func NewForwardReader() *ForwardReader {
@@ -1500,6 +1508,52 @@ func (m *ForwardReader) readInner() []byte {
 	return entry
 }
 
+func (m *ForwardReader) GetVia() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readVia()
+}
+
+func (m *ForwardReader) readVia() []byte {
+	if m.parsedVia {
+		return m.dataVia
+	}
+	wOffset := m.offsetVia
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataVia = entry
+	m.parsedVia = true
+	return entry
+}
+
+func (m *ForwardReader) GetTcpMask() uint32 {
+	if m == nil {
+		return 0
+	}
+	return m.readTcpMask()
+}
+
+func (m *ForwardReader) readTcpMask() uint32 {
+	if m.parsedTcpMask {
+		return m.dataTcpMask
+	}
+	wOffset := m.offsetTcpMask
+
+	var entry uint32
+	if wOffset > 0 {
+		entry = m.buf.ReadUint32(wOffset)
+	}
+
+	m.dataTcpMask = entry
+	m.parsedTcpMask = true
+	return entry
+}
+
 func (m *ForwardReader) Unmarshal(data []byte) error {
 	m.buf = gremlin.NewReader(data)
 	offset := 0
@@ -1517,6 +1571,10 @@ func (m *ForwardReader) Unmarshal(data []byte) error {
 			m.offsetCircuit = offset
 		case wireForward_Inner:
 			m.offsetInner = offset
+		case wireForward_Via:
+			m.offsetVia = offset
+		case wireForward_TcpMask:
+			m.offsetTcpMask = offset
 		}
 
 		offset, err = m.buf.SkipData(offset, wire)
@@ -1535,6 +1593,8 @@ func (m *ForwardReader) ToStruct() *Forward {
 	res.Ttl = m.GetTtl()
 	res.Circuit = m.GetCircuit()
 	res.Inner = m.GetInner()
+	res.Via = m.GetVia()
+	res.TcpMask = m.GetTcpMask()
 
 	return res
 }
@@ -1550,6 +1610,8 @@ type Forward struct {
 	Ttl     uint32 `json:"ttl,omitempty"`
 	Circuit []byte `json:"circuit,omitempty"`
 	Inner   []byte `json:"inner,omitempty"`
+	Via     []byte `json:"via,omitempty"`
+	TcpMask uint32 `json:"tcp_mask,omitempty"`
 }
 
 func (s *Forward) Marshal() []byte {
@@ -1579,6 +1641,12 @@ func (s *Forward) MarshalTo(res *gremlin.Writer) {
 	if len(s.Inner) != 0 {
 		res.AppendBytes(wireForward_Inner, s.Inner)
 	}
+	if len(s.Via) != 0 {
+		res.AppendBytes(wireForward_Via, s.Via)
+	}
+	if s.TcpMask != 0 {
+		res.AppendUint32(wireForward_TcpMask, s.TcpMask)
+	}
 }
 
 func (s *Forward) Copy() *Forward {
@@ -1589,6 +1657,8 @@ func (s *Forward) Copy() *Forward {
 	res.Ttl = s.Ttl
 	res.Circuit = s.Circuit
 	res.Inner = s.Inner
+	res.Via = s.Via
+	res.TcpMask = s.TcpMask
 
 	return res
 }
@@ -1619,6 +1689,19 @@ func (s *Forward) XXX_PbContentSize() int {
 		size += entrySize
 	}
 
+	if len(s.Via) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Via)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireForward_Via)
+		size += entrySize
+	}
+
+	if s.TcpMask != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeTag(wireForward_TcpMask) + gremlin.SizeUint32(s.TcpMask)
+		size += entrySize
+	}
+
 	return size
 }
 
@@ -1629,6 +1712,8 @@ const (
 	wireTrunk_SourceSlot      gremlin.ProtoWireNumber = 4
 	wireTrunk_DestinationSlot gremlin.ProtoWireNumber = 5
 	wireTrunk_Inner           gremlin.ProtoWireNumber = 6
+	wireTrunk_Via             gremlin.ProtoWireNumber = 7
+	wireTrunk_TcpMask         gremlin.ProtoWireNumber = 8
 )
 
 type TrunkReader struct {
@@ -1640,6 +1725,8 @@ type TrunkReader struct {
 	dataSourceSlot      uint32
 	dataDestinationSlot uint32
 	dataInner           []byte
+	dataVia             []byte
+	dataTcpMask         uint32
 
 	offsetTtl             int
 	offsetSource          int
@@ -1647,6 +1734,8 @@ type TrunkReader struct {
 	offsetSourceSlot      int
 	offsetDestinationSlot int
 	offsetInner           int
+	offsetVia             int
+	offsetTcpMask         int
 
 	parsedTtl             bool
 	parsedSource          bool
@@ -1654,6 +1743,8 @@ type TrunkReader struct {
 	parsedSourceSlot      bool
 	parsedDestinationSlot bool
 	parsedInner           bool
+	parsedVia             bool
+	parsedTcpMask         bool
 }
 
 func NewTrunkReader() *TrunkReader {
@@ -1798,6 +1889,52 @@ func (m *TrunkReader) readInner() []byte {
 	return entry
 }
 
+func (m *TrunkReader) GetVia() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readVia()
+}
+
+func (m *TrunkReader) readVia() []byte {
+	if m.parsedVia {
+		return m.dataVia
+	}
+	wOffset := m.offsetVia
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataVia = entry
+	m.parsedVia = true
+	return entry
+}
+
+func (m *TrunkReader) GetTcpMask() uint32 {
+	if m == nil {
+		return 0
+	}
+	return m.readTcpMask()
+}
+
+func (m *TrunkReader) readTcpMask() uint32 {
+	if m.parsedTcpMask {
+		return m.dataTcpMask
+	}
+	wOffset := m.offsetTcpMask
+
+	var entry uint32
+	if wOffset > 0 {
+		entry = m.buf.ReadUint32(wOffset)
+	}
+
+	m.dataTcpMask = entry
+	m.parsedTcpMask = true
+	return entry
+}
+
 func (m *TrunkReader) Unmarshal(data []byte) error {
 	m.buf = gremlin.NewReader(data)
 	offset := 0
@@ -1821,6 +1958,10 @@ func (m *TrunkReader) Unmarshal(data []byte) error {
 			m.offsetDestinationSlot = offset
 		case wireTrunk_Inner:
 			m.offsetInner = offset
+		case wireTrunk_Via:
+			m.offsetVia = offset
+		case wireTrunk_TcpMask:
+			m.offsetTcpMask = offset
 		}
 
 		offset, err = m.buf.SkipData(offset, wire)
@@ -1842,6 +1983,8 @@ func (m *TrunkReader) ToStruct() *Trunk {
 	res.SourceSlot = m.GetSourceSlot()
 	res.DestinationSlot = m.GetDestinationSlot()
 	res.Inner = m.GetInner()
+	res.Via = m.GetVia()
+	res.TcpMask = m.GetTcpMask()
 
 	return res
 }
@@ -1860,6 +2003,8 @@ type Trunk struct {
 	SourceSlot      uint32 `json:"source_slot,omitempty"`
 	DestinationSlot uint32 `json:"destination_slot,omitempty"`
 	Inner           []byte `json:"inner,omitempty"`
+	Via             []byte `json:"via,omitempty"`
+	TcpMask         uint32 `json:"tcp_mask,omitempty"`
 }
 
 func (s *Trunk) Marshal() []byte {
@@ -1898,6 +2043,12 @@ func (s *Trunk) MarshalTo(res *gremlin.Writer) {
 	if len(s.Inner) != 0 {
 		res.AppendBytes(wireTrunk_Inner, s.Inner)
 	}
+	if len(s.Via) != 0 {
+		res.AppendBytes(wireTrunk_Via, s.Via)
+	}
+	if s.TcpMask != 0 {
+		res.AppendUint32(wireTrunk_TcpMask, s.TcpMask)
+	}
 }
 
 func (s *Trunk) Copy() *Trunk {
@@ -1911,6 +2062,8 @@ func (s *Trunk) Copy() *Trunk {
 	res.SourceSlot = s.SourceSlot
 	res.DestinationSlot = s.DestinationSlot
 	res.Inner = s.Inner
+	res.Via = s.Via
+	res.TcpMask = s.TcpMask
 
 	return res
 }
@@ -1957,6 +2110,19 @@ func (s *Trunk) XXX_PbContentSize() int {
 		var entrySize = 0
 		entrySize = gremlin.SizeBytes(s.Inner)
 		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireTrunk_Inner)
+		size += entrySize
+	}
+
+	if len(s.Via) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Via)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireTrunk_Via)
+		size += entrySize
+	}
+
+	if s.TcpMask != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeTag(wireTrunk_TcpMask) + gremlin.SizeUint32(s.TcpMask)
 		size += entrySize
 	}
 

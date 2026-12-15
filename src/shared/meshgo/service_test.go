@@ -335,10 +335,13 @@ func TestRelayUpgrade(t *testing.T) {
 	if _, err := a.Connect(ctx, b.Address()); err != nil {
 		t.Fatal(err)
 	}
-	if event(t, ctx, a, PeerConnected).Peer.Transport != Relayed {
-		t.Fatal("expected relay bootstrap")
+	if first := event(t, ctx, a, PeerConnected).Peer; first.Transport != Relayed || len(first.RelayHops) != 1 {
+		t.Fatal("expected relay bootstrap with its one-hop report")
 	}
 	waitFor(t, ctx, func() bool { s, _ := a.PeerStatus(b.ID()); return s.Transport == Direct })
+	if direct, _ := a.PeerStatus(b.ID()); len(direct.RelayHops) != 0 {
+		t.Fatal("stale relay after direct upgrade")
+	}
 	for _, e := range []*Endpoint{a, b} {
 		// Simulate network policy dropping all direct traffic.
 		e.mu.Lock()

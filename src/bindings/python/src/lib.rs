@@ -134,6 +134,14 @@ impl Endpoint {
                     status.floor,
                     transport,
                     endpoint.map(|addr| addr.to_string()),
+                    status
+                        .relay_trace
+                        .iter()
+                        .flat_map(|t| t.hops())
+                        .map(|h| (h.id_hex(), if h.tcp { "tcp" } else { "udp" }))
+                        .collect::<Vec<_>>(),
+                    status.rtt_ms,
+                    status.loss_bp,
                 )
             }))
         })

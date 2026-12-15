@@ -26,6 +26,10 @@ class PeerStatus:
     floor: int
     transport: Literal["direct", "relay-udp", "relay-tcp"] | None
     endpoint: str | None
+    # (short relay ID, incoming transport) in peer-to-local order.
+    relay_hops: tuple[tuple[str, str], ...] = ()
+    rtt_ms: int | None = None
+    loss_bp: int | None = None
 
 
 class MeshStream:
@@ -116,7 +120,10 @@ class MeshClient:
         if self._shutdown is not None:
             raise ConnectionError("Mesh client closed")
         status = await self._endpoint.peer_status(mesh_id)
-        return PeerStatus(*status) if status is not None else None
+        if status is None:
+            return None
+        *peer, hops, rtt, loss = status
+        return PeerStatus(*peer, tuple(hops), rtt, loss)
 
     async def open_stream(
         self,

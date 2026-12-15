@@ -187,13 +187,22 @@ static int valid_inner(const uint8_t *d, uint32_t n)
     return n >= 5 && (mesh_datagram_kind(d, n) || mesh_enroll_datagram_kind(d, n));
 }
 
-static uint32_t mesh_relay_write_forward(uint8_t *out, uint32_t cap,
+static uint32_t mesh_relay_write_forward(const mesh_relay *relay,
+                                         uint8_t *out, uint32_t cap,
                                          const uint8_t *circuit_id, uint8_t hop_ttl,
                                          const uint8_t *inner, uint32_t inner_len)
 {
     wire_Forward m = {.ttl = hop_ttl,
                       .circuit = PB_BYTES(circuit_id, 16),
                       .inner = PB_BYTES(inner, inner_len)};
+    /* Build a fresh report before charging the sender for the encoded size.
+     * Never copy the client's claimed prefix into a local delivery. */
+    if (relay && hop_ttl == MESH_RELAY_MAX_HOPS - 1 && inner_len <= 256 &&
+        !mesh_is_zero(relay->trace_id, MESH_RELAY_SHORT_ID_SIZE) &&
+        mesh_packet_kind(inner, inner_len) == PACKET_RECORD) {
+        m.via = PB_BYTES(relay->trace_id, MESH_RELAY_SHORT_ID_SIZE);
+        m.tcp_mask = relay->trace_tcp != 0;
+    }
     return packet_write_Forward(&m, out, cap);
 }
 
@@ -204,7 +213,7 @@ mesh_status mesh_relay_forward_wrap_ttl(uint8_t *out, uint32_t cap, uint32_t *wr
     if (hop_ttl > MESH_RELAY_MAX_HOPS || inner_len > MESH_RELAY_MAX_INNER ||
         mesh_is_zero(circuit_id, 16) || !valid_inner(inner, inner_len))
         return MESH_REJECT;
-    uint32_t n = mesh_relay_write_forward(out, cap, circuit_id, hop_ttl, inner, inner_len);
+    uint32_t n = mesh_relay_write_forward(NULL, out, cap, circuit_id, hop_ttl, inner, inner_len);
     if (!n)
         return MESH_REJECT;
     *written = n;
@@ -357,6 +366,8 @@ void mesh_relay_init(mesh_relay *r, const uint8_t *boot_id, uint32_t work_cap,
     r->slot_pkt_per_ms = 0;
     r->slot_byte_cap = 0;
     r->slot_byte_per_ms = 0;
+    mesh_ry_zero_range(r->trace_id, 0, MESH_RELAY_SHORT_ID_SIZE);
+    r->trace_tcp = 0;
 }
 
 void mesh_relay_set_limits(mesh_relay *r, uint32_t slot_pkt_cap,
@@ -1057,7 +1068,7 @@ static mesh_status mesh_relay_on_forward(mesh_relay *r, mesh_relay_slot *slots,
     if (dlen < 1 || dlen > MESH_PATH_MAX_SIZE) {
         return MESH_REJECT;
     }
-    fwd_len = mesh_relay_write_forward(out, MESH_UDP_CAP, slots[src_idx].circuit_id,
+    fwd_len = mesh_relay_write_forward(r, out, MESH_UDP_CAP, slots[src_idx].circuit_id,
                                        (uint8_t)(in_ttl - 1u), d + inner_off, inner_len);
     if (!fwd_len)
         return MESH_REJECT;

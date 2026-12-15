@@ -696,11 +696,15 @@ impl FederationEngine {
     }
 
     pub fn is_authenticated_neighbor(&self, ep: TrunkEndpoint) -> bool {
+        self.neighbor_id(ep).is_some()
+    }
+
+    pub(crate) fn neighbor_id(&self, ep: TrunkEndpoint) -> Option<NodeId> {
         let canon = TrunkEndpoint {
             addr: canonicalize_socket_addr(ep.addr),
             is_tcp: ep.is_tcp,
         };
-        self.neighbor_by_ep.contains_key(&canon)
+        self.neighbor_by_ep.get(&canon).copied()
     }
 
     fn reachable_relays(&self) -> &RoutingTable {

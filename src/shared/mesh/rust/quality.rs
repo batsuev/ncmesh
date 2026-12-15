@@ -15,6 +15,10 @@ impl ProbeLoss {
             unsafe { crate::sys::mesh_path_loss_update(self.basis_points, u8::from(received)) };
     }
 
+    pub fn basis_points(self) -> u32 {
+        self.basis_points
+    }
+
     /// RTT plus five milliseconds per percentage point of smoothed probe loss.
     pub fn score_ms(self, rtt_ms: u32) -> u32 {
         unsafe { crate::sys::mesh_path_score_ms(rtt_ms, self.basis_points) }

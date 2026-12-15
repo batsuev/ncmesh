@@ -26,6 +26,11 @@ async def run():
                 else:
                     # Only the Go end uses TCP in the mixed UDP/TCP case.
                     assert status.transport == ("direct" if mode == "direct" else "relay-udp")
+                if mode in ("direct", "upgrade"):
+                    assert status.relay_hops == ()
+                else:
+                    (relay_id, incoming), = status.relay_hops
+                    assert len(relay_id) == 16 and incoming == mode
                 await first.write_all(request)
                 async with await client.open_stream("ncmesh://" + target, 18) as second:
                     await second.write_all(request[:100])

@@ -5,6 +5,8 @@ pub mod chunk;
 pub mod dns;
 pub mod protobuf;
 pub mod quality;
+mod trace;
+pub use trace::{RelayHop, RelayTrace};
 pub mod service;
 pub mod store;
 pub mod stream;
@@ -1294,6 +1296,13 @@ impl RelayState {
         Ok(())
     }
 
+    /// Set the ingress reported by subsequent local deliveries. The relay
+    /// sees the incoming socket type before the C lookup selects the exit.
+    pub fn set_trace_hop(&mut self, hop: RelayHop) {
+        self.relay.trace_id = hop.id;
+        self.relay.trace_tcp = u8::from(hop.tcp);
+    }
+
     /// Processes one relay datagram arriving on `client_path`.
     /// On `Ok`, `out[..written]` holds the response/forwarded packet to send to the returned `EncodedPath`.
     pub fn receive(
@@ -2418,7 +2427,7 @@ mod tests {
                 ]
             );
 
-            let mut relay_offs = [0usize; 6];
+            let mut relay_offs = [0usize; 8];
             sys::mesh_ffi_relay_offsets(relay_offs.as_mut_ptr());
             assert_eq!(
                 relay_offs,
@@ -2429,6 +2438,8 @@ mod tests {
                     std::mem::offset_of!(sys::mesh_relay, total_pkts),
                     std::mem::offset_of!(sys::mesh_relay, total_bytes),
                     std::mem::offset_of!(sys::mesh_relay, slot_pkt_cap),
+                    std::mem::offset_of!(sys::mesh_relay, trace_id),
+                    std::mem::offset_of!(sys::mesh_relay, trace_tcp),
                 ]
             );
 

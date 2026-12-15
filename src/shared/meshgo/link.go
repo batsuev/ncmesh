@@ -104,7 +104,31 @@ func (e *Endpoint) tick(p *peer, now time.Time) {
 	}
 }
 
-func (e *Endpoint) activate(p *peer, r route) {
+func reportedHops(f *w.Forward) []RelayHop {
+	if f == nil || f.Ttl >= 4 {
+		return nil
+	}
+	n := 4 - int(f.Ttl)
+	if len(f.Via) != n*8 || f.TcpMask>>n != 0 {
+		return nil
+	}
+	hops := make([]RelayHop, n)
+	for i := range hops {
+		id := [8]byte(f.Via[i*8:])
+		if id == [8]byte{} {
+			return nil
+		}
+		for _, h := range hops[:i] {
+			if h.ID == id {
+				return nil
+			}
+		}
+		hops[i] = RelayHop{id, f.TcpMask&(1<<i) != 0}
+	}
+	return hops
+}
+
+func (e *Endpoint) activate(p *peer, r route, report *w.Forward) {
 	if !e.commitPeer(p) {
 		p.hs = nil
 		p.pending = nil
@@ -120,6 +144,7 @@ func (e *Endpoint) activate(p *peer, r route) {
 	p.pending = nil
 	p.hs = nil
 	p.primary = r
+	p.trace = reportedHops(report)
 	p.lastHeard = time.Now()
 	p.addRoute(r, time.Now().Add(30*time.Second))
 	p.rtt = make(map[route]time.Duration)
@@ -130,7 +155,7 @@ func (e *Endpoint) activate(p *peer, r route) {
 	e.signal()
 }
 
-func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte) {
+func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte, report *w.Forward) {
 	for _, p := range e.peers {
 		for _, s := range []*session{p.pending, p.current, p.old} {
 			if s == nil || !bytes.Equal(s.sid, v.Session) {
@@ -144,7 +169,7 @@ func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte) {
 				if v.RecordType != w.RecordType_RECORD_READY && v.RecordType != w.RecordType_RECORD_READY_ACK {
 					return
 				}
-				e.activate(p, r)
+				e.activate(p, r, report)
 				if p.current != s {
 					return
 				}
@@ -156,6 +181,10 @@ func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte) {
 			}
 			if s == p.old && time.Now().After(p.grace) {
 				return
+			}
+			// An alternate's trace must not replace the active circuit's.
+			if s == p.current && r == p.primary && report != nil && len(raw) <= 256 {
+				p.trace = reportedHops(report)
 			}
 			// Sampling traffic must not refresh application liveness or turn
 			// an incoming probe into another candidate and return challenge.
@@ -185,6 +214,7 @@ func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte) {
 					old := p.primary
 					p.confirm(r, plain, e.timers.DirectDeadTimeout)
 					if old != p.primary {
+						p.trace = reportedHops(report)
 						e.emit(p, PeerMigrated, nil, 0)
 					}
 				}

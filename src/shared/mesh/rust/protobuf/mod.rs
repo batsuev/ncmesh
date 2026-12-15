@@ -169,6 +169,7 @@ mod tests {
             ttl: 4,
             circuit: &[7; 16],
             inner: &probe,
+            ..Default::default()
         };
         let wire = f.encode();
         let (_, ttl, inner) = crate::relay_forward_unwrap_ttl(&wire).unwrap();
@@ -186,6 +187,7 @@ mod tests {
             ttl: 4,
             circuit: &[7; 16],
             inner: &probe,
+            ..Default::default()
         }
         .encode();
         let duplicate = [forward.as_slice(), forward.as_slice()].concat();

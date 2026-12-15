@@ -764,12 +764,16 @@ struct RawForward {
     uint32_t ttl;
     struct gremlin_bytes circuit;
     struct gremlin_bytes inner;
+    struct gremlin_bytes via;
+    uint32_t tcp_mask;
 };
 size_t mesh_pb_write_Forward(struct RawForward *src,uint8_t *dst,size_t cap) {
     wire_Forward m={0};
     m.ttl=src->ttl;
     m.circuit=src->circuit;
     m.inner=src->inner;
+    m.via=src->via;
+    m.tcp_mask=src->tcp_mask;
     wire_Packet p={.forward=&m};
     size_t n=wire_Packet_size(&p);
     if(dst==NULL || n>cap) return n;
@@ -781,6 +785,8 @@ bool mesh_pb_read_Forward(struct RawForward *dst,const uint8_t *src,size_t len) 
     dst->ttl=r.ttl;
     dst->circuit=r.circuit;
     dst->inner=r.inner;
+    dst->via=r.via;
+    dst->tcp_mask=r.tcp_mask;
     return true;
 }
 struct RawTrunk {
@@ -790,6 +796,8 @@ struct RawTrunk {
     uint32_t source_slot;
     uint32_t destination_slot;
     struct gremlin_bytes inner;
+    struct gremlin_bytes via;
+    uint32_t tcp_mask;
 };
 size_t mesh_pb_write_Trunk(struct RawTrunk *src,uint8_t *dst,size_t cap) {
     wire_Trunk m={0};
@@ -799,6 +807,8 @@ size_t mesh_pb_write_Trunk(struct RawTrunk *src,uint8_t *dst,size_t cap) {
     m.source_slot=src->source_slot;
     m.destination_slot=src->destination_slot;
     m.inner=src->inner;
+    m.via=src->via;
+    m.tcp_mask=src->tcp_mask;
     wire_Packet p={.trunk=&m};
     size_t n=wire_Packet_size(&p);
     if(dst==NULL || n>cap) return n;
@@ -813,6 +823,8 @@ bool mesh_pb_read_Trunk(struct RawTrunk *dst,const uint8_t *src,size_t len) {
     dst->source_slot=r.source_slot;
     dst->destination_slot=r.destination_slot;
     dst->inner=r.inner;
+    dst->via=r.via;
+    dst->tcp_mask=r.tcp_mask;
     return true;
 }
 struct RawEnrollProbe {

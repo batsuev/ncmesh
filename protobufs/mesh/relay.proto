@@ -53,15 +53,27 @@ message Peers {
 // Client -> relay -> client. Start with a budget of four relays. Each relay
 // consumes one hop. The recipient sees the return circuit of the sender.
 // Carry only a session or enrollment Packet, never another forwarding layer.
+// On short session packets relays may report the path to the receiving peer.
+// via lists one 8-byte relay ID per hop, in sending order. Bit i of tcp_mask
+// marks TCP into relay i, counting from bit 0. The final link is observed
+// locally. A complete report contains 4 - ttl IDs. Ignore incomplete reports.
+// Clients leave both fields empty. The ingress discards client-supplied hops.
+// Reports are diagnostics outside the peer's authentication tag. Never use
+// them for identity, access decisions, route selection or loop prevention.
 message Forward {
-    uint32 ttl     = 1;
-    bytes  circuit = 2;
-    bytes  inner   = 3; // exact serialized Packet
+    uint32 ttl      = 1;
+    bytes  circuit  = 2;
+    bytes  inner    = 3; // exact serialized Packet
+    bytes  via      = 4;
+    uint32 tcp_mask = 5;
 }
 
 // Relay -> next authenticated relay on a route to the exit. Source and
 // destination are 8-byte relay IDs. Slot numbers identify the endpoint
 // bindings at the two edges. The exit emits Forward for its local client.
+// The entry starts via with its own ID. Transit and exit relays append their
+// ID and update tcp_mask as in Forward only if the prefix is complete.
+// Large packets omit the report to preserve the 1,200-byte datagram limit.
 message Trunk {
     uint32 ttl              = 1; // remaining relay budget, positive in transit
     bytes  source           = 2;
@@ -69,6 +81,8 @@ message Trunk {
     uint32 source_slot      = 4;
     uint32 destination_slot = 5;
     bytes  inner            = 6; // unchanged Packet from Forward.inner
+    bytes  via              = 7;
+    uint32 tcp_mask         = 8;
 }
 
 // Enrollment precedes the handshake, so Packet.version selects the key

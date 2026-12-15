@@ -88,6 +88,10 @@ export interface MeshPeerStatus {
   isInitiator: boolean;
   floor: number;
   transport: string;
+  /** Reported by the relays in peer-to-local order. Empty on direct or unreported routes. */
+  relayHops: { id: string; incoming: "udp" | "tcp" }[];
+  rttMs: number | null;
+  lossBp: number | null;
 }
 
 export interface LocalRelayHandle {

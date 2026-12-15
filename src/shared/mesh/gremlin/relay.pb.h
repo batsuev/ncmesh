@@ -2212,6 +2212,8 @@ typedef struct wire_Forward {
 	uint32_t	ttl;
 	struct gremlin_bytes	circuit;
 	struct gremlin_bytes	inner;
+	struct gremlin_bytes	via;
+	uint32_t	tcp_mask;
 	size_t	_size;
 } wire_Forward;
 
@@ -2235,24 +2237,38 @@ wire_Forward_cached_size(const wire_Forward *m)
     logic integer wire_Forward_inner_size{L}(wire_Forward *m) =
       m->inner.len > 0 ? 1 + varint_size(m->inner.len) + m->inner.len : 0;
 
+    logic integer wire_Forward_via_size{L}(wire_Forward *m) =
+      m->via.len > 0 ? 1 + varint_size(m->via.len) + m->via.len : 0;
+
+    logic integer wire_Forward_tcp_mask_size{L}(wire_Forward *m) =
+      m->tcp_mask != 0 ? 1 + varint_size(m->tcp_mask) : 0;
+
     logic integer wire_Forward_tsize{L}(wire_Forward *m) =
       wire_Forward_ttl_size(m) +
       wire_Forward_circuit_size(m) +
-      wire_Forward_inner_size(m);
+      wire_Forward_inner_size(m) +
+      wire_Forward_via_size(m) +
+      wire_Forward_tcp_mask_size(m);
 
     predicate wire_Forward_own{L1,L2}(wire_Forward *m) =
       \at(m->ttl, L1) == \at(m->ttl, L2) &&
       \at(m->circuit.len, L1) == \at(m->circuit.len, L2) &&
       \at(m->circuit.data, L1) == \at(m->circuit.data, L2) &&
       \at(m->inner.len, L1) == \at(m->inner.len, L2) &&
-      \at(m->inner.data, L1) == \at(m->inner.data, L2);
+      \at(m->inner.data, L1) == \at(m->inner.data, L2) &&
+      \at(m->via.len, L1) == \at(m->via.len, L2) &&
+      \at(m->via.data, L1) == \at(m->via.data, L2) &&
+      \at(m->tcp_mask, L1) == \at(m->tcp_mask, L2);
 
     predicate wire_Forward_nown{L1,L2}(wire_Forward *m) =
       \at(m->ttl, L1) == \at(m->ttl, L2) &&
       \at(m->circuit.len, L1) == \at(m->circuit.len, L2) &&
       \at(m->circuit.data, L1) == \at(m->circuit.data, L2) &&
       \at(m->inner.len, L1) == \at(m->inner.len, L2) &&
-      \at(m->inner.data, L1) == \at(m->inner.data, L2);
+      \at(m->inner.data, L1) == \at(m->inner.data, L2) &&
+      \at(m->via.len, L1) == \at(m->via.len, L2) &&
+      \at(m->via.data, L1) == \at(m->via.data, L2) &&
+      \at(m->tcp_mask, L1) == \at(m->tcp_mask, L2);
 
     predicate wire_Forward_dsame{L1,L2}(wire_Forward *m) =
       wire_Forward_own{L1,L2}(m);
@@ -2266,12 +2282,14 @@ wire_Forward_cached_size(const wire_Forward *m)
     predicate wire_Forward_valid{L}(wire_Forward *m) =
       \valid(m) &&
       (m->circuit.len == 0 || \valid_read(m->circuit.data + (0 .. m->circuit.len - 1))) &&
-      (m->inner.len == 0 || \valid_read(m->inner.data + (0 .. m->inner.len - 1)));
+      (m->inner.len == 0 || \valid_read(m->inner.data + (0 .. m->inner.len - 1))) &&
+      (m->via.len == 0 || \valid_read(m->via.data + (0 .. m->via.len - 1)));
 
     predicate wire_Forward_bufsep{L}(wire_Forward *m, uint8_t *b, integer lo, integer hi) =
       hi < lo || (\separated(b + (lo .. hi), m) &&
       (m->circuit.len == 0 || \separated(b + (lo .. hi), m->circuit.data + (0 .. m->circuit.len - 1))) &&
-      (m->inner.len == 0 || \separated(b + (lo .. hi), m->inner.data + (0 .. m->inner.len - 1))));
+      (m->inner.len == 0 || \separated(b + (lo .. hi), m->inner.data + (0 .. m->inner.len - 1))) &&
+      (m->via.len == 0 || \separated(b + (lo .. hi), m->via.data + (0 .. m->via.len - 1))));
 
     lemma wire_Forward_ttl_size_frame{L1,L2}: \forall wire_Forward *m;
       wire_Forward_dsame{L1,L2}(m) ==> \at(wire_Forward_ttl_size(m), L1) == \at(wire_Forward_ttl_size(m), L2);
@@ -2281,6 +2299,12 @@ wire_Forward_cached_size(const wire_Forward *m)
 
     lemma wire_Forward_inner_size_frame{L1,L2}: \forall wire_Forward *m;
       wire_Forward_dsame{L1,L2}(m) ==> \at(wire_Forward_inner_size(m), L1) == \at(wire_Forward_inner_size(m), L2);
+
+    lemma wire_Forward_via_size_frame{L1,L2}: \forall wire_Forward *m;
+      wire_Forward_dsame{L1,L2}(m) ==> \at(wire_Forward_via_size(m), L1) == \at(wire_Forward_via_size(m), L2);
+
+    lemma wire_Forward_tcp_mask_size_frame{L1,L2}: \forall wire_Forward *m;
+      wire_Forward_dsame{L1,L2}(m) ==> \at(wire_Forward_tcp_mask_size(m), L1) == \at(wire_Forward_tcp_mask_size(m), L2);
 
     lemma wire_Forward_tsize_frame{L1,L2}: \forall wire_Forward *m;
       wire_Forward_dsame{L1,L2}(m) ==> \at(wire_Forward_tsize(m), L1) == \at(wire_Forward_tsize(m), L2);
@@ -2302,6 +2326,8 @@ wire_Forward_cached_size(const wire_Forward *m)
      ensures wire_Forward_ttl_size(m) >= 0;
      ensures wire_Forward_circuit_size(m) >= 0;
      ensures wire_Forward_inner_size(m) >= 0;
+     ensures wire_Forward_via_size(m) >= 0;
+     ensures wire_Forward_tcp_mask_size(m) >= 0;
      ensures wire_Forward_tsize(m) >= 0;
   @/
   void wire_Forward_tsize_nonneg(wire_Forward *m)
@@ -2309,6 +2335,8 @@ wire_Forward_cached_size(const wire_Forward *m)
     /@ assert wire_Forward_ttl_size(m) >= 0; @/
     /@ assert wire_Forward_circuit_size(m) >= 0; @/
     /@ assert wire_Forward_inner_size(m) >= 0; @/
+    /@ assert wire_Forward_via_size(m) >= 0; @/
+    /@ assert wire_Forward_tcp_mask_size(m) >= 0; @/
   }
 */
 
@@ -2346,12 +2374,27 @@ wire_Forward_size(const wire_Forward *m)
 		   + m->inner.len;
 	}
 	/*@ assert s == \at(s, _A2) + \at(wire_Forward_inner_size(m), Pre); */
+	/*@ ghost _A3: ; */
+	/*@ assert s + \at(wire_Forward_via_size(m), Pre) <= \at(wire_Forward_tsize(m), Pre); */
+	if (m->via.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->via.len)
+		   + m->via.len;
+	}
+	/*@ assert s == \at(s, _A3) + \at(wire_Forward_via_size(m), Pre); */
+	/*@ ghost _A4: ; */
+	/*@ assert s + \at(wire_Forward_tcp_mask_size(m), Pre) <= \at(wire_Forward_tsize(m), Pre); */
+	if (m->tcp_mask != 0) {
+		s += 1 + gremlin_varint32_size(m->tcp_mask);
+	}
+	/*@ assert s == \at(s, _A4) + \at(wire_Forward_tcp_mask_size(m), Pre); */
 	/*@ assert s == \at(wire_Forward_tsize(m), Pre); */
 	/*@ assert wire_Forward_dsame{Pre,Here}(m); */
 	/*@ ghost _Aw: ; */
 	((wire_Forward *)m)->_size = s;
 	/*@ assert \at(m->circuit.len, _Aw) == m->circuit.len; */
 	/*@ assert \at(m->inner.len, _Aw) == m->inner.len; */
+	/*@ assert \at(m->via.len, _Aw) == m->via.len; */
 	/*@ assert wire_Forward_nown{_Aw,Here}((wire_Forward *)m); */
 	/*@ assert wire_Forward_own{_Aw,Here}((wire_Forward *)m); */
 	/*@ assert wire_Forward_dsame{_Aw,Here}(m); */
@@ -2420,6 +2463,45 @@ wire_Forward_encode_inner_at(const wire_Forward *m, uint8_t * __restrict__ _buf,
 }
 
 /*@ requires wire_Forward_valid(m) && wire_Forward_sized(m);
+    requires _off + wire_Forward_via_size(m) <= 0x7fffffffffffffff;
+    requires wire_Forward_via_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Forward_via_size(m) - 1));
+    requires wire_Forward_bufsep(m, _buf, _off, _off + wire_Forward_via_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Forward_via_size(m) - 1];
+    ensures \result == \old(_off + wire_Forward_via_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Forward_encode_via_at(const wire_Forward *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Forward_tsize_nonneg((wire_Forward *)m); */
+	/*@ ghost _A3: ; */
+	if (m->via.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 34u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->via.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->via.data, m->via.len);
+	}
+	return _off;
+}
+
+/*@ requires wire_Forward_valid(m) && wire_Forward_sized(m);
+    requires _off + wire_Forward_tcp_mask_size(m) <= 0x7fffffffffffffff;
+    requires wire_Forward_tcp_mask_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Forward_tcp_mask_size(m) - 1));
+    requires wire_Forward_bufsep(m, _buf, _off, _off + wire_Forward_tcp_mask_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Forward_tcp_mask_size(m) - 1];
+    ensures \result == \old(_off + wire_Forward_tcp_mask_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Forward_encode_tcp_mask_at(const wire_Forward *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Forward_tsize_nonneg((wire_Forward *)m); */
+	/*@ ghost _A4: ; */
+	if (m->tcp_mask != 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 40u);
+		_off = gremlin_varint32_encode_at(_buf, _off, m->tcp_mask);
+	}
+	return _off;
+}
+
+/*@ requires wire_Forward_valid(m) && wire_Forward_sized(m);
     requires _off + m->_size <= 0x7fffffffffffffff;
     requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
     requires wire_Forward_bufsep(m, _buf, _off, _off + m->_size - 1);
@@ -2444,6 +2526,16 @@ wire_Forward_encode_at(const wire_Forward *m, uint8_t * __restrict__ _buf, size_
 	/*@ assert _off + \at(wire_Forward_inner_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
 	_off = wire_Forward_encode_inner_at(m, _buf, _off);
 	/*@ assert _off == \at(_off, _A2) + \at(wire_Forward_inner_size(m), Pre); */
+	/*@ ghost _A3: ; */
+	/*@ assert wire_Forward_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Forward_via_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Forward_encode_via_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A3) + \at(wire_Forward_via_size(m), Pre); */
+	/*@ ghost _A4: ; */
+	/*@ assert wire_Forward_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Forward_tcp_mask_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Forward_encode_tcp_mask_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A4) + \at(wire_Forward_tcp_mask_size(m), Pre); */
 	/*@ assert _off == \at(_off, Pre) + \at(wire_Forward_tsize(m), Pre); */
 	return _off;
 }
@@ -2470,15 +2562,20 @@ typedef struct wire_Forward_reader {
 		unsigned	ttl : 1;
 		unsigned	circuit : 1;
 		unsigned	inner : 1;
+		unsigned	via : 1;
+		unsigned	tcp_mask : 1;
 	} _has;
 	uint32_t	ttl;
 	struct gremlin_bytes	circuit;
 	struct gremlin_bytes	inner;
+	struct gremlin_bytes	via;
+	uint32_t	tcp_mask;
 } wire_Forward_reader;
 
 /*@ predicate wire_Forward_reader_spans{L}(wire_Forward_reader *r, uint8_t *s, integer n) =
       (r->_has.circuit ==> gremlin_span_at((uint8_t *)r->circuit.data, r->circuit.len, s, n)) &&
-      (r->_has.inner ==> gremlin_span_at((uint8_t *)r->inner.data, r->inner.len, s, n));
+      (r->_has.inner ==> gremlin_span_at((uint8_t *)r->inner.data, r->inner.len, s, n)) &&
+      (r->_has.via ==> gremlin_span_at((uint8_t *)r->via.data, r->via.len, s, n));
 */
 
 /*@ predicate wire_Forward_reader_ok{L}(wire_Forward_reader *r, integer n) =
@@ -2544,6 +2641,26 @@ wire_Forward_reader_init(wire_Forward_reader *r, const uint8_t *src, size_t len)
 			r->_has.inner = 1;
 			continue;
 		}
+		if (t.value == 34u /* field 4, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->via.data = d.bytes.data;
+			r->via.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->via.data, r->via.len, (uint8_t *)src, len); */
+			r->_has.via = 1;
+			continue;
+		}
+		if (t.value == 40u /* field 5, GREMLIN_WIRE_VARINT */) {
+			struct gremlin_varint32_decode_result d =
+				gremlin_varint32_decode(src + offset, len - offset);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->tcp_mask = d.value;
+			r->_has.tcp_mask = true;
+			continue;
+		}
 		unsigned _wt = (unsigned)(t.value % 8u);
 		if (_wt == 6u || _wt == 7u) return GREMLIN_ERROR_INVALID_WIRE_TYPE;
 		if (t.value / 8u == 0u) return GREMLIN_ERROR_INVALID_FIELD_NUM;
@@ -2592,6 +2709,30 @@ wire_Forward_reader_get_inner(const wire_Forward_reader *r)
 	return r->inner;
 }
 
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.via ==> \result == r->via;
+    ensures !(r != \null && r->_has.via) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_Forward_reader_get_via(const wire_Forward_reader *r)
+{
+	if (r == NULL || !r->_has.via) return (struct gremlin_bytes){ NULL, 0 };
+	return r->via;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.tcp_mask ==> \result == r->tcp_mask;
+    ensures !(r != \null && r->_has.tcp_mask) ==> \result == 0;
+*/
+static inline uint32_t
+wire_Forward_reader_get_tcp_mask(const wire_Forward_reader *r)
+{
+	if (r == NULL || !r->_has.tcp_mask) return 0;
+	return r->tcp_mask;
+}
+
 typedef struct wire_Trunk {
 	uint32_t	ttl;
 	struct gremlin_bytes	source;
@@ -2599,6 +2740,8 @@ typedef struct wire_Trunk {
 	uint32_t	source_slot;
 	uint32_t	destination_slot;
 	struct gremlin_bytes	inner;
+	struct gremlin_bytes	via;
+	uint32_t	tcp_mask;
 	size_t	_size;
 } wire_Trunk;
 
@@ -2631,13 +2774,21 @@ wire_Trunk_cached_size(const wire_Trunk *m)
     logic integer wire_Trunk_inner_size{L}(wire_Trunk *m) =
       m->inner.len > 0 ? 1 + varint_size(m->inner.len) + m->inner.len : 0;
 
+    logic integer wire_Trunk_via_size{L}(wire_Trunk *m) =
+      m->via.len > 0 ? 1 + varint_size(m->via.len) + m->via.len : 0;
+
+    logic integer wire_Trunk_tcp_mask_size{L}(wire_Trunk *m) =
+      m->tcp_mask != 0 ? 1 + varint_size(m->tcp_mask) : 0;
+
     logic integer wire_Trunk_tsize{L}(wire_Trunk *m) =
       wire_Trunk_ttl_size(m) +
       wire_Trunk_source_size(m) +
       wire_Trunk_destination_size(m) +
       wire_Trunk_source_slot_size(m) +
       wire_Trunk_destination_slot_size(m) +
-      wire_Trunk_inner_size(m);
+      wire_Trunk_inner_size(m) +
+      wire_Trunk_via_size(m) +
+      wire_Trunk_tcp_mask_size(m);
 
     predicate wire_Trunk_own{L1,L2}(wire_Trunk *m) =
       \at(m->ttl, L1) == \at(m->ttl, L2) &&
@@ -2648,7 +2799,10 @@ wire_Trunk_cached_size(const wire_Trunk *m)
       \at(m->source_slot, L1) == \at(m->source_slot, L2) &&
       \at(m->destination_slot, L1) == \at(m->destination_slot, L2) &&
       \at(m->inner.len, L1) == \at(m->inner.len, L2) &&
-      \at(m->inner.data, L1) == \at(m->inner.data, L2);
+      \at(m->inner.data, L1) == \at(m->inner.data, L2) &&
+      \at(m->via.len, L1) == \at(m->via.len, L2) &&
+      \at(m->via.data, L1) == \at(m->via.data, L2) &&
+      \at(m->tcp_mask, L1) == \at(m->tcp_mask, L2);
 
     predicate wire_Trunk_nown{L1,L2}(wire_Trunk *m) =
       \at(m->ttl, L1) == \at(m->ttl, L2) &&
@@ -2659,7 +2813,10 @@ wire_Trunk_cached_size(const wire_Trunk *m)
       \at(m->source_slot, L1) == \at(m->source_slot, L2) &&
       \at(m->destination_slot, L1) == \at(m->destination_slot, L2) &&
       \at(m->inner.len, L1) == \at(m->inner.len, L2) &&
-      \at(m->inner.data, L1) == \at(m->inner.data, L2);
+      \at(m->inner.data, L1) == \at(m->inner.data, L2) &&
+      \at(m->via.len, L1) == \at(m->via.len, L2) &&
+      \at(m->via.data, L1) == \at(m->via.data, L2) &&
+      \at(m->tcp_mask, L1) == \at(m->tcp_mask, L2);
 
     predicate wire_Trunk_dsame{L1,L2}(wire_Trunk *m) =
       wire_Trunk_own{L1,L2}(m);
@@ -2674,13 +2831,15 @@ wire_Trunk_cached_size(const wire_Trunk *m)
       \valid(m) &&
       (m->source.len == 0 || \valid_read(m->source.data + (0 .. m->source.len - 1))) &&
       (m->destination.len == 0 || \valid_read(m->destination.data + (0 .. m->destination.len - 1))) &&
-      (m->inner.len == 0 || \valid_read(m->inner.data + (0 .. m->inner.len - 1)));
+      (m->inner.len == 0 || \valid_read(m->inner.data + (0 .. m->inner.len - 1))) &&
+      (m->via.len == 0 || \valid_read(m->via.data + (0 .. m->via.len - 1)));
 
     predicate wire_Trunk_bufsep{L}(wire_Trunk *m, uint8_t *b, integer lo, integer hi) =
       hi < lo || (\separated(b + (lo .. hi), m) &&
       (m->source.len == 0 || \separated(b + (lo .. hi), m->source.data + (0 .. m->source.len - 1))) &&
       (m->destination.len == 0 || \separated(b + (lo .. hi), m->destination.data + (0 .. m->destination.len - 1))) &&
-      (m->inner.len == 0 || \separated(b + (lo .. hi), m->inner.data + (0 .. m->inner.len - 1))));
+      (m->inner.len == 0 || \separated(b + (lo .. hi), m->inner.data + (0 .. m->inner.len - 1))) &&
+      (m->via.len == 0 || \separated(b + (lo .. hi), m->via.data + (0 .. m->via.len - 1))));
 
     lemma wire_Trunk_ttl_size_frame{L1,L2}: \forall wire_Trunk *m;
       wire_Trunk_dsame{L1,L2}(m) ==> \at(wire_Trunk_ttl_size(m), L1) == \at(wire_Trunk_ttl_size(m), L2);
@@ -2699,6 +2858,12 @@ wire_Trunk_cached_size(const wire_Trunk *m)
 
     lemma wire_Trunk_inner_size_frame{L1,L2}: \forall wire_Trunk *m;
       wire_Trunk_dsame{L1,L2}(m) ==> \at(wire_Trunk_inner_size(m), L1) == \at(wire_Trunk_inner_size(m), L2);
+
+    lemma wire_Trunk_via_size_frame{L1,L2}: \forall wire_Trunk *m;
+      wire_Trunk_dsame{L1,L2}(m) ==> \at(wire_Trunk_via_size(m), L1) == \at(wire_Trunk_via_size(m), L2);
+
+    lemma wire_Trunk_tcp_mask_size_frame{L1,L2}: \forall wire_Trunk *m;
+      wire_Trunk_dsame{L1,L2}(m) ==> \at(wire_Trunk_tcp_mask_size(m), L1) == \at(wire_Trunk_tcp_mask_size(m), L2);
 
     lemma wire_Trunk_tsize_frame{L1,L2}: \forall wire_Trunk *m;
       wire_Trunk_dsame{L1,L2}(m) ==> \at(wire_Trunk_tsize(m), L1) == \at(wire_Trunk_tsize(m), L2);
@@ -2723,6 +2888,8 @@ wire_Trunk_cached_size(const wire_Trunk *m)
      ensures wire_Trunk_source_slot_size(m) >= 0;
      ensures wire_Trunk_destination_slot_size(m) >= 0;
      ensures wire_Trunk_inner_size(m) >= 0;
+     ensures wire_Trunk_via_size(m) >= 0;
+     ensures wire_Trunk_tcp_mask_size(m) >= 0;
      ensures wire_Trunk_tsize(m) >= 0;
   @/
   void wire_Trunk_tsize_nonneg(wire_Trunk *m)
@@ -2733,6 +2900,8 @@ wire_Trunk_cached_size(const wire_Trunk *m)
     /@ assert wire_Trunk_source_slot_size(m) >= 0; @/
     /@ assert wire_Trunk_destination_slot_size(m) >= 0; @/
     /@ assert wire_Trunk_inner_size(m) >= 0; @/
+    /@ assert wire_Trunk_via_size(m) >= 0; @/
+    /@ assert wire_Trunk_tcp_mask_size(m) >= 0; @/
   }
 */
 
@@ -2790,6 +2959,20 @@ wire_Trunk_size(const wire_Trunk *m)
 		   + m->inner.len;
 	}
 	/*@ assert s == \at(s, _A5) + \at(wire_Trunk_inner_size(m), Pre); */
+	/*@ ghost _A6: ; */
+	/*@ assert s + \at(wire_Trunk_via_size(m), Pre) <= \at(wire_Trunk_tsize(m), Pre); */
+	if (m->via.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->via.len)
+		   + m->via.len;
+	}
+	/*@ assert s == \at(s, _A6) + \at(wire_Trunk_via_size(m), Pre); */
+	/*@ ghost _A7: ; */
+	/*@ assert s + \at(wire_Trunk_tcp_mask_size(m), Pre) <= \at(wire_Trunk_tsize(m), Pre); */
+	if (m->tcp_mask != 0) {
+		s += 1 + gremlin_varint32_size(m->tcp_mask);
+	}
+	/*@ assert s == \at(s, _A7) + \at(wire_Trunk_tcp_mask_size(m), Pre); */
 	/*@ assert s == \at(wire_Trunk_tsize(m), Pre); */
 	/*@ assert wire_Trunk_dsame{Pre,Here}(m); */
 	/*@ ghost _Aw: ; */
@@ -2797,6 +2980,7 @@ wire_Trunk_size(const wire_Trunk *m)
 	/*@ assert \at(m->source.len, _Aw) == m->source.len; */
 	/*@ assert \at(m->destination.len, _Aw) == m->destination.len; */
 	/*@ assert \at(m->inner.len, _Aw) == m->inner.len; */
+	/*@ assert \at(m->via.len, _Aw) == m->via.len; */
 	/*@ assert wire_Trunk_nown{_Aw,Here}((wire_Trunk *)m); */
 	/*@ assert wire_Trunk_own{_Aw,Here}((wire_Trunk *)m); */
 	/*@ assert wire_Trunk_dsame{_Aw,Here}(m); */
@@ -2923,6 +3107,45 @@ wire_Trunk_encode_inner_at(const wire_Trunk *m, uint8_t * __restrict__ _buf, siz
 }
 
 /*@ requires wire_Trunk_valid(m) && wire_Trunk_sized(m);
+    requires _off + wire_Trunk_via_size(m) <= 0x7fffffffffffffff;
+    requires wire_Trunk_via_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Trunk_via_size(m) - 1));
+    requires wire_Trunk_bufsep(m, _buf, _off, _off + wire_Trunk_via_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Trunk_via_size(m) - 1];
+    ensures \result == \old(_off + wire_Trunk_via_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Trunk_encode_via_at(const wire_Trunk *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Trunk_tsize_nonneg((wire_Trunk *)m); */
+	/*@ ghost _A6: ; */
+	if (m->via.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 58u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->via.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->via.data, m->via.len);
+	}
+	return _off;
+}
+
+/*@ requires wire_Trunk_valid(m) && wire_Trunk_sized(m);
+    requires _off + wire_Trunk_tcp_mask_size(m) <= 0x7fffffffffffffff;
+    requires wire_Trunk_tcp_mask_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Trunk_tcp_mask_size(m) - 1));
+    requires wire_Trunk_bufsep(m, _buf, _off, _off + wire_Trunk_tcp_mask_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Trunk_tcp_mask_size(m) - 1];
+    ensures \result == \old(_off + wire_Trunk_tcp_mask_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Trunk_encode_tcp_mask_at(const wire_Trunk *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Trunk_tsize_nonneg((wire_Trunk *)m); */
+	/*@ ghost _A7: ; */
+	if (m->tcp_mask != 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 64u);
+		_off = gremlin_varint32_encode_at(_buf, _off, m->tcp_mask);
+	}
+	return _off;
+}
+
+/*@ requires wire_Trunk_valid(m) && wire_Trunk_sized(m);
     requires _off + m->_size <= 0x7fffffffffffffff;
     requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
     requires wire_Trunk_bufsep(m, _buf, _off, _off + m->_size - 1);
@@ -2962,6 +3185,16 @@ wire_Trunk_encode_at(const wire_Trunk *m, uint8_t * __restrict__ _buf, size_t _o
 	/*@ assert _off + \at(wire_Trunk_inner_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
 	_off = wire_Trunk_encode_inner_at(m, _buf, _off);
 	/*@ assert _off == \at(_off, _A5) + \at(wire_Trunk_inner_size(m), Pre); */
+	/*@ ghost _A6: ; */
+	/*@ assert wire_Trunk_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Trunk_via_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Trunk_encode_via_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A6) + \at(wire_Trunk_via_size(m), Pre); */
+	/*@ ghost _A7: ; */
+	/*@ assert wire_Trunk_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Trunk_tcp_mask_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Trunk_encode_tcp_mask_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A7) + \at(wire_Trunk_tcp_mask_size(m), Pre); */
 	/*@ assert _off == \at(_off, Pre) + \at(wire_Trunk_tsize(m), Pre); */
 	return _off;
 }
@@ -2991,6 +3224,8 @@ typedef struct wire_Trunk_reader {
 		unsigned	source_slot : 1;
 		unsigned	destination_slot : 1;
 		unsigned	inner : 1;
+		unsigned	via : 1;
+		unsigned	tcp_mask : 1;
 	} _has;
 	uint32_t	ttl;
 	struct gremlin_bytes	source;
@@ -2998,12 +3233,15 @@ typedef struct wire_Trunk_reader {
 	uint32_t	source_slot;
 	uint32_t	destination_slot;
 	struct gremlin_bytes	inner;
+	struct gremlin_bytes	via;
+	uint32_t	tcp_mask;
 } wire_Trunk_reader;
 
 /*@ predicate wire_Trunk_reader_spans{L}(wire_Trunk_reader *r, uint8_t *s, integer n) =
       (r->_has.source ==> gremlin_span_at((uint8_t *)r->source.data, r->source.len, s, n)) &&
       (r->_has.destination ==> gremlin_span_at((uint8_t *)r->destination.data, r->destination.len, s, n)) &&
-      (r->_has.inner ==> gremlin_span_at((uint8_t *)r->inner.data, r->inner.len, s, n));
+      (r->_has.inner ==> gremlin_span_at((uint8_t *)r->inner.data, r->inner.len, s, n)) &&
+      (r->_has.via ==> gremlin_span_at((uint8_t *)r->via.data, r->via.len, s, n));
 */
 
 /*@ predicate wire_Trunk_reader_ok{L}(wire_Trunk_reader *r, integer n) =
@@ -3098,6 +3336,26 @@ wire_Trunk_reader_init(wire_Trunk_reader *r, const uint8_t *src, size_t len)
 			r->_has.inner = 1;
 			continue;
 		}
+		if (t.value == 58u /* field 7, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->via.data = d.bytes.data;
+			r->via.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->via.data, r->via.len, (uint8_t *)src, len); */
+			r->_has.via = 1;
+			continue;
+		}
+		if (t.value == 64u /* field 8, GREMLIN_WIRE_VARINT */) {
+			struct gremlin_varint32_decode_result d =
+				gremlin_varint32_decode(src + offset, len - offset);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->tcp_mask = d.value;
+			r->_has.tcp_mask = true;
+			continue;
+		}
 		unsigned _wt = (unsigned)(t.value % 8u);
 		if (_wt == 6u || _wt == 7u) return GREMLIN_ERROR_INVALID_WIRE_TYPE;
 		if (t.value / 8u == 0u) return GREMLIN_ERROR_INVALID_FIELD_NUM;
@@ -3180,6 +3438,30 @@ wire_Trunk_reader_get_inner(const wire_Trunk_reader *r)
 {
 	if (r == NULL || !r->_has.inner) return (struct gremlin_bytes){ NULL, 0 };
 	return r->inner;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.via ==> \result == r->via;
+    ensures !(r != \null && r->_has.via) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_Trunk_reader_get_via(const wire_Trunk_reader *r)
+{
+	if (r == NULL || !r->_has.via) return (struct gremlin_bytes){ NULL, 0 };
+	return r->via;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.tcp_mask ==> \result == r->tcp_mask;
+    ensures !(r != \null && r->_has.tcp_mask) ==> \result == 0;
+*/
+static inline uint32_t
+wire_Trunk_reader_get_tcp_mask(const wire_Trunk_reader *r)
+{
+	if (r == NULL || !r->_has.tcp_mask) return 0;
+	return r->tcp_mask;
 }
 
 typedef struct wire_EnrollProbe {

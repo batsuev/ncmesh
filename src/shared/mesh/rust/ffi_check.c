@@ -90,7 +90,7 @@ void mesh_ffi_link_offsets(size_t out[9])
     out[8] = offsetof(mesh_link, resp);
 }
 
-void mesh_ffi_relay_offsets(size_t out[6])
+void mesh_ffi_relay_offsets(size_t out[8])
 {
     out[0] = offsetof(mesh_relay, boot_id);
     out[1] = offsetof(mesh_relay, cookies);
@@ -98,6 +98,8 @@ void mesh_ffi_relay_offsets(size_t out[6])
     out[3] = offsetof(mesh_relay, total_pkts);
     out[4] = offsetof(mesh_relay, total_bytes);
     out[5] = offsetof(mesh_relay, slot_pkt_cap);
+    out[6] = offsetof(mesh_relay, trace_id);
+    out[7] = offsetof(mesh_relay, trace_tcp);
 }
 
 void mesh_ffi_relay_slot_offsets(size_t out[7])

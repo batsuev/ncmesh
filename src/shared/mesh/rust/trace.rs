@@ -1,0 +1,257 @@
+//! Observations of the last authenticated inbound route. The trace itself
+//! is outside the AEAD and can never authorize a peer or a path.
+use crate::{
+    RELAY_MAX_HOPS, RELAY_SHORT_ID_SIZE, UDP_CAP,
+    protobuf::{Forward, Record, Trunk},
+};
+use std::fmt;
+
+const LIMIT: usize = RELAY_MAX_HOPS as usize;
+const SHORT_RECORD: usize = 256;
+
+/// The relay's routing ID and transport into that relay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelayHop {
+    pub id: [u8; RELAY_SHORT_ID_SIZE],
+    pub tcp: bool,
+}
+
+impl RelayHop {
+    /// An embedded, non-federated relay has no persistent signing identity.
+    /// Give that listener a distinct label for its lifetime.
+    pub fn ephemeral_udp() -> Result<Self, crate::MeshError> {
+        let mut hop = Self::default();
+        crate::random_bytes(&mut hop.id)?;
+        Ok(hop)
+    }
+
+    pub fn id_hex(&self) -> String {
+        format!("{:016x}", u64::from_be_bytes(self.id))
+    }
+}
+
+/// A complete prefix, ordered from the remote peer towards this receiver.
+/// The last hop's address and the final link are in PeerStatus.transport.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RelayTrace {
+    ids: [[u8; RELAY_SHORT_ID_SIZE]; LIMIT],
+    mask: u32,
+    count: usize,
+}
+
+impl fmt::Debug for RelayTrace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.hops()).finish()
+    }
+}
+
+impl RelayTrace {
+    pub fn hops(&self) -> impl ExactSizeIterator<Item = RelayHop> + '_ {
+        self.ids[..self.count]
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| RelayHop {
+                id,
+                tcp: self.mask & (1 << i) != 0,
+            })
+    }
+
+    fn empty() -> Self {
+        Self {
+            ids: [[0; RELAY_SHORT_ID_SIZE]; LIMIT],
+            mask: 0,
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, hop: RelayHop) -> Option<()> {
+        if hop.id == [0; RELAY_SHORT_ID_SIZE] || self.ids[..self.count].contains(&hop.id) {
+            return None;
+        }
+        *self.ids.get_mut(self.count)? = hop.id;
+        self.mask |= u32::from(hop.tcp) << self.count;
+        self.count += 1;
+        Some(())
+    }
+
+    fn read(ttl: u32, via: &[u8], mask: u32) -> Option<Self> {
+        let n = LIMIT.checked_sub(ttl as usize)?;
+        if n == 0 || via.len() != n * RELAY_SHORT_ID_SIZE || mask >> n != 0 {
+            return None;
+        }
+        let mut path = Self::empty();
+        for (i, id) in via.as_chunks::<RELAY_SHORT_ID_SIZE>().0.iter().enumerate() {
+            path.push(RelayHop {
+                id: *id,
+                tcp: mask & (1 << i) != 0,
+            })?;
+        }
+        Some(path)
+    }
+
+    /// Parse only the optional diagnostics. Missing or partial reports
+    /// leave the enclosing packet and its forwarding decision intact.
+    pub fn from_forward(raw: &[u8]) -> Option<Self> {
+        let f = Forward::read(raw)?;
+        Self::read(f.ttl, f.via, f.tcp_mask)
+    }
+}
+
+impl RelayHop {
+    /// Add this relay to the short record emitted by the C forwarding
+    /// engine. Only a trunk from the authenticated previous relay can
+    /// contribute a prefix. A client starts with an empty prefix.
+    pub fn report(
+        self,
+        previous: Option<(&[u8], [u8; RELAY_SHORT_ID_SIZE])>,
+        packet: &mut [u8; UDP_CAP],
+        len: usize,
+    ) -> usize {
+        let Some(out) = packet.get(..len) else {
+            return 0;
+        };
+        if len > SHORT_RECORD + crate::RELAY_TRUNK_HEADER_SIZE {
+            return len;
+        }
+        let Some(encoded) = self.stamp(previous, out) else {
+            return len;
+        };
+        if encoded.is_empty() || encoded.len() > UDP_CAP {
+            return len;
+        }
+        packet[..encoded.len()].copy_from_slice(&encoded);
+        encoded.len()
+    }
+
+    fn stamp(
+        self,
+        previous: Option<(&[u8], [u8; RELAY_SHORT_ID_SIZE])>,
+        out: &[u8],
+    ) -> Option<Vec<u8>> {
+        let mut path = match previous {
+            None => RelayTrace::empty(),
+            Some((raw, neighbor)) => {
+                let t = Trunk::read(raw)?;
+                let p = RelayTrace::read(t.ttl, t.via, t.tcp_mask)?;
+                if p.ids[0] != t.source || p.ids[p.count - 1] != neighbor {
+                    return None;
+                }
+                p
+            }
+        };
+        path.push(self)?;
+        let via = path.ids[..path.count].as_flattened();
+        let ttl = (LIMIT - path.count) as u32;
+        if let Some(t) = Trunk::read(out) {
+            if ttl != t.ttl || t.inner.len() > SHORT_RECORD || Record::read(t.inner).is_none() {
+                return None;
+            }
+            return Some(
+                Trunk {
+                    via,
+                    tcp_mask: path.mask,
+                    ..t
+                }
+                .encode(),
+            );
+        }
+        let f = Forward::read(out)?;
+        if ttl != f.ttl || f.inner.len() > SHORT_RECORD || Record::read(f.inner).is_none() {
+            return None;
+        }
+        Some(
+            Forward {
+                via,
+                tcp_mask: path.mask,
+                ..f
+            }
+            .encode(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CircuitId, relay_forward_unwrap_ttl};
+
+    #[test]
+    fn only_a_complete_report_is_visible_and_a_bad_report_cannot_break_delivery() {
+        let inner = Record {
+            record_type: crate::protobuf::RECORD_DATA,
+            sender: 1,
+            session: &[7; 16],
+            number: 123,
+            sealed: &[42; 33],
+        }
+        .encode();
+        let via: Vec<u8> = (1..=4).flat_map(|i| [i; 8]).collect();
+        let mut f = Forward {
+            ttl: 0,
+            circuit: &[8; 16],
+            inner: &inner,
+            via: &via,
+            tcp_mask: 10,
+        };
+        let report = RelayTrace::from_forward(&f.encode()).unwrap();
+        assert_eq!(
+            report.hops().map(|h| (h.id[0], h.tcp)).collect::<Vec<_>>(),
+            [(1, false), (2, true), (3, false), (4, true)]
+        );
+        for (ttl, ids, mask) in [
+            (0, &via[..24], 0),
+            (3, &via[..8], 2),
+            (3, &[0; 8][..], 0),
+            (3, &via[..9], 0),
+            (2, &[1; 16][..], 0),
+            (1, &[][..], 0),
+            (4, &via[..], 0),
+        ] {
+            f.ttl = ttl;
+            f.via = ids;
+            f.tcp_mask = mask;
+            let bytes = f.encode();
+            assert!(RelayTrace::from_forward(&bytes).is_none());
+            assert_eq!(
+                relay_forward_unwrap_ttl(&bytes).unwrap(),
+                (CircuitId([8; 16]), ttl as u8, inner.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn a_gap_or_wrong_neighbor_cannot_turn_into_a_shorter_trace() {
+        let inner = Record {
+            record_type: crate::protobuf::RECORD_READY,
+            session: &[2; 16],
+            sealed: &[1; 16],
+            ..Default::default()
+        }
+        .encode();
+        let mut t = Trunk {
+            ttl: 3,
+            source: &[1; 8],
+            destination: &[2; 8],
+            inner: &inner,
+            ..Default::default()
+        };
+        let f = Forward {
+            ttl: 2,
+            circuit: &[1; 16],
+            inner: &inner,
+            ..Default::default()
+        }
+        .encode();
+        let hop = RelayHop {
+            id: [2; 8],
+            tcp: false,
+        };
+        assert!(hop.stamp(Some((&t.encode(), [1; 8])), &f).is_none());
+        t.via = &[1; 8];
+        assert!(hop.stamp(Some((&t.encode(), [9; 8])), &f).is_none());
+        assert!(hop.stamp(Some((&t.encode(), [1; 8])), &f).is_some());
+        let mut packet = [42; UDP_CAP];
+        assert_eq!(hop.report(None, &mut packet, UDP_CAP), UDP_CAP);
+        assert_eq!(packet, [42; UDP_CAP]);
+    }
+}

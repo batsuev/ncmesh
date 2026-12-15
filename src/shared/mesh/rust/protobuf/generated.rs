@@ -1221,6 +1221,8 @@ pub struct Forward<'a> {
     pub ttl: u32,
     pub circuit: &'a [u8],
     pub inner: &'a [u8],
+    pub via: &'a [u8],
+    pub tcp_mask: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1228,6 +1230,8 @@ struct RawForward {
     ttl: u32,
     circuit: Span,
     inner: Span,
+    via: Span,
+    tcp_mask: u32,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Forward(m: *mut RawForward, dst: *mut u8, cap: usize) -> usize;
@@ -1239,6 +1243,8 @@ impl<'a> Forward<'a> {
             ttl: self.ttl,
             circuit: self.circuit.into(),
             inner: self.inner.into(),
+            via: self.via.into(),
+            tcp_mask: self.tcp_mask,
         };
         write_message(&mut raw, mesh_pb_write_Forward)
     }
@@ -1251,6 +1257,8 @@ impl<'a> Forward<'a> {
             ttl: raw.ttl,
             circuit: raw.circuit.borrow(input)?,
             inner: raw.inner.borrow(input)?,
+            via: raw.via.borrow(input)?,
+            tcp_mask: raw.tcp_mask,
         })
     }
 }
@@ -1262,6 +1270,8 @@ pub struct Trunk<'a> {
     pub source_slot: u32,
     pub destination_slot: u32,
     pub inner: &'a [u8],
+    pub via: &'a [u8],
+    pub tcp_mask: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1272,6 +1282,8 @@ struct RawTrunk {
     source_slot: u32,
     destination_slot: u32,
     inner: Span,
+    via: Span,
+    tcp_mask: u32,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Trunk(m: *mut RawTrunk, dst: *mut u8, cap: usize) -> usize;
@@ -1286,6 +1298,8 @@ impl<'a> Trunk<'a> {
             source_slot: self.source_slot,
             destination_slot: self.destination_slot,
             inner: self.inner.into(),
+            via: self.via.into(),
+            tcp_mask: self.tcp_mask,
         };
         write_message(&mut raw, mesh_pb_write_Trunk)
     }
@@ -1301,6 +1315,8 @@ impl<'a> Trunk<'a> {
             source_slot: raw.source_slot,
             destination_slot: raw.destination_slot,
             inner: raw.inner.borrow(input)?,
+            via: raw.via.borrow(input)?,
+            tcp_mask: raw.tcp_mask,
         })
     }
 }

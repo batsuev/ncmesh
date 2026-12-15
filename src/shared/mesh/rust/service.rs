@@ -79,6 +79,12 @@ pub struct PeerStatus {
     pub is_initiator: bool,
     pub floor: u64,
     pub transport: Option<TransportKind>,
+    /// Relay-reported inbound hops on this exact circuit, when available.
+    pub relay_trace: Option<crate::RelayTrace>,
+    /// Last completed challenge pair for the selected path. An unanswered
+    /// probe contributes to loss but does not invent an RTT.
+    pub rtt_ms: Option<u64>,
+    pub loss_bp: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -528,7 +534,7 @@ struct PathMeasurements {
     relay_turn: bool,
     round: Option<PathRound>,
     confirming: Option<(EncodedPath, EncodedPath)>,
-    loss: Vec<(EncodedPath, ProbeLoss)>,
+    loss: Vec<(EncodedPath, ProbeLoss, Option<u64>)>,
 }
 
 impl PathMeasurements {
@@ -573,14 +579,19 @@ impl PathMeasurements {
     }
 
     fn observe(&mut self, sample: &PathSample) -> u32 {
-        let index = match self.loss.iter().position(|(path, _)| *path == sample.path) {
+        let index = match self
+            .loss
+            .iter()
+            .position(|(path, _, _)| *path == sample.path)
+        {
             Some(i) => i,
             None => {
-                self.loss.push((sample.path, ProbeLoss::default()));
+                self.loss.push((sample.path, ProbeLoss::default(), None));
                 self.loss.len() - 1
             }
         };
-        let loss = &mut self.loss[index].1;
+        let (_, loss, rtt) = &mut self.loss[index];
+        *rtt = sample.rtt_ms;
         loss.observe(sample.rtt_ms.is_some());
         loss.score_ms(sample.rtt_ms.unwrap_or(PATH_SAMPLE_TIMEOUT_MS) as u32)
     }
@@ -662,6 +673,7 @@ struct PeerRuntime {
     reassembler: MessageReassembler,
     attempt_counter: usize,
     direct_attempt: usize,
+    trace: Option<(EncodedPath, crate::RelayTrace)>,
     measurements: PathMeasurements,
     last_inbound_ms: u64,
     last_keepalive_probe_ms: u64,
@@ -1327,6 +1339,7 @@ impl MeshService {
                 reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
                 attempt_counter: 0,
                 direct_attempt: 0,
+                trace: None,
                 measurements: PathMeasurements::default(),
                 last_inbound_ms: now_init,
                 last_keepalive_probe_ms: 0,
@@ -1401,6 +1414,7 @@ impl MeshService {
                     reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
                     attempt_counter: 0,
                     direct_attempt: 0,
+                    trace: None,
                     measurements: PathMeasurements::default(),
                     last_inbound_ms: now_init,
                     last_keepalive_probe_ms: 0,
@@ -1873,6 +1887,27 @@ impl MeshService {
         }
     }
 
+    fn status(&self, idx: usize) -> PeerStatus {
+        let p = &self.peers[idx];
+        let connected = self.hub.link_is_connected(idx).unwrap_or(false);
+        let path = self.hub.route(idx).ok().flatten().filter(|_| connected);
+        let quality = p
+            .measurements
+            .loss
+            .iter()
+            .find(|(r, _, _)| Some(*r) == path);
+        PeerStatus {
+            peer_id: p.peer_id,
+            connected,
+            is_initiator: self.hub.link_is_a(idx).unwrap_or(false),
+            floor: self.hub.link_floor(idx).unwrap_or(1),
+            transport: self.classify_transport(idx),
+            relay_trace: p.trace.filter(|(r, _)| Some(*r) == path).map(|(_, t)| t),
+            rtt_ms: quality.and_then(|(_, _, ms)| *ms),
+            loss_bp: quality.map(|(_, loss, _)| loss.basis_points()),
+        }
+    }
+
     fn classify_transport(&self, peer_idx: usize) -> Option<TransportKind> {
         let path = self.hub.route(peer_idx).ok().flatten()?;
         let dec = path.decode().ok()?;
@@ -2288,6 +2323,7 @@ impl MeshService {
             reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
             attempt_counter: 0,
             direct_attempt: 0,
+            trace: None,
             measurements: PathMeasurements::default(),
             last_inbound_ms: now,
             last_keepalive_probe_ms: 0,
@@ -2866,7 +2902,7 @@ impl MeshService {
         tracker.expire_round(now);
         tracker
             .loss
-            .retain(|(path, _)| *path == active || alternatives.contains(path));
+            .retain(|(path, _, _)| *path == active || alternatives.contains(path));
         let Some(alternate) = tracker.next_alternate(active, &alternatives, direct_count) else {
             return;
         };
@@ -3184,7 +3220,8 @@ impl MeshService {
                     if let Some(ekind) = EnrollDatagramKind::classify(inner) {
                         self.handle_enroll_packet(inner, &in_path, ekind, now).await;
                     } else {
-                        self.handle_session_packet(inner, &in_path, now).await;
+                        self.handle_session_packet(inner, &in_path, Some(raw), now)
+                            .await;
                     }
                 }
             }
@@ -3242,7 +3279,13 @@ impl MeshService {
         Ok(())
     }
 
-    async fn handle_session_packet(&mut self, datagram: &[u8], in_path: &EncodedPath, now: u64) {
+    async fn handle_session_packet(
+        &mut self,
+        datagram: &[u8],
+        in_path: &EncodedPath,
+        forward: Option<&[u8]>,
+        now: u64,
+    ) {
         let record_meta = record_wire_meta(datagram).ok();
         let mut pt = [0u8; RECORD_MAX_PLAINTEXT];
         let mut reply = [0u8; 160];
@@ -3278,6 +3321,22 @@ impl MeshService {
         }
 
         if let Some(idx) = outcome.peer_index {
+            // A stale session or a probe on a standby circuit must never
+            // replace the trace of the currently selected route.
+            let changed = matches!(outcome.event, LinkEvent::Connected | LinkEvent::Migrated);
+            if changed {
+                self.peers[idx].trace = None;
+            }
+            if (changed || outcome.on_current_session)
+                && record_meta.is_some()
+                && datagram.len() <= 256
+                && let Some(raw) = forward
+                && self.hub.route(idx).ok().flatten().as_ref() == Some(in_path)
+            {
+                self.peers[idx].trace =
+                    crate::RelayTrace::from_forward(raw).map(|trace| (*in_path, trace));
+            }
+
             // Sample traffic never counts as active-path liveness or adds address hints.
             if let LinkEvent::Data(n) = outcome.event
                 && let Some(sample) = crate::protobuf::PathSample::read(&pt[..n])
@@ -3693,29 +3752,14 @@ impl MeshService {
             Command::PeerStatus { peer_id, resp } => {
                 self.reap_expired_provisional_peers(now);
                 self.poll_all_peers(now).await;
-                let status = self.peer_by_id.get(&peer_id).map(|&idx| PeerStatus {
-                    peer_id,
-                    connected: self.hub.link_is_connected(idx).unwrap_or(false),
-                    is_initiator: self.hub.link_is_a(idx).unwrap_or(false),
-                    floor: self.hub.link_floor(idx).unwrap_or(1),
-                    transport: self.classify_transport(idx),
-                });
+                let status = self.peer_by_id.get(&peer_id).map(|&idx| self.status(idx));
                 let _ = resp.send(status);
                 false
             }
             Command::AllStatuses { resp } => {
                 self.reap_expired_provisional_peers(now);
                 self.poll_all_peers(now).await;
-                let mut out = Vec::with_capacity(self.peers.len());
-                for (idx, p) in self.peers.iter().enumerate() {
-                    out.push(PeerStatus {
-                        peer_id: p.peer_id,
-                        connected: self.hub.link_is_connected(idx).unwrap_or(false),
-                        is_initiator: self.hub.link_is_a(idx).unwrap_or(false),
-                        floor: self.hub.link_floor(idx).unwrap_or(1),
-                        transport: self.classify_transport(idx),
-                    });
-                }
+                let out = (0..self.peers.len()).map(|idx| self.status(idx)).collect();
                 let _ = resp.send(out);
                 false
             }
@@ -3786,7 +3830,7 @@ impl MeshService {
                             if let Some(ekind) = EnrollDatagramKind::classify(pkt) {
                                 self.handle_enroll_packet(pkt, &in_path, ekind, t).await;
                             } else {
-                                self.handle_session_packet(pkt, &in_path, t).await;
+                                self.handle_session_packet(pkt, &in_path, None, t).await;
                             }
                         }
                     }

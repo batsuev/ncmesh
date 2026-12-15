@@ -530,6 +530,8 @@ class Forward:
     ttl: int = 0
     circuit: typing.Optional[bytes] = None
     inner: typing.Optional[bytes] = None
+    via: typing.Optional[bytes] = None
+    tcp_mask: int = 0
 
     def calc_protobuf_size(self) -> int:
         res = 0
@@ -543,6 +545,12 @@ class Forward:
             bytes_len = len(self.inner)
             bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
             res += 1 + bytes_len_size + bytes_len
+        if self.via is not None and len(self.via) > 0:
+            bytes_len = len(self.via)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        if self.tcp_mask != 0:
+            res += 1 + gremlin.sizes.size_varint(self.tcp_mask)
         return res
 
     def encode(self) -> bytes:
@@ -561,6 +569,10 @@ class Forward:
             target.append_bytes(b'\x12', self.circuit)
         if self.inner is not None and len(self.inner) > 0:
             target.append_bytes(b'\x1a', self.inner)
+        if self.via is not None and len(self.via) > 0:
+            target.append_bytes(b'"', self.via)
+        if self.tcp_mask != 0:
+            target.append_uint32(b'(', self.tcp_mask)
 
 
 class ForwardReader:
@@ -568,6 +580,8 @@ class ForwardReader:
         self._ttl: int = 0
         self._circuit: typing.Optional[memoryview] = None
         self._inner: typing.Optional[memoryview] = None
+        self._via: typing.Optional[memoryview] = None
+        self._tcp_mask: int = 0
 
         if not src:
             return
@@ -589,6 +603,14 @@ class ForwardReader:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
                     self._inner = result.value
+                case 4:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._via = result.value
+                case 5:
+                    result = self._buf.read_uint32(offset)
+                    offset += result.size
+                    self._tcp_mask = result.value
                 case _:
                     offset = self._buf.skip_data(offset, tag.wire)
 
@@ -601,6 +623,12 @@ class ForwardReader:
     def get_inner(self) -> memoryview:
         return self._inner if self._inner is not None else memoryview(b'')
 
+    def get_via(self) -> memoryview:
+        return self._via if self._via is not None else memoryview(b'')
+
+    def get_tcp_mask(self) -> int:
+        return self._tcp_mask
+
 
 @dataclasses.dataclass
 class Trunk:
@@ -611,6 +639,8 @@ class Trunk:
     source_slot: int = 0
     destination_slot: int = 0
     inner: typing.Optional[bytes] = None
+    via: typing.Optional[bytes] = None
+    tcp_mask: int = 0
 
     def calc_protobuf_size(self) -> int:
         res = 0
@@ -632,6 +662,12 @@ class Trunk:
             bytes_len = len(self.inner)
             bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
             res += 1 + bytes_len_size + bytes_len
+        if self.via is not None and len(self.via) > 0:
+            bytes_len = len(self.via)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        if self.tcp_mask != 0:
+            res += 1 + gremlin.sizes.size_varint(self.tcp_mask)
         return res
 
     def encode(self) -> bytes:
@@ -656,6 +692,10 @@ class Trunk:
             target.append_uint32(b'(', self.destination_slot)
         if self.inner is not None and len(self.inner) > 0:
             target.append_bytes(b'2', self.inner)
+        if self.via is not None and len(self.via) > 0:
+            target.append_bytes(b':', self.via)
+        if self.tcp_mask != 0:
+            target.append_uint32(b'@', self.tcp_mask)
 
 
 class TrunkReader:
@@ -666,6 +706,8 @@ class TrunkReader:
         self._source_slot: int = 0
         self._destination_slot: int = 0
         self._inner: typing.Optional[memoryview] = None
+        self._via: typing.Optional[memoryview] = None
+        self._tcp_mask: int = 0
 
         if not src:
             return
@@ -699,6 +741,14 @@ class TrunkReader:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
                     self._inner = result.value
+                case 7:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._via = result.value
+                case 8:
+                    result = self._buf.read_uint32(offset)
+                    offset += result.size
+                    self._tcp_mask = result.value
                 case _:
                     offset = self._buf.skip_data(offset, tag.wire)
 
@@ -719,6 +769,12 @@ class TrunkReader:
 
     def get_inner(self) -> memoryview:
         return self._inner if self._inner is not None else memoryview(b'')
+
+    def get_via(self) -> memoryview:
+        return self._via if self._via is not None else memoryview(b'')
+
+    def get_tcp_mask(self) -> int:
+        return self._tcp_mask
 
 
 @dataclasses.dataclass

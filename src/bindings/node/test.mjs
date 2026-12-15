@@ -155,6 +155,9 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
     const statuses = await cockpit.peerStatuses();
     assert.equal(statuses.length, 1);
     assert.equal(statuses[0].connected, true);
+    assert.equal(statuses[0].relayHops.length, 1);
+    assert.match(statuses[0].relayHops[0].id, /^[0-9a-f]{16}$/);
+    assert.equal(statuses[0].relayHops[0].incoming, "udp");
     assert.ok(statuses[0].transport.startsWith('relay-udp:'), `got ${statuses[0].transport}`);
 
     // Stream 1 MiB over PORT_WEB loopback proxy and 256 KiB over PORT_NORMFS concurrently!

@@ -1111,7 +1111,38 @@ pub struct RelaySlotSnapshot {
     pub report_path: bool,
 }
 
+/// One budget per authenticated immediate neighbor, independent of the
+/// source circuit claimed inside a forwarded packet.
+pub struct TrunkBudget {
+    packets: sys::mesh_rate_bucket,
+    bytes: sys::mesh_rate_bucket,
+}
+
 impl RelayState {
+    pub fn trunk_budget(&self, now: u64) -> TrunkBudget {
+        let init = |cap, rate| unsafe {
+            let mut bucket = std::mem::MaybeUninit::uninit();
+            sys::mesh_rate_bucket_init(bucket.as_mut_ptr(), cap, rate, now);
+            bucket.assume_init()
+        };
+        TrunkBudget {
+            packets: init(self.relay.slot_pkt_cap, self.relay.slot_pkt_per_ms),
+            bytes: init(self.relay.slot_byte_cap, self.relay.slot_byte_per_ms),
+        }
+    }
+
+    /// Apply the per-circuit allowance to the whole neighbor first, then
+    /// charge the same global counters as locally originated forwards.
+    pub fn charge_trunk(&mut self, neighbor: &mut TrunkBudget, bytes: u32, now: u64) -> bool {
+        let take = |bucket: &mut sys::mesh_rate_bucket, cost| unsafe {
+            sys::mesh_rate_bucket_take(bucket, cost, now) == sys::MESH_OK
+        };
+        take(&mut neighbor.packets, sys::MESH_RELAY_PKT_COST)
+            && take(&mut neighbor.bytes, bytes)
+            && take(&mut self.relay.total_pkts, sys::MESH_RELAY_PKT_COST)
+            && take(&mut self.relay.total_bytes, bytes)
+    }
+
     pub fn new(
         slot_count: u32,
         per_ip: u32,
@@ -2405,6 +2436,38 @@ impl Drop for Hub {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trunk_budgets_limit_each_neighbor_and_share_global_counters() {
+        let mut relay = RelayState::new(4, 4, 64, 1, 0).unwrap();
+        relay
+            .set_limits(RelayRateLimits::from_mbps_and_pps(0, 10, 0, 100), 0)
+            .unwrap();
+        let mut a = relay.trunk_budget(0);
+        let mut b = relay.trunk_budget(0);
+        // 8-packet minimum burst per neighbor, 10 packets total.
+        assert_eq!(
+            (0..30)
+                .filter(|_| relay.charge_trunk(&mut a, 100, 0))
+                .count(),
+            8
+        );
+        assert!(relay.charge_trunk(&mut b, 100, 0));
+        assert!(relay.charge_trunk(&mut b, 100, 0));
+        assert!(!relay.charge_trunk(&mut b, 100, 0));
+        assert_eq!(relay.relay.total_pkts.tokens, 0);
+        assert!(relay.charge_trunk(&mut a, 100, 100));
+        relay
+            .set_limits(RelayRateLimits::from_mbps_and_pps(0, 0, 1, 0), 100)
+            .unwrap();
+        let mut a = relay.trunk_budget(100);
+        assert_eq!(
+            (0..70)
+                .filter(|_| relay.charge_trunk(&mut a, 1024, 100))
+                .count(),
+            64
+        );
+    }
+
     use super::*;
 
     #[test]

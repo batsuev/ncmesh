@@ -43,6 +43,13 @@ _Static_assert(_Generic(&mesh_relay_peers_nonce,
                         mesh_status (*)(const uint8_t *, uint32_t, uint8_t *): 1, default: 0),
                "Peers nonce ABI");
 
+_Static_assert(_Generic(&mesh_rate_bucket_init,
+                        void (*)(mesh_rate_bucket *, uint32_t, uint32_t, uint64_t): 1, default: 0),
+               "rate bucket initialization ABI");
+_Static_assert(_Generic(&mesh_rate_bucket_take,
+                        mesh_status (*)(mesh_rate_bucket *, uint32_t, uint64_t): 1, default: 0),
+               "rate bucket charge ABI");
+
 size_t mesh_ffi_sizeof_path(void) { return sizeof(mesh_path); }
 size_t mesh_ffi_alignof_path(void) { return _Alignof(mesh_path); }
 

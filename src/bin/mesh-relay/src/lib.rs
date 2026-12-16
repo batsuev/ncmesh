@@ -269,6 +269,7 @@ pub struct RelayServer {
     out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
     state: RelayState,
     federation: FederationEngine,
+    trunk_budgets: HashMap<NodeId, ncmesh::TrunkBudget>,
     bridges: BridgeTable,
     pending_bind_lookups: Vec<PendingBindLookup>,
     clock: Arc<MonotonicClock>,
@@ -641,6 +642,7 @@ impl RelayServer {
             out_tcp_in_rx: Some(out_tcp_in_rx),
             state,
             federation,
+            trunk_budgets: HashMap::new(),
             bridges: BridgeTable::new(),
             pending_bind_lookups: Vec::new(),
             clock,
@@ -965,6 +967,14 @@ impl RelayServer {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let budget = self
+            .trunk_budgets
+            .entry(neighbor)
+            .or_insert_with(|| self.state.trunk_budget(now));
+        if !self.state.charge_trunk(budget, datagram.len() as u32, now) {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let dst_short = hdr.dst_relay;
         if dst_short != self.federation.local_short_id() {
             // Zero-per-flow-state intermediate transit relay step (`hop_ttl >= 2` proved in C11).
@@ -1246,6 +1256,8 @@ impl RelayServer {
         self.bridges.prune(now);
         let live = self.collect_live_local_clients(now);
         self.federation.on_tick(&live, now);
+        self.trunk_budgets
+            .retain(|id, _| self.federation.has_neighbor(id));
         self.flush_federation_io(now).await;
     }
 

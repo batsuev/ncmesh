@@ -779,6 +779,8 @@ unsafe extern "C" {
         now: u64,
     ) -> mesh_status;
 
+    pub fn mesh_rate_bucket_init(b: *mut mesh_rate_bucket, capacity: u32, refill: u32, now: u64);
+    pub fn mesh_rate_bucket_take(b: *mut mesh_rate_bucket, cost: u32, now: u64) -> mesh_status;
     pub fn mesh_relay_charge_path(
         r: *mut mesh_relay,
         slots: *mut mesh_relay_slot,

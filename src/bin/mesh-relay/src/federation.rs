@@ -713,6 +713,10 @@ impl FederationEngine {
         self.neighbor_id(ep).is_some()
     }
 
+    pub(crate) fn has_neighbor(&self, id: &NodeId) -> bool {
+        self.neighbors.contains_key(id)
+    }
+
     pub(crate) fn neighbor_id(&self, ep: TrunkEndpoint) -> Option<NodeId> {
         let canon = TrunkEndpoint {
             addr: canonicalize_socket_addr(ep.addr),

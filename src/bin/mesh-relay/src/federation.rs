@@ -435,30 +435,27 @@ impl BridgeTable {
     where
         F: Fn(&CircuitId) -> bool,
     {
-        self.prune(now_ms);
         let fallback_direct =
             direct_addr.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1));
         let key = (remote_relay, remote_slot);
         if let Some(&existing_vcid) = self.by_target.get(&key)
             && let Some(entry) = self.by_vcid.get_mut(&existing_vcid)
         {
-            entry.expires_ms = now_ms.saturating_add(BRIDGE_TTL_MS);
-            if direct_addr.is_some() {
-                entry.direct_addr = fallback_direct;
+            if now_ms < entry.expires_ms {
+                entry.expires_ms = now_ms.saturating_add(BRIDGE_TTL_MS);
+                if let Some(addr) = direct_addr {
+                    entry.direct_addr = addr;
+                }
+                return Some(*entry);
             }
-            return Some(*entry);
+            self.by_vcid.remove(&existing_vcid);
+            self.by_target.remove(&key);
         }
 
-        if self.by_vcid.len() >= MAX_BRIDGES
-            && let Some(oldest_vcid) = self
-                .by_vcid
-                .iter()
-                .min_by_key(|(_, v)| v.expires_ms)
-                .map(|(k, _)| *k)
-            && let Some(removed) = self.by_vcid.remove(&oldest_vcid)
-        {
-            self.by_target
-                .remove(&(removed.remote_relay, removed.remote_slot));
+        // The maintenance tick collects other expired entries. Don't let
+        // new targets evict live return paths or force a scan at capacity.
+        if self.by_vcid.len() >= MAX_BRIDGES {
+            return None;
         }
 
         let mut raw = [0u8; 16];
@@ -2347,6 +2344,29 @@ fn derive_trunk_keys(
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn bridge_hit_only_refreshes_the_matching_target() {
+        let mut table = BridgeTable::new();
+        let relay = [1; RELAY_SHORT_ID_SIZE];
+        let first = table.get_or_insert(relay, 1, None, 0, |_| false).unwrap();
+        let second = table.get_or_insert(relay, 2, None, 1, |_| false).unwrap();
+        let addr = "127.0.0.1:42".parse().unwrap();
+        let hit = table
+            .get_or_insert(relay, 2, Some(addr), BRIDGE_TTL_MS, |_| false)
+            .unwrap();
+        assert_eq!(hit.vcid, second.vcid);
+        assert_eq!(table.by_vcid[&hit.vcid].direct_addr, addr);
+        assert!(table.by_vcid.contains_key(&first.vcid));
+        let replacement = table
+            .get_or_insert(relay, 1, None, BRIDGE_TTL_MS, |_| false)
+            .unwrap();
+        assert_ne!(replacement.vcid, first.vcid);
+        assert!(!table.by_vcid.contains_key(&first.vcid));
+        assert_eq!(table.by_target[&(relay, 1)], replacement.vcid);
+        table.prune(2 * BRIDGE_TTL_MS);
+        assert!(table.by_vcid.is_empty() && table.by_target.is_empty());
+    }
 
     #[test]
     fn rotated_seeds_drop_old_trunks_and_preserve_unchanged_transports() {

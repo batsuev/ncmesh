@@ -841,6 +841,7 @@ struct RawBind {
     struct gremlin_bytes generation;
     struct gremlin_bytes tag;
     struct gremlin_bytes peer;
+    uint32_t reports;
 };
 /*@ requires \valid_read(src);
     requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
@@ -851,6 +852,7 @@ size_t mesh_pb_write_Bind(struct RawBind *src,uint8_t *dst,size_t cap) {
     m.generation=src->generation;
     m.tag=src->tag;
     m.peer=src->peer;
+    m.reports=src->reports;
     wire_Packet p={.bind=&m};
     size_t n=wire_Packet_size(&p);
     if(dst==NULL || n>cap) return n;
@@ -866,6 +868,7 @@ bool mesh_pb_read_Bind(struct RawBind *dst,const uint8_t *src,size_t len) {
     dst->generation=r.generation;
     dst->tag=r.tag;
     dst->peer=r.peer;
+    dst->reports=r.reports;
     return true;
 }
 struct RawForward {

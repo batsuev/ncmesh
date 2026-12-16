@@ -10,6 +10,10 @@ import enum as enum
 
 
 # enums
+class RelayReports(enum.IntEnum):
+    RELAY_REPORTS_NONE = 0
+    RELAY_REPORTS_PATH = 1
+
 class KeyPart(enum.IntEnum):
     KEY_PART_UNSPECIFIED = 0
     KEY_PART_FIRST = 1
@@ -200,6 +204,7 @@ class Bind:
     generation: typing.Optional[bytes] = None
     tag: typing.Optional[bytes] = None
     peer: typing.Optional[bytes] = None
+    reports: RelayReports = RelayReports(0)
 
     def calc_protobuf_size(self) -> int:
         res = 0
@@ -223,6 +228,8 @@ class Bind:
             bytes_len = len(self.peer)
             bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
             res += 1 + bytes_len_size + bytes_len
+        if self.reports != RelayReports(0):
+            res += 1 + (((self.reports.value | 1).bit_length() + 6) // 7)
         return res
 
     def encode(self) -> bytes:
@@ -245,6 +252,8 @@ class Bind:
             target.append_bytes(b'"', self.tag)
         if self.peer is not None and len(self.peer) > 0:
             target.append_bytes(b'*', self.peer)
+        if self.reports != RelayReports(0):
+            target.append_int32(b'0', self.reports.value)
 
 
 class BindReader:
@@ -254,6 +263,7 @@ class BindReader:
         self._generation: typing.Optional[memoryview] = None
         self._tag: typing.Optional[memoryview] = None
         self._peer: typing.Optional[memoryview] = None
+        self._reports: RelayReports = RelayReports(0)
 
         if not src:
             return
@@ -283,6 +293,10 @@ class BindReader:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
                     self._peer = result.value
+                case 6:
+                    result = self._buf.read_int32(offset)
+                    offset += result.size
+                    self._reports = RelayReports(result.value)
                 case _:
                     offset = self._buf.skip_data(offset, tag.wire)
 
@@ -300,6 +314,9 @@ class BindReader:
 
     def get_peer(self) -> memoryview:
         return self._peer if self._peer is not None else memoryview(b'')
+
+    def get_reports(self) -> RelayReports:
+        return self._reports
 
 
 @dataclasses.dataclass

@@ -1021,7 +1021,13 @@ impl RelayServer {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let wlen = hop.report(previous, tx_buf, wlen);
+        // The exit knows the recipient's Bind preference. Trunks retain the
+        // prefix even when the sender did not request reports for itself.
+        let wlen = if dst_slot.report_path {
+            hop.report(previous, tx_buf, wlen)
+        } else {
+            wlen
+        };
         self.send_to_listener_client(
             target_listener,
             decoded_dst.remote,

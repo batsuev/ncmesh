@@ -29,6 +29,7 @@ pub const RECORD_MAX_PLAINTEXT: usize = sys::MESH_RECORD_MAX_PLAINTEXT;
 pub const DATA_HEADER_SIZE: usize = sys::MESH_DATA_HEADER_SIZE;
 pub const RELAY_HELLO_SIZE: usize = sys::MESH_RELAY_HELLO_SIZE;
 pub const RELAY_BIND_SIZE: usize = sys::MESH_RELAY_BIND_SIZE;
+pub const RELAY_BIND_REPORT_SIZE: usize = sys::MESH_RELAY_BIND_REPORT_SIZE;
 pub const RELAY_FORWARD_HEADER_SIZE: usize = sys::MESH_RELAY_FORWARD_HEADER_SIZE;
 pub const RELAY_MAX_INNER: usize = sys::MESH_RELAY_MAX_INNER;
 pub const RELAY_MAX_HOPS: u8 = sys::MESH_RELAY_MAX_HOPS;
@@ -748,6 +749,32 @@ pub fn relay_bind_encode(
     }
 }
 
+/// Request inbound hop reports only when the relay offers them. The returned
+/// slice is the whole datagram, including on relays with a fixed-size Bind.
+pub fn relay_bind_request_reports<'a>(
+    challenge: &[u8],
+    node_id: &NodeId,
+    nonce: &[u8; sys::MESH_RELAY_NONCE_SIZE],
+    peer_id: &NodeId,
+    out: &'a mut [u8; RELAY_BIND_REPORT_SIZE],
+) -> Result<&'a [u8], MeshError> {
+    let len = u32::try_from(challenge.len()).map_err(|_| MeshError::Rejected)?;
+    let written = unsafe {
+        sys::mesh_relay_bind_request_reports(
+            out.as_mut_ptr(),
+            challenge.as_ptr(),
+            len,
+            node_id.0.as_ptr(),
+            nonce.as_ptr(),
+            peer_id.0.as_ptr(),
+        )
+    } as usize;
+    match written {
+        RELAY_BIND_SIZE | RELAY_BIND_REPORT_SIZE => Ok(&out[..written]),
+        _ => Err(MeshError::Rejected),
+    }
+}
+
 pub fn relay_peers_decode(
     datagram: &[u8],
     expected_nonce: &[u8; sys::MESH_RELAY_NONCE_SIZE],
@@ -1074,6 +1101,7 @@ pub struct RelaySlotSnapshot {
     pub direct_addr: SocketAddr,
     pub client_path: EncodedPath,
     pub expires_ms: u64,
+    pub report_path: bool,
 }
 
 impl RelayState {
@@ -1200,6 +1228,7 @@ impl RelayState {
             direct_addr,
             client_path,
             expires_ms: s.expires,
+            report_path: s.report_path != 0,
         })
     }
 
@@ -2476,7 +2505,7 @@ mod tests {
                 ]
             );
 
-            let mut slot_offs = [0usize; 7];
+            let mut slot_offs = [0usize; 8];
             sys::mesh_ffi_relay_slot_offsets(slot_offs.as_mut_ptr());
             assert_eq!(
                 slot_offs,
@@ -2488,6 +2517,7 @@ mod tests {
                     std::mem::offset_of!(sys::mesh_relay_slot, node_id),
                     std::mem::offset_of!(sys::mesh_relay_slot, fwd_pkts),
                     std::mem::offset_of!(sys::mesh_relay_slot, fwd_bytes),
+                    std::mem::offset_of!(sys::mesh_relay_slot, report_path),
                 ]
             );
 

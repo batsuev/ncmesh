@@ -122,12 +122,19 @@ TCP link. The local transport supplies the last link and nearest relay
 address. The return route can differ. The Go, Python and Node bindings
 expose this list as `RelayHops`, `relay_hops` and `relayHops`.
 
+A relay advertises support in the high bit of the cookie generation. The
+client echoes the generation and requests reports in its own Bind. That
+preference applies to deliveries to this circuit until the next Bind or
+expiry. Clients can connect through relays without this capability, and
+receivers that omit the request get the original Forward fields only.
+
 Relays attach reports only to READY, READY_ACK, PATH_CHALLENGE and
 PATH_RESPONSE. Application data and stream ACKs carry zero trace bytes.
 A busy circuit can change routes without changing its endpoints. The Rust
 peer sends a path check after 10 seconds without a report, or 15 seconds
 on the other side. Go already checks the active path. The receiver uses
-a report only on the active circuit after authenticating the inner record. A missing, incomplete or malformed report leaves the path unknown.
+a report only on the active circuit after authenticating the inner record.
+A missing, incomplete or malformed report leaves the path unknown.
 Relays can misreport their own path. These IDs are for diagnostics and
 carry no authority. The additional fields leave the four handshake flights and
 the 1,200-byte limit unchanged.
@@ -301,7 +308,12 @@ activated even if session keys leak. `proofs/relay.spthy` models relay
 cookie-gated relay binding, `node_id` squatting, poisoned discovery responses
 and relay-to-direct path upgrades, proving relay return-routability, session
 authentication and secrecy over an untrusted relay, and off-path victim safety
-under poisoned discovery. `proofs/lifecycle.spthy` models sequence-floor
+under poisoned discovery. It checks that an accepted Bind uses an issued
+cookie generation. The network can change the reporting preference on a
+valid Bind because the relay issued its cookie before the client chose
+that preference. This can suppress reports or disrupt delivery to a client
+that expects fixed fields. Neither choice authenticates the peer.
+`proofs/lifecycle.spthy` models sequence-floor
 anti-rollback, node-wide multi-key AEAD verification horizons, and suspend-aware
 session expiry. `proofs/enroll.spthy` models `.crypto_seed` subkey isolation
 against compromise of another signing subkey, enrollment cookie

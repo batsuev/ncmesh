@@ -2173,6 +2173,7 @@ mesh_status mesh_hub_receive(mesh_node *n, mesh_link *links, uint32_t count,
 #define MESH_RELAY_NONCE_SIZE 16u
 #define MESH_RELAY_HELLO_SIZE 131u
 #define MESH_RELAY_BIND_SIZE 181u
+#define MESH_RELAY_BIND_REPORT_SIZE 183u
 #define MESH_RELAY_MAX_CANDIDATES 4u
 #define MESH_RELAY_PEERS_MAX_SIZE 320u
 #define MESH_RELAY_FORWARD_HEADER_SIZE 26u
@@ -2226,6 +2227,7 @@ typedef struct {
     uint8_t path[MESH_PATH_MAX_SIZE];
     mesh_rate_bucket fwd_pkts;
     mesh_rate_bucket fwd_bytes;
+    uint8_t report_path;
 } mesh_relay_slot;
 
 typedef struct {
@@ -2315,6 +2317,27 @@ mesh_status mesh_relay_bind_encode(uint8_t *out, const uint8_t *challenge,
                                    const uint8_t *node_id,
                                    const uint8_t *nonce,
                                    const uint8_t *peer_id);
+
+/* Requests inbound hop reports on relays that advertise support. Returns
+   the actual BIND datagram size, or zero on an invalid CHALLENGE. */
+/*@ requires \valid(out + (0 .. MESH_RELAY_BIND_REPORT_SIZE - 1));
+    requires \valid_read(challenge + (0 .. challenge_len - 1));
+    requires \valid_read(node_id + (0 .. MESH_ID_SIZE - 1));
+    requires \valid_read(nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
+    requires \valid_read(peer_id + (0 .. MESH_ID_SIZE - 1));
+    requires \separated(out + (0 .. MESH_RELAY_BIND_REPORT_SIZE - 1),
+                        challenge + (0 .. challenge_len - 1),
+                        node_id + (0 .. MESH_ID_SIZE - 1),
+                        nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1),
+                        peer_id + (0 .. MESH_ID_SIZE - 1));
+    assigns out[0 .. MESH_RELAY_BIND_REPORT_SIZE - 1];
+    ensures \result == 0 || \result == MESH_RELAY_BIND_SIZE ||
+            \result == MESH_RELAY_BIND_REPORT_SIZE; */
+uint32_t mesh_relay_bind_request_reports(uint8_t *out, const uint8_t *challenge,
+                                         uint32_t challenge_len,
+                                         const uint8_t *node_id,
+                                         const uint8_t *nonce,
+                                         const uint8_t *peer_id);
 
 /* Decodes a PEERS reply matching `expected_nonce`. */
 /*@ requires \valid_read(d + (0 .. len - 1));

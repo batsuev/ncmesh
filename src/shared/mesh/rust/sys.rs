@@ -66,6 +66,7 @@ pub const MESH_RELAY_CIRCUIT_SIZE: usize = 16;
 pub const MESH_RELAY_NONCE_SIZE: usize = 16;
 pub const MESH_RELAY_HELLO_SIZE: usize = 131;
 pub const MESH_RELAY_BIND_SIZE: usize = 181;
+pub const MESH_RELAY_BIND_REPORT_SIZE: usize = 183;
 pub const MESH_RELAY_MAX_CANDIDATES: usize = 4;
 pub const MESH_RELAY_PEERS_MAX_SIZE: usize = 320;
 pub const MESH_RELAY_FORWARD_HEADER_SIZE: usize = 26;
@@ -401,6 +402,7 @@ pub struct mesh_relay_slot {
     pub path: [u8; MESH_PATH_MAX_SIZE],
     pub fwd_pkts: mesh_rate_bucket,
     pub fwd_bytes: mesh_rate_bucket,
+    pub report_path: u8,
 }
 
 #[repr(C)]
@@ -651,6 +653,15 @@ unsafe extern "C" {
         nonce: *const u8,
         peer_id: *const u8,
     ) -> mesh_status;
+
+    pub fn mesh_relay_bind_request_reports(
+        out: *mut u8,
+        challenge: *const u8,
+        challenge_len: u32,
+        node_id: *const u8,
+        nonce: *const u8,
+        peer_id: *const u8,
+    ) -> u32;
 
     pub fn mesh_relay_peers_decode(
         d: *const u8,

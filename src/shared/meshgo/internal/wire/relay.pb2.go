@@ -5,6 +5,24 @@ package wire
 
 import gremlin "github.com/norma-core/norma-core/shared/gremlin_go"
 
+type RelayReports int32
+
+const (
+	RelayReports_RELAY_REPORTS_NONE RelayReports = 0
+	RelayReports_RELAY_REPORTS_PATH RelayReports = 1
+)
+
+func (e RelayReports) String() string {
+	switch e {
+	case RelayReports_RELAY_REPORTS_NONE:
+		return "RELAY_REPORTS_NONE"
+	case RelayReports_RELAY_REPORTS_PATH:
+		return "RELAY_REPORTS_PATH"
+	default:
+		return ""
+	}
+}
+
 type KeyPart int32
 
 const (
@@ -510,6 +528,7 @@ const (
 	wireBind_Generation gremlin.ProtoWireNumber = 3
 	wireBind_Tag        gremlin.ProtoWireNumber = 4
 	wireBind_Peer       gremlin.ProtoWireNumber = 5
+	wireBind_Reports    gremlin.ProtoWireNumber = 6
 )
 
 type BindReader struct {
@@ -520,18 +539,21 @@ type BindReader struct {
 	dataGeneration []byte
 	dataTag        []byte
 	dataPeer       []byte
+	dataReports    RelayReports
 
 	offsetNode       int
 	offsetNonce      int
 	offsetGeneration int
 	offsetTag        int
 	offsetPeer       int
+	offsetReports    int
 
 	parsedNode       bool
 	parsedNonce      bool
 	parsedGeneration bool
 	parsedTag        bool
 	parsedPeer       bool
+	parsedReports    bool
 }
 
 func NewBindReader() *BindReader {
@@ -653,6 +675,30 @@ func (m *BindReader) readPeer() []byte {
 	return entry
 }
 
+func (m *BindReader) GetReports() RelayReports {
+	if m == nil {
+		return 0
+	}
+	return m.readReports()
+}
+
+func (m *BindReader) readReports() RelayReports {
+	if m.parsedReports {
+		return m.dataReports
+	}
+	wOffset := m.offsetReports
+
+	var entry RelayReports
+	if wOffset > 0 {
+		rawEntry := m.buf.ReadInt32(wOffset)
+		entry = RelayReports(rawEntry)
+	}
+
+	m.dataReports = entry
+	m.parsedReports = true
+	return entry
+}
+
 func (m *BindReader) Unmarshal(data []byte) error {
 	m.buf = gremlin.NewReader(data)
 	offset := 0
@@ -674,6 +720,8 @@ func (m *BindReader) Unmarshal(data []byte) error {
 			m.offsetTag = offset
 		case wireBind_Peer:
 			m.offsetPeer = offset
+		case wireBind_Reports:
+			m.offsetReports = offset
 		}
 
 		offset, err = m.buf.SkipData(offset, wire)
@@ -694,6 +742,7 @@ func (m *BindReader) ToStruct() *Bind {
 	res.Generation = m.GetGeneration()
 	res.Tag = m.GetTag()
 	res.Peer = m.GetPeer()
+	res.Reports = m.GetReports()
 
 	return res
 }
@@ -706,11 +755,12 @@ func (s *BindReader) SourceBytes() []byte {
 }
 
 type Bind struct {
-	Node       []byte `json:"node,omitempty"`
-	Nonce      []byte `json:"nonce,omitempty"`
-	Generation []byte `json:"generation,omitempty"`
-	Tag        []byte `json:"tag,omitempty"`
-	Peer       []byte `json:"peer,omitempty"`
+	Node       []byte       `json:"node,omitempty"`
+	Nonce      []byte       `json:"nonce,omitempty"`
+	Generation []byte       `json:"generation,omitempty"`
+	Tag        []byte       `json:"tag,omitempty"`
+	Peer       []byte       `json:"peer,omitempty"`
+	Reports    RelayReports `json:"reports,omitempty"`
 }
 
 func (s *Bind) Marshal() []byte {
@@ -746,6 +796,9 @@ func (s *Bind) MarshalTo(res *gremlin.Writer) {
 	if len(s.Peer) != 0 {
 		res.AppendBytes(wireBind_Peer, s.Peer)
 	}
+	if s.Reports != 0 {
+		res.AppendInt32(wireBind_Reports, int32(s.Reports))
+	}
 }
 
 func (s *Bind) Copy() *Bind {
@@ -758,6 +811,7 @@ func (s *Bind) Copy() *Bind {
 	res.Generation = s.Generation
 	res.Tag = s.Tag
 	res.Peer = s.Peer
+	res.Reports = s.Reports
 
 	return res
 }
@@ -800,6 +854,12 @@ func (s *Bind) XXX_PbContentSize() int {
 		var entrySize = 0
 		entrySize = gremlin.SizeBytes(s.Peer)
 		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireBind_Peer)
+		size += entrySize
+	}
+
+	if s.Reports != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeTag(wireBind_Reports) + gremlin.SizeInt32(int32(s.Reports))
 		size += entrySize
 	}
 

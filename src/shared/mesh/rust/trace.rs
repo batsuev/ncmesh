@@ -188,6 +188,153 @@ mod tests {
     use crate::{CircuitId, relay_forward_unwrap_ttl};
 
     #[test]
+    fn report_request_respects_the_offer_and_preserves_the_cookie() {
+        let node = crate::NodeId([1; 48]);
+        let peer = crate::NodeId([2; 48]);
+        let nonce = [4; 16];
+        let mut buf = [0; crate::RELAY_BIND_REPORT_SIZE];
+        for (generation, expected) in [
+            (1, protobuf::RELAY_REPORTS_NONE),
+            ((1u64 << 63) | 9, protobuf::RELAY_REPORTS_PATH),
+        ] {
+            let generation = generation.to_be_bytes();
+            let challenge = protobuf::Challenge {
+                node: &node.0,
+                nonce: &nonce,
+                generation: &generation,
+                tag: &[6; 48],
+            }
+            .encode();
+            assert_eq!(challenge.len(), crate::RELAY_HELLO_SIZE);
+            let bind =
+                crate::relay_bind_request_reports(&challenge, &node, &nonce, &peer, &mut buf)
+                    .unwrap();
+            let packet = protobuf::Bind::read(bind).unwrap();
+            assert_eq!(packet.reports, expected);
+            assert_eq!(packet.generation, generation);
+            assert_eq!(packet.tag, [6; 48]);
+            if expected == protobuf::RELAY_REPORTS_NONE {
+                let mut fixed = [0; crate::RELAY_BIND_SIZE];
+                crate::relay_bind_encode(&challenge, &node, &nonce, &peer, &mut fixed).unwrap();
+                assert_eq!(bind, fixed);
+            } else {
+                assert_eq!(bind.len(), crate::RELAY_BIND_REPORT_SIZE);
+            }
+            assert!(
+                crate::relay_bind_request_reports(&challenge, &node, &[8; 16], &peer, &mut buf)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn reports_follow_the_receiving_circuit_and_reset_on_renewal() {
+        use crate::{EncodedPath, NodeId, RelayState};
+        let mut relay = RelayState::new(2, 2, 20, 1, 1).unwrap();
+        let hop = RelayHop {
+            id: [5; 8],
+            tcp: true,
+        };
+        relay.set_trace_hop(hop);
+        let path = |port: u16| {
+            EncodedPath::from_sockets(
+                &[0x11; 16],
+                1,
+                "127.0.0.1:47620".parse().unwrap(),
+                ([127, 0, 0, 1], port).into(),
+                &[],
+            )
+            .unwrap()
+        };
+        let (a, b) = (path(50001), path(50002));
+        let bind = |relay: &mut RelayState, path: &EncodedPath, id, ask: bool, now: u64| {
+            let node = NodeId([id; 48]);
+            let nonce = [now as u8; 16];
+            let mut hello = [0; crate::RELAY_HELLO_SIZE];
+            crate::relay_hello_encode(&node, &nonce, &mut hello);
+            let mut challenge = [0; UDP_CAP];
+            let (len, _) = relay.receive(&hello, path, &mut challenge, now).unwrap();
+            let mut fixed = [0; crate::RELAY_BIND_SIZE];
+            let mut report = [0; crate::RELAY_BIND_REPORT_SIZE];
+            let request = if ask {
+                crate::relay_bind_request_reports(
+                    &challenge[..len],
+                    &node,
+                    &nonce,
+                    &NodeId::ZERO,
+                    &mut report,
+                )
+                .unwrap()
+            } else {
+                crate::relay_bind_encode(
+                    &challenge[..len],
+                    &node,
+                    &nonce,
+                    &NodeId::ZERO,
+                    &mut fixed,
+                )
+                .unwrap();
+                &fixed[..]
+            };
+            let mut reply = [0; UDP_CAP];
+            let (n, _) = relay.receive(request, path, &mut reply, now).unwrap();
+            let slot = relay.find_slot_by_path(path, now).unwrap();
+            assert_eq!(slot.report_path, ask);
+            assert_eq!(
+                slot.circuit_id,
+                crate::relay_peers_decode(&reply[..n], &nonce)
+                    .unwrap()
+                    .self_circuit
+            );
+            slot.circuit_id
+        };
+        let ca = bind(&mut relay, &a, 1, false, 1);
+        let cb = bind(&mut relay, &b, 2, true, 2);
+        let check = |relay: &mut RelayState,
+                     src: &EncodedPath,
+                     dst: CircuitId,
+                     sender: CircuitId,
+                     want: bool| {
+            let inner = Record {
+                record_type: protobuf::RECORD_READY,
+                sender: 1,
+                session: &[7; 48],
+                number: 123,
+                sealed: &[42; 16],
+            }
+            .encode();
+            // Never forward a sender-supplied path, even if it looks complete.
+            let request = Forward {
+                ttl: 4,
+                circuit: &dst.0,
+                inner: &inner,
+                via: &[9; 8],
+                tcp_mask: 0,
+            }
+            .encode();
+            let mut reply = [0; UDP_CAP];
+            let (n, _) = relay.receive(&request, src, &mut reply, 8).unwrap();
+            let mut expected = Forward {
+                ttl: 3,
+                circuit: &sender.0,
+                inner: &inner,
+                ..Default::default()
+            };
+            if want {
+                expected.via = &hop.id;
+                expected.tcp_mask = 1;
+            }
+            assert_eq!(&reply[..n], expected.encode());
+        };
+        check(&mut relay, &a, cb, ca, true);
+        check(&mut relay, &b, ca, cb, false);
+        assert_eq!(bind(&mut relay, &b, 2, false, 8), cb);
+        assert_eq!(bind(&mut relay, &a, 1, true, 8), ca);
+        check(&mut relay, &a, cb, ca, false);
+        check(&mut relay, &b, ca, cb, true);
+    }
+
+    #[test]
     fn small_data_and_stream_acks_never_receive_hops() {
         let hop = RelayHop {
             id: [1; 8],

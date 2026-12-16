@@ -98,7 +98,12 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 		if !ok {
 			return
 		}
-		e.send(r.route, &w.Packet{Bind: &w.Bind{Node: c.Node, Nonce: c.Nonce, Generation: c.Generation, Tag: c.Tag, Peer: q.id[:]}})
+		bind := &w.Bind{Node: c.Node, Nonce: c.Nonce, Generation: c.Generation, Tag: c.Tag, Peer: q.id[:]}
+		// Generation is big-endian. Echo the authenticated bytes unchanged.
+		if c.Generation[0]&0x80 != 0 {
+			bind.Reports = w.RelayReports_RELAY_REPORTS_PATH
+		}
+		e.send(r.route, &w.Packet{Bind: bind})
 		return
 	}
 	m := pkt.Peers

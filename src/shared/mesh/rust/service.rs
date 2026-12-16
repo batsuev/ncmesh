@@ -20,11 +20,12 @@ use crate::{
     CircuitId, DEFAULT_VERIFY_HORIZON, ENROLL_HELLO_SIZE, ENROLL_PART_SIZE, ENROLL_PUSH_SIZE,
     ENROLL_REPLY_SIZE, EncodedPath, EnrollCookieBox, EnrollDatagramKind, Hub, LinkEvent,
     MIN_VERIFY_HORIZON, MeshError, MonotonicClock, NodeId, PublicKey, RECORD_MAX_PLAINTEXT,
-    RELAY_BIND_SIZE, RELAY_HELLO_SIZE, RELAY_TCP_IDLE_TIMEOUT, RelayDatagramKind, SigningSeed,
-    UDP_CAP, canonicalize_socket_addr, enroll_invite_check, enroll_key_check, enroll_probe_encode,
-    enroll_push_encode, enroll_reply_decode, enroll_reply_encode, random_bytes,
-    read_relay_tcp_frame, relay_bind_encode, relay_challenge_check, relay_forward_unwrap,
-    relay_forward_wrap, relay_hello_encode, relay_peers_decode, sys, write_relay_tcp_frame,
+    RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RELAY_TCP_IDLE_TIMEOUT, RelayDatagramKind,
+    SigningSeed, UDP_CAP, canonicalize_socket_addr, enroll_invite_check, enroll_key_check,
+    enroll_probe_encode, enroll_push_encode, enroll_reply_decode, enroll_reply_encode,
+    random_bytes, read_relay_tcp_frame, relay_bind_request_reports, relay_challenge_check,
+    relay_forward_unwrap, relay_forward_wrap, relay_hello_encode, relay_peers_decode, sys,
+    write_relay_tcp_frame,
 };
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16;
@@ -3236,11 +3237,15 @@ impl MeshService {
                     self.relay_rtt_ms.insert(relay_ep, ewma.max(1));
 
                     let q = &self.pending_queries[i];
-                    let mut bind = [0u8; RELAY_BIND_SIZE];
-                    if relay_bind_encode(raw, &local_id, &q.nonce, &q.target_peer_id, &mut bind)
-                        .is_ok()
-                    {
-                        self.raw_send_relay(&bind, relay_ep).await;
+                    let mut buf = [0u8; RELAY_BIND_REPORT_SIZE];
+                    if let Ok(bind) = relay_bind_request_reports(
+                        raw,
+                        &local_id,
+                        &q.nonce,
+                        &q.target_peer_id,
+                        &mut buf,
+                    ) {
+                        self.raw_send_relay(bind, relay_ep).await;
                     }
                 }
             }

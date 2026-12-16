@@ -1,0 +1,30 @@
+# `src/bindings` Guidelines (N-API, Node & Python)
+
+## Enforced Invariants (`mesh-napi/`, `node/`, `python/`)
+
+- Sync `node/{index.d.ts,index.cjs,index.mjs}` with `mesh-napi/src/lib.rs` exports and
+  JSON schemas.
+- `node/index.cjs` prefers `target/release` over `target/debug`; set `MESH_NAPI_PATH` when
+  testing a debug addon so a stale release binary cannot shadow it.
+- Keep `?query` URI redaction (`redact_uri_for_diag` in `mesh-napi/src/lib.rs`) so invite
+  secrets never leak into diagnostics.
+- In Python (`python/src/lib.rs`, `python/ncmesh/__init__.py`), enforce `allowed_peers` on
+  `accept()`, raise `PyValueError` on bad inputs, and keep `MeshClient.aclose()`.
+
+## Known Gaps (Do Not Assume)
+
+- `mesh-napi/src/napi_sys.rs`: `promise_from_oneshot` blocks libuv threads via
+  `rx.blocking_recv()` (no TSFN bridge).
+- `mesh-napi/src/lib.rs`: `extern "C"` entrypoints lack `catch_unwind`; no
+  `napi_add_env_cleanup_hook` is registered for Worker/Electron reloads.
+- `mesh-napi/src/lib.rs`: proxy setup can swallow fatal errors and cache dead `tunnels`;
+  `napi_start_local_relay_json` exits on first UDP `recv_from` error and
+  `napi_stop_local_relay_json` aborts without joining the relay worker.
+- `python/src/lib.rs` / `python/ncmesh/__init__.py`: `future_into_py` tasks are not
+  cancelled on `CancelledError`; `MeshStream.close()` only clears `self._stream = None`.
+
+## Local Verification
+
+- Node debug: `cargo build --locked -p mesh-napi`, then
+  `MESH_NAPI_PATH=target/debug/libmesh_napi.dylib node --test src/bindings/node/test.mjs`
+  (`.so` Linux, `mesh_napi.dll` Windows); Python via `make test-python`.

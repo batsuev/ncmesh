@@ -1,45 +1,55 @@
-# Mesh development
+# Mesh Agent Guidelines
 
-## Ownership
+## Subsystem Routing
 
-- Work from the Cargo workspace root. The reusable `ncmesh` crate lives in
-  `src/shared/mesh`. Keep it usable as a path dependency without
-  sibling repositories, app runtimes or CLI dependencies.
-- The C11 core owns wire codecs and protocol state transitions. Rust owns
-  sockets, persistence, async services and stream scheduling. Keep parsing
-  rules in one place. A C ABI change also needs the Rust declarations in
-  `rust/sys.rs`, layout checks in `rust/ffi_check.c` and wrapper tests.
-- Use the root Go module for repository tools and integration tests. Give
-  reusable Go libraries their own module and register each with `go work use`.
-  Keep each module independently buildable with `GOWORK=off`.
-- The native Go peer lives in `src/shared/meshgo`. Keep normal builds usable
-  with `CGO_ENABLED=0`. Use the test-only `mesh_c_test` bridge to compare
-  protocol changes with the C core and run `make test-go` for live interop.
-- Keep command-line tools under `src/bin`, language adapters under
-  `bindings` and apps under `clients`. Put client code in `clients/shared`
-  once multiple apps use it. The app directories are placeholders.
-- Maintain schemas in `protobufs/mesh` with named Packet fields and enums.
-  Do not use `oneof`. Document each message, direction and field constraints in
-  the schema. Run `make fmt` for four-space indentation and aligned fields.
-  Regenerate with `make protobuf`, `make protobuf-py` and `make protobuf-go`.
-  Run `make check`. Keep packet fields borrowed for the lifetime of the input.
-- Track `Cargo.lock`. The AWS-LC include path in the core build script is
-  versioned. Check both the Cargo and standalone C builds when changing it.
+Read the scoped guide before editing its subtree; see [CONTRIBUTING.md](CONTRIBUTING.md)
+for `make` targets, toolchains, and Frama-C/Tamarin proofs:
 
-## Behavior to preserve
+| Scope | Guide | Covers |
+| --- | --- | --- |
+| `src/shared/mesh/` | [src/shared/mesh/AGENTS.md](src/shared/mesh/AGENTS.md) | C11 core, FFI, `MeshService`, `MeshStream`, `DurableStore`, proofs |
+| `src/bin/mesh-relay/` | [src/bin/mesh-relay/AGENTS.md](src/bin/mesh-relay/AGENTS.md) | Relay forwarding, federation trunks, gossip, TCP workers |
+| `src/shared/meshgo/` | [src/shared/meshgo/AGENTS.md](src/shared/meshgo/AGENTS.md) | Pure-Go peer (`CGO_ENABLED=0`), `GOWORK=off`, C11 parity |
+| `src/bindings/` | [src/bindings/AGENTS.md](src/bindings/AGENTS.md) | `mesh-napi` (N-API/libuv), Node wrapper, Python PyO3 binding |
 
-- Direct UDP must work with zero relays. Also cover relay bootstrap, switching
-  to a faster path, and recovery after a path fails. In relay-only mode, check
-  that peers send neither direct probes nor direct address hints.
-- Check wire changes against the 1,200-byte UDP limit, relay overhead and
-  the stream receive window. Keep the C and Rust constants in sync.
-- Use temporary state directories for tests. Keep identity seeds, invite
-  secrets and peer metadata out of logs, fixtures and commits.
+## Boundaries & Codegen
+
+- Work from repo root; track `Cargo.lock` and keep `src/shared/mesh` (`ncmesh`) standalone
+  (no sibling, app-runtime, or CLI deps).
+- C11 owns wire codecs/protocol state; Rust owns sockets, storage, and async runtime.
+  Update `src/shared/mesh/rust/sys.rs`, `src/shared/mesh/rust/ffi_check.c`, and
+  `src/shared/mesh/src/control.h` for C ABI/layout changes.
+- Never hand-edit generated protobuf codecs (`src/shared/mesh/gremlin/*`,
+  `src/shared/mesh/rust/protobuf/generated.rs`, `src/shared/meshgo/internal/wire/*`,
+  `src/sim/python/{control,packet,relay,session}.py`); edit `protobufs/mesh/` with borrowed
+  fields and run `make protobuf`, `make protobuf-go`, or `make protobuf-py`
+  (`GREMLIN_DIR`/`GREMLIN_PY_DIR` for C/Rust/Python).
+- Keep `AWSLC_SRC` in `src/shared/mesh/Makefile` synced with `aws-lc-sys` in `Cargo.toml`.
+- Register new Go modules in `go work use` and `.github/dependabot.yml`; keep
+  `src/shared/meshgo` passing `CGO_ENABLED=0`/`GOWORK=off` and run `make test-go-parity`.
+- Transport parity: direct UDP works without relays; relay-only emits no direct probes/hints;
+  sync 1,200 B `MESH_UDP_CAP`, relay overhead, and `rwnd` across C, Rust, and Go.
+
+## Engineering Principles
+
+- **Bounded resources**: Cap queues, tables, buffers, and waiters with deterministic eviction
+  or backoff; never spin on transient I/O errors.
+- **Centralized settings**: Keep hard-coded caps, buffer/channel/batch sizes, timeouts, and
+  limits in a dedicated per-subsystem settings/config file (never inline in logic), exposed
+  via context-scoped accessor functions/methods (e.g., per-peer/per-stream) so constants
+  can evolve into config, backend, or test overrides without changing call sites.
+- **Plane isolation**: Keep ingress `O(1)` (no table scans, bulk PQ crypto, or `fsync` on
+  hot/JS loops); isolate unauthenticated staging from authenticated state.
+- **Fail fast**: Check lengths, bounds, and auth before AEAD/PQ crypto or global budgets;
+  canonicalize (IPv4-mapped IPv6) and scope-check peer endpoints before dialing.
+- **Atomic transitions**: Verify and reserve before mutating/clearing pending state; prefer
+  crash-atomic `0600` temp -> `fsync` -> publish + dir `fsync` (see subtree gaps).
+- **Lifecycle & secrets**: Track tasks under one owner with bounded drain and idempotent
+  close; wipe secrets on drop/realloc/exit and keep keys/invites/state out of logs/commits.
 
 ## Verification
 
-Run the smallest relevant test during development, then `make check` for
-a workspace change. See [CONTRIBUTING.md](CONTRIBUTING.md) for individual
-targets and the separate Frama-C and Tamarin commands. Report which checks
-ran and any skipped proof work. Inspect `git diff --check` and the file list
-before committing.
+- Iterate with the smallest test, then run `make check` (`make lint` also checks
+  `GOWORK=off go mod tidy -diff` and `python3 -BS src/sim/python/test_wire.py`).
+- Add deterministic regression tests (no sleeps) for the failure mode(s) touched.
+- Report executed checks and skipped proofs; run `git diff --check` and `git status`.

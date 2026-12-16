@@ -51,7 +51,7 @@ pub struct SavedPeer {
 ///
 /// Layout under `root`:
 /// - `.store.lock` (exclusive non-blocking writer lock held for lifetime of `DurableStore`)
-/// - `.crypto_seed` (32 bytes, mode `0600`, `O_CREAT | O_EXCL` compatible with NormFS)
+/// - `.crypto_seed` (32 bytes, mode `0600`, published without replacement)
 /// - `identity.pub` (1,952 bytes, derived mesh ML-DSA-65 public key)
 /// - `peers/<96-hex-peer-id>.pub` (1,952 bytes, self-certifying ML-DSA-65 public key)
 /// - `peers/<96-hex-peer-id>.meta` (optional name + learned out-of-list relay/direct hints)
@@ -187,7 +187,7 @@ impl DurableStore {
         self.seq_disk_writes.load(Ordering::Acquire)
     }
 
-    /// Loads `<seed_dir>/.crypto_seed` (or creates it atomically with `O_CREAT | O_EXCL`
+    /// Loads `<seed_dir>/.crypto_seed` (or publishes it with a hard link
     /// so concurrent NormFS/Station startup never clobbers an existing seed), derives the
     /// isolated `"mesh.signing.mldsa65.v1"` 32-byte ML-DSA-65 signing seed, and wipes the
     /// temporary root buffer immediately. Falls back to legacy `identity.seed` if present.
@@ -513,9 +513,16 @@ fn open_and_try_lock(lock_path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(unsafe { sys::mesh_ffi_o_nofollow() });
     }
     let f = opts.open(lock_path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "store lock must be a regular file",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -568,6 +575,14 @@ fn read_exact_seed_file(path: &Path, label: &str) -> io::Result<[u8; sys::MESH_S
         ));
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if f.metadata()?.permissions().mode() & 0o077 != 0 {
+            log::warn!("{label} has group or other permissions. Restrict it to the owner.");
+        }
+    }
+
     let mut scratch = [0u8; sys::MESH_SEED_SIZE + 1];
     let mut filled = 0usize;
     while filled < scratch.len() {
@@ -618,50 +633,17 @@ fn load_legacy_seed_file(path: &Path) -> io::Result<SigningSeed> {
     Ok(seed)
 }
 
-/// Atomically creates `.crypto_seed` with `O_CREAT | O_EXCL` (`create_new(true)`, mode `0600`)
-/// matching `normfs_seed_save`: if a concurrent NormFS open wins the race (`AlreadyExists`),
-/// loads the winner's seed instead of overwriting it.
+/// Publish a synced seed without exposing a partial file to other stores
+/// sharing the same directory. Never replace an existing identity.
 fn create_or_load_root_seed(path: &Path) -> io::Result<SigningSeed> {
-    let mut root_arr = [0u8; sys::MESH_SEED_SIZE];
-    random_bytes(&mut root_arr)
-        .map_err(|e| io::Error::other(format!("failed to generate .crypto_seed: {e}")))?;
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    match opts.open(path) {
-        Ok(mut f) => {
-            let write_res = (|| -> io::Result<()> {
-                f.write_all(&root_arr)?;
-                f.sync_all()?;
-                if let Some(parent) = path.parent() {
-                    sync_parent_dir(parent)?;
-                }
-                Ok(())
-            })();
-            let seed = SigningSeed::derive_from_root(&root_arr);
-            unsafe {
-                sys::mesh_crypto_wipe(root_arr.as_mut_ptr(), sys::MESH_SEED_SIZE as u32);
-            }
-            write_res?;
-            Ok(seed)
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            unsafe {
-                sys::mesh_crypto_wipe(root_arr.as_mut_ptr(), sys::MESH_SEED_SIZE as u32);
-            }
-            derive_from_root_file(path)
-        }
-        Err(err) => {
-            unsafe {
-                sys::mesh_crypto_wipe(root_arr.as_mut_ptr(), sys::MESH_SEED_SIZE as u32);
-            }
-            Err(err)
-        }
+    let root = SigningSeed::generate().map_err(|e| io::Error::other(e.to_string()))?;
+    match write_staged(path, root.as_bytes(), true, |tmp| {
+        fs::hard_link(tmp, path)?;
+        fs::remove_file(tmp)
+    }) {
+        Ok(()) => Ok(SigningSeed::derive_from_root(root.as_bytes())),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => derive_from_root_file(path),
+        Err(e) => Err(e),
     }
 }
 
@@ -732,6 +714,15 @@ fn read_u64_or(path: &Path, default: u64) -> io::Result<u64> {
 }
 
 fn atomic_write(path: &Path, data: &[u8], secret_perms: bool) -> io::Result<()> {
+    write_staged(path, data, secret_perms, |tmp| fs::rename(tmp, path))
+}
+
+fn write_staged(
+    path: &Path,
+    data: &[u8],
+    secret_perms: bool,
+    publish: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -748,12 +739,12 @@ fn atomic_write(path: &Path, data: &[u8], secret_perms: bool) -> io::Result<()> 
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(if secret_perms { 0o600 } else { 0o644 });
     }
+    let mut f = opts.open(&tmp_path)?;
     let write_res = (|| -> io::Result<()> {
-        let mut f = opts.open(&tmp_path)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp_path, path)?;
+        publish(&tmp_path)?;
         sync_parent_dir(parent)?;
         Ok(())
     })();
@@ -762,4 +753,67 @@ fn atomic_write(path: &Path, data: &[u8], secret_perms: bool) -> io::Result<()> 
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_stores_publish_one_complete_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores: Vec<_> = (0..16)
+            .map(|i| {
+                DurableStore::open_with_seed_dir(dir.path().join(i.to_string()), dir.path())
+                    .unwrap()
+            })
+            .collect();
+        let gate = std::sync::Barrier::new(stores.len());
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = stores
+                .iter()
+                .map(|store| {
+                    scope.spawn(|| {
+                        gate.wait();
+                        store.load_or_generate_identity().unwrap().1
+                    })
+                })
+                .collect();
+            let mut keys = jobs.into_iter().map(|job| job.join().unwrap());
+            let first = keys.next().unwrap();
+            assert!(keys.all(|k| k == first));
+        });
+        let meta = fs::metadata(stores[0].seed_path()).unwrap();
+        assert_eq!(meta.len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), stores.len() + 1);
+    }
+
+    #[test]
+    fn failed_publication_leaves_no_seed_and_invalid_seed_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ROOT_CRYPTO_SEED_FILE);
+        let failure = write_staged(&path, &[], true, |_| Err(io::Error::other("interrupted")));
+        assert!(failure.is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        File::create(&path).unwrap();
+        assert!(
+            matches!(create_or_load_root_seed(&path),Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        assert_eq!(fs::metadata(path).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlinked_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STORE_LOCK_FILE);
+        std::os::unix::fs::symlink(dir.path().join("other"), path).unwrap();
+        assert!(DurableStore::open(dir.path()).is_err());
+        assert!(!dir.path().join("other").exists());
+    }
 }

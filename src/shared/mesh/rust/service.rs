@@ -419,6 +419,19 @@ impl MeshHandle {
             .map_err(|_| MeshError::Busy)
     }
 
+    /// Reserve before the mux commits ACKs and retransmission timers.
+    pub(crate) fn reserve_stream_batch(
+        &self,
+        peer_id: NodeId,
+    ) -> Option<impl FnOnce(Vec<Vec<u8>>) + use<>> {
+        let permit = self.cmd_tx.clone().try_reserve_owned().ok()?;
+        Some(move |payloads: Vec<Vec<u8>>| {
+            if !payloads.is_empty() {
+                permit.send(Command::SendBatch { peer_id, payloads });
+            }
+        })
+    }
+
     pub async fn rekey_peer(&self, peer_id: NodeId) -> Result<(), MeshError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx

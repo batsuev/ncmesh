@@ -608,7 +608,10 @@ struct StreamEntry {
     remote_fin_received: bool,
     ack_dirty: bool,
     force_win_probe_reply: bool,
+    recovery_until: u32,
     last_win_probe_sent_ms: u64,
+    probe_delay_ms: u64,
+    stalled_since: Option<u64>,
     tx_inflight: BTreeMap<u32, InflightSeg>,
     ooo_rx: BTreeMap<u32, OutOfOrderItem>,
     ooo_bytes: usize,
@@ -878,7 +881,10 @@ impl MuxWorker {
                     remote_fin_received: false,
                     ack_dirty: false,
                     force_win_probe_reply: false,
+                    recovery_until: 0,
                     last_win_probe_sent_ms: 0,
+                    probe_delay_ms: WIN_PROBE_INTERVAL_MS,
+                    stalled_since: None,
                     tx_inflight,
                     ooo_rx: BTreeMap::new(),
                     ooo_bytes: 0,
@@ -918,6 +924,7 @@ impl MuxWorker {
             MeshEvent::PeerClosed { peer_id, .. } => {
                 let pid = *peer_id;
                 self.connected_peers.remove(&pid);
+                self.immediate_ctrl.retain(|(peer, _)| *peer != pid);
                 let _ = self.pass_tx.try_send(ev);
                 self.abort_peer_streams(pid, io::ErrorKind::ConnectionReset);
             }
@@ -1070,7 +1077,10 @@ impl MuxWorker {
                     remote_fin_received: false,
                     ack_dirty: false,
                     force_win_probe_reply: false,
+                    recovery_until: 0,
                     last_win_probe_sent_ms: 0,
+                    probe_delay_ms: WIN_PROBE_INTERVAL_MS,
+                    stalled_since: None,
                     tx_inflight,
                     ooo_rx: BTreeMap::new(),
                     ooo_bytes: 0,
@@ -1115,7 +1125,17 @@ impl MuxWorker {
             }
 
             if !abort_protocol_violation {
-                st.peer_rwnd_segs = seg.rwnd_segs.min(MAX_WINDOW_SEGS);
+                // Equal ACKs can reopen a window without advancing the sequence.
+                // A reordered DATA frame can still carry useful receive bytes.
+                let current_ack =
+                    seg.flags & FLAG_ACK != 0 && (st.snd_una..=st.snd_nxt).contains(&seg.ack_next);
+                if current_ack {
+                    st.peer_rwnd_segs = seg.rwnd_segs.min(MAX_WINDOW_SEGS);
+                    st.stalled_since = None;
+                    if st.peer_rwnd_segs > 0 {
+                        st.probe_delay_ms = WIN_PROBE_INTERVAL_MS;
+                    }
+                }
 
                 if (seg.flags & FLAG_WIN_PROBE) != 0 {
                     st.ack_dirty = true;
@@ -1123,8 +1143,8 @@ impl MuxWorker {
                 }
 
                 // Process cumulative ACK & 64-bit SACK bitmap via proved C11 `mesh_stream_sack_seq`.
-                if (seg.flags & FLAG_ACK) != 0 {
-                    let ack = seg.ack_next.min(st.snd_nxt);
+                if current_ack {
+                    let ack = seg.ack_next;
                     if ack > st.snd_una {
                         let mut newly_acked = 0u32;
                         let mut rtt_sample = None;
@@ -1192,12 +1212,16 @@ impl MuxWorker {
                                 break;
                             }
                             if !inf.sacked
+                                && !inf.needs_send
                                 && highest_sacked >= s_seq.saturating_add(3)
                                 && inf.last_sent_ms > 0
                                 && now.saturating_sub(inf.last_sent_ms) >= fast_thresh
                             {
                                 inf.needs_send = true;
-                                inf.retransmits = inf.retransmits.saturating_add(1);
+                                if st.snd_una >= st.recovery_until {
+                                    st.cwnd_segs = (st.cwnd_segs / 2).max(MIN_CWND_SEGS);
+                                    st.recovery_until = st.snd_nxt;
+                                }
                             }
                         }
                     }
@@ -1220,7 +1244,7 @@ impl MuxWorker {
                 if has_data || has_fin {
                     st.ack_dirty = true;
                     let in_win = unsafe { sys::mesh_stream_rx_in_window(st.rcv_nxt, seg.seq) == 1 };
-                    if in_win && !st.ooo_rx.contains_key(&seg.seq) {
+                    if !st.remote_fin_received && in_win && !st.ooo_rx.contains_key(&seg.seq) {
                         if has_data {
                             let room_ok = {
                                 let guard = st.shared.lock().unwrap();
@@ -1255,6 +1279,8 @@ impl MuxWorker {
                                 }
                                 OutOfOrderItem::Fin => {
                                     st.remote_fin_received = true;
+                                    st.ooo_rx.clear();
+                                    st.ooo_bytes = 0;
                                     let mut guard = st.shared.lock().unwrap();
                                     guard.remote_eof = true;
                                     wake_reader = true;
@@ -1309,6 +1335,10 @@ impl MuxWorker {
     fn on_tick(&mut self) {
         let now = self.now_ms();
         self.tombstones.retain(|_, tb| now < tb.expires_ms);
+        self.peer_waiters.retain(|_, waiters| {
+            waiters.retain(|w| !w.is_closed());
+            !waiters.is_empty()
+        });
         self.syn_buckets.retain(|pid, b| {
             self.connected_peers.contains(pid) || now.saturating_sub(b.last_ms) < 60_000
         });
@@ -1317,18 +1347,17 @@ impl MuxWorker {
         for (&key, st) in &mut self.streams {
             let mut rto_fired = false;
             for inf in st.tx_inflight.values_mut() {
-                if inf.sacked || inf.needs_send || inf.last_sent_ms == 0 {
-                    continue;
-                }
                 if now.saturating_sub(inf.first_sent_ms) >= MAX_UNACKED_STALL_MS {
                     timed_out_keys.push(key);
                     break;
+                }
+                if inf.sacked || inf.needs_send || inf.last_sent_ms == 0 {
+                    continue;
                 }
                 let backoff_shift = inf.retransmits.min(4);
                 let deadline = (st.rto_ms << backoff_shift).min(MAX_RTO_MS);
                 if now.saturating_sub(inf.last_sent_ms) >= deadline {
                     inf.needs_send = true;
-                    inf.retransmits = inf.retransmits.saturating_add(1);
                     rto_fired = true;
                     break;
                 }
@@ -1340,7 +1369,7 @@ impl MuxWorker {
             if st.peer_rwnd_segs == 0
                 && st.tx_inflight.is_empty()
                 && st.rcv_nxt >= 1
-                && now.saturating_sub(st.last_win_probe_sent_ms) >= WIN_PROBE_INTERVAL_MS
+                && now.saturating_sub(st.last_win_probe_sent_ms) >= st.probe_delay_ms
             {
                 let (has_pending_tx, rwnd) = {
                     let guard = st.shared.lock().unwrap();
@@ -1350,7 +1379,15 @@ impl MuxWorker {
                     )
                 };
                 if has_pending_tx {
+                    // A responsive peer can legitimately advertise zero for a
+                    // long time. Time out silence, and pace repeated probes.
+                    let since = *st.stalled_since.get_or_insert(now);
+                    if now.saturating_sub(since) >= MAX_UNACKED_STALL_MS {
+                        timed_out_keys.push(key);
+                        continue;
+                    }
                     st.last_win_probe_sent_ms = now;
+                    st.probe_delay_ms = (st.probe_delay_ms * 2).min(MAX_RTO_MS);
                     self.immediate_ctrl.push((
                         st.peer_id,
                         WireSegment {
@@ -1380,16 +1417,8 @@ impl MuxWorker {
     }
 
     fn flush_all(&mut self) -> bool {
-        let now = self.now_ms();
-        let mut by_peer: HashMap<NodeId, Vec<Vec<u8>>> = HashMap::new();
-        let mut just_queued: HashMap<NodeId, Vec<(u64, u32, bool)>> = HashMap::new();
-
-        for (pid, seg) in self.immediate_ctrl.drain(..) {
-            if let Some(enc) = seg.try_encode() {
-                by_peer.entry(pid).or_default().push(enc);
-            }
-        }
-
+        let now = self.now_ms().max(1);
+        let mut by_peer = HashMap::new();
         let mut completed_keys = Vec::new();
         let mut ceiling_exceeded_keys = Vec::new();
         let mut active_tx_streams_by_peer: HashMap<NodeId, usize> = HashMap::new();
@@ -1403,7 +1432,6 @@ impl MuxWorker {
             if handshake_ready {
                 let mut guard = st.shared.lock().unwrap();
                 if guard.zero_rwnd_advertised && guard.current_rwnd_segs(st.ooo_bytes) > 0 {
-                    guard.zero_rwnd_advertised = false;
                     st.ack_dirty = true;
                 }
                 let mut drained_any = false;
@@ -1478,18 +1506,51 @@ impl MuxWorker {
             }
         }
 
+        for key in ceiling_exceeded_keys {
+            if let Some(st) = self.streams.remove(&key) {
+                st.shared.lock().unwrap().fail(io::ErrorKind::WriteZero);
+                self.queue_rst(key.0, key.1);
+            }
+        }
+
+        // Retain unsent control frames. Coalesce repeats and bound the backlog
+        // per peer even if the command channel stays full.
+        let mut pending = HashMap::<NodeId, HashSet<u64>>::new();
+        self.immediate_ctrl.retain(|(pid, seg)| {
+            if !by_peer.contains_key(pid) {
+                let Some(submit) = self.handle.reserve_stream_batch(*pid) else {
+                    let ids = pending.entry(*pid).or_default();
+                    return ids.len() < MAX_TOMBSTONES_PER_PEER + MAX_STREAMS_PER_PEER
+                        && ids.insert(seg.stream_id);
+                };
+                by_peer.insert(*pid, (submit, Vec::new()));
+            }
+            if let Some(enc) = seg.try_encode() {
+                by_peer.get_mut(pid).unwrap().1.push(enc);
+            }
+            false
+        });
+
         // Phase 2: emit fair per-stream slices up to `MAX_BURST_PER_FLUSH` data segments per peer,
         // and never starve pure ACKs behind data bursts.
         let mut more_needs_send = false;
         for (&key, st) in &mut self.streams {
-            let rwnd_segs = {
-                let mut guard = st.shared.lock().unwrap();
-                let r = guard.current_rwnd_segs(st.ooo_bytes);
-                if r == 0 {
-                    guard.zero_rwnd_advertised = true;
+            if !st.ack_dirty
+                && !st.force_win_probe_reply
+                && !st.tx_inflight.values().any(|inf| inf.needs_send)
+            {
+                continue;
+            }
+            let (_, peer_queue) = match by_peer.entry(st.peer_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let Some(submit) = self.handle.reserve_stream_batch(st.peer_id) else {
+                        continue;
+                    };
+                    e.insert((submit, Vec::new()))
                 }
-                r
             };
+            let rwnd_segs = st.shared.lock().unwrap().current_rwnd_segs(st.ooo_bytes);
             let sack_bits = st.sack_bitmap();
             let ack_next = st.rcv_nxt;
 
@@ -1500,8 +1561,6 @@ impl MuxWorker {
                 .max(1);
             let stream_quota = (MAX_BURST_PER_FLUSH / active_n).max(1);
 
-            let peer_queue = by_peer.entry(st.peer_id).or_default();
-            let peer_queued_meta = just_queued.entry(st.peer_id).or_default();
             let mut sent_for_stream = 0usize;
             for (&seq, inf) in &mut st.tx_inflight {
                 if !inf.needs_send {
@@ -1548,10 +1607,11 @@ impl MuxWorker {
                 if let Some(enc) = wire.try_encode() {
                     let was_first_send = inf.last_sent_ms == 0;
                     peer_queue.push(enc);
-                    peer_queued_meta.push((st.stream_id, seq, was_first_send));
                     inf.needs_send = false;
                     if was_first_send {
                         inf.first_sent_ms = now;
+                    } else {
+                        inf.retransmits = inf.retransmits.saturating_add(1);
                     }
                     inf.last_sent_ms = now;
                     sent_for_stream += 1;
@@ -1583,69 +1643,30 @@ impl MuxWorker {
                 }
             }
 
+            if !st.ack_dirty {
+                st.shared.lock().unwrap().zero_rwnd_advertised = rwnd_segs == 0;
+            }
             if st.is_completely_done() && !st.ack_dirty {
                 completed_keys.push((key, st.rcv_nxt));
             }
         }
 
-        for key in ceiling_exceeded_keys {
-            if let Some(st) = self.streams.remove(&key) {
-                st.shared.lock().unwrap().fail(io::ErrorKind::WriteZero);
-                let mut rst = WireSegment {
-                    flags: FLAG_RST,
-                    port: 0,
-                    stream_id: key.1,
-                    seq: 0,
-                    ack_next: 0,
-                    sack_bits: 0,
-                    rwnd_segs: 0,
-                    payload: Vec::new(),
-                };
-                if let Some(enc) = rst.try_encode() {
-                    by_peer.entry(key.0).or_default().push(enc);
-                }
-                rst.stream_id = 0;
-            }
+        for (_, (submit, batch)) in by_peer {
+            submit(batch);
         }
-
-        let mut all_flushed = true;
-        for (pid, batch) in by_peer {
-            if batch.is_empty() {
-                continue;
-            }
-            if self.handle.try_send_batch(pid, batch).is_err() {
-                all_flushed = false;
-                if let Some(rolled_back) = just_queued.remove(&pid) {
-                    for (sid, seq, was_first_send) in rolled_back {
-                        if let Some(st) = self.streams.get_mut(&(pid, sid))
-                            && let Some(inf) = st.tx_inflight.get_mut(&seq)
-                        {
-                            inf.needs_send = true;
-                            if was_first_send {
-                                inf.last_sent_ms = 0;
-                            }
-                        }
-                    }
-                }
-            }
+        for (key, last_rcv_nxt) in completed_keys {
+            self.streams.remove(&key);
+            self.insert_tombstone(
+                key.0,
+                key.1,
+                ClosedTombstone {
+                    last_rcv_nxt,
+                    was_rst: false,
+                    expires_ms: now.saturating_add(TOMBSTONE_TTL_MS),
+                },
+            );
         }
-
-        if all_flushed {
-            for (key, last_rcv_nxt) in completed_keys {
-                self.streams.remove(&key);
-                self.insert_tombstone(
-                    key.0,
-                    key.1,
-                    ClosedTombstone {
-                        last_rcv_nxt,
-                        was_rst: false,
-                        expires_ms: now.saturating_add(TOMBSTONE_TTL_MS),
-                    },
-                );
-            }
-        }
-
-        more_needs_send && all_flushed
+        more_needs_send
     }
 }
 
@@ -2220,5 +2241,108 @@ mod tests {
         let _ = j_b.await;
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn mux_commits_once_per_accepted_batch_and_keeps_eof_final() {
+        let d = tempfile::tempdir().unwrap();
+        let (h, events, task) = MeshService::start(MeshServiceConfig::new(
+            d.path(),
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let mut m = MuxWorker::new(
+            h.clone(),
+            events,
+            mpsc::channel(10).0,
+            mpsc::channel(1).1,
+            Arc::new(Notify::new()),
+        );
+        let peer_id = NodeId::ZERO;
+        let (resp, rx) = oneshot::channel();
+        m.on_command(MuxCommand::WaitPeerConnected { peer_id, resp });
+        drop(rx);
+        m.on_tick();
+        assert!(m.peer_waiters.is_empty());
+        let (resp, mut rx) = oneshot::channel();
+        m.on_command(MuxCommand::Connect {
+            peer_id,
+            port: 1,
+            resp,
+        });
+        let key = *m.streams.keys().next().unwrap();
+        let mut seg = WireSegment {
+            flags: FLAG_SYN_ACK | FLAG_ACK,
+            port: 1,
+            stream_id: key.1,
+            seq: 0,
+            ack_next: 1,
+            sack_bits: 0,
+            rwnd_segs: 64,
+            payload: vec![],
+        };
+        m.on_wire_segment(peer_id, seg.clone());
+        let mut writer = rx.try_recv().unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        writer
+            .write_all(&vec![1; MAX_SEG_PAYLOAD * 6])
+            .await
+            .unwrap();
+        m.flush_all();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        seg.flags = FLAG_ACK;
+        seg.port = 0;
+        seg.seq = 1;
+        seg.sack_bits = 4;
+        for _ in 0..4 {
+            m.on_wire_segment(peer_id, seg.clone());
+        }
+        let st = &m.streams[&key];
+        assert_eq!(st.tx_inflight[&1].retransmits, 0);
+        assert!(st.tx_inflight[&1].needs_send);
+        assert_eq!(st.cwnd_segs, INITIAL_CWND_SEGS.div_ceil(2));
+        m.flush_all();
+        assert_eq!(m.streams[&key].tx_inflight[&1].retransmits, 1);
+        seg.sack_bits = 0;
+        seg.ack_next = 7;
+        m.on_wire_segment(peer_id, seg.clone());
+        seg.ack_next = 3;
+        seg.rwnd_segs = 0;
+        m.on_wire_segment(peer_id, seg.clone());
+        assert_eq!(m.streams[&key].peer_rwnd_segs, 64);
+        seg.ack_next = 7;
+        m.on_wire_segment(peer_id, seg.clone());
+        assert_eq!(m.streams[&key].peer_rwnd_segs, 0);
+        seg.ack_next = 7;
+        seg.rwnd_segs = 64;
+        seg.flags = FLAG_FIN | FLAG_ACK;
+        m.on_wire_segment(peer_id, seg.clone());
+        assert_eq!(writer.read(&mut [0; 1]).await.unwrap(), 0);
+        seg.seq += 1;
+        seg.flags = FLAG_DATA | FLAG_ACK;
+        seg.payload = vec![1];
+        m.on_wire_segment(peer_id, seg);
+        assert_eq!(writer.read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(m.streams[&key].peer_rwnd_segs, 64);
+        // No await while filling the command queue on this single-thread runtime.
+        h.all_statuses().await;
+        for _ in 0..256 {
+            h.try_send_batch(peer_id, vec![vec![1]]).unwrap();
+        }
+        assert!(matches!(
+            h.try_send_batch(peer_id, vec![vec![1]]),
+            Err(MeshError::Busy)
+        ));
+        m.queue_rst(peer_id, 42);
+        assert!(m.streams[&key].ack_dirty);
+        m.flush_all();
+        assert!(m.streams[&key].ack_dirty);
+        assert_eq!(m.immediate_ctrl.len(), 1);
+        h.all_statuses().await;
+        m.flush_all();
+        assert!(!m.streams[&key].ack_dirty && m.immediate_ctrl.is_empty());
+        h.shutdown().await;
+        task.await.unwrap();
     }
 }

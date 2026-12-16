@@ -323,11 +323,20 @@ typedef struct {
 /* Maximum header sizes include tags and lengths. Use actual encoded lengths. */
 uint32_t mesh_record_prefix(uint8_t *out, uint8_t type, uint8_t direction, const uint8_t *sid,
                             uint64_t number, uint32_t plaintext_len, uint64_t limit);
+/*@ requires \valid_read(d + (0 .. len - 1));
+    requires \valid(out);
+    requires \separated(out, d + (0 .. len - 1));
+    assigns *out;
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
 mesh_status mesh_record_read(const uint8_t *d, uint32_t len, mesh_record *out);
 mesh_status mesh_record_meta(const uint8_t *d, uint32_t len, uint8_t *sid, uint64_t *number);
 int mesh_is_path_sample(const uint8_t *pt, uint32_t len);
 
 /* Only session activation and route checks transport relay diagnostics. */
+/*@ requires \valid_read(record + (0 .. len - 1));
+    assigns \nothing;
+    ensures \result == 0 || \result == 1;
+    ensures len > 256 ==> \result == 0; */
 int mesh_relay_trace_record(const uint8_t *record, uint32_t len);
 mesh_status mesh_record_decode(const uint8_t *d, uint32_t len,
                            const uint8_t *expected_sid,
@@ -2159,8 +2168,10 @@ mesh_status mesh_hub_receive(mesh_node *n, mesh_link *links, uint32_t count,
    holds no signing or session keys: it checks return-routability with cookies,
    assigns 16-byte circuit ids in a non-evicting table capped per client IP,
    reports live candidate circuits and reflexive UDP addresses, and forwards
-   opaque datagrams. Forward adds up to 26 bytes and Trunk adds up to 37.
-   A 1,163-byte inner packet fits both paths. */
+   opaque datagrams. Base Forward and Trunk headers use at most 26 and
+   37 bytes respectively. An optional report on a small activation or
+   path check uses at most 36 bytes of fields. A 1,163-byte application
+   packet fits both paths. */
 
 #define MESH_RELAY_KIND_HELLO 1u
 #define MESH_RELAY_KIND_CHALLENGE 2u
@@ -2537,6 +2548,7 @@ void mesh_relay_set_limits(mesh_relay *r, uint32_t slot_pkt_cap,
 /*@ requires slot_count <= MESH_RELAY_MAX_SLOTS;
     requires \valid(slots + (0 .. slot_count - 1));
     assigns slots[0 .. slot_count - 1];
+    ensures \forall integer j; 0 <= j < slot_count ==> slots[j].report_path == 0;
     ensures mesh_relay_slots_valid(slots, slot_count);
     ensures \forall integer i; 0 <= i < slot_count ==>
       slots[i].active == 0 && slots[i].path_len == 0; */
@@ -2893,6 +2905,12 @@ uint32_t mesh_stream_encode(uint8_t *out, const mesh_stream_header *h,
 mesh_status mesh_stream_header_decode(const uint8_t *d, uint32_t len, mesh_stream_header *h,
                                       uint32_t *offset);
 mesh_status mesh_enroll_peer(const uint8_t *d, uint32_t len, uint8_t *id);
+
+/*@ requires \valid_read(d + (0 .. len - 1));
+    requires \valid(nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
+    requires \separated(d + (0 .. len - 1), nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
+    assigns nonce[0 .. MESH_RELAY_NONCE_SIZE - 1];
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
 mesh_status mesh_relay_bind_nonce(const uint8_t *d, uint32_t len, uint8_t *nonce);
 
 /* Verifies that a remote-initiated `stream_id` has the parity assigned to

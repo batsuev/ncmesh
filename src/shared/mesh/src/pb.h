@@ -14,6 +14,7 @@
 // Size when writing the default version. The version field costs no bytes.
 /*@ requires payload <= MESH_UDP_CAP && tag <= 0x1fffffff;
     assigns \nothing;
+    ensures \result == payload + varint_size(tag * 8 + 2) + varint_size(payload);
     ensures payload + 2 <= \result <= payload + 7; */
 static inline size_t packet_size(size_t payload, uint32_t tag)
 {
@@ -36,10 +37,16 @@ static inline bool packet_single(const wire_Packet_reader *p, struct gremlin_byt
 
 #include "packets.h"
 
+/*@ requires b.len != len || \valid_read(b.data + (0 .. len - 1));
+    requires \valid_read(p + (0 .. len - 1));
+    assigns \nothing;
+    ensures \result == 0 || \result == 1; */
 static inline int pb_equal(struct gremlin_bytes b, const uint8_t *p, uint32_t len)
 {
     return b.len == len && mesh_equal(b.data, p, len);
 }
+/*@ assigns \nothing;
+    ensures \result == 0 || \result == 2; */
 static inline uint32_t mesh_control_overhead(uint8_t type)
 {
     return (type == MESH_RECORD_PATH_CHALLENGE || type == MESH_RECORD_PATH_RESPONSE ||

@@ -213,7 +213,7 @@ mesh_status mesh_record_read(const uint8_t *d, uint32_t len, mesh_record *out)
     wire_Record_reader r;
     if (len > MESH_UDP_CAP || !packet_read_Record(&r, d, len) || r.record_type == 0 ||
         r.record_type > MESH_RECORD_CLOSE || r.sender < 1 || r.sender > 2 ||
-        r.session.len != 48 || r.sealed.len < MESH_AEAD_TAG_SIZE ||
+        r.session.len != 48 || r.sealed.len < MESH_AEAD_TAG_SIZE || r.sealed.len > len ||
         r.sealed.data + r.sealed.len != d + len)
         return MESH_REJECT;
     uint32_t overhead = MESH_AEAD_TAG_SIZE + mesh_control_overhead((uint8_t)r.record_type);

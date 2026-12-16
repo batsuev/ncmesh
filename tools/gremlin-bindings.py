@@ -39,18 +39,49 @@ for typ, (field, tag) in packets.items():
     h.append(f"#define {key} {tag}u")
     rust.append(f"pub const {key}: u32 = {tag};")
     c.append(f"    if (p._has.{field}) return packet_single(&p, p.{field}, {key}) ? {key} : 0;")
-    h.append(r"""/*@ requires \valid(r);
+    h.append(rf"""/*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */""")
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_{typ}_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */""")
     h.append(f"""static inline bool packet_read_{typ}(wire_{typ}_reader *r, const uint8_t *d, size_t n)
 {{
     wire_Packet_reader p;
     return n <= MESH_UDP_CAP && wire_Packet_reader_init(&p,d,n) == GREMLIN_OK &&
         p._has.{field} && packet_single(&p, p.{field}, {key}) &&
         wire_Packet_reader_get_{field}(&p,r) == GREMLIN_OK;
-}}
+}}""")
+    # These relay proofs need the bounds and frame of a single child.
+    # Gremlin supplies them on the child writer, but the general Packet
+    # writer can visit every payload. Derive the envelope from Packet here.
+    if typ in ("Bind", "Forward"):
+        h.append(rf"""/*@ requires wire_{typ}_valid(m);
+    requires wire_{typ}_tsize(m) <= 0x7fffffffffffffff;
+    requires \valid(out + (0 .. cap - 1));
+    requires wire_{typ}_bufsep(m, out, 0, cap - 1);
+    assigns m->_size, out[0 .. cap - 1];
+    ensures \result <= cap && \result <= MESH_UDP_CAP;
+    ensures \result > 0 ==> m->_size == \old(wire_{typ}_tsize(m)) &&
+            \result == m->_size + varint_size({key} * 8 + 2) + varint_size(m->_size);
+    ensures \result > 0 ==> \forall integer k; 0 <= k < varint_size({key} * 8 + 2) ==>
+            out[k] == (uint8_t)varint_byte({key} * 8 + 2, k);
+    ensures \result > 0 ==> \forall integer k; 0 <= k < varint_size(m->_size) ==>
+            out[varint_size({key} * 8 + 2) + k] == (uint8_t)varint_byte(m->_size, k); */
 static inline uint32_t packet_write_{typ}(wire_{typ} *m, uint8_t *out, size_t cap)
+{{
+    size_t len = wire_{typ}_size(m);
+    if (len > MESH_UDP_CAP) return 0;
+    size_t n = packet_size(len, {key});
+    if (n > cap || n > MESH_UDP_CAP) return 0;
+    size_t off = gremlin_varint32_encode_at(out, 0, {key} * 8u + GREMLIN_WIRE_LEN_PREFIX);
+    off = gremlin_varint32_encode_at(out, off, (uint32_t)len);
+    return (uint32_t)wire_{typ}_encode_at(m, out, off);
+}}""")
+        continue
+    h.append(f"""static inline uint32_t packet_write_{typ}(wire_{typ} *m, uint8_t *out, size_t cap)
 {{
     wire_Packet p = {{.{field} = m}};
     size_t n = wire_Packet_size(&p);

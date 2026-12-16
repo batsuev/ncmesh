@@ -55,6 +55,14 @@ rule Send_Data:
   --[ SentData(peer, server, sid, ~data) ]->
   [ Out(<sid, senc(<'data', sid, ~data>, key)>) ]
 
+// Test record origin separately from replay protection and application
+// delivery. A ciphertext from a different session must not authenticate.
+rule Authenticate_Data:
+  [ !Channel(peer, server, sid, key, cid)
+  , In(<sid, senc(<'data', sid, payload>, key)>) ]
+  --[ AuthenticatedData(peer, server, sid, cid, payload) ]->
+  [ ]
+
 rule Send_Close:
   let record = senc(<'close', sid, ~nonce, $code>, key) in
   [ !Channel(peer, server, sid, key, cid), Fr(~nonce) ]
@@ -83,6 +91,12 @@ lemma close_requires_target_channel:
      ==> (Ex #s. SentClose(A, B, sid, n, code) @s & s < i)
        | (Ex #r. Revealed(A, B, sid) @r & r < i)"
 
+lemma data_requires_target_channel:
+  "All A B sid cid payload #i.
+     AuthenticatedData(A, B, sid, cid, payload) @i
+     ==> (Ex #s. SentData(A, B, sid, payload) @s & s < i)
+       | (Ex #r. Revealed(A, B, sid) @r & r < i)"
+
 lemma other_channels_and_reports_do_not_reveal_data:
   "All A B sid payload #i #j.
      SentData(A, B, sid, payload) @i & K(payload) @j
@@ -106,6 +120,20 @@ lemma control_third_peer_and_substituted_report:
    & Observed(A, B, sid, cid, m, shown) @t & not (shown = sent)
    & Closed(A, B, sid, cid, n, code, shown) @i
    & r < s & s < t & t < i
+   & not (Ex #j. Revealed(A, B, sid) @j)"
+
+// C can produce records on its own compromised session with B while
+// A's honest data still authenticates, even after a prior A-B key leaked.
+lemma control_other_peer_and_prior_session_compromised:
+  exists-trace
+  "Ex A B C sid old other cid ccid data #p #a #r #f #s #i.
+     Revealed(A, B, old) @p & not (old = sid)
+   & Revealed(C, B, other) @r & not (A = C)
+   & AuthenticatedData(C, B, other, ccid, 'injected') @f
+   & SentData(A, B, sid, data) @s
+   & AuthenticatedData(A, B, sid, cid, data) @i
+   & Established(A, B, sid, cid) @a
+   & p < a & a < s & r < f & f < i & s < i
    & not (Ex #j. Revealed(A, B, sid) @j)"
 
 lemma control_target_key_can_forge_close:

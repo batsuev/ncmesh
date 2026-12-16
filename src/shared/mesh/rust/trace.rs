@@ -210,6 +210,7 @@ mod tests {
                 crate::relay_bind_request_reports(&challenge, &node, &nonce, &peer, &mut buf)
                     .unwrap();
             let packet = protobuf::Bind::read(bind).unwrap();
+            assert_eq!(packet.encode(), bind);
             assert_eq!(packet.reports, expected);
             assert_eq!(packet.generation, generation);
             assert_eq!(packet.tag, [6; 48]);
@@ -225,6 +226,41 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn forward_matches_the_packet_writer_across_length_boundaries() {
+        let circuit = CircuitId([9; 16]);
+        let sealed = [42; crate::RELAY_MAX_INNER];
+        let mut out = [0; UDP_CAP];
+        let mut largest = 0;
+        for len in 16..=sealed.len() {
+            let inner = Record {
+                record_type: protobuf::RECORD_DATA,
+                sender: 1,
+                session: &[7; 48],
+                number: 123,
+                sealed: &sealed[..len],
+            }
+            .encode();
+            if inner.len() > crate::RELAY_MAX_INNER {
+                assert!(crate::relay_forward_wrap(&circuit, &inner, &mut out).is_err());
+                break;
+            }
+            for ttl in 0..=crate::RELAY_MAX_HOPS {
+                let frame = Forward {
+                    ttl: u32::from(ttl),
+                    circuit: &circuit.0,
+                    inner: &inner,
+                    ..Default::default()
+                }
+                .encode();
+                let n = crate::relay_forward_wrap_ttl(&circuit, ttl, &inner, &mut out).unwrap();
+                assert_eq!(&out[..n], frame);
+                largest = largest.max(n);
+            }
+        }
+        assert_eq!(largest, UDP_CAP);
     }
 
     #[test]

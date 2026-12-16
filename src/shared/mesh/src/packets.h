@@ -5,7 +5,11 @@
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Probe_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Probe(wire_Probe_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -23,7 +27,11 @@ static inline uint32_t packet_write_Probe(wire_Probe *m, uint8_t *out, size_t ca
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Cookie_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Cookie(wire_Cookie_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -41,7 +49,11 @@ static inline uint32_t packet_write_Cookie(wire_Cookie *m, uint8_t *out, size_t 
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Fragment_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Fragment(wire_Fragment_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -59,7 +71,11 @@ static inline uint32_t packet_write_Fragment(wire_Fragment *m, uint8_t *out, siz
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Record_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Record(wire_Record_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -77,7 +93,11 @@ static inline uint32_t packet_write_Record(wire_Record *m, uint8_t *out, size_t 
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Hello_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Hello(wire_Hello_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -95,7 +115,11 @@ static inline uint32_t packet_write_Hello(wire_Hello *m, uint8_t *out, size_t ca
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Challenge_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Challenge(wire_Challenge_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -113,7 +137,11 @@ static inline uint32_t packet_write_Challenge(wire_Challenge *m, uint8_t *out, s
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Bind_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Bind(wire_Bind_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -121,17 +149,37 @@ static inline bool packet_read_Bind(wire_Bind_reader *r, const uint8_t *d, size_
         p._has.bind && packet_single(&p, p.bind, PACKET_BIND) &&
         wire_Packet_reader_get_bind(&p,r) == GREMLIN_OK;
 }
+/*@ requires wire_Bind_valid(m);
+    requires wire_Bind_tsize(m) <= 0x7fffffffffffffff;
+    requires \valid(out + (0 .. cap - 1));
+    requires wire_Bind_bufsep(m, out, 0, cap - 1);
+    assigns m->_size, out[0 .. cap - 1];
+    ensures \result <= cap && \result <= MESH_UDP_CAP;
+    ensures \result > 0 ==> m->_size == \old(wire_Bind_tsize(m)) &&
+            \result == m->_size + varint_size(PACKET_BIND * 8 + 2) + varint_size(m->_size);
+    ensures \result > 0 ==> \forall integer k; 0 <= k < varint_size(PACKET_BIND * 8 + 2) ==>
+            out[k] == (uint8_t)varint_byte(PACKET_BIND * 8 + 2, k);
+    ensures \result > 0 ==> \forall integer k; 0 <= k < varint_size(m->_size) ==>
+            out[varint_size(PACKET_BIND * 8 + 2) + k] == (uint8_t)varint_byte(m->_size, k); */
 static inline uint32_t packet_write_Bind(wire_Bind *m, uint8_t *out, size_t cap)
 {
-    wire_Packet p = {.bind = m};
-    size_t n = wire_Packet_size(&p);
-    return n <= cap && n <= MESH_UDP_CAP ? (uint32_t)wire_Packet_encode_at(&p,out,0) : 0;
+    size_t len = wire_Bind_size(m);
+    if (len > MESH_UDP_CAP) return 0;
+    size_t n = packet_size(len, PACKET_BIND);
+    if (n > cap || n > MESH_UDP_CAP) return 0;
+    size_t off = gremlin_varint32_encode_at(out, 0, PACKET_BIND * 8u + GREMLIN_WIRE_LEN_PREFIX);
+    off = gremlin_varint32_encode_at(out, off, (uint32_t)len);
+    return (uint32_t)wire_Bind_encode_at(m, out, off);
 }
 #define PACKET_PEERS 14u
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Peers_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Peers(wire_Peers_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -149,7 +197,11 @@ static inline uint32_t packet_write_Peers(wire_Peers *m, uint8_t *out, size_t ca
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Forward_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Forward(wire_Forward_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -157,17 +209,37 @@ static inline bool packet_read_Forward(wire_Forward_reader *r, const uint8_t *d,
         p._has.forward && packet_single(&p, p.forward, PACKET_FORWARD) &&
         wire_Packet_reader_get_forward(&p,r) == GREMLIN_OK;
 }
+/*@ requires wire_Forward_valid(m);
+    requires wire_Forward_tsize(m) <= 0x7fffffffffffffff;
+    requires \valid(out + (0 .. cap - 1));
+    requires wire_Forward_bufsep(m, out, 0, cap - 1);
+    assigns m->_size, out[0 .. cap - 1];
+    ensures \result <= cap && \result <= MESH_UDP_CAP;
+    ensures \result > 0 ==> m->_size == \old(wire_Forward_tsize(m)) &&
+            \result == m->_size + varint_size(PACKET_FORWARD * 8 + 2) + varint_size(m->_size);
+    ensures \result > 0 ==> \forall integer k; 0 <= k < varint_size(PACKET_FORWARD * 8 + 2) ==>
+            out[k] == (uint8_t)varint_byte(PACKET_FORWARD * 8 + 2, k);
+    ensures \result > 0 ==> \forall integer k; 0 <= k < varint_size(m->_size) ==>
+            out[varint_size(PACKET_FORWARD * 8 + 2) + k] == (uint8_t)varint_byte(m->_size, k); */
 static inline uint32_t packet_write_Forward(wire_Forward *m, uint8_t *out, size_t cap)
 {
-    wire_Packet p = {.forward = m};
-    size_t n = wire_Packet_size(&p);
-    return n <= cap && n <= MESH_UDP_CAP ? (uint32_t)wire_Packet_encode_at(&p,out,0) : 0;
+    size_t len = wire_Forward_size(m);
+    if (len > MESH_UDP_CAP) return 0;
+    size_t n = packet_size(len, PACKET_FORWARD);
+    if (n > cap || n > MESH_UDP_CAP) return 0;
+    size_t off = gremlin_varint32_encode_at(out, 0, PACKET_FORWARD * 8u + GREMLIN_WIRE_LEN_PREFIX);
+    off = gremlin_varint32_encode_at(out, off, (uint32_t)len);
+    return (uint32_t)wire_Forward_encode_at(m, out, off);
 }
 #define PACKET_TRUNK 16u
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Trunk_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Trunk(wire_Trunk_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -185,7 +257,11 @@ static inline uint32_t packet_write_Trunk(wire_Trunk *m, uint8_t *out, size_t ca
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_EnrollProbe_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_EnrollProbe(wire_EnrollProbe_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -203,7 +279,11 @@ static inline uint32_t packet_write_EnrollProbe(wire_EnrollProbe *m, uint8_t *ou
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_EnrollCookie_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_EnrollCookie(wire_EnrollCookie_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -221,7 +301,11 @@ static inline uint32_t packet_write_EnrollCookie(wire_EnrollCookie *m, uint8_t *
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_EnrollPush_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_EnrollPush(wire_EnrollPush_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -239,7 +323,11 @@ static inline uint32_t packet_write_EnrollPush(wire_EnrollPush *m, uint8_t *out,
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_EnrollReply_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_EnrollReply(wire_EnrollReply_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -257,7 +345,11 @@ static inline uint32_t packet_write_EnrollReply(wire_EnrollReply *m, uint8_t *ou
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_NeighborHello_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_NeighborHello(wire_NeighborHello_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -275,7 +367,11 @@ static inline uint32_t packet_write_NeighborHello(wire_NeighborHello *m, uint8_t
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_NeighborCookie_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_NeighborCookie(wire_NeighborCookie_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -293,7 +389,11 @@ static inline uint32_t packet_write_NeighborCookie(wire_NeighborCookie *m, uint8
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_AuthInit_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_AuthInit(wire_AuthInit_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -311,7 +411,11 @@ static inline uint32_t packet_write_AuthInit(wire_AuthInit *m, uint8_t *out, siz
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_AuthReply_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_AuthReply(wire_AuthReply_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;
@@ -329,7 +433,11 @@ static inline uint32_t packet_write_AuthReply(wire_AuthReply *m, uint8_t *out, s
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));
     requires \separated(r, d + (0 .. n - 1));
-    assigns *r; */
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_Authenticated_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
 static inline bool packet_read_Authenticated(wire_Authenticated_reader *r, const uint8_t *d, size_t n)
 {
     wire_Packet_reader p;

@@ -544,6 +544,17 @@ impl MeshStreamMux {
     }
 }
 
+// Descriptor exhaustion is reported as an uncategorized OS error on
+// some platforms. Only fail fast for a permanently unusable listener.
+fn accept_retry_delay(error: io::Error, delay: Duration) -> io::Result<Duration> {
+    match error.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported | io::ErrorKind::NotConnected => {
+            Err(error)
+        }
+        _ => Ok((delay * 2).clamp(Duration::from_millis(50), Duration::from_secs(1))),
+    }
+}
+
 /// Bridges an accepted local `TcpListener` (such as `127.0.0.1:8888` for NormFS TCP clients
 /// or `127.0.0.1:8889` for Station HTTP + WebSocket UI) onto `remote_port` of `target_peer`
 /// over `mux`, enforcing `max_connections` concurrent local sockets.
@@ -555,15 +566,32 @@ pub async fn proxy_tcp_listener(
     max_connections: usize,
 ) -> io::Result<()> {
     let sem = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
+    let mut connections = tokio::task::JoinSet::new();
+    let mut delay = Duration::ZERO;
     loop {
-        let (mut tcp_stream, _) = listener.accept().await?;
+        let accepted = tokio::select! {
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            result = listener.accept() => result,
+        };
+        let (mut tcp_stream, _) = match accepted {
+            Ok(pair) => {
+                delay = Duration::ZERO;
+                pair
+            }
+            Err(err) => {
+                log::warn!("proxy port {remote_port} accept failed: {err}");
+                delay = accept_retry_delay(err, delay)?;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+        };
         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
             drop(tcp_stream);
             continue;
         };
         let _ = tcp_stream.set_nodelay(true);
         let mux_clone = mux.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let _permit = permit;
             if let Ok(mut mesh_stream) = mux_clone.connect(target_peer, remote_port).await {
                 let _ = tokio::io::copy_bidirectional(&mut tcp_stream, &mut mesh_stream).await;
@@ -1676,6 +1704,24 @@ mod tests {
     use crate::service::{MeshService, MeshServiceConfig, PeerConfig};
     use crate::store::DurableStore;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn accept_backoff_is_bounded_and_fatal_errors_propagate() {
+        let mut delay = Duration::ZERO;
+        for kind in [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Other,
+        ] {
+            delay = accept_retry_delay(kind.into(), delay).unwrap();
+        }
+        assert_eq!(delay, Duration::from_millis(200));
+        for _ in 0..10 {
+            delay = accept_retry_delay(io::ErrorKind::Other.into(), delay).unwrap();
+        }
+        assert_eq!(delay, Duration::from_secs(1));
+        assert!(accept_retry_delay(io::ErrorKind::InvalidInput.into(), delay).is_err());
+    }
 
     fn make_ordered_pair_dirs(
         tag: &str,

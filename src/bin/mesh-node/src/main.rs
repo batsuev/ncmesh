@@ -669,7 +669,7 @@ async fn main() -> Result<()> {
                 .context("failed to start mesh-node proxy service")?;
             let (mux, mut pass_events) = MeshStreamMux::new(handle.clone(), events);
 
-            let mut proxy_tasks = Vec::new();
+            let mut proxy_tasks = tokio::task::JoinSet::new();
             if let Some(listener) = normfs_listener {
                 let local = listener.local_addr()?;
                 info!(
@@ -677,14 +677,11 @@ async fn main() -> Result<()> {
                 );
                 println!("PROXY_NORMFS {local}");
                 let mux_c = mux.clone();
-                proxy_tasks.push(tokio::spawn(async move {
-                    if let Err(err) =
-                        proxy_tcp_listener(listener, mux_c, target_id, PORT_NORMFS, max_connections)
-                            .await
-                    {
-                        warn!("NormFS TCP proxy stopped: {err}");
-                    }
-                }));
+                proxy_tasks.spawn(async move {
+                    proxy_tcp_listener(listener, mux_c, target_id, PORT_NORMFS, max_connections)
+                        .await
+                        .context("NormFS TCP proxy stopped")
+                });
             }
             if let Some(listener) = web_listener {
                 let local = listener.local_addr()?;
@@ -693,29 +690,33 @@ async fn main() -> Result<()> {
                 );
                 println!("PROXY_WEB http://{local}");
                 let mux_c = mux.clone();
-                proxy_tasks.push(tokio::spawn(async move {
-                    if let Err(err) =
-                        proxy_tcp_listener(listener, mux_c, target_id, PORT_WEB, max_connections)
-                            .await
-                    {
-                        warn!("Station Web/WS proxy stopped: {err}");
-                    }
-                }));
+                proxy_tasks.spawn(async move {
+                    proxy_tcp_listener(listener, mux_c, target_id, PORT_WEB, max_connections)
+                        .await
+                        .context("Station Web/WS TCP proxy stopped")
+                });
             }
             let _ = io::stdout().flush();
 
             let shutdown_sig = wait_for_shutdown_signal();
             tokio::pin!(shutdown_sig);
 
-            loop {
+            let result = loop {
                 tokio::select! {
                     biased;
                     _ = &mut shutdown_sig => {
                         info!("shutdown signal received; closing mesh proxy");
-                        break;
+                        break Ok(());
+                    }
+                    stopped = proxy_tasks.join_next() => {
+                        break match stopped {
+                            Some(Ok(Err(err))) => Err(err),
+                            Some(Err(err)) => Err(err.into()),
+                            _ => Err(anyhow!("proxy listener stopped unexpectedly")),
+                        };
                     }
                     maybe_ev = pass_events.recv() => {
-                        let Some(ev) = maybe_ev else { break; };
+                        let Some(ev) = maybe_ev else { break Ok(()); };
                         match ev {
                             MeshEvent::PeerConnected { peer_id, transport } => {
                                 info!("target station {peer_id} connected ({transport:?})");
@@ -730,15 +731,14 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-            }
+            };
 
-            for t in proxy_tasks {
-                t.abort();
-            }
+            proxy_tasks.shutdown().await;
+            drop(pass_events);
             mux.shutdown().await;
             handle.shutdown().await;
             let _ = join.await;
-            Ok(())
+            result
         }
     }
 }

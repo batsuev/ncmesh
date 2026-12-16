@@ -87,6 +87,19 @@ pub struct PeerStatus {
     pub loss_bp: Option<u32>,
 }
 
+/// Changes on the selected session, in service order. This channel carries
+/// neither application messages nor periodic RTT and loss measurements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerEvent {
+    /// An authenticated connection, migration or changed relay report.
+    Active(PeerStatus),
+    /// Only a received, authenticated CLOSE supplies a peer code.
+    Closed {
+        peer_id: NodeId,
+        peer_code: Option<u8>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeshEvent {
     PeerConnected {
@@ -1208,6 +1221,7 @@ pub struct MeshService {
     retry_registration: bool,
     cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<MeshEvent>,
+    peer_tx: Option<mpsc::Sender<PeerEvent>>,
 }
 
 impl MeshService {
@@ -1220,6 +1234,27 @@ impl MeshService {
     )> {
         let (handle, events, service) = Self::prepare(config).await?;
         Ok((handle, events, tokio::spawn(service.run_loop())))
+    }
+
+    /// Like [Self::start], with a separate ordered feed for a host that
+    /// journals connections. Unlike the mux's best-effort pass-through
+    /// queue, raw messages cannot displace a close or a path change here.
+    ///
+    /// Drain both receivers independently of handle commands. If the bounded
+    /// peer queue fills, the service waits for space. Drop its receiver to
+    /// stop observing. Use [MeshHandle::all_statuses] for a current snapshot.
+    pub async fn start_observed(
+        config: MeshServiceConfig,
+    ) -> io::Result<(
+        MeshHandle,
+        mpsc::Receiver<MeshEvent>,
+        mpsc::Receiver<PeerEvent>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        let (handle, events, mut service) = Self::prepare(config).await?;
+        let (tx, rx) = mpsc::channel(512);
+        service.peer_tx = Some(tx);
+        Ok((handle, events, rx, tokio::spawn(service.run_loop())))
     }
 
     async fn prepare(
@@ -1480,6 +1515,7 @@ impl MeshService {
             retry_registration: false,
             cmd_rx,
             event_tx,
+            peer_tx: None,
         };
         let initial_peer_tcp: Vec<SocketAddr> = svc
             .peers
@@ -1948,6 +1984,18 @@ impl MeshService {
                 circuit_id,
             )),
             TransportKind::Direct(_) => None,
+        }
+    }
+
+    async fn observe_path(&self, idx: usize) {
+        if let Some(tx) = &self.peer_tx {
+            let _ = tx.send(PeerEvent::Active(self.status(idx))).await;
+        }
+    }
+
+    async fn observe_close(&self, peer_id: NodeId, peer_code: Option<u8>) {
+        if let Some(tx) = &self.peer_tx {
+            let _ = tx.send(PeerEvent::Closed { peer_id, peer_code }).await;
         }
     }
 
@@ -3355,8 +3403,15 @@ impl MeshService {
                 && self.hub.route(idx).ok().flatten().as_ref() == Some(in_path)
             {
                 self.peers[idx].last_trace_check_ms = now;
-                self.peers[idx].trace =
-                    crate::RelayTrace::from_forward(raw).map(|trace| (*in_path, trace));
+                let next = crate::RelayTrace::from_forward(raw).map(|trace| (*in_path, trace));
+                if next != self.peers[idx].trace {
+                    self.peers[idx].trace = next;
+                    // A READY_ACK or a check may complete a previously
+                    // unknown report without a new connection or migration.
+                    if !changed {
+                        self.observe_path(idx).await;
+                    }
+                }
             }
 
             // Sample traffic never counts as active-path liveness or adds address hints.
@@ -3451,6 +3506,7 @@ impl MeshService {
                             "mesh peer {} connected ({:?})",
                             self.peers[idx].name, transport
                         );
+                        self.observe_path(idx).await;
                         self.emit_event(MeshEvent::PeerConnected {
                             peer_id: pid,
                             transport,
@@ -3478,6 +3534,7 @@ impl MeshService {
                             "mesh peer {} migrated route ({:?})",
                             self.peers[idx].name, transport
                         );
+                        self.observe_path(idx).await;
                         self.emit_event(MeshEvent::PeerMigrated {
                             peer_id: pid,
                             transport,
@@ -3612,6 +3669,7 @@ impl MeshService {
                         "mesh peer {} closed session (reason={reason})",
                         self.peers[idx].name
                     );
+                    self.observe_close(pid, Some(reason)).await;
                     self.emit_event(MeshEvent::PeerClosed {
                         peer_id: pid,
                         reason,
@@ -3709,6 +3767,7 @@ impl MeshService {
                     let n = self.hub.close(idx, reason, &mut out, now)?;
                     self.peers[idx].reassembler.clear();
                     self.send_on_path(&out[..n], &route).await;
+                    self.observe_close(peer_id, None).await;
                     Ok(())
                 }
                 .await;

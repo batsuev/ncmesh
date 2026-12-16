@@ -840,7 +840,7 @@ async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
         direct_addr: None,
         name: Some("a".into()),
     }];
-    let (handle_b, ev_b, join_b) = MeshService::start(cfg_b).await.unwrap();
+    let (handle_b, ev_b, mut paths_b, join_b) = MeshService::start_observed(cfg_b).await.unwrap();
     let id_b = handle_b.local_node_id();
     let (mux_b, mut pass_b) = MeshStreamMux::new(handle_b.clone(), ev_b);
     let drain_b = tokio::spawn(async move { while pass_b.recv().await.is_some() {} });
@@ -951,6 +951,24 @@ async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
         let path = peer.peer_status(remote).await.unwrap().relay_trace.unwrap();
         assert_eq!(path.hops().map(|h| h.id).collect::<Vec<_>>(), expected);
     }
+    // B never changed its adjacent relay. The observer still needs to
+    // learn the last inbound path before the next status poll.
+    let mut observed = None;
+    while let Ok(event) = paths_b.try_recv() {
+        let ncmesh::service::PeerEvent::Active(status) = event else {
+            panic!("failover must preserve the session");
+        };
+        assert_eq!(status.peer_id, handle_a.local_node_id());
+        observed = status.relay_trace;
+    }
+    assert_eq!(
+        observed
+            .unwrap()
+            .hops()
+            .map(|hop| hop.id)
+            .collect::<Vec<_>>(),
+        [entry, exit]
+    );
     let _ = stream.shutdown().await;
 
     echo_srv.abort();

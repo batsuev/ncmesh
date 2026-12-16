@@ -132,6 +132,18 @@ Relays can misreport their own path. These IDs are for diagnostics and
 carry no authority. The additional fields leave the four handshake flights and
 the 1,200-byte limit unchanged.
 
+Hosts that log connections can call `MeshService::start_observed`. It
+returns the handle, ordinary events, peer events and worker. Give the
+ordinary events to the stream mux. Drain peer events independently, even
+while waiting on handle commands. The service waits when the bounded peer
+queue fills. Drop the receiver to stop observing.
+
+`PeerEvent::Active` captures the selected path at connection, migration
+and any change to the reported hops. A received close preserves the
+peer's code, including zero. A local close has no peer code. Raw messages
+cannot displace these events. Use the status snapshot for measurements
+and for silent peers that expire without sending a close.
+
 ## Using it
 
 A `mesh_link` is one peer. It does no I/O and has no clock: the caller owns

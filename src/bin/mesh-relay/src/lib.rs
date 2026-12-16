@@ -267,6 +267,7 @@ pub struct RelayServer {
     outbound_tcp_trunks: HashMap<SocketAddr, OutboundTcpTrunk>,
     out_tcp_in_tx: mpsc::Sender<OutboundTcpFrame>,
     out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
+    live_clients: Vec<(NodeId, u16, Option<SocketAddr>)>,
     state: RelayState,
     federation: FederationEngine,
     trunk_budgets: HashMap<NodeId, ncmesh::TrunkBudget>,
@@ -640,6 +641,7 @@ impl RelayServer {
             outbound_tcp_trunks: HashMap::new(),
             out_tcp_in_tx,
             out_tcp_in_rx: Some(out_tcp_in_rx),
+            live_clients: Vec::new(),
             state,
             federation,
             trunk_budgets: HashMap::new(),
@@ -949,8 +951,10 @@ impl RelayServer {
             is_tcp: true,
         };
         if is_federation_packet(datagram) {
-            let live = self.collect_live_local_clients(now);
-            if let Some(packet) = self.federation.on_packet(trunk_ep, datagram, &live, now) {
+            if let Some(packet) =
+                self.federation
+                    .on_packet(trunk_ep, datagram, &self.live_clients, now)
+            {
                 self.handle_trunk_forward(trunk_ep, &packet, tx_buf, now)
                     .await;
             }
@@ -1082,8 +1086,10 @@ impl RelayServer {
 
         // 1. Inter-relay federation control plane (neighbor auth, LSAs, HRW presence).
         if is_federation_packet(datagram) {
-            let live = self.collect_live_local_clients(now);
-            if let Some(packet) = self.federation.on_packet(trunk_ep, datagram, &live, now) {
+            if let Some(packet) =
+                self.federation
+                    .on_packet(trunk_ep, datagram, &self.live_clients, now)
+            {
                 self.handle_trunk_forward(trunk_ep, &packet, tx_buf, now)
                     .await;
             }
@@ -1269,12 +1275,14 @@ impl RelayServer {
     async fn on_federation_tick(&mut self) {
         let now = self.now_ms();
         self.bridges.prune(now);
-        let live = if self.federation.active_neighbor_count() == 0 {
+        self.live_clients = if self.federation.active_neighbor_count() == 0 {
             Vec::new()
         } else {
             self.collect_live_local_clients(now)
         };
-        self.federation.on_tick(&live, now);
+        self.live_clients
+            .sort_unstable_by_key(|(id, slot, _)| (id.0, *slot));
+        self.federation.on_tick(&self.live_clients, now);
         self.trunk_budgets
             .retain(|id, _| self.federation.has_neighbor(id));
         self.flush_federation_io(now).await;

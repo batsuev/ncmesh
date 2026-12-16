@@ -54,6 +54,12 @@ const LSA_REFRESH_INTERVAL_MS: u64 = 12_000;
 const DIAL_RETRY_INTERVAL_MS: u64 = 1_500;
 const PRESENCE_REPUBLISH_MS: u64 = 8_000;
 
+// At 100 ms per tick this refreshes 8192 records in 25.6 s, within
+// the 35 s presence lifetime. Reserve separate capacity for queries.
+const PRESENCE_BATCH: usize = 32;
+const QUERY_BATCH: usize = 4;
+const MAX_OUTBOX: usize = 2048;
+
 const MAX_PENDING_HANDSHAKES: usize = 24;
 const MAX_AUTO_GOSSIP_PEERS: usize = 20;
 const MAX_GRAPH_RELAYS: usize = 128;
@@ -605,7 +611,10 @@ pub struct FederationEngine {
     reassemblies: HashMap<([u8; RELAY_SHORT_ID_SIZE], u8, u64), ChunkAssembly>,
     presence_by_client: HashMap<NodeId, Vec<SignedPresence>>,
     local_presence_seq: u64,
-    local_published_at: HashMap<(NodeId, u16), u64>,
+    local_published_at: HashMap<(NodeId, u16), (u64, Option<SocketAddr>)>,
+    presence_cursor: usize,
+    publications_left: usize,
+    query_replies_left: usize,
 
     next_msg_id: u64,
     outbox: Vec<OutboundTrunkPacket>,
@@ -665,6 +674,9 @@ impl FederationEngine {
             presence_by_client: HashMap::new(),
             local_presence_seq: 0,
             local_published_at: HashMap::new(),
+            presence_cursor: 0,
+            publications_left: PRESENCE_BATCH,
+            query_replies_left: QUERY_BATCH,
             next_msg_id: 1,
             outbox: Vec::new(),
             newly_needed_tcp_peers: Vec::new(),
@@ -805,6 +817,12 @@ impl FederationEngine {
         self.routes[usize::from(layer)].get(dst).copied()
     }
 
+    fn enqueue(&mut self, packet: OutboundTrunkPacket) {
+        if self.outbox.len() < MAX_OUTBOX {
+            self.outbox.push(packet);
+        }
+    }
+
     pub fn drain_outbox(&mut self) -> Vec<OutboundTrunkPacket> {
         std::mem::take(&mut self.outbox)
     }
@@ -943,7 +961,7 @@ impl FederationEngine {
             padding: &[0; 57],
         }
         .encode();
-        self.outbox.push(OutboundTrunkPacket {
+        self.enqueue(OutboundTrunkPacket {
             dst: ep,
             payload: pkt,
         });
@@ -1098,23 +1116,26 @@ impl FederationEngine {
             self.broadcast_gossip(now_ms);
         }
 
-        // Refresh HRW Rendezvous presence pointers for live local clients.
-        self.local_published_at.retain(|(cid, slot), _| {
-            live_local_clients
-                .iter()
-                .any(|(c, s, _)| c == cid && s == slot)
-        });
-        for &(client_id, slot_idx, direct_opt) in live_local_clients {
-            if client_id == NodeId::ZERO {
-                continue;
+        self.publications_left = PRESENCE_BATCH;
+        self.query_replies_left = QUERY_BATCH;
+        let live: HashSet<_> = live_local_clients
+            .iter()
+            .map(|&(id, slot, _)| (id, slot))
+            .collect();
+        self.local_published_at.retain(|key, _| live.contains(key));
+        if self.directory.is_empty() {
+            return;
+        }
+        // Keep the cursor when topology changes invalidate every timestamp.
+        // Repeated churn must not starve the end of the slot list.
+        for _ in 0..live_local_clients.len() {
+            if self.publications_left == 0 {
+                break;
             }
-            let due = self
-                .local_published_at
-                .get(&(client_id, slot_idx))
-                .is_none_or(|&t| now_ms.saturating_sub(t) >= PRESENCE_REPUBLISH_MS);
-            if due {
-                self.publish_local_client_presence(client_id, slot_idx, direct_opt, now_ms);
-            }
+            self.presence_cursor %= live_local_clients.len();
+            let (id, slot, addr) = live_local_clients[self.presence_cursor];
+            self.presence_cursor += 1;
+            self.publish_local_client_presence(id, slot, addr, now_ms);
         }
     }
 
@@ -1147,8 +1168,20 @@ impl FederationEngine {
         if client_id == NodeId::ZERO || self.directory.is_empty() {
             return;
         }
-        self.local_published_at
-            .insert((client_id, slot_idx), now_ms);
+        let key = (client_id, slot_idx);
+        if self.publications_left == 0
+            || self.outbox.len() + HRW_REPLICAS * SIGNED_BLOB_CHUNKS > MAX_OUTBOX
+            || self
+                .local_published_at
+                .get(&key)
+                .is_some_and(|&(last, addr)| {
+                    addr == direct_addr && now_ms.saturating_sub(last) < PRESENCE_REPUBLISH_MS
+                })
+        {
+            return;
+        }
+        self.publications_left -= 1;
+        self.local_published_at.insert(key, (now_ms, direct_addr));
         self.local_presence_seq = self.local_presence_seq.saturating_add(1);
         let seq = self.local_presence_seq;
 
@@ -1262,7 +1295,7 @@ impl FederationEngine {
         if reply.len() > d.len() {
             return;
         }
-        self.outbox.push(OutboundTrunkPacket {
+        self.enqueue(OutboundTrunkPacket {
             dst: ep,
             payload: reply,
         });
@@ -1315,7 +1348,7 @@ impl FederationEngine {
                 payload: part,
             }
             .encode();
-            self.outbox.push(OutboundTrunkPacket {
+            self.enqueue(OutboundTrunkPacket {
                 dst: ep,
                 payload: frame,
             });
@@ -1458,7 +1491,7 @@ impl FederationEngine {
                 payload: part,
             }
             .encode();
-            self.outbox.push(OutboundTrunkPacket {
+            self.enqueue(OutboundTrunkPacket {
                 dst: ep,
                 payload: frame,
             });
@@ -1581,7 +1614,7 @@ impl FederationEngine {
         tx_key: Secret<32>,
         rx_key: Secret<32>,
         init_rtt_ms: u32,
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        _live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
     ) {
         let short_id = relay_id.short_relay_id();
@@ -1652,11 +1685,7 @@ impl FederationEngine {
         self.originate_and_flood_local_lsa(now_ms);
         self.broadcast_gossip(now_ms);
 
-        for &(cid, slot_idx, direct_opt) in live_local_clients {
-            if cid != NodeId::ZERO {
-                self.publish_local_client_presence(cid, slot_idx, direct_opt, now_ms);
-            }
-        }
+        self.local_published_at.clear();
     }
 
     fn register_relay_pk(&mut self, relay_id: NodeId, pk: PublicKey) -> bool {
@@ -1677,7 +1706,7 @@ impl FederationEngine {
 
     fn send_mac_frame_to_neighbor(&mut self, neighbor_id: NodeId, inner_kind: u8, body: &[u8]) {
         if let Some(packet) = self.mac_packet(neighbor_id, inner_kind, body) {
-            self.outbox.push(packet);
+            self.enqueue(packet);
         }
     }
 
@@ -2176,7 +2205,7 @@ impl FederationEngine {
         &mut self,
         from_neighbor: NodeId,
         blob: Vec<u8>,
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        _live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
     ) {
         let Some(s) = pb::Signed::read(&blob) else {
@@ -2254,11 +2283,7 @@ impl FederationEngine {
         let prev_route_count = self.directory.len();
         self.recompute_routes(now_ms);
         if was_new_relay || self.directory.len() != prev_route_count {
-            for &(cid, slot_idx, direct_opt) in live_local_clients {
-                if cid != NodeId::ZERO {
-                    self.publish_local_client_presence(cid, slot_idx, direct_opt, now_ms);
-                }
-            }
+            self.local_published_at.clear();
         }
     }
 
@@ -2359,20 +2384,22 @@ impl FederationEngine {
             return;
         }
 
-        // We are the queried HRW Rendezvous shard! Reply with any live local client match
-        // AND any cached verified remote SignedPresence records for `target_client_id`.
-        for &(cid, slot_idx, direct_opt) in live_local_clients {
-            if cid == target_client_id {
-                self.local_presence_seq = self.local_presence_seq.saturating_add(1);
-                let seq = self.local_presence_seq;
-                if let Some(blob) = self.sign_presence(cid, slot_idx, direct_opt, seq) {
-                    self.send_routed_signed_blob(
-                        INNER_PRESENCE_CHUNK,
-                        requester_short,
-                        MAX_DIRECTORY_HOPS,
-                        &blob,
-                    );
-                }
+        // The server supplies a snapshot sorted by client ID once per tick.
+        let first = live_local_clients.partition_point(|(id, _, _)| id.0 < target_client_id.0);
+        for &(cid, slot_idx, direct_opt) in &live_local_clients[first..] {
+            if cid != target_client_id || self.query_replies_left == 0 {
+                break;
+            }
+            self.query_replies_left -= 1;
+            self.local_presence_seq = self.local_presence_seq.saturating_add(1);
+            let seq = self.local_presence_seq;
+            if let Some(blob) = self.sign_presence(cid, slot_idx, direct_opt, seq) {
+                self.send_routed_signed_blob(
+                    INNER_PRESENCE_CHUNK,
+                    requester_short,
+                    MAX_DIRECTORY_HOPS,
+                    &blob,
+                );
             }
         }
 
@@ -3125,5 +3152,48 @@ mod routing_tests {
         }
         assert!(!engine.wants_tcp(target));
         assert!(engine.targets.is_empty() && engine.outbound_hs.is_empty());
+    }
+
+    #[test]
+    fn presence_refresh_is_bounded_and_advances_under_churn() {
+        let mut engine = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let ep = TrunkEndpoint {
+            addr: "127.0.0.1:42".parse().unwrap(),
+            is_tcp: false,
+        };
+        engine.directory.insert(
+            [2; 8],
+            RouteNextHop {
+                neighbor_ep: ep,
+                total_cost_ms: 1,
+                hops: 1,
+            },
+        );
+        let clients = (1..=100)
+            .map(|i| (NodeId([i; 48]), u16::from(i), None))
+            .collect::<Vec<_>>();
+        engine.on_tick(&clients, 100);
+        assert_eq!(engine.local_presence_seq, PRESENCE_BATCH as u64);
+        assert!(engine.local_published_at.contains_key(&(clients[0].0, 1)));
+        engine.local_published_at.clear();
+        engine.on_tick(&clients, 200);
+        assert_eq!(engine.local_presence_seq, (2 * PRESENCE_BATCH) as u64);
+        assert!(engine.local_published_at.contains_key(&(clients[32].0, 33)));
+        for _ in 0..MAX_OUTBOX + 1 {
+            engine.enqueue(OutboundTrunkPacket {
+                dst: ep,
+                payload: Vec::new(),
+            });
+        }
+        assert_eq!(engine.drain_outbox().len(), MAX_OUTBOX);
     }
 }

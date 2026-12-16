@@ -271,7 +271,7 @@ mesh_status mesh_cookie_keys_refresh(mesh_cookie_keys *k, uint64_t now)
 }
 
 /* tag = HMAC(secret, E("mesh-cookie-r1", node, boot, generation, path,
-                        flight = 1, length = 4749, na, commitment)) */
+                        flight = 1, length = 3562, na, commitment)) */
 /*@ requires 1 <= path_len <= MESH_PATH_MAX_SIZE;
     requires \valid(tag + (0 .. 47));
     requires \valid_read(secret + (0 .. 31));

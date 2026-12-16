@@ -23,22 +23,31 @@ func (e RelayReports) String() string {
 	}
 }
 
-type KeyPart int32
+type SealedPart int32
 
 const (
-	KeyPart_KEY_PART_UNSPECIFIED KeyPart = 0
-	KeyPart_KEY_PART_FIRST       KeyPart = 1
-	KeyPart_KEY_PART_SECOND      KeyPart = 2
+	SealedPart_SEALED_PART_UNSPECIFIED SealedPart = 0
+	SealedPart_SEALED_PART_1           SealedPart = 3
+	SealedPart_SEALED_PART_2           SealedPart = 4
+	SealedPart_SEALED_PART_3           SealedPart = 5
+	SealedPart_SEALED_PART_4           SealedPart = 6
+	SealedPart_SEALED_PART_5           SealedPart = 7
 )
 
-func (e KeyPart) String() string {
+func (e SealedPart) String() string {
 	switch e {
-	case KeyPart_KEY_PART_UNSPECIFIED:
-		return "KEY_PART_UNSPECIFIED"
-	case KeyPart_KEY_PART_FIRST:
-		return "KEY_PART_FIRST"
-	case KeyPart_KEY_PART_SECOND:
-		return "KEY_PART_SECOND"
+	case SealedPart_SEALED_PART_UNSPECIFIED:
+		return "SEALED_PART_UNSPECIFIED"
+	case SealedPart_SEALED_PART_1:
+		return "SEALED_PART_1"
+	case SealedPart_SEALED_PART_2:
+		return "SEALED_PART_2"
+	case SealedPart_SEALED_PART_3:
+		return "SEALED_PART_3"
+	case SealedPart_SEALED_PART_4:
+		return "SEALED_PART_4"
+	case SealedPart_SEALED_PART_5:
+		return "SEALED_PART_5"
 	default:
 		return ""
 	}
@@ -2756,10 +2765,9 @@ const (
 	wireEnrollPush_Sender     gremlin.ProtoWireNumber = 2
 	wireEnrollPush_Generation gremlin.ProtoWireNumber = 3
 	wireEnrollPush_Cookie     gremlin.ProtoWireNumber = 4
-	wireEnrollPush_Invite     gremlin.ProtoWireNumber = 5
+	wireEnrollPush_Tag        gremlin.ProtoWireNumber = 5
 	wireEnrollPush_Part       gremlin.ProtoWireNumber = 6
-	wireEnrollPush_KeyChunk   gremlin.ProtoWireNumber = 7
-	wireEnrollPush_Padding    gremlin.ProtoWireNumber = 8
+	wireEnrollPush_Chunk      gremlin.ProtoWireNumber = 7
 )
 
 type EnrollPushReader struct {
@@ -2769,28 +2777,25 @@ type EnrollPushReader struct {
 	dataSender     []byte
 	dataGeneration []byte
 	dataCookie     []byte
-	dataInvite     []byte
-	dataPart       KeyPart
-	dataKeyChunk   []byte
-	dataPadding    []byte
+	dataTag        []byte
+	dataPart       SealedPart
+	dataChunk      []byte
 
 	offsetNonce      int
 	offsetSender     int
 	offsetGeneration int
 	offsetCookie     int
-	offsetInvite     int
+	offsetTag        int
 	offsetPart       int
-	offsetKeyChunk   int
-	offsetPadding    int
+	offsetChunk      int
 
 	parsedNonce      bool
 	parsedSender     bool
 	parsedGeneration bool
 	parsedCookie     bool
-	parsedInvite     bool
+	parsedTag        bool
 	parsedPart       bool
-	parsedKeyChunk   bool
-	parsedPadding    bool
+	parsedChunk      bool
 }
 
 func NewEnrollPushReader() *EnrollPushReader {
@@ -2889,46 +2894,46 @@ func (m *EnrollPushReader) readCookie() []byte {
 	return entry
 }
 
-func (m *EnrollPushReader) GetInvite() []byte {
+func (m *EnrollPushReader) GetTag() []byte {
 	if m == nil {
 		return nil
 	}
-	return m.readInvite()
+	return m.readTag()
 }
 
-func (m *EnrollPushReader) readInvite() []byte {
-	if m.parsedInvite {
-		return m.dataInvite
+func (m *EnrollPushReader) readTag() []byte {
+	if m.parsedTag {
+		return m.dataTag
 	}
-	wOffset := m.offsetInvite
+	wOffset := m.offsetTag
 
 	var entry []byte
 	if wOffset > 0 {
 		entry = m.buf.ReadBytes(wOffset)
 	}
 
-	m.dataInvite = entry
-	m.parsedInvite = true
+	m.dataTag = entry
+	m.parsedTag = true
 	return entry
 }
 
-func (m *EnrollPushReader) GetPart() KeyPart {
+func (m *EnrollPushReader) GetPart() SealedPart {
 	if m == nil {
 		return 0
 	}
 	return m.readPart()
 }
 
-func (m *EnrollPushReader) readPart() KeyPart {
+func (m *EnrollPushReader) readPart() SealedPart {
 	if m.parsedPart {
 		return m.dataPart
 	}
 	wOffset := m.offsetPart
 
-	var entry KeyPart
+	var entry SealedPart
 	if wOffset > 0 {
 		rawEntry := m.buf.ReadInt32(wOffset)
-		entry = KeyPart(rawEntry)
+		entry = SealedPart(rawEntry)
 	}
 
 	m.dataPart = entry
@@ -2936,49 +2941,26 @@ func (m *EnrollPushReader) readPart() KeyPart {
 	return entry
 }
 
-func (m *EnrollPushReader) GetKeyChunk() []byte {
+func (m *EnrollPushReader) GetChunk() []byte {
 	if m == nil {
 		return nil
 	}
-	return m.readKeyChunk()
+	return m.readChunk()
 }
 
-func (m *EnrollPushReader) readKeyChunk() []byte {
-	if m.parsedKeyChunk {
-		return m.dataKeyChunk
+func (m *EnrollPushReader) readChunk() []byte {
+	if m.parsedChunk {
+		return m.dataChunk
 	}
-	wOffset := m.offsetKeyChunk
+	wOffset := m.offsetChunk
 
 	var entry []byte
 	if wOffset > 0 {
 		entry = m.buf.ReadBytes(wOffset)
 	}
 
-	m.dataKeyChunk = entry
-	m.parsedKeyChunk = true
-	return entry
-}
-
-func (m *EnrollPushReader) GetPadding() []byte {
-	if m == nil {
-		return nil
-	}
-	return m.readPadding()
-}
-
-func (m *EnrollPushReader) readPadding() []byte {
-	if m.parsedPadding {
-		return m.dataPadding
-	}
-	wOffset := m.offsetPadding
-
-	var entry []byte
-	if wOffset > 0 {
-		entry = m.buf.ReadBytes(wOffset)
-	}
-
-	m.dataPadding = entry
-	m.parsedPadding = true
+	m.dataChunk = entry
+	m.parsedChunk = true
 	return entry
 }
 
@@ -3001,14 +2983,12 @@ func (m *EnrollPushReader) Unmarshal(data []byte) error {
 			m.offsetGeneration = offset
 		case wireEnrollPush_Cookie:
 			m.offsetCookie = offset
-		case wireEnrollPush_Invite:
-			m.offsetInvite = offset
+		case wireEnrollPush_Tag:
+			m.offsetTag = offset
 		case wireEnrollPush_Part:
 			m.offsetPart = offset
-		case wireEnrollPush_KeyChunk:
-			m.offsetKeyChunk = offset
-		case wireEnrollPush_Padding:
-			m.offsetPadding = offset
+		case wireEnrollPush_Chunk:
+			m.offsetChunk = offset
 		}
 
 		offset, err = m.buf.SkipData(offset, wire)
@@ -3028,10 +3008,9 @@ func (m *EnrollPushReader) ToStruct() *EnrollPush {
 	res.Sender = m.GetSender()
 	res.Generation = m.GetGeneration()
 	res.Cookie = m.GetCookie()
-	res.Invite = m.GetInvite()
+	res.Tag = m.GetTag()
 	res.Part = m.GetPart()
-	res.KeyChunk = m.GetKeyChunk()
-	res.Padding = m.GetPadding()
+	res.Chunk = m.GetChunk()
 
 	return res
 }
@@ -3044,14 +3023,13 @@ func (s *EnrollPushReader) SourceBytes() []byte {
 }
 
 type EnrollPush struct {
-	Nonce      []byte  `json:"nonce,omitempty"`
-	Sender     []byte  `json:"sender,omitempty"`
-	Generation []byte  `json:"generation,omitempty"`
-	Cookie     []byte  `json:"cookie,omitempty"`
-	Invite     []byte  `json:"invite,omitempty"`
-	Part       KeyPart `json:"part,omitempty"`
-	KeyChunk   []byte  `json:"key_chunk,omitempty"`
-	Padding    []byte  `json:"padding,omitempty"`
+	Nonce      []byte     `json:"nonce,omitempty"`
+	Sender     []byte     `json:"sender,omitempty"`
+	Generation []byte     `json:"generation,omitempty"`
+	Cookie     []byte     `json:"cookie,omitempty"`
+	Tag        []byte     `json:"tag,omitempty"`
+	Part       SealedPart `json:"part,omitempty"`
+	Chunk      []byte     `json:"chunk,omitempty"`
 }
 
 func (s *EnrollPush) Marshal() []byte {
@@ -3084,17 +3062,14 @@ func (s *EnrollPush) MarshalTo(res *gremlin.Writer) {
 	if len(s.Cookie) != 0 {
 		res.AppendBytes(wireEnrollPush_Cookie, s.Cookie)
 	}
-	if len(s.Invite) != 0 {
-		res.AppendBytes(wireEnrollPush_Invite, s.Invite)
+	if len(s.Tag) != 0 {
+		res.AppendBytes(wireEnrollPush_Tag, s.Tag)
 	}
 	if s.Part != 0 {
 		res.AppendInt32(wireEnrollPush_Part, int32(s.Part))
 	}
-	if len(s.KeyChunk) != 0 {
-		res.AppendBytes(wireEnrollPush_KeyChunk, s.KeyChunk)
-	}
-	if len(s.Padding) != 0 {
-		res.AppendBytes(wireEnrollPush_Padding, s.Padding)
+	if len(s.Chunk) != 0 {
+		res.AppendBytes(wireEnrollPush_Chunk, s.Chunk)
 	}
 }
 
@@ -3107,10 +3082,9 @@ func (s *EnrollPush) Copy() *EnrollPush {
 	res.Sender = s.Sender
 	res.Generation = s.Generation
 	res.Cookie = s.Cookie
-	res.Invite = s.Invite
+	res.Tag = s.Tag
 	res.Part = s.Part
-	res.KeyChunk = s.KeyChunk
-	res.Padding = s.Padding
+	res.Chunk = s.Chunk
 
 	return res
 }
@@ -3149,10 +3123,10 @@ func (s *EnrollPush) XXX_PbContentSize() int {
 		size += entrySize
 	}
 
-	if len(s.Invite) != 0 {
+	if len(s.Tag) != 0 {
 		var entrySize = 0
-		entrySize = gremlin.SizeBytes(s.Invite)
-		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireEnrollPush_Invite)
+		entrySize = gremlin.SizeBytes(s.Tag)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireEnrollPush_Tag)
 		size += entrySize
 	}
 
@@ -3162,319 +3136,10 @@ func (s *EnrollPush) XXX_PbContentSize() int {
 		size += entrySize
 	}
 
-	if len(s.KeyChunk) != 0 {
+	if len(s.Chunk) != 0 {
 		var entrySize = 0
-		entrySize = gremlin.SizeBytes(s.KeyChunk)
-		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireEnrollPush_KeyChunk)
-		size += entrySize
-	}
-
-	if len(s.Padding) != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeBytes(s.Padding)
-		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireEnrollPush_Padding)
-		size += entrySize
-	}
-
-	return size
-}
-
-const (
-	wireEnrollReply_Nonce    gremlin.ProtoWireNumber = 1
-	wireEnrollReply_Sender   gremlin.ProtoWireNumber = 2
-	wireEnrollReply_Target   gremlin.ProtoWireNumber = 3
-	wireEnrollReply_Part     gremlin.ProtoWireNumber = 4
-	wireEnrollReply_KeyChunk gremlin.ProtoWireNumber = 5
-)
-
-type EnrollReplyReader struct {
-	buf *gremlin.Reader
-
-	dataNonce    []byte
-	dataSender   []byte
-	dataTarget   []byte
-	dataPart     KeyPart
-	dataKeyChunk []byte
-
-	offsetNonce    int
-	offsetSender   int
-	offsetTarget   int
-	offsetPart     int
-	offsetKeyChunk int
-
-	parsedNonce    bool
-	parsedSender   bool
-	parsedTarget   bool
-	parsedPart     bool
-	parsedKeyChunk bool
-}
-
-func NewEnrollReplyReader() *EnrollReplyReader {
-	return &EnrollReplyReader{}
-}
-
-func (m *EnrollReplyReader) GetNonce() []byte {
-	if m == nil {
-		return nil
-	}
-	return m.readNonce()
-}
-
-func (m *EnrollReplyReader) readNonce() []byte {
-	if m.parsedNonce {
-		return m.dataNonce
-	}
-	wOffset := m.offsetNonce
-
-	var entry []byte
-	if wOffset > 0 {
-		entry = m.buf.ReadBytes(wOffset)
-	}
-
-	m.dataNonce = entry
-	m.parsedNonce = true
-	return entry
-}
-
-func (m *EnrollReplyReader) GetSender() []byte {
-	if m == nil {
-		return nil
-	}
-	return m.readSender()
-}
-
-func (m *EnrollReplyReader) readSender() []byte {
-	if m.parsedSender {
-		return m.dataSender
-	}
-	wOffset := m.offsetSender
-
-	var entry []byte
-	if wOffset > 0 {
-		entry = m.buf.ReadBytes(wOffset)
-	}
-
-	m.dataSender = entry
-	m.parsedSender = true
-	return entry
-}
-
-func (m *EnrollReplyReader) GetTarget() []byte {
-	if m == nil {
-		return nil
-	}
-	return m.readTarget()
-}
-
-func (m *EnrollReplyReader) readTarget() []byte {
-	if m.parsedTarget {
-		return m.dataTarget
-	}
-	wOffset := m.offsetTarget
-
-	var entry []byte
-	if wOffset > 0 {
-		entry = m.buf.ReadBytes(wOffset)
-	}
-
-	m.dataTarget = entry
-	m.parsedTarget = true
-	return entry
-}
-
-func (m *EnrollReplyReader) GetPart() KeyPart {
-	if m == nil {
-		return 0
-	}
-	return m.readPart()
-}
-
-func (m *EnrollReplyReader) readPart() KeyPart {
-	if m.parsedPart {
-		return m.dataPart
-	}
-	wOffset := m.offsetPart
-
-	var entry KeyPart
-	if wOffset > 0 {
-		rawEntry := m.buf.ReadInt32(wOffset)
-		entry = KeyPart(rawEntry)
-	}
-
-	m.dataPart = entry
-	m.parsedPart = true
-	return entry
-}
-
-func (m *EnrollReplyReader) GetKeyChunk() []byte {
-	if m == nil {
-		return nil
-	}
-	return m.readKeyChunk()
-}
-
-func (m *EnrollReplyReader) readKeyChunk() []byte {
-	if m.parsedKeyChunk {
-		return m.dataKeyChunk
-	}
-	wOffset := m.offsetKeyChunk
-
-	var entry []byte
-	if wOffset > 0 {
-		entry = m.buf.ReadBytes(wOffset)
-	}
-
-	m.dataKeyChunk = entry
-	m.parsedKeyChunk = true
-	return entry
-}
-
-func (m *EnrollReplyReader) Unmarshal(data []byte) error {
-	m.buf = gremlin.NewReader(data)
-	offset := 0
-	for m.buf.HasNext(offset, 0) {
-		tag, wire, tagSize, err := m.buf.ReadTagAt(offset)
-		if err != nil {
-			return err
-		}
-
-		offset += tagSize
-		switch tag {
-		case wireEnrollReply_Nonce:
-			m.offsetNonce = offset
-		case wireEnrollReply_Sender:
-			m.offsetSender = offset
-		case wireEnrollReply_Target:
-			m.offsetTarget = offset
-		case wireEnrollReply_Part:
-			m.offsetPart = offset
-		case wireEnrollReply_KeyChunk:
-			m.offsetKeyChunk = offset
-		}
-
-		offset, err = m.buf.SkipData(offset, wire)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (m *EnrollReplyReader) ToStruct() *EnrollReply {
-	if m == nil {
-		return nil
-	}
-	res := &EnrollReply{}
-	res.Nonce = m.GetNonce()
-	res.Sender = m.GetSender()
-	res.Target = m.GetTarget()
-	res.Part = m.GetPart()
-	res.KeyChunk = m.GetKeyChunk()
-
-	return res
-}
-
-func (s *EnrollReplyReader) SourceBytes() []byte {
-	if s == nil {
-		return nil
-	}
-	return s.buf.Bytes()
-}
-
-type EnrollReply struct {
-	Nonce    []byte  `json:"nonce,omitempty"`
-	Sender   []byte  `json:"sender,omitempty"`
-	Target   []byte  `json:"target,omitempty"`
-	Part     KeyPart `json:"part,omitempty"`
-	KeyChunk []byte  `json:"key_chunk,omitempty"`
-}
-
-func (s *EnrollReply) Marshal() []byte {
-	if s == nil {
-		return nil
-	}
-	size := s.XXX_PbContentSize()
-	if size == 0 {
-		return nil
-	}
-	res := gremlin.NewWriter(size)
-	s.MarshalTo(res)
-	return res.Bytes()
-}
-
-func (s *EnrollReply) MarshalTo(res *gremlin.Writer) {
-	if s == nil {
-		return
-	}
-
-	if len(s.Nonce) != 0 {
-		res.AppendBytes(wireEnrollReply_Nonce, s.Nonce)
-	}
-	if len(s.Sender) != 0 {
-		res.AppendBytes(wireEnrollReply_Sender, s.Sender)
-	}
-	if len(s.Target) != 0 {
-		res.AppendBytes(wireEnrollReply_Target, s.Target)
-	}
-	if s.Part != 0 {
-		res.AppendInt32(wireEnrollReply_Part, int32(s.Part))
-	}
-	if len(s.KeyChunk) != 0 {
-		res.AppendBytes(wireEnrollReply_KeyChunk, s.KeyChunk)
-	}
-}
-
-func (s *EnrollReply) Copy() *EnrollReply {
-	if s == nil {
-		return nil
-	}
-	res := &EnrollReply{}
-	res.Nonce = s.Nonce
-	res.Sender = s.Sender
-	res.Target = s.Target
-	res.Part = s.Part
-	res.KeyChunk = s.KeyChunk
-
-	return res
-}
-
-func (s *EnrollReply) XXX_PbContentSize() int {
-	if s == nil {
-		return 0
-	}
-	var size = 0
-
-	if len(s.Nonce) != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeBytes(s.Nonce)
-		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireEnrollReply_Nonce)
-		size += entrySize
-	}
-
-	if len(s.Sender) != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeBytes(s.Sender)
-		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireEnrollReply_Sender)
-		size += entrySize
-	}
-
-	if len(s.Target) != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeBytes(s.Target)
-		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireEnrollReply_Target)
-		size += entrySize
-	}
-
-	if s.Part != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeTag(wireEnrollReply_Part) + gremlin.SizeInt32(int32(s.Part))
-		size += entrySize
-	}
-
-	if len(s.KeyChunk) != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeBytes(s.KeyChunk)
-		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireEnrollReply_KeyChunk)
+		entrySize = gremlin.SizeBytes(s.Chunk)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireEnrollPush_Chunk)
 		size += entrySize
 	}
 

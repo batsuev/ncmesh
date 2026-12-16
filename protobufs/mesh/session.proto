@@ -29,7 +29,7 @@ message Cookie {
 // Reject a flight whose reassembled length differs from its profile.
 enum Flight {
     FLIGHT_UNSPECIFIED = 0;
-    FLIGHT_M1          = 1; // 4749 bytes
+    FLIGHT_M1          = 1; // 3562 bytes
     FLIGHT_M2          = 2; // 4537 bytes
     FLIGHT_M3          = 3; // 3425 bytes
     FLIGHT_M4          = 4; // 112 bytes
@@ -50,13 +50,13 @@ message Fragment {
 // A signs SHA-384 of the encoded Initiation for M1. Preserve field order
 // and lengths across retransmissions.
 message Initiation {
-    bytes   suite             = 1; // mesh/r1/ML-KEM-768/ML-DSA-65/SHA-384/proto
-    bytes   association       = 2; // 48-byte peer pair identifier
-    bytes   initiator         = 3; // A's 48-byte Node ID
-    bytes   responder         = 4; // B's 48-byte Node ID
-    fixed64 sequence          = 5; // persistent anti-replay counter
-    bytes   nonce             = 6;
-    bytes   encapsulation_key = 7; // ephemeral ML-KEM-768 public key
+    bytes   suite       = 1; // mesh/r2/ML-KEM-768/ML-DSA-65/SHA-384/proto
+    bytes   association = 2; // 48-byte peer pair identifier
+    bytes   initiator   = 3; // A's 48-byte Node ID
+    bytes   responder   = 4; // B's 48-byte Node ID
+    fixed64 sequence    = 5; // persistent anti-replay counter
+    bytes   nonce       = 6;
+    // The pinned ML-KEM key is never transmitted in a session flight.
 }
 
 // B verifies the ML-DSA-65 signature and sequence before encapsulation.
@@ -66,7 +66,7 @@ message M1 {
     bytes signature  = 3;
 }
 
-// B -> A. Encapsulate a shared secret, sign the transcript and confirm B's key.
+// B -> A. Encapsulate a fresh secret to A's pinned key, sign and confirm.
 message M2 {
     bytes domain          = 1; // mesh/responder
     bytes initiator_nonce = 2;

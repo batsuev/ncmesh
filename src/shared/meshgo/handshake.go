@@ -10,9 +10,9 @@ import (
 	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
 )
 
-const suite = "mesh/r1/ML-KEM-768/ML-DSA-65/SHA-384/proto"
+const suite = "mesh/r2/ML-KEM-768/ML-DSA-65/SHA-384/proto"
 
-var flightSize = [...]int{0, 4749, 4537, 3425, 112}
+var flightSize = [...]int{0, 3562, 4537, 3425, 112}
 
 type handshake struct {
 	nonce, transcript, secret, sid, root []byte
@@ -32,42 +32,36 @@ func initiate(local credentials, remote ID, seq uint64) (*handshake, error) {
 	if !initiator(local.id, remote) || seq == 0 || seq == ^uint64(0) {
 		return nil, errInvalid
 	}
-	dk, err := mlkem.GenerateKey768()
-	if err != nil {
-		return nil, err
-	}
 	nonce := random(32)
 	header := (&w.Initiation{Suite: []byte(suite), Association: association(local.id, remote),
-		Initiator: local.id[:], Responder: remote[:], Sequence: seq, Nonce: nonce,
-		EncapsulationKey: dk.EncapsulationKey().Bytes()}).Marshal()
+		Initiator: local.id[:], Responder: remote[:], Sequence: seq, Nonce: nonce}).Marshal()
 	sig, err := local.sign("initiation", hash(header))
 	if err != nil {
 		return nil, err
 	}
 	m := (&w.M1{Domain: []byte("mesh/sig"), Initiation: header, Signature: sig}).Marshal()
-	return &handshake{nonce: nonce, dk: dk, started: time.Now(), outgoing: w.Flight_FLIGHT_M1, body: m, transcript: tuple(header, sig)}, nil
+	return &handshake{nonce: nonce, dk: local.dk, started: time.Now(), outgoing: w.Flight_FLIGHT_M1, body: m, transcript: tuple(header, sig)}, nil
 }
 
 func readM1(local ID, nonce, body []byte) (*w.M1, *w.Initiation, bool) {
 	m, ok := decode(body, w.NewM1Reader())
-	if !ok || string(m.Domain) != "mesh/sig" || len(m.Initiation) != 1424 || len(m.Signature) != 3309 {
+	if !ok || string(m.Domain) != "mesh/sig" || len(m.Initiation) != 237 || len(m.Signature) != 3309 {
 		return nil, nil, false
 	}
 	h, ok := decode(m.Initiation, w.NewInitiationReader())
 	if !ok || string(h.Suite) != suite || len(h.Initiator) != 48 || !bytes.Equal(h.Responder, local[:]) ||
-		!bytes.Equal(h.Nonce, nonce) || len(h.Nonce) != 32 || len(h.EncapsulationKey) != 1184 || h.Sequence == 0 || h.Sequence == ^uint64(0) {
+		!bytes.Equal(h.Nonce, nonce) || len(h.Nonce) != 32 || h.Sequence == 0 || h.Sequence == ^uint64(0) {
 		return nil, nil, false
 	}
 	remote := ID(h.Initiator)
 	return m, h, initiator(remote, local) && bytes.Equal(h.Association, association(remote, local))
 }
 
-func respond(local credentials, pk *mldsa65.PublicKey, m *w.M1, h *w.Initiation) (*handshake, error) {
+func respond(local credentials, pk *mldsa65.PublicKey, ek *mlkem.EncapsulationKey768, m *w.M1, h *w.Initiation) (*handshake, error) {
 	if !verify(pk, "initiation", hash(m.Initiation), m.Signature) {
 		return nil, errInvalid
 	}
-	ek, err := mlkem.NewEncapsulationKey768(h.EncapsulationKey)
-	if err != nil {
+	if ek == nil {
 		return nil, errInvalid
 	}
 	secret, ct := ek.Encapsulate()
@@ -99,6 +93,7 @@ func (h *handshake) acceptM2(local credentials, pk *mldsa65.PublicKey, body []by
 	if err != nil {
 		return errInvalid
 	}
+	defer clear(ss)
 	if !hmac.Equal(mac(derive(ss, "finished-B", sid), hash(tuple(t0, m.Signature))), m.Finished) {
 		return errInvalid
 	}

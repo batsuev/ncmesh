@@ -17,7 +17,8 @@ tests start local UDP and TCP listeners on loopback.
 | `make test-go` | Pure Go peer against loopback Go and Rust peers and the UDP/TCP relay |
 | `make test-go-parity` | Go race detector and cgo differential tests against the C archive |
 | `make test-c` | C tests with address and undefined behavior sanitizers |
-| `make check` | Lint and all test suites |
+| `make check` | Runs `make lint`, `make test`, `make test-c` and `make test-go-parity` |
+| `make test-sim` | Run the [regression list](src/sim/scripts/regressions.txt) and Rust library suites in isolation, then move a live peer between two LANs and back |
 | `make protobuf` | Regenerate the bundled Gremlin codecs and Rust bindings from [the schemas](protobufs/mesh/) |
 | `make protobuf-go` | Regenerate the Go codecs with the pinned Gremlin Go compiler |
 | `make protobuf-py` | Regenerate the simulator’s Python relay messages using Gremlin |
@@ -32,8 +33,14 @@ module. Running `go test ./...` at the root alone skips nested modules.
 Use `GOWORK=off go test ./...` in a module directory to test it independently.
 
 For a routing change, exercise the affected path with a real pair of peers.
-The [network simulator](src/sim/README.md) covers separate subnets,
-NAT, UDP blocking and packet loss.
+The [network checks](src/sim/AGENTS.md) map each change to a test. The
+[simulator guide](src/sim/README.md) explains the options and expected results.
+
+Describe the observable behavior, compatibility impact and checks you ran.
+When reporting proof results, include the targets and counts. Keep private
+keys, state directories, invite URLs and temporary build files out of patches.
+
+## Proofs
 
 For changes to C contracts or implementations, run
 `make -C src/shared/mesh smoke` to check the Frama-C proofs and their
@@ -45,19 +52,25 @@ Run `make -C src/shared/mesh prove-trunk` for the hop envelopes, Trunk
 framing and transit step.
 For changes to the protocol models, run
 `make -C src/shared/mesh symbolic`. The [core guide](src/shared/mesh/README.md#running-the-checks)
-lists the proof tools and expected runtimes. These jobs run separately from
-`make check`.
-
-Describe the observable behavior, compatibility impact and checks you ran.
-When reporting proof results, include the targets and counts. Keep private
-keys, state directories, invite URLs and temporary build files out of patches.
+lists the proof tools and expected runtimes. Run the PR proofs with
+`make -C src/shared/mesh symbolic SYMBOLIC_MODELS="enroll introduction handshake neighbor trunk" TAMARIN_RTS="-N2 -M5G"`. These proofs run
+separately from `make check`.
 
 ## GitHub checks
 
 Pull requests and pushes to `main` run the Rust, Go, Python and Node suites on Linux
 x86-64, Linux ARM64 and macOS ARM64. Linux x86-64 also runs lint, Go/C parity, the C
-sanitizers and simulator configuration checks. The full container lab and
-proof suites run separately.
+sanitizers, simulator configuration checks and `make test-sim` under Docker.
+The enrollment job checks public-ID admission, private introductions and
+session secrecy. A separate Tamarin step checks relay authentication and trunk frames.
+A counterexample or unfinished proof fails the job. The slow
+mobile profile, six-phase lab and remaining proof suites run separately.
+
+The [Windows x86-64 job](.github/workflows/ci.yml) builds `mesh-node` and
+tests seed publication and store permissions. For Rust and Go it checks creation,
+repair of inherited and explicitly modified directory permissions, rejection of
+junctions, and preservation of existing external seed directory permissions.
+The Windows job covers storage only.
 
 The dependency audit checks `Cargo.lock` on dependency changes, pushes to
 `main` and every Monday. Dependabot checks Go, Cargo, pinned GitHub Actions and

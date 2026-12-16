@@ -177,7 +177,7 @@ async fn live_udp_relay_discovery_handshake_direct_upgrade_and_close() {
     {
         assert!(
             Instant::now() < deadline,
-            "timed out establishing relayed R1 session"
+            "timed out establishing relayed R2 session"
         );
         let t = now_ms();
         while let Some((n, path)) = hub_a.poll_to(idx_ab, &mut tx, t).unwrap() {
@@ -648,7 +648,7 @@ async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() 
         }
     });
 
-    // Wait for cold invite enrollment + 4-flight R1 PQ handshake across A -> R1 -> R2 -> R3 -> B!
+    // Wait for cold invite enrollment + 4-flight R2 PQ handshake across A -> R1 -> R2 -> R3 -> B!
     mux_a
         .wait_peer_connected(id_b, Duration::from_secs(10))
         .await
@@ -911,7 +911,7 @@ async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
     assert_eq!(&reply2, b"phase-2-after-r2-transit-kill");
 
     // Now kill entry relay R1 too! If A was using R1, MeshService's disjoint warm-standby failover
-    // must migrate the active R1 session onto R3 (-> R4 -> B) with zero session drop!
+    // must migrate the active R2 session onto R3 (-> R4 -> B) with zero session drop!
     let _ = r1.shutdown().await;
 
     let migrate_deadline = Instant::now() + Duration::from_secs(8);
@@ -1435,7 +1435,10 @@ async fn faster_two_relay_route_replaces_a_live_direct_path() {
         .unwrap();
     tokio::time::timeout(timeout, async {
         while let Some(event) = events_b.recv().await {
-            if let MeshEvent::MessageReceived { peer_id, payload } = event {
+            if let MeshEvent::MessageReceived {
+                peer_id, payload, ..
+            } = event
+            {
                 assert_eq!(peer_id, pk_a.node_id());
                 assert_eq!(payload, b"over the faster route");
                 return;

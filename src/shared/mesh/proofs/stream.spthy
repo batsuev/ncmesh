@@ -2,17 +2,17 @@ theory Mesh_Stream
 begin
 
 /*
-  Symbolic model of multiplexed byte streams over R1 AEAD sessions
+  Symbolic model of multiplexed byte streams over AEAD sessions
   (src/stream.c and rust/stream.rs).
 
-  1. Canonical R1 role-parity stream ID ownership (`SideA` owns `'odd'`,
+  1. Canonical role-parity stream ID ownership (`SideA` owns `'odd'`,
      `SideB` owns `'even'`, enforced by `mesh_stream_id_remote_ok`), preventing
      simultaneous bidirectional `connect()` collisions on the same link.
   2. Strict port-bound `SYN` -> `SYN_ACK` -> `DATA` -> `FIN` state machine
      across session rekeys. SYN binds a stream ID to a port. DATA carries
      the stream ID and relies on that binding for delivery.
   3. Closed-stream tombstones (`ServerClosedTombstone`) preventing delayed or
-     retransmitted `SYN` segments across a transparent R1 session rekey from
+     retransmitted `SYN` segments across a transparent session rekey from
      spawning a duplicate server stream handler (`ServerAcceptedStream`).
   4. Session `CLOSE` teardown invalidating active streams for that session epoch.
   5. Explicit loophole witness rule (`Loophole_Reaccept_Without_Tombstone`)
@@ -50,7 +50,7 @@ restriction Asymmetric_NodeId_Order:
   "All A B #i #j.
      LessNodeId(A, B) @i & LessNodeId(B, A) @j ==> F"
 
-// -------------------- Authenticated R1 peer pair & directional AEAD keys
+// -------------------- Authenticated peer pair & directional AEAD keys
 
 rule Establish_Canonical_R1_Pair:
   let k_a2b = kdf(~root1, 'dir_a2b', ~epoch)

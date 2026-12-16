@@ -11,7 +11,9 @@ core = Path("src/shared/mesh")
 
 def schema_text(name):
     text = Path(f"protobufs/mesh/{name}.proto").read_text()
-    return re.sub(r"//.*", "", text)
+    text = re.sub(r"//.*", "", text)
+    # Reserved numeric tags are not payload fields or dispatch entries.
+    return re.sub(r"(?m)^\s*reserved\s+[0-9, ]+;", "", text)
 
 
 schemas = {name: schema_text(name) for name in ("packet", "session", "relay", "control")}
@@ -118,7 +120,8 @@ for name, body in re.findall(r"message\s+(\w+)\s*\{([^{}]*)\}", schema):
     enc, dec = f"mesh_pb_write_{name}", f"mesh_pb_read_{name}"
     layouts.append((raw, raw, list(fields)))
     abi.append(f"struct {raw} {{")
-    rust.append(f"#[derive(Debug,Default)] pub struct {name}{params} {{")
+    derives = "Default" if name in ("PrivateAddress", "ContactKeys") else "Debug,Default"
+    rust.append(f"#[derive({derives})] pub struct {name}{params} {{")
     for key, (ct, _, rt) in fields.items():
         abi.append(f"    {ct} {key};")
         rust.append(f"    pub {key}: {rt},")
@@ -130,13 +133,18 @@ for name, body in re.findall(r"message\s+(\w+)\s*\{([^{}]*)\}", schema):
     encode = "pub fn encode(&self)->Vec<u8> {"
     if repeated:
         checks = " || ".join(f"self.{k}.len() > MAX_SPANS" for k in repeated)
+        sizes = ["std::iter::once(self." + k + ".len())" if rt == "Span"
+                 else f"self.{k}.iter().map(|b| b.len())"
+                 for k, (_, rt, _) in fields.items() if rt in ("Span", "Spans")]
+        lengths = sizes[0] + "".join(f".chain({size})" for size in sizes[1:])
         encode += f"""
             self.try_encode().expect("too many repeated fields")
         }}
         pub fn try_encode(&self) -> Result<Vec<u8>, crate::MeshError> {{
             if {checks} {{
                 return Err(crate::MeshError::InvalidArgument("repeated field exceeds 24 entries"));
-            }}"""
+            }}
+            check_byte_lengths({lengths})?;"""
     rust.append(f"""}}\nunsafe extern "C" {{
       fn {enc}(m:*mut {raw},dst:*mut u8,cap:usize)->usize;
       fn {dec}(m:*mut {raw},src:*const u8,len:usize)->bool;
@@ -164,6 +172,16 @@ for name, body in re.findall(r"message\s+(\w+)\s*\{([^{}]*)\}", schema):
             c.append(f"    m.{k}=src->{k};")
             conv = ".into()" if rt == "Span" else ""
             rust.append(f"                {k}: self.{k}{conv},")
+    if repeated:
+        c.append("    size_t left = PTRDIFF_MAX - 4096;")
+        for k, (_, rt, _) in fields.items():
+            if rt == "Spans":
+                c.append(f"""    for (size_t i=0; i<m.{k}_count; i++) {{
+        if (m.{k}[i].len>left) return 0;
+        left-=m.{k}[i].len;
+    }}""")
+            elif rt == "Span":
+                c.append(f"    if (m.{k}.len>left) return 0;\n    left-=m.{k}.len;")
     if name == "Control":
         # Leave room for tags, enum, sequence and length varints before
         # invoking Gremlin's size calculation.
@@ -225,6 +243,7 @@ for ct, rt, fields in layouts:
         rust.append(f"    offset_of!({rt}, {field}),")
 abi.extend(["};", "#endif"])
 rust.append("""    ];
+    assert_eq!(unsafe { crate::sys::mesh_ffi_control_layout(expected.len()) },usize::MAX);
     for (index, value) in expected.into_iter().enumerate() {
         assert_eq!(unsafe { crate::sys::mesh_ffi_control_layout(index) }, value, "ABI index {index}");
     }

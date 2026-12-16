@@ -12,6 +12,9 @@
 #include "mesh/mesh.h"
 
 static unsigned checks;
+/* A pre-provisioned KEM pin for the C state-machine fixtures. The Go/C
+   parity suite uses distinct identity keys on both sides. */
+static uint8_t test_ek[MESH_KEM_PK_SIZE], test_dk[MESH_KEM_SK_SIZE];
 
 /* Complete Packet envelopes with a truncated nonce inside the payload. */
 static const uint8_t short_probe[] = {0x12, 2, 0x0a, 32};
@@ -198,8 +201,8 @@ static void test_record(void)
 static void test_flights(void)
 {
     static uint8_t header[MESH_HEADER_SIZE], m1[MESH_M1_SIZE], m2[MESH_M2_SIZE];
-    static uint8_t m3[MESH_M3_SIZE], m4[MESH_M4_SIZE], copy[MESH_M1_SIZE];
-    static uint8_t ek[MESH_KEM_PK_SIZE], ct[MESH_KEM_CT_SIZE], sig[MESH_SIG_SIZE];
+    static uint8_t m3[MESH_M3_SIZE], m4[MESH_M4_SIZE], copy[MESH_M2_SIZE];
+    static uint8_t ct[MESH_KEM_CT_SIZE], sig[MESH_SIG_SIZE];
     uint8_t association[48], a[48], b[48], na[32], nb[32], sid[48], mac[48];
     uint64_t seq = 0;
 
@@ -210,18 +213,17 @@ static void test_flights(void)
     fill(nb, 32, 5);
     fill(sid, 48, 6);
     fill(mac, 48, 7);
-    fill(ek, sizeof ek, 8);
     fill(ct, sizeof ct, 9);
     fill(sig, sizeof sig, 10);
 
-    CHECK(mesh_header_encode(header, association, a, b, 0, na, ek) == MESH_REJECT);
-    CHECK(mesh_header_encode(header, association, a, b, UINT64_MAX, na, ek) == MESH_REJECT);
-    CHECK(mesh_header_encode(header, association, a, b, 42, na, ek) == MESH_OK);
+    CHECK(mesh_header_encode(header, association, a, b, 0, na) == MESH_REJECT);
+    CHECK(mesh_header_encode(header, association, a, b, UINT64_MAX, na) == MESH_REJECT);
+    CHECK(mesh_header_encode(header, association, a, b, 42, na) == MESH_OK);
     mesh_m1_encode(m1, header, sig);
     CHECK(mesh_m1_check(m1, sizeof m1, association, a, b, &seq) == MESH_OK);
     CHECK(seq == 42);
     CHECK(memcmp(m1 + MESH_M1_HEADER_OFFSET + MESH_HEADER_NA_OFFSET, na, 32) == 0);
-    CHECK(memcmp(m1 + MESH_M1_HEADER_OFFSET + MESH_HEADER_EK_OFFSET, ek, sizeof ek) == 0);
+    CHECK(MESH_M1_HEADER_OFFSET + MESH_HEADER_SIZE + 3 == MESH_M1_SIG_OFFSET);
     CHECK(memcmp(m1 + MESH_M1_SIG_OFFSET, sig, sizeof sig) == 0);
     CHECK(mesh_m1_check(m1, sizeof m1 - 1, association, a, b, &seq) == MESH_REJECT);
     CHECK(mesh_m1_check(m1, sizeof m1, association, b, a, &seq) == MESH_REJECT);
@@ -301,7 +303,7 @@ static void test_handshake(void)
     static mesh_initiator alice, alice2;
     static mesh_responder bob, bob2;
     static uint8_t pk1[MESH_PK_SIZE], pk2[MESH_PK_SIZE], pk3[MESH_PK_SIZE];
-    static uint8_t copy[MESH_M1_SIZE], datagram[MESH_UDP_CAP];
+    static uint8_t copy[MESH_M2_SIZE], datagram[MESH_UDP_CAP];
     uint8_t seed1[32], seed2[32], seed3[32], id[48], ss[32], sid[48], root[48];
     uint8_t plain[64];
     const uint8_t *seed_a, *seed_b, *pk_a, *pk_b;
@@ -319,10 +321,10 @@ static void test_handshake(void)
     CHECK(mesh_crypto_sign_public_key(pk3, seed3) == MESH_OK);
 
     /* Both ends agree on the association and take opposite roles. */
-    CHECK(mesh_pair_init(&one, pk1, pk2) == MESH_OK);
-    CHECK(mesh_pair_init(&two, pk2, pk1) == MESH_OK);
-    CHECK(mesh_pair_init(&one, pk1, pk1) == MESH_REJECT);
-    CHECK(mesh_pair_init(&one, pk1, pk2) == MESH_OK);
+    CHECK(mesh_pair_init(&one, pk1, pk2, test_dk, test_ek) == MESH_OK);
+    CHECK(mesh_pair_init(&two, pk2, pk1, test_dk, test_ek) == MESH_OK);
+    CHECK(mesh_pair_init(&one, pk1, pk1, test_dk, test_ek) == MESH_REJECT);
+    CHECK(mesh_pair_init(&one, pk1, pk2, test_dk, test_ek) == MESH_OK);
     CHECK(one.local_is_a + two.local_is_a == 1);
     CHECK(memcmp(one.association, two.association, 48) == 0);
     CHECK(memcmp(one.a_id, two.a_id, 48) == 0 && memcmp(one.b_id, two.b_id, 48) == 0);
@@ -661,10 +663,10 @@ static const uint8_t V_COOKIE[160] = {
     0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95,
     0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4,
     0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0x1a, 0x08, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x22, 0x30, 0x9b, 0x58, 0x33, 0x34, 0x59, 0xf6,
-    0x0e, 0x97, 0x35, 0x89, 0xae, 0x86, 0x37, 0x66, 0xd2, 0x4e, 0xbf, 0x84, 0x68, 0x16, 0x13,
-    0xd4, 0x3f, 0x4d, 0x88, 0x9a, 0xef, 0x16, 0xf4, 0x2a, 0xca, 0xfb, 0x21, 0x16, 0x54, 0xc8,
-    0x2a, 0x9c, 0x10, 0xd7, 0x79, 0x97, 0x97, 0xca, 0xcc, 0x0f, 0x18, 0x33, 0x2a, 0x0b, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x22, 0x30, 0x0a, 0xea, 0x69, 0x8a, 0x04, 0x69,
+    0x40, 0x42, 0x9b, 0x20, 0xf7, 0xf7, 0x32, 0x38, 0x56, 0x06, 0x76, 0x6e, 0xd3, 0xf3, 0xae,
+    0xd5, 0xbc, 0xa3, 0x39, 0xc0, 0xa6, 0xe3, 0x3b, 0x5f, 0x6a, 0x71, 0x96, 0x6c, 0xae, 0x42,
+    0xbb, 0x1b, 0xca, 0x3d, 0xe6, 0xa4, 0xa8, 0xb5, 0xd5, 0x9a, 0x5c, 0x98, 0x2a, 0x0b, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 
 static mesh_admission read_cookie(const uint8_t *d)
@@ -767,17 +769,17 @@ static void test_admission(void)
     mesh_flight_commitment(commitment, 1, flight, MESH_M1_SIZE);
     mesh_probe_encode(probe, na, commitment);
     CHECK(mesh_cookie_issue(&keys, cookie, probe, 160, node, boot, path, n, 1000) == MESH_OK);
-    for (uint8_t i = 0; i < 5; i++) {
+    for (uint8_t i = 0; i < 4; i++) {
         CHECK(mesh_fragment_encode(datagram[i], &size[i], 1, i, flight, MESH_M1_SIZE, na,
                                    commitment, read_cookie(cookie).generation,
                                    read_cookie(cookie).tag) == MESH_OK);
         mesh_fragment piece;
         CHECK(mesh_fragment_decode(datagram[i], size[i], &piece) == MESH_OK);
-        CHECK(piece.payload_len == (i < 4 ? 1000 : 749));
+        CHECK(piece.payload_len == (i < 3 ? 1000 : 562));
         CHECK(piece.payload == datagram[i] + size[i] - piece.payload_len);
         CHECK(size[i] <= MESH_RELAY_TRUNK_MAX_INNER);
     }
-    CHECK(mesh_fragment_encode(copy, &size[0], 1, 5, flight, MESH_M1_SIZE, na, commitment,
+    CHECK(mesh_fragment_encode(copy, &size[0], 1, 4, flight, MESH_M1_SIZE, na, commitment,
                                zero_generation, zero_tag) == MESH_REJECT);
     CHECK(mesh_fragment_encode(copy, &size[0], 1, 0, flight, MESH_M1_SIZE - 1, na,
                                commitment, zero_generation, zero_tag) == MESH_REJECT);
@@ -789,7 +791,7 @@ static void test_admission(void)
     /* The cookie admits exactly this path, node, boot, nonce and commitment,
        and only while its generation lives. */
     CHECK(mesh_cookie_verify(&keys, datagram[0], size[0], node, boot, path, n, 1000) == MESH_OK);
-    CHECK(mesh_cookie_verify(&keys, datagram[4], size[4], node, boot, path, n, 1000) == MESH_OK);
+    CHECK(mesh_cookie_verify(&keys, datagram[3], size[3], node, boot, path, n, 1000) == MESH_OK);
     CHECK(mesh_cookie_verify(&keys, datagram[0], size[0], node, boot, other_path, other_len, 1000) == MESH_REJECT);
     CHECK(mesh_cookie_verify(&keys, datagram[0], size[0], com, boot, path, n, 1000) == MESH_REJECT);
     CHECK(mesh_cookie_verify(&keys, datagram[0], size[0], node, node, path, n, 1000) == MESH_REJECT);
@@ -833,7 +835,6 @@ static void test_admission(void)
     copy[first.commitment - datagram[0]] ^= 1;
     CHECK(mesh_assembly_add(&assembly, copy, size[1], 0) == MESH_REJECT);
     CHECK(mesh_assembly_add(&assembly, datagram[1], size[1] - 1, 0) == MESH_REJECT);
-    CHECK(mesh_assembly_add(&assembly, datagram[4], size[4], 0) == MESH_OK);
     CHECK(mesh_assembly_add(&assembly, datagram[0], size[0], 0) == MESH_OK);
     CHECK(mesh_assembly_add(&assembly, datagram[1], size[1], 0) == MESH_OK);
     CHECK(assembly.complete == 0);
@@ -848,10 +849,10 @@ static void test_admission(void)
     memcpy(copy, datagram[0], size[0]);
     copy[200] ^= 1;
     CHECK(mesh_assembly_add(&assembly, copy, size[0], 0) == MESH_OK);
-    for (int i = 1; i < 4; i++) {
+    for (int i = 1; i < 3; i++) {
         CHECK(mesh_assembly_add(&assembly, datagram[i], size[i], 0) == MESH_OK);
     }
-    CHECK(mesh_assembly_add(&assembly, datagram[4], size[4], 0) == MESH_REJECT);
+    CHECK(mesh_assembly_add(&assembly, datagram[3], size[3], 0) == MESH_REJECT);
     CHECK(assembly.active == 0 && assembly.complete == 0);
 
     /* The work budget refills by elapsed time only, up to its capacity. */
@@ -914,8 +915,8 @@ static void test_wire(void)
     fill(seed1, 32, 7); fill(seed2, 32, 8); fill(socket_id, 16, 1); fill(boot, 32, 2);
     CHECK(mesh_crypto_sign_public_key(pk1, seed1) == MESH_OK);
     CHECK(mesh_crypto_sign_public_key(pk2, seed2) == MESH_OK);
-    CHECK(mesh_pair_init(&one, pk1, pk2) == MESH_OK);
-    CHECK(mesh_pair_init(&two, pk2, pk1) == MESH_OK);
+    CHECK(mesh_pair_init(&one, pk1, pk2, test_dk, test_ek) == MESH_OK);
+    CHECK(mesh_pair_init(&two, pk2, pk1, test_dk, test_ek) == MESH_OK);
     if (one.local_is_a) {
         pair_a = &one; pair_b = &two; seed_a = seed1; seed_b = seed2; pk_a = pk1; pk_b = pk2;
     } else {
@@ -992,7 +993,7 @@ static void test_retransmit(void)
 {
     static mesh_initiator alice;
     static mesh_responder bob;
-    static uint8_t pk1[MESH_PK_SIZE], pk2[MESH_PK_SIZE], copy[MESH_M1_SIZE];
+    static uint8_t pk1[MESH_PK_SIZE], pk2[MESH_PK_SIZE], copy[MESH_M2_SIZE];
     static uint8_t m2[MESH_M2_SIZE], m4[MESH_M4_SIZE];
     uint8_t seed1[32], seed2[32], reply = 0, root[MESH_ROOT_SIZE], zero[MESH_ROOT_SIZE] = {0};
     const uint8_t *seed_a, *seed_b, *pk_a, *pk_b;
@@ -1003,8 +1004,8 @@ static void test_retransmit(void)
     fill(seed1, 32, 17); fill(seed2, 32, 18);
     CHECK(mesh_crypto_sign_public_key(pk1, seed1) == MESH_OK);
     CHECK(mesh_crypto_sign_public_key(pk2, seed2) == MESH_OK);
-    CHECK(mesh_pair_init(&one, pk1, pk2) == MESH_OK);
-    CHECK(mesh_pair_init(&two, pk2, pk1) == MESH_OK);
+    CHECK(mesh_pair_init(&one, pk1, pk2, test_dk, test_ek) == MESH_OK);
+    CHECK(mesh_pair_init(&two, pk2, pk1, test_dk, test_ek) == MESH_OK);
     if (one.local_is_a) {
         pair_a = &one; pair_b = &two; seed_a = seed1; seed_b = seed2; pk_a = pk1; pk_b = pk2;
     } else {
@@ -1179,7 +1180,7 @@ static void test_link(void)
     fill(boot_a, 32, 3); fill(boot_b, 32, 4);
     CHECK(mesh_crypto_sign_public_key(pk1, seed1) == MESH_OK);
     CHECK(mesh_crypto_sign_public_key(pk2, seed2) == MESH_OK);
-    CHECK(mesh_pair_init(&one, pk1, pk2) == MESH_OK);
+    CHECK(mesh_pair_init(&one, pk1, pk2, test_dk, test_ek) == MESH_OK);
     if (one.local_is_a) {
         seed_a = seed1; seed_b = seed2; pk_a = pk1; pk_b = pk2;
     } else {
@@ -1190,9 +1191,9 @@ static void test_link(void)
     w.link[1] = &lb;
     mesh_node_init(&w.node[0], pk_a, boot_a, 64, 10, 1000, now);
     mesh_node_init(&w.node[1], pk_b, boot_b, 64, 10, 1000, now);
-    CHECK(mesh_link_init(&la, seed_a, pk_a, pk_a, 1) == MESH_REJECT);
-    CHECK(mesh_link_init(&la, seed_a, pk_a, pk_b, 1) == MESH_OK);
-    CHECK(mesh_link_init(&lb, seed_b, pk_b, pk_a, 1) == MESH_OK);
+    CHECK(mesh_link_init(&la, seed_a, pk_a, pk_a, test_dk, test_ek, 1) == MESH_REJECT);
+    CHECK(mesh_link_init(&la, seed_a, pk_a, pk_b, test_dk, test_ek, 1) == MESH_OK);
+    CHECK(mesh_link_init(&lb, seed_b, pk_b, pk_a, test_dk, test_ek, 1) == MESH_OK);
     CHECK(la.local_is_a == 1 && lb.local_is_a == 0);
     CHECK(mesh_path_encode(w.path[0], &w.path_len[0], socket_id, 1, 4, addr_a, 6000, addr_b,
                            7000, NULL, 0) == MESH_OK);
@@ -1212,12 +1213,12 @@ static void test_link(void)
     CHECK(mesh_link_connect_due(&la, now) == 0);
     run(&w, &now, 200);
     CHECK(w.connected[0] == 1 && w.connected[1] == 1 && w.floors == 1);
-    CHECK(w.sent == 1 + 1 + 5 + 5 + 4 + 1 + 1 + 1); /* probe, cookie, M1..M4, READY, READY_ACK */
+    CHECK(w.sent == 1 + 1 + 4 + 5 + 4 + 1 + 1 + 1); /* probe, cookie, M1..M4, READY, READY_ACK */
     CHECK(la.phase == MESH_LINK_IDLE && lb.phase == MESH_LINK_IDLE && lb.floor == 2);
     CHECK(la.session.confirmed == 1 && mesh_link_connect_due(&la, now) == 0);
     CHECK(la.init.state == MESH_HS_IDLE && lb.resp.state == MESH_HS_IDLE);
     run(&w, &now, 2000);
-    CHECK(w.sent == 19); /* and then silence */
+    CHECK(w.sent == 18); /* and then silence */
 
     CHECK(mesh_link_send(&la, out, sizeof out, &n, data, sizeof data, now) == MESH_OK);
     deliver(&w, 1, out, n, now);
@@ -1461,7 +1462,7 @@ static mesh_status hub_send_m1(party *resp, const uint8_t *m1, const uint8_t *na
                            now) == MESH_OK);
     CHECK(reply_len == 160 && pt_len == 0 && event == MESH_LINK_NONE &&
           which == MESH_NO_LINK);
-    for (uint8_t i = 0; i < 5; i++) {
+    for (uint8_t i = 0; i < 4; i++) {
         CHECK(mesh_fragment_encode(frag, &size, 1, i, m1, MESH_M1_SIZE, na, commitment,
                                    read_cookie(cookie).generation,
                                    read_cookie(cookie).tag) == MESH_OK);
@@ -1470,7 +1471,7 @@ static mesh_status hub_send_m1(party *resp, const uint8_t *m1, const uint8_t *na
                                   pt, sizeof pt, &pt_len, reply, &reply_len,
                                   &event, &which, now);
         CHECK(reply_len == 0 && pt_len == 0 && event <= 3);
-        if (i < 4) {
+        if (i < 3) {
             CHECK(status == MESH_OK && which == MESH_NO_LINK &&
                   event == MESH_LINK_NONE);
         }
@@ -1499,7 +1500,7 @@ static void test_hub(void)
         for (int other = 0; other < PARTIES; other++) {
             if (other != me) {
                 CHECK(mesh_link_init(&town[me].link[link_to(me, other)], town[me].seed,
-                                     town[me].pk, town[other].pk, 1) == MESH_OK);
+                                     town[me].pk, town[other].pk, test_dk, test_ek, 1) == MESH_OK);
             }
         }
     }
@@ -1632,12 +1633,12 @@ static void test_hub(void)
                                    5000, remote_atk, 5001, NULL, 0) == MESH_OK);
 
             CHECK(mesh_link_connect(la, 2, path_ab, path_ab_len, now) == MESH_OK);
-            /* Probe -> cookie -> 5 M1 fragments. */
+            /* Probe -> cookie -> 4 M1 fragments. */
             CHECK(mesh_link_poll(la, out, &n, now) == MESH_OK);
             town_deliver(ia, ib, out, n, now);
             memcpy(saved_m1, la->init.m1, MESH_M1_SIZE);
             memcpy(saved_na, la->init.na, 32);
-            for (int i = 0; i < 5; i++) {
+            for (int i = 0; i < 4; i++) {
                 CHECK(mesh_link_poll(la, out, &n, now) == MESH_OK);
                 town_deliver(ia, ib, out, n, now);
             }
@@ -1828,7 +1829,7 @@ static void test_path_validation(void)
     fill(sid_a, 16, 91); fill(sid_b, 16, 92);
     CHECK(mesh_crypto_sign_public_key(pk1, seed1) == MESH_OK);
     CHECK(mesh_crypto_sign_public_key(pk2, seed2) == MESH_OK);
-    CHECK(mesh_pair_init(&one, pk1, pk2) == MESH_OK);
+    CHECK(mesh_pair_init(&one, pk1, pk2, test_dk, test_ek) == MESH_OK);
     if (one.local_is_a) {
         seed_a = seed1; seed_b = seed2; pk_a = pk1; pk_b = pk2;
     } else {
@@ -1838,8 +1839,8 @@ static void test_path_validation(void)
     mesh_node_init(&nb, pk_b, boot_b, 64, 10, 1000, now);
     mesh_pool_init(pool_a, 2);
     mesh_pool_init(pool_b, 2);
-    CHECK(mesh_link_init(&la, seed_a, pk_a, pk_b, 1) == MESH_OK);
-    CHECK(mesh_link_init(&lb, seed_b, pk_b, pk_a, 1) == MESH_OK);
+    CHECK(mesh_link_init(&la, seed_a, pk_a, pk_b, test_dk, test_ek, 1) == MESH_OK);
+    CHECK(mesh_link_init(&lb, seed_b, pk_b, pk_a, test_dk, test_ek, 1) == MESH_OK);
 
     CHECK(mesh_path_encode(pab1, &lab1, sid_a, 1, 4, addr_a, 6100, addr_b, 7100, NULL, 0) == MESH_OK);
     CHECK(mesh_path_encode(pba1, &lba1, sid_b, 1, 4, addr_b, 7100, addr_a, 6100, NULL, 0) == MESH_OK);
@@ -2321,7 +2322,7 @@ static void test_relay(void)
         uint32_t n = 0, wlen = 0, r_len = 0, tx_len = 0, r_dst_len = 0;
         uint32_t pt_len = 0, reply_len = 0, which = 0, ioff = 0, ilen = 0;
 
-        CHECK(mesh_pair_init(&pair, pk_a, pk_b) == MESH_OK);
+        CHECK(mesh_pair_init(&pair, pk_a, pk_b, test_dk, test_ek) == MESH_OK);
         if (!pair.local_is_a) {
             /* Swap so la is always side A at ip_a:41001 and lb is side B at
                ip_b:41002. Re-bind with the swapped keys cleanly. */
@@ -2343,9 +2344,9 @@ static void test_relay(void)
         mesh_node_init(&nb, second_pk, boot_b, 64, 10, 1u << 20, now);
         mesh_pool_init(pool_a, 4);
         mesh_pool_init(pool_b, 4);
-        CHECK(mesh_link_init(&la, first_seed, first_pk, second_pk, 1) ==
+        CHECK(mesh_link_init(&la, first_seed, first_pk, second_pk, test_dk, test_ek, 1) ==
               MESH_OK);
-        CHECK(mesh_link_init(&lb, second_seed, second_pk, first_pk, 1) ==
+        CHECK(mesh_link_init(&lb, second_seed, second_pk, first_pk, test_dk, test_ek, 1) ==
               MESH_OK);
         CHECK(la.local_is_a == 1 && lb.local_is_a == 0);
 
@@ -2371,7 +2372,7 @@ static void test_relay(void)
         CHECK(mesh_path_encode(dir_ba, &l_dir_ba, sock_b, 1, 4, ip_b, 41002,
                                ip_a, 41001, NULL, 0) == MESH_OK);
 
-        /* Bootstrap full R1 handshake exclusively through mesh_relay_receive! */
+        /* Bootstrap full R2 handshake exclusively through mesh_relay_receive! */
         CHECK(mesh_link_connect(&la, 1, rel_ab, l_rel_ab, now) == MESH_OK);
         for (int round = 0; round < 12; round++) {
             while (mesh_link_poll_to(&la, out, &n, tx, &tx_len, now) ==
@@ -2479,7 +2480,7 @@ static void test_relay(void)
     }
 }
 
-/* R1 link control records: side B soft-limit REKEY_REQUEST triggering side A
+/* R2 link control records: side B soft-limit REKEY_REQUEST triggering side A
    mesh_link_connect_due, bounded resends, previous-session isolation for
    REKEY_REQUEST and CLOSE, and authenticated CLOSE teardown both ways with
    replay and sequence-rollback protection. */
@@ -2509,7 +2510,7 @@ static void test_link_controls(void)
     fill(sid_a, 16, 95); fill(sid_b, 16, 96);
     CHECK(mesh_crypto_sign_public_key(pk1, seed1) == MESH_OK);
     CHECK(mesh_crypto_sign_public_key(pk2, seed2) == MESH_OK);
-    CHECK(mesh_pair_init(&one, pk1, pk2) == MESH_OK);
+    CHECK(mesh_pair_init(&one, pk1, pk2, test_dk, test_ek) == MESH_OK);
     if (one.local_is_a) {
         seed_a = seed1; pk_a = pk1; seed_b = seed2; pk_b = pk2;
     } else {
@@ -2517,8 +2518,8 @@ static void test_link_controls(void)
     }
     mesh_node_init(&na, pk_a, boot_a, 64, 1, 1000, now);
     mesh_node_init(&nb, pk_b, boot_b, 64, 1, 1000, now);
-    CHECK(mesh_link_init(&la, seed_a, pk_a, pk_b, 1) == MESH_OK);
-    CHECK(mesh_link_init(&lb, seed_b, pk_b, pk_a, 1) == MESH_OK);
+    CHECK(mesh_link_init(&la, seed_a, pk_a, pk_b, test_dk, test_ek, 1) == MESH_OK);
+    CHECK(mesh_link_init(&lb, seed_b, pk_b, pk_a, test_dk, test_ek, 1) == MESH_OK);
     mesh_pool_init(pool_a, 2);
     mesh_pool_init(pool_b, 2);
     CHECK(mesh_path_encode(pab, &lab, sid_a, 1, 4, addr_a, 50001, addr_b, 50002,
@@ -2944,7 +2945,7 @@ static void test_enroll_and_relay_limits(void)
                                  now + 100) == MESH_OK);
     }
 
-    /* 3. Decentralized 2-part ML-DSA-65 public-key exchange + R2 negative control */
+    /* 3. One-way sealed contact exchange and key binding */
     {
         uint8_t seed_a[32], seed_b[32], seed_evil[32];
         uint8_t pk_a[MESH_PK_SIZE], pk_b[MESH_PK_SIZE], pk_evil[MESH_PK_SIZE];
@@ -2961,10 +2962,9 @@ static void test_enroll_and_relay_limits(void)
         uint8_t nonce[16];
         uint8_t probe[MESH_ENROLL_HELLO_SIZE];
         uint8_t cookie[MESH_ENROLL_HELLO_SIZE];
-        uint8_t push0[MESH_ENROLL_PUSH_SIZE], push1[MESH_ENROLL_PUSH_SIZE];
-        uint8_t rep0[MESH_ENROLL_REPLY_SIZE], rep1[MESH_ENROLL_REPLY_SIZE];
-        uint8_t rx_pk_a[MESH_PK_SIZE], rx_pk_b[MESH_PK_SIZE];
-        uint8_t part = 0, has_inv = 0;
+        uint8_t packet[MESH_INTRO_PUSH_SIZE], contact[MESH_CONTACT_SIZE], opened[MESH_CONTACT_SIZE];
+        uint8_t box[MESH_INTRO_SIZE], received[MESH_INTRO_SIZE], tag[48], part;
+        uint8_t ek_b[MESH_KEM_PK_SIZE], dk_b[MESH_KEM_SK_SIZE], dk_a[MESH_KEM_SK_SIZE];
         uint8_t rx_nonce[16], rx_sender[48], rx_inv_tag[48];
         uint64_t now = 50000;
 
@@ -2999,56 +2999,38 @@ static void test_enroll_and_relay_limits(void)
                                        id_a, boot_b, path_ba, plen_ba,
                                        now) == MESH_REJECT);
 
-        CHECK(mesh_enroll_push_encode(push0, 0, cookie, sizeof cookie, id_a,
-                                      id_b, nonce, pk_a, 1,
-                                      invite_secret) == MESH_OK);
-        CHECK(mesh_enroll_push_encode(push1, 1, cookie, sizeof cookie, id_a,
-                                      id_b, nonce, pk_a, 1,
-                                      invite_secret) == MESH_OK);
-
-        /* PUSH from a different route fails stateless cookie check */
-        CHECK(mesh_enroll_push_verify(
-                  &cookies_b, push0, sizeof push0, id_b, boot_b, path_other,
-                  plen_other, now, &part, &has_inv, rx_nonce, rx_sender,
-                  rx_inv_tag, rx_pk_a) == MESH_REJECT);
-
-        /* Valid route verifies both halves + invite HMAC + self-certifying SHA-384 NodeId */
-        CHECK(mesh_enroll_push_verify(&cookies_b, push0, sizeof push0, id_b,
-                                      boot_b, path_ba, plen_ba, now, &part,
-                                      &has_inv, rx_nonce, rx_sender,
-                                      rx_inv_tag, rx_pk_a) == MESH_OK);
-        CHECK(part == 0 && has_inv == 1);
-        CHECK(mesh_enroll_invite_check(invite_secret, rx_nonce, rx_sender, id_b,
-                                       rx_inv_tag) == MESH_OK);
-        CHECK(mesh_enroll_invite_check(wrong_secret, rx_nonce, rx_sender, id_b,
-                                       rx_inv_tag) == MESH_REJECT);
-
-        CHECK(mesh_enroll_push_verify(
-                  &cookies_b, push1, sizeof push1, id_b, boot_b, path_ba,
-                  plen_ba, now, &part, &has_inv, rx_nonce, rx_sender,
-                  rx_inv_tag, rx_pk_a + MESH_ENROLL_PART_SIZE) == MESH_OK);
-        CHECK(part == 1);
-        CHECK(mesh_enroll_key_check(rx_pk_a, rx_sender, id_b) == MESH_OK);
-        CHECK(memcmp(rx_pk_a, pk_a, MESH_PK_SIZE) == 0);
-        /* R2 negative control: substituting pk_evil for id_a is rejected! */
+        memcpy(contact, pk_a, sizeof pk_a);
+        CHECK(mesh_crypto_kem_identity(contact + MESH_PK_SIZE, dk_a, seed_a) == MESH_OK);
+        CHECK(mesh_crypto_kem_identity(ek_b, dk_b, seed_b) == MESH_OK);
+        CHECK(mesh_intro_seal(box, ek_b, nonce, id_a, id_b, contact) == MESH_OK);
+        CHECK(memcmp(box + MESH_KEM_CT_SIZE, contact, MESH_PK_SIZE) != 0);
+        CHECK(memcmp(box + MESH_KEM_CT_SIZE + MESH_PK_SIZE,
+                     contact + MESH_PK_SIZE, MESH_KEM_PK_SIZE) != 0);
+        for (uint8_t i = 0; i < MESH_INTRO_PARTS; ++i) {
+            uint8_t *chunk = received + i * MESH_INTRO_PART_SIZE;
+            CHECK(mesh_intro_push(packet, i, cookie, id_a, id_b, nonce,
+                                  box, invite_secret) == MESH_OK);
+            CHECK(mesh_enroll_push_verify(&cookies_b, packet, sizeof packet, id_b,
+                                           boot_b, path_other, plen_other, now, &part,
+                                           rx_nonce, rx_sender, rx_inv_tag, chunk) == MESH_REJECT);
+            CHECK(mesh_enroll_push_verify(&cookies_b, packet, sizeof packet, id_b,
+                                           boot_b, path_ba, plen_ba, now, &part,
+                                           rx_nonce, rx_sender, rx_inv_tag, chunk) == MESH_OK);
+            CHECK(part == i);
+            mesh_intro_tag(tag, invite_secret, rx_nonce, rx_sender, id_b, part, chunk);
+            CHECK(memcmp(tag, rx_inv_tag, sizeof tag) == 0);
+            mesh_intro_tag(tag, wrong_secret, rx_nonce, rx_sender, id_b, part, chunk);
+            CHECK(memcmp(tag, rx_inv_tag, sizeof tag) != 0);
+        }
+        CHECK(mesh_intro_open(opened, dk_b, nonce, id_a, id_b, received) == MESH_OK);
+        CHECK(memcmp(opened, contact, sizeof contact) == 0);
+        CHECK(mesh_intro_open(opened, dk_a, nonce, id_a, id_b, received) == MESH_REJECT);
+        CHECK(mesh_intro_open(opened, dk_b, nonce, id_a, id_a, received) == MESH_REJECT);
+        CHECK(mesh_intro_open(opened, dk_b, nonce, id_b, id_b, received) == MESH_REJECT);
+        received[MESH_KEM_CT_SIZE] ^= 1;
+        CHECK(mesh_intro_open(opened, dk_b, nonce, id_a, id_b, received) == MESH_REJECT);
         CHECK(mesh_enroll_key_check(pk_evil, rx_sender, id_b) == MESH_REJECT);
-        /* Self-peering is rejected */
         CHECK(mesh_enroll_key_check(pk_b, id_b, id_b) == MESH_REJECT);
-
-        /* Responder replies with 2 halves of pk_b */
-        CHECK(mesh_enroll_reply_encode(rep0, 0, rx_nonce, id_b, rx_sender,
-                                       pk_b) == MESH_OK);
-        CHECK(mesh_enroll_reply_encode(rep1, 1, rx_nonce, id_b, rx_sender,
-                                       pk_b) == MESH_OK);
-        CHECK(mesh_enroll_reply_decode(rep0, sizeof rep0, nonce, id_b, id_a,
-                                       &part, rx_pk_b) == MESH_OK);
-        CHECK(part == 0);
-        CHECK(mesh_enroll_reply_decode(
-                  rep1, sizeof rep1, nonce, id_b, id_a, &part,
-                  rx_pk_b + MESH_ENROLL_PART_SIZE) == MESH_OK);
-        CHECK(part == 1);
-        CHECK(mesh_enroll_key_check(rx_pk_b, id_b, id_a) == MESH_OK);
-        CHECK(memcmp(rx_pk_b, pk_b, MESH_PK_SIZE) == 0);
     }
 }
 
@@ -3372,6 +3354,7 @@ static void test_relay_multihop(void)
 
 int main(void)
 {
+    CHECK(mesh_crypto_kem_keygen(test_ek, test_dk) == MESH_OK);
     test_derive();
     test_record();
     test_flights();

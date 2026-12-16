@@ -2,6 +2,7 @@ package ncmesh
 
 import (
 	"context"
+	"crypto/mlkem"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -35,8 +36,6 @@ type Config struct {
 
 	Peers                  []PeerConfig
 	PeerAddresses          []string
-	AllowPeers             []ID
-	AllowAll               bool
 	MaxPeers               int
 	IgnoreSavedPeers       bool
 	DisablePeerPersistence bool
@@ -55,8 +54,9 @@ type Endpoint struct {
 	names             targets
 	dnsWake           chan struct{}
 	answers           map[string][]netip.Addr
-	invites           map[*invite]bool
+	activeInvite      *invite
 	events            chan Event
+	unsent            []unsentEvents
 	local             credentials
 	store             *store
 	socket            *net.UDPConn
@@ -66,33 +66,37 @@ type Endpoint struct {
 
 	// Protocol state changes are serialized. Blocking DNS, TCP, reads and
 	// application backpressure run outside the critical section.
-	mu                  sync.Mutex
-	closed              bool
-	changed             chan struct{}
-	allowAll, relayOnly bool
-	cookieKey           []byte
-	peers               map[ID]*peer
-	listeners           map[uint16]*listener
-	relays              map[route]*relay
-	fragments           map[assemblyKey]*assembly
-	budget              int
-	refill              time.Time
+	mu        sync.Mutex
+	closed    bool
+	changed   chan struct{}
+	relayOnly bool
+	cookieKey []byte
+	peers     map[ID]*peer
+	listeners map[uint16]*listener
+	relays    map[route]*relay
+	fragments map[assemblyKey]*assembly
+	budget    int
+	refill    time.Time
 }
 
 type peer struct {
 	id                  ID
 	name                string
 	key                 *mldsa65.PublicKey
+	ek                  *mlkem.EncapsulationKey768
 	pinned, saved, auto bool
 	waiters             int
 	err                 error
 
 	// Enrollment state, discarded once a session is established.
-	invite           *invite
-	outbound         []byte
-	nonce, pushNonce []byte
-	parts, push      [2][]byte
-	lastEnroll       time.Time
+	contact            *contact
+	sealed, introNonce []byte
+	partialInvite      *invite
+	intro              [introParts][]byte
+	invite             *invite
+	outbound           []byte
+	nonce              []byte
+	lastEnroll         time.Time
 
 	// Configured paths outlive hints and DNS answers.
 	targets, learned                  targets
@@ -167,10 +171,10 @@ func Open(cfg Config) (*Endpoint, error) {
 		timers: cfg.Timers, remaining: max(65536, cfg.VerifyHorizon),
 		name: cfg.Name, maxPeers: cfg.MaxPeers,
 		noSave: cfg.DisablePeerPersistence, noUpgrade: cfg.DisableDirectUpgrade,
-		allowAll: cfg.AllowAll, relayOnly: cfg.RelayOnly,
-		names: names, dnsWake: make(chan struct{}, 1), answers: make(map[string][]netip.Addr),
-		invites: make(map[*invite]bool), events: make(chan Event, 256),
-		local: local, store: store, socket: socket, ctx: ctx, cancel: cancel,
+		relayOnly: cfg.RelayOnly,
+		names:     names, dnsWake: make(chan struct{}, 1), answers: make(map[string][]netip.Addr),
+		events: make(chan Event, 256),
+		local:  local, store: store, socket: socket, ctx: ctx, cancel: cancel,
 		changed: make(chan struct{}), cookieKey: random(48),
 		peers: make(map[ID]*peer), listeners: make(map[uint16]*listener),
 		relays: make(map[route]*relay), fragments: make(map[assemblyKey]*assembly),
@@ -211,12 +215,23 @@ func (e *Endpoint) Close() error {
 	e.socket.Close()
 	for _, p := range e.peers {
 		p.current = nil
+		clear(p.outbound)
+		p.contact = nil
+		p.ek = nil
 		p.failStreams(net.ErrClosed)
 	}
+	e.activeInvite = nil
 	e.signal()
 	e.mu.Unlock()
 	e.wg.Wait()
 	return e.store.lock.Close()
+}
+
+func (e *Endpoint) forgetPeer(id ID) {
+	delete(e.peers, id)
+	for _, r := range e.relays {
+		delete(r.schedules, id)
+	}
 }
 
 func (e *Endpoint) peerFor(id ID, pinned bool) *peer {
@@ -247,7 +262,7 @@ func (e *Endpoint) peerFor(id ID, pinned bool) *peer {
 }
 
 // Dial opens a reliable bidirectional stream. Direct UDP endpoints are supplied
-// separately from the identity. The context covers both the R1 and stream handshakes.
+// separately from the identity. The context covers both the session and stream handshakes.
 func (e *Endpoint) Dial(ctx context.Context, address string, port uint16, direct ...string) (net.Conn, error) {
 	if port == 0 {
 		return nil, errors.New("invalid virtual port")
@@ -284,6 +299,12 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 	if e.closed {
 		return ID{}, net.ErrClosed
 	}
+	if d.contact == nil {
+		p := e.peers[d.id]
+		if p == nil || !p.pinned || p.ek == nil {
+			return ID{}, errContactRequired
+		}
+	}
 	p := e.peerFor(d.id, false)
 	if p == nil {
 		return ID{}, errors.New("peer limit reached")
@@ -292,11 +313,13 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 	defer func() {
 		p.waiters--
 		if !p.pinned && p.waiters == 0 && p.current == nil {
-			delete(e.peers, p.id)
+			clear(p.outbound)
+			e.forgetPeer(p.id)
 			e.reconfigure()
 		}
 	}()
 	if p.current.valid() {
+		clear(d.secret)
 		d.secret = nil
 	}
 	p.apply(d, e.relayOnly)
@@ -361,14 +384,23 @@ func (e *Endpoint) dialPort(ctx context.Context, id ID, port uint16) (net.Conn, 
 }
 
 func (e *Endpoint) receive() {
+	e.receiveUDP(e.socket.ReadFromUDPAddrPort)
+}
+
+func (e *Endpoint) receiveUDP(read func([]byte) (int, netip.AddrPort, error)) {
 	for {
 		var b [mtu + 1]byte
-		n, addr, err := e.socket.ReadFromUDPAddrPort(b[:])
+		n, addr, err := read(b[:])
 		if err != nil {
-			if e.ctx.Err() != nil {
+			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			continue
+			select {
+			case <-e.ctx.Done():
+				return
+			case <-time.After(e.timers.udpRetryDelay()):
+				continue
+			}
 		}
 		if n == 0 || n > mtu {
 			continue
@@ -389,6 +421,12 @@ func (e *Endpoint) ingest(path route, raw []byte) {
 	}
 	var report *w.Forward
 	if relay := e.relays[path]; relay != nil {
+		if path.tcp {
+			relay.health = 0
+			if pkt.Forward != nil {
+				relay.health = 1
+			}
+		}
 		if pkt.Forward == nil {
 			e.relayPacket(relay, pkt)
 			return
@@ -433,7 +471,8 @@ func (e *Endpoint) run() {
 				e.mu.Unlock()
 				return
 			}
-			e.expireInvites(now)
+			e.flushEvents()
+			e.expireInvite(now)
 			if now.Sub(e.refill) >= time.Second {
 				e.budget = 64
 				e.refill = now
@@ -458,30 +497,36 @@ func (e *Endpoint) run() {
 }
 
 func (e *Endpoint) send(r route, p *w.Packet) { e.transmit(r, p.Marshal()) }
-func (e *Endpoint) transmit(r route, raw []byte) {
+func (e *Endpoint) transmit(r route, raw []byte) bool {
 	if e.closed || !r.addr.IsValid() || len(raw) == 0 {
-		return
+		return false
 	}
-	if r.relayed() {
+	forward := r.relayed()
+	if forward {
 		raw = (&w.Packet{Forward: &w.Forward{Ttl: 4, Circuit: r.circuit[:], Inner: raw}}).Marshal()
 		r.circuit = [16]byte{}
 		if e.relays[r] == nil {
-			return
+			return false
 		}
 	} else if e.relayOnly && e.relays[r] == nil {
-		return
+		return false
 	}
 	if len(raw) > mtu {
-		return
+		return false
 	}
 	if r.tcp {
 		if relay := e.relays[r]; relay != nil {
 			select {
 			case relay.out <- raw:
+				if forward && relay.health == 0 {
+					relay.health = 1
+				}
+				return true
 			default:
 			}
 		}
-	} else {
-		e.socket.WriteToUDPAddrPort(raw, r.addr)
+		return false
 	}
+	_, err := e.socket.WriteToUDPAddrPort(raw, r.addr)
+	return err == nil
 }

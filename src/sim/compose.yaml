@@ -161,7 +161,6 @@ services:
           --name station-lte \
           --relay 172.28.0.10:47620 \
           --relay 172.28.0.11:47620 \
-          --open-peers \
           --print-invite
     networks:
       lan_lte:

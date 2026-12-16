@@ -12,10 +12,9 @@ use ncmesh::service::{
 };
 use ncmesh::store::{DurableStore, SEQ_LEASE_BATCH};
 use ncmesh::{
-    CircuitId, DEFAULT_VERIFY_HORIZON, ENROLL_HELLO_SIZE, ENROLL_PUSH_SIZE, ENROLL_REPLY_SIZE,
-    EncodedPath, Hub, InviteSecret, LinkEvent, MeshAddress, NodeId, PublicKey,
-    RECORD_MAX_PLAINTEXT, RELAY_BIND_SIZE, RELAY_HELLO_SIZE, RelayRateLimits, RelayState,
-    SigningSeed, UDP_CAP, enroll_probe_encode, enroll_push_encode, enroll_reply_decode,
+    CircuitId, DEFAULT_VERIFY_HORIZON, ENROLL_HELLO_SIZE, EncodedPath, Hub, InviteSecret,
+    LinkEvent, MeshAddress, NodeId, PublicKey, RECORD_MAX_PLAINTEXT, RELAY_BIND_SIZE,
+    RELAY_HELLO_SIZE, RelayRateLimits, RelayState, SigningSeed, UDP_CAP, enroll_probe_encode,
     relay_bind_encode, relay_challenge_check, relay_forward_wrap, relay_hello_encode,
     relay_peers_decode,
 };
@@ -69,7 +68,7 @@ pub async fn run_scenario(scenario: Scenario) -> Result<Duration> {
         Scenario::MultiChunk8k => scenario_multi_chunk_8k().await?,
         Scenario::RelayUpgrade => scenario_relay_upgrade().await?,
         Scenario::ThreeNodeRestart => scenario_three_node_restart().await?,
-        Scenario::SecurityRegressions => scenario_security_regressions().await?,
+        Scenario::SecurityRegressions => Box::pin(scenario_security_regressions()).await?,
         Scenario::Tier3TcpFallback => scenario_tier3_tcp_fallback().await?,
         Scenario::DecentralizedDiscovery => scenario_decentralized_discovery().await?,
         Scenario::SubprocessE2e => scenario_subprocess_e2e().await?,
@@ -140,7 +139,9 @@ async fn recv_message_from(
             .await
             .context("timeout waiting on event channel")?
             .ok_or_else(|| anyhow!("event channel closed unexpectedly"))?;
-        if let MeshEvent::MessageReceived { peer_id, payload } = ev
+        if let MeshEvent::MessageReceived {
+            peer_id, payload, ..
+        } = ev
             && peer_id == expected_peer
         {
             return Ok(payload);
@@ -234,7 +235,7 @@ async fn scenario_durable_store() -> Result<()> {
 
 /// 2. Connects two async `MeshService` nodes directly over UDP and exchanges
 ///    1 B, 1024 B (1 chunk), 1025 B (2 chunks), 4096 B (4 chunks), and 8192 B
-///    (8-chunk R1 maximum) messages in both directions.
+///    (8-chunk R2 maximum) messages in both directions.
 async fn scenario_multi_chunk_8k() -> Result<()> {
     let dir_a = TempDir::new()?;
     let dir_b = TempDir::new()?;
@@ -583,11 +584,11 @@ async fn scenario_subprocess_e2e() -> Result<()> {
     let tmp = TempDir::new()?;
     let dir_a = tmp.path().join("node-a");
     let dir_b = tmp.path().join("node-b");
-    let pub_a = tmp.path().join("a.pub");
-    let pub_b = tmp.path().join("b.pub");
+    let contact_a = tmp.path().join("a.contact");
+    let contact_b = tmp.path().join("b.contact");
 
-    run_keygen(&node_bin, &dir_a, &pub_a).await?;
-    run_keygen(&node_bin, &dir_b, &pub_b).await?;
+    run_keygen(&node_bin, &dir_a, &contact_a).await?;
+    run_keygen(&node_bin, &dir_b, &contact_b).await?;
 
     let relay_port = pick_free_udp_port().await?;
     let relay_addr = format!("127.0.0.1:{relay_port}");
@@ -663,8 +664,8 @@ async fn scenario_subprocess_e2e() -> Result<()> {
 
     let (out_a, out_b) = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(
-            spawn_node(&dir_a, &pub_b, "hello-from-proc-a"),
-            spawn_node(&dir_b, &pub_a, "hello-from-proc-b"),
+            spawn_node(&dir_a, &contact_b, "hello-from-proc-a"),
+            spawn_node(&dir_b, &contact_a, "hello-from-proc-b"),
         )
     })
     .await
@@ -673,9 +674,7 @@ async fn scenario_subprocess_e2e() -> Result<()> {
     let out_a = out_a?;
     let out_b = out_b?;
 
-    // Second subprocess pair: zero `.pub` files! Node C prints its bare `ncmesh://` URI
-    // via `mesh-node address` (derived from `.crypto_seed`) and runs `--open-peers`,
-    // while Node D dials `--connect <bare_uri>` dynamically over the open relay.
+    // A public URI selects a peer that both processes have already pinned.
     let dir_c = tmp.path().join("node-c");
     let dir_d = tmp.path().join("node-d");
     let addr_out = Command::new(&node_bin)
@@ -699,7 +698,12 @@ async fn scenario_subprocess_e2e() -> Result<()> {
         "unexpected `mesh-node address` URI: {bare_c_uri}"
     );
 
-    let spawn_open_c = Command::new(&node_bin)
+    // Pre-provision both ends privately, then reconnect by the public ID.
+    let contact_d = tmp.path().join("d.contact");
+    run_keygen(&node_bin, &dir_d, &contact_d).await?;
+    let (_, pk_c) = DurableStore::open(&dir_c)?.load_or_generate_identity()?;
+    DurableStore::open(&dir_d)?.save_peer(&pk_c, None, &[], &[], &[])?;
+    let spawn_pinned_c = Command::new(&node_bin)
         .args([
             "run",
             "--state-dir",
@@ -708,9 +712,10 @@ async fn scenario_subprocess_e2e() -> Result<()> {
             "127.0.0.1:0",
             "--relay",
             &relay_addr,
-            "--open-peers",
+            "--peer",
+            contact_d.to_str().unwrap(),
             "--send-message",
-            "hello-from-open-c",
+            "hello-from-pinned-c",
             "--send-interval-ms",
             "150",
             "--exit-after-messages",
@@ -745,7 +750,7 @@ async fn scenario_subprocess_e2e() -> Result<()> {
         .output();
 
     let (out_c, out_d) = tokio::time::timeout(Duration::from_secs(15), async {
-        tokio::join!(spawn_open_c, spawn_dial_d)
+        tokio::join!(spawn_pinned_c, spawn_dial_d)
     })
     .await
     .context("timed out running decentralized mesh-node subprocesses")?;
@@ -765,7 +770,7 @@ async fn scenario_subprocess_e2e() -> Result<()> {
     ensure!(
         out_d.status.success()
             && stdout_d.contains("CONNECTED")
-            && stdout_d.contains("hello-from-open-c"),
+            && stdout_d.contains("hello-from-pinned-c"),
         "mesh-node D failed:\nstdout: {stdout_d}\nstderr: {}",
         String::from_utf8_lossy(&out_d.stderr)
     );
@@ -823,7 +828,7 @@ async fn scenario_subprocess_e2e() -> Result<()> {
         !bad_out.status.success()
             && !combined_diag.contains(secret_marker)
             && combined_diag.contains("?[REDACTED]"),
-        "Other-4: CLI leaked invite token on parse error:\n{combined_diag}"
+        "Other-4: CLI leaked private input on parse error:\n{combined_diag}"
     );
 
     Ok(())
@@ -851,6 +856,17 @@ async fn scenario_security_regressions() -> Result<()> {
         ensure!(store.seq_disk_writes() == 2);
     }
 
+    // Keep each group's peer state out of the parent async stack frame.
+    Box::pin(check_relay_and_suspend()).await?;
+    Box::pin(check_store_and_enrollment()).await?;
+    Box::pin(check_peer_routes_and_rekey()).await?;
+    Box::pin(check_provisional_capacity()).await?;
+    Box::pin(check_responder_and_relay_limits()).await?;
+    Box::pin(check_state_and_connector_limits()).await?;
+    Ok(())
+}
+
+async fn check_relay_and_suspend() -> Result<()> {
     // --- F1 + F2 + F4: Live relay squatting attack + suspend clock expiry ---
     // Bind both IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) on the relay so squatters on
     // `127.0.0.1` have a distinct client IP from honest peers on `[::1]` across both
@@ -990,6 +1006,10 @@ async fn scenario_security_regressions() -> Result<()> {
     let _ = relay_stop_tx.send(());
     let _ = relay_task.await??;
 
+    Ok(())
+}
+
+async fn check_store_and_enrollment() -> Result<()> {
     // --- P1-5 & Other-5: Single-writer DurableStore lock + preserve external --seed-dir mode ---
     {
         let state_dir = TempDir::new()?;
@@ -1056,7 +1076,7 @@ async fn scenario_security_regressions() -> Result<()> {
         let inv_secret = single_inv
             .invite
             .clone()
-            .ok_or_else(|| anyhow!("missing invite secret"))?;
+            .ok_or_else(|| anyhow!("missing private contact"))?;
 
         let seed_r1 = SigningSeed::generate()?;
         let pk_r1 = seed_r1.public_key()?;
@@ -1065,8 +1085,8 @@ async fn scenario_security_regressions() -> Result<()> {
         let sock_r1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let sock_r2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
 
-        // Deterministically complete enrollment Push/Reply for BOTH racers BEFORE either
-        // finishes R1 so both hold live provisional slots referencing the same invite ID!
+        // Deterministically complete sealed introductions for BOTH racers BEFORE either
+        // finishes R2 so both hold live provisional slots referencing the same invite ID!
         ensure!(
             raw_enroll_push_over_udp(
                 &sock_r1,
@@ -1092,13 +1112,22 @@ async fn scenario_security_regressions() -> Result<()> {
             "P1-1: racer 2 overlapping enrollment push should reach provisional state before burn"
         );
 
-        // Drive racer 1 through 4-flight R1 -> succeeds and burns the single-use invite!
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while h_inv.peer_status(pk_r1.node_id()).await.is_none()
+                || h_inv.peer_status(pk_r2.node_id()).await.is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("both introductions must be provisional before R2")?;
+        // Drive racer 1 through 4-flight R2 -> succeeds and burns the single-use invite!
         let r1_ok = drive_raw_hub_handshake(&sock_r1, inv_addr_sock, &seed_r1, pk_r1, &inv_pk, 1)
             .await?
             .is_some();
-        ensure!(r1_ok, "P1-1: racer 1 R1 handshake should succeed");
+        ensure!(r1_ok, "P1-1: racer 1 R2 handshake should succeed");
 
-        // Now drive racer 2 (already enrolled provisionally!) through R1 -> must be rejected/closed!
+        // Now drive racer 2 (already enrolled provisionally!) through R2 -> must be rejected/closed!
         let _ = drive_raw_hub_handshake(&sock_r2, inv_addr_sock, &seed_r2, pk_r2, &inv_pk, 1).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -1151,14 +1180,17 @@ async fn scenario_security_regressions() -> Result<()> {
         }];
         let (h_b, mut ev_b, j_b) = MeshService::start(cfg_b).await?;
 
-        // Attacker knows `pk_a` (public!) and completes enrollment Push from `attacker_sock`!
+        // A valid encrypted introduction alone must never replace a pinned route.
+        let route_share = h_b
+            .create_invite(Duration::from_secs(30), true, false)
+            .await?;
         let attacker_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let _ = raw_enroll_push_over_udp(
             &attacker_sock,
             h_b.local_addr(),
             &pk_b.node_id(),
             &pk_a,
-            None,
+            route_share.invite.as_ref(),
             0xb4,
         )
         .await?;
@@ -1193,6 +1225,10 @@ async fn scenario_security_regressions() -> Result<()> {
         let _ = j_b.await;
     }
 
+    Ok(())
+}
+
+async fn check_peer_routes_and_rekey() -> Result<()> {
     // --- P1-3: Peer-scoped Hints relays never receive queries for unrelated peers ---
     {
         use std::sync::{Arc, Mutex};
@@ -1240,12 +1276,13 @@ async fn scenario_security_regressions() -> Result<()> {
         let adv_dir = TempDir::new()?;
 
         let mut cfg_hub = MeshServiceConfig::new(hub_dir.path(), "127.0.0.1:0".parse().unwrap());
-        cfg_hub.open_peers = true;
         cfg_hub.tick_interval = Duration::from_millis(20);
         cfg_hub.discovery_fast_interval = Duration::from_millis(100);
         cfg_hub.discovery_keepalive_interval = Duration::from_millis(150);
         let (h_hub, _ev_hub, j_hub) = MeshService::start(cfg_hub).await?;
-        let hub_direct_uri = MeshAddress::new(h_hub.local_node_id())
+        let hub_direct_uri = h_hub
+            .create_invite(Duration::from_secs(60), false, false)
+            .await?
             .with_direct_addrs([h_hub.local_addr()])
             .to_uri();
 
@@ -1300,7 +1337,7 @@ async fn scenario_security_regressions() -> Result<()> {
     // --- P1-4: Retired session keys retain zero routing authority during rekey grace period ---
     {
         // Generate two keypairs such that `raw_pk.node_id() < svc_pk.node_id()` so raw Hub is
-        // Side A (able to initiate R1 rekeys directly!).
+        // Side A (able to initiate R2 rekeys directly!).
         let svc_dir = TempDir::new()?;
         let store_svc = DurableStore::open(svc_dir.path())?;
         let (_, svc_pk) = store_svc.load_or_generate_identity()?;
@@ -1328,7 +1365,7 @@ async fn scenario_security_regressions() -> Result<()> {
         let raw_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let mut hub_a = drive_raw_hub_handshake(&raw_sock, svc_addr, &raw_seed, raw_pk, &svc_pk, 1)
             .await?
-            .ok_or_else(|| anyhow!("P1-4: initial raw Hub R1 handshake failed"))?;
+            .ok_or_else(|| anyhow!("P1-4: initial raw Hub R2 handshake failed"))?;
         let _ = wait_for_connected(&h_svc, raw_pk.node_id(), Duration::from_secs(3)).await?;
 
         // Bind a dummy UDP listener representing an attacker relay injected under Session #1.
@@ -1372,50 +1409,80 @@ async fn scenario_security_regressions() -> Result<()> {
         let _ = j_svc.await;
     }
 
+    Ok(())
+}
+
+async fn check_provisional_capacity() -> Result<()> {
     // --- P1-6: Expired provisional peers release C & Rust capacity so new peers can enroll ---
     {
         let cap_dir = TempDir::new()?;
         let mut cfg_cap = MeshServiceConfig::new(cap_dir.path(), "127.0.0.1:0".parse().unwrap());
-        cfg_cap.open_peers = true;
+        let honest_dir = TempDir::new()?;
+        let stale_keys = [
+            SigningSeed::generate()?.public_key()?,
+            SigningSeed::generate()?.public_key()?,
+        ];
+        let blocked_pk = SigningSeed::generate()?.public_key()?;
         cfg_cap.max_peers = 2;
         cfg_cap.tick_interval = Duration::from_millis(20);
         let (h_cap, mut ev_cap, j_cap) = MeshService::start(cfg_cap).await?;
         let cap_id = h_cap.local_node_id();
         let cap_addr = h_cap.local_addr();
+        let cap_contact = h_cap
+            .create_invite(Duration::from_secs(60), false, false)
+            .await?;
 
-        // Fill 2/2 slots with interrupted provisional enrollment enrollments (never send R1).
-        for byte in [0xc1u8, 0xc2u8] {
-            let stale_seed = SigningSeed::generate()?;
-            let stale_pk = stale_seed.public_key()?;
+        // Fill 2/2 slots with interrupted provisional enrollment enrollments (never send R2).
+        for (byte, stale_pk) in [0xc1u8, 0xc2u8].into_iter().zip(stale_keys) {
             let stale_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
             ensure!(
-                raw_enroll_push_over_udp(&stale_sock, cap_addr, &cap_id, &stale_pk, None, byte)
-                    .await?,
+                raw_enroll_push_over_udp(
+                    &stale_sock,
+                    cap_addr,
+                    &cap_id,
+                    &stale_pk,
+                    cap_contact.invite.as_ref(),
+                    byte
+                )
+                .await?,
                 "P1-6: expected provisional enrollment {byte:#x} to allocate slot"
             );
         }
-        // While < 15s, capacity 2/2 is full so a 3rd raw enrollment is refused.
-        {
-            let blocked_seed = SigningSeed::generate()?;
-            let blocked_pk = blocked_seed.public_key()?;
-            let blocked_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-            let admitted_early =
-                raw_enroll_push_over_udp(&blocked_sock, cap_addr, &cap_id, &blocked_pk, None, 0xc3)
-                    .await?;
-            ensure!(
-                !admitted_early,
-                "P1-6: expected 3rd peer to be blocked before 15s provisional expiry"
-            );
-        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while h_cap.peer_status(stale_keys[0].node_id()).await.is_none()
+                || h_cap.peer_status(stale_keys[1].node_id()).await.is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let blocked_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        raw_enroll_push_over_udp(
+            &blocked_sock,
+            cap_addr,
+            &cap_id,
+            &blocked_pk,
+            cap_contact.invite.as_ref(),
+            0xc3,
+        )
+        .await?;
+        // A subsequent probe on the same socket serves as a processing barrier.
+        let mut probe = [0; ENROLL_HELLO_SIZE];
+        enroll_probe_encode(&[0xc4; 16], &blocked_pk.node_id(), &cap_id, &mut probe);
+        blocked_sock.send_to(&probe, cap_addr).await?;
+        let mut reply = [0; UDP_CAP];
+        tokio::time::timeout(Duration::from_secs(2), blocked_sock.recv_from(&mut reply)).await??;
+        ensure!(
+            h_cap.peer_status(blocked_pk.node_id()).await.is_none(),
+            "P1-6: third peer exceeded capacity"
+        );
 
         // Advance clock past 15s (`PROVISIONAL_PEER_TTL_MS`): both stale slots must be reclaimed!
         h_cap.clock().advance_by_ms(16_000);
-
-        let honest_dir = TempDir::new()?;
         let mut cfg_honest =
             MeshServiceConfig::new(honest_dir.path(), "127.0.0.1:0".parse().unwrap());
         cfg_honest.tick_interval = Duration::from_millis(20);
-        cfg_honest.peer_addresses = vec![MeshAddress::new(cap_id).with_direct_addrs([cap_addr])];
+        cfg_honest.peer_addresses = vec![cap_contact.with_direct_addrs([cap_addr])];
         let (h_honest, _ev_honest, j_honest) = MeshService::start(cfg_honest).await?;
         let honest_id = h_honest.local_node_id();
 
@@ -1434,6 +1501,10 @@ async fn scenario_security_regressions() -> Result<()> {
         let _ = j_cap.await;
     }
 
+    Ok(())
+}
+
+async fn check_responder_and_relay_limits() -> Result<()> {
     // --- Review #1 + #11c: Live spoofed PROBE + forged-M1 flood cannot starve responder rekey,
     //     and misconfigured low `verify_horizon = 1` is clamped to `MIN_VERIFY_HORIZON` ---
     {
@@ -1609,6 +1680,10 @@ async fn scenario_security_regressions() -> Result<()> {
         let _ = srv_task.await??;
     }
 
+    Ok(())
+}
+
+async fn check_state_and_connector_limits() -> Result<()> {
     // --- Review #8: `.crypto_seed` refuses symlinks (`O_NOFOLLOW`) ---
     #[cfg(unix)]
     {
@@ -1654,7 +1729,7 @@ async fn scenario_security_regressions() -> Result<()> {
         let raw_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let mut hub_a = drive_raw_hub_handshake(&raw_sock, svc_addr, &raw_seed, raw_pk, &svc_pk, 1)
             .await?
-            .ok_or_else(|| anyhow!("Review #5′: initial raw Hub R1 handshake failed"))?;
+            .ok_or_else(|| anyhow!("Review #5′: initial raw Hub R2 handshake failed"))?;
         let _ = wait_for_connected(&h_svc, raw_pk.node_id(), Duration::from_secs(3)).await?;
 
         // Bind 10 dummy TCP listeners: L0..L7 go in Frame #1 (8 wire hints, only L6 & L7 survive
@@ -1749,50 +1824,14 @@ async fn raw_enroll_push_over_udp(
         return Ok(false);
     }
 
-    let mut push0 = [0u8; ENROLL_PUSH_SIZE];
-    let mut push1 = [0u8; ENROLL_PUSH_SIZE];
-    enroll_push_encode(
-        0,
-        &cookie[..clen],
-        &sender_id,
-        target_id,
-        &nonce,
-        sender_pk,
-        invite,
-        &mut push0,
-    )
-    .map_err(|e| anyhow!("push0 encode: {e}"))?;
-    enroll_push_encode(
-        1,
-        &cookie[..clen],
-        &sender_id,
-        target_id,
-        &nonce,
-        sender_pk,
-        invite,
-        &mut push1,
-    )
-    .map_err(|e| anyhow!("push1 encode: {e}"))?;
-    sock.send_to(&push0, target_addr).await?;
-    sock.send_to(&push1, target_addr).await?;
-
-    let mut got = [false, false];
-    let mut rbuf = [0u8; UDP_CAP];
-    let deadline = Instant::now() + Duration::from_millis(250);
-    while !(got[0] && got[1]) && Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(120), sock.recv_from(&mut rbuf)).await {
-            Ok(Ok((rlen, _))) if rlen == ENROLL_REPLY_SIZE => {
-                if let Ok((part, _)) =
-                    enroll_reply_decode(&rbuf[..rlen], &nonce, target_id, &sender_id)
-                {
-                    got[usize::from(part)] = true;
-                }
-            }
-            Ok(Ok(_)) => continue,
-            _ => break,
+    if let Some(inv) = invite {
+        for packet in inv.introduction(&cookie[..clen], &nonce, sender_pk)? {
+            sock.send_to(&packet, target_addr).await?;
         }
+        // The sender already has the target key. No plaintext reply is expected.
+        return Ok(true);
     }
-    Ok(got[0] && got[1])
+    Ok(false)
 }
 
 async fn drive_raw_hub_handshake(
@@ -2048,7 +2087,7 @@ async fn run_keygen(node_bin: &Path, state_dir: &Path, out_pub: &Path) -> Result
             "keygen",
             "--state-dir",
             state_dir.to_str().unwrap(),
-            "--out-pub",
+            "--out-contact",
             out_pub.to_str().unwrap(),
         ])
         .output()
@@ -2318,7 +2357,7 @@ async fn scenario_decentralized_discovery() -> Result<()> {
         "invalid invite scheme or missing invite fields"
     );
 
-    // Cockpit starts with ZERO `.pub` files and knows only `relay_public_addr` initially.
+    // Cockpit starts with no pinned contacts and knows only `relay_public_addr` initially.
     let cockpit_dir = TempDir::new()?;
     let mut cfg_cockpit =
         MeshServiceConfig::new(cockpit_dir.path(), "127.0.0.1:0".parse().unwrap());
@@ -2399,7 +2438,7 @@ async fn scenario_decentralized_discovery() -> Result<()> {
     let _ = pub_relay_task.await??;
     let _ = priv_relay_task.await??;
 
-    // --- Part C: `--open-peers` bare `ncmesh://<id>` discovery on known relays,
+    // --- Part C: Private contact discovery on known relays,
     //             RTT-based relay migration (slow relay -> fast relay), and
     //             dead-direct-path seamless fallback back to relay ---
     let relay_fast = RelayServer::bind(RelayConfig {
@@ -2443,27 +2482,30 @@ async fn scenario_decentralized_discovery() -> Result<()> {
     )
     .await?;
 
-    let open_dir = TempDir::new()?;
-    let mut cfg_open = MeshServiceConfig::new(open_dir.path(), "127.0.0.1:0".parse().unwrap());
-    cfg_open.open_peers = true;
-    cfg_open.auto_upgrade_direct = false;
-    cfg_open.node_name = Some("open-hub".into());
-    cfg_open.relays = vec![relay_slow_addr, relay_fast_addr];
-    cfg_open.tick_interval = Duration::from_millis(25);
-    cfg_open.discovery_fast_interval = Duration::from_millis(120);
-    cfg_open.discovery_keepalive_interval = Duration::from_millis(400);
-    let (h_open, mut ev_open, j_open) = MeshService::start(cfg_open).await?;
-    let open_id = h_open.local_node_id();
+    let hub_dir = TempDir::new()?;
+    let mut cfg_hub = MeshServiceConfig::new(hub_dir.path(), "127.0.0.1:0".parse().unwrap());
+    let traveler_dir = TempDir::new()?;
+    let roamer_dir = TempDir::new()?;
+    cfg_hub.auto_upgrade_direct = false;
+    cfg_hub.node_name = Some("pairing-hub".into());
+    cfg_hub.relays = vec![relay_slow_addr, relay_fast_addr];
+    cfg_hub.tick_interval = Duration::from_millis(25);
+    cfg_hub.discovery_fast_interval = Duration::from_millis(120);
+    cfg_hub.discovery_keepalive_interval = Duration::from_millis(400);
+    let (h_hub, mut ev_hub, j_hub) = MeshService::start(cfg_hub).await?;
+    let hub_id = h_hub.local_node_id();
 
-    // Bare shareable `ncmesh://<id>#open-hub` with NO relays embedded!
-    let bare_open_uri = h_open.shareable_address(false).await?.to_uri();
+    // Private contact with NO relays embedded!
+    let pairing = h_hub
+        .create_invite(Duration::from_secs(60), false, false)
+        .await?;
+    let bare_open_uri = pairing.to_uri();
     ensure!(!bare_open_uri.contains('@') && !bare_open_uri.contains("relay="));
 
-    // Traveler initially knows ONLY `relay_slow_addr` (~70 ms RTT) and dials by bare ID;
+    // Traveler initially knows ONLY `relay_slow_addr` (~70 ms RTT) and dials using a private contact;
     // upon connecting, OpenHub's encrypted in-band `Hints` teaches Traveler about
     // out-of-list `relay_fast_addr` (~1 ms RTT), and Traveler automatically measures RTT
-    // and migrates its live R1 session from `relay_slow_addr` to `relay_fast_addr`!
-    let traveler_dir = TempDir::new()?;
+    // and migrates its live R2 session from `relay_slow_addr` to `relay_fast_addr`!
     let mut cfg_traveler =
         MeshServiceConfig::new(traveler_dir.path(), "127.0.0.1:0".parse().unwrap());
     cfg_traveler.auto_upgrade_direct = false;
@@ -2475,36 +2517,24 @@ async fn scenario_decentralized_discovery() -> Result<()> {
     let (h_traveler, _ev_traveler, j_traveler) = MeshService::start(cfg_traveler).await?;
     let traveler_id = h_traveler.local_node_id();
 
-    wait_for_relayed_on(
-        &h_traveler,
-        open_id,
-        relay_fast_addr,
-        Duration::from_secs(8),
-    )
-    .await?;
+    wait_for_relayed_on(&h_traveler, hub_id, relay_fast_addr, Duration::from_secs(8)).await?;
 
     h_traveler
-        .send_message(open_id, b"migrated-to-fastest-relay".to_vec())
+        .send_message(hub_id, b"migrated-to-fastest-relay".to_vec())
         .await?;
     ensure!(
-        recv_message_from(&mut ev_open, traveler_id, Duration::from_secs(3)).await?
+        recv_message_from(&mut ev_hub, traveler_id, Duration::from_secs(3)).await?
             == b"migrated-to-fastest-relay"
     );
 
     // Dead-direct-path seamless fallback back to `relay_fast_addr`:
     let drop_direct = Arc::new(AtomicBool::new(false));
-    let (direct_proxy_addr, direct_proxy_stop, direct_proxy_task) = spawn_udp_proxy(
-        h_open.local_addr(),
-        Duration::ZERO,
-        Arc::clone(&drop_direct),
-    )
-    .await?;
+    let (direct_proxy_addr, direct_proxy_stop, direct_proxy_task) =
+        spawn_udp_proxy(h_hub.local_addr(), Duration::ZERO, Arc::clone(&drop_direct)).await?;
 
-    let roamer_dir = TempDir::new()?;
     let mut cfg_roamer = MeshServiceConfig::new(roamer_dir.path(), "127.0.0.1:0".parse().unwrap());
     cfg_roamer.auto_upgrade_direct = false;
-    cfg_roamer.peer_addresses =
-        vec![MeshAddress::new(open_id).with_direct_addrs([direct_proxy_addr])];
+    cfg_roamer.peer_addresses = vec![pairing.with_direct_addrs([direct_proxy_addr])];
     cfg_roamer.tick_interval = Duration::from_millis(25);
     cfg_roamer.discovery_fast_interval = Duration::from_millis(120);
     cfg_roamer.discovery_keepalive_interval = Duration::from_millis(250);
@@ -2513,29 +2543,29 @@ async fn scenario_decentralized_discovery() -> Result<()> {
     let (h_roamer, _ev_roamer, j_roamer) = MeshService::start(cfg_roamer).await?;
     let roamer_id = h_roamer.local_node_id();
 
-    let roamer_direct = wait_for_direct(&h_roamer, open_id, Duration::from_secs(6)).await?;
+    let roamer_direct = wait_for_direct(&h_roamer, hub_id, Duration::from_secs(6)).await?;
     ensure!(roamer_direct == direct_proxy_addr);
     // Give Roamer one keepalive cycle so `relay_fast_addr` circuit is warm before cutting direct UDP.
     tokio::time::sleep(Duration::from_millis(350)).await;
 
     // Cut the direct UDP path! Roamer must seamlessly fall back to `relay_fast_addr`.
     drop_direct.store(true, Ordering::Relaxed);
-    wait_for_relayed_on(&h_roamer, open_id, relay_fast_addr, Duration::from_secs(6)).await?;
+    wait_for_relayed_on(&h_roamer, hub_id, relay_fast_addr, Duration::from_secs(6)).await?;
 
     h_roamer
-        .send_message(open_id, b"survived-direct-blackout".to_vec())
+        .send_message(hub_id, b"survived-direct-blackout".to_vec())
         .await?;
     ensure!(
-        recv_message_from(&mut ev_open, roamer_id, Duration::from_secs(3)).await?
+        recv_message_from(&mut ev_hub, roamer_id, Duration::from_secs(3)).await?
             == b"survived-direct-blackout"
     );
 
     h_roamer.shutdown().await;
     h_traveler.shutdown().await;
-    h_open.shutdown().await;
+    h_hub.shutdown().await;
     let _ = j_roamer.await;
     let _ = j_traveler.await;
-    let _ = j_open.await;
+    let _ = j_hub.await;
     let _ = direct_proxy_stop.send(());
     let _ = slow_proxy_stop.send(());
     let _ = fast_stop_tx.send(());

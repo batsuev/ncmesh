@@ -1664,7 +1664,6 @@ typedef struct wire_Initiation {
 	struct gremlin_bytes	responder;
 	uint64_t	sequence;
 	struct gremlin_bytes	nonce;
-	struct gremlin_bytes	encapsulation_key;
 	size_t	_size;
 } wire_Initiation;
 
@@ -1697,17 +1696,13 @@ wire_Initiation_cached_size(const wire_Initiation *m)
     logic integer wire_Initiation_nonce_size{L}(wire_Initiation *m) =
       m->nonce.len > 0 ? 1 + varint_size(m->nonce.len) + m->nonce.len : 0;
 
-    logic integer wire_Initiation_encapsulation_key_size{L}(wire_Initiation *m) =
-      m->encapsulation_key.len > 0 ? 1 + varint_size(m->encapsulation_key.len) + m->encapsulation_key.len : 0;
-
     logic integer wire_Initiation_tsize{L}(wire_Initiation *m) =
       wire_Initiation_suite_size(m) +
       wire_Initiation_association_size(m) +
       wire_Initiation_initiator_size(m) +
       wire_Initiation_responder_size(m) +
       wire_Initiation_sequence_size(m) +
-      wire_Initiation_nonce_size(m) +
-      wire_Initiation_encapsulation_key_size(m);
+      wire_Initiation_nonce_size(m);
 
     predicate wire_Initiation_own{L1,L2}(wire_Initiation *m) =
       \at(m->suite.len, L1) == \at(m->suite.len, L2) &&
@@ -1720,9 +1715,7 @@ wire_Initiation_cached_size(const wire_Initiation *m)
       \at(m->responder.data, L1) == \at(m->responder.data, L2) &&
       \at(m->sequence, L1) == \at(m->sequence, L2) &&
       \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
-      \at(m->nonce.data, L1) == \at(m->nonce.data, L2) &&
-      \at(m->encapsulation_key.len, L1) == \at(m->encapsulation_key.len, L2) &&
-      \at(m->encapsulation_key.data, L1) == \at(m->encapsulation_key.data, L2);
+      \at(m->nonce.data, L1) == \at(m->nonce.data, L2);
 
     predicate wire_Initiation_nown{L1,L2}(wire_Initiation *m) =
       \at(m->suite.len, L1) == \at(m->suite.len, L2) &&
@@ -1735,9 +1728,7 @@ wire_Initiation_cached_size(const wire_Initiation *m)
       \at(m->responder.data, L1) == \at(m->responder.data, L2) &&
       \at(m->sequence, L1) == \at(m->sequence, L2) &&
       \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
-      \at(m->nonce.data, L1) == \at(m->nonce.data, L2) &&
-      \at(m->encapsulation_key.len, L1) == \at(m->encapsulation_key.len, L2) &&
-      \at(m->encapsulation_key.data, L1) == \at(m->encapsulation_key.data, L2);
+      \at(m->nonce.data, L1) == \at(m->nonce.data, L2);
 
     predicate wire_Initiation_dsame{L1,L2}(wire_Initiation *m) =
       wire_Initiation_own{L1,L2}(m);
@@ -1754,8 +1745,7 @@ wire_Initiation_cached_size(const wire_Initiation *m)
       (m->association.len == 0 || \valid_read(m->association.data + (0 .. m->association.len - 1))) &&
       (m->initiator.len == 0 || \valid_read(m->initiator.data + (0 .. m->initiator.len - 1))) &&
       (m->responder.len == 0 || \valid_read(m->responder.data + (0 .. m->responder.len - 1))) &&
-      (m->nonce.len == 0 || \valid_read(m->nonce.data + (0 .. m->nonce.len - 1))) &&
-      (m->encapsulation_key.len == 0 || \valid_read(m->encapsulation_key.data + (0 .. m->encapsulation_key.len - 1)));
+      (m->nonce.len == 0 || \valid_read(m->nonce.data + (0 .. m->nonce.len - 1)));
 
     predicate wire_Initiation_bufsep{L}(wire_Initiation *m, uint8_t *b, integer lo, integer hi) =
       hi < lo || (\separated(b + (lo .. hi), m) &&
@@ -1763,8 +1753,7 @@ wire_Initiation_cached_size(const wire_Initiation *m)
       (m->association.len == 0 || \separated(b + (lo .. hi), m->association.data + (0 .. m->association.len - 1))) &&
       (m->initiator.len == 0 || \separated(b + (lo .. hi), m->initiator.data + (0 .. m->initiator.len - 1))) &&
       (m->responder.len == 0 || \separated(b + (lo .. hi), m->responder.data + (0 .. m->responder.len - 1))) &&
-      (m->nonce.len == 0 || \separated(b + (lo .. hi), m->nonce.data + (0 .. m->nonce.len - 1))) &&
-      (m->encapsulation_key.len == 0 || \separated(b + (lo .. hi), m->encapsulation_key.data + (0 .. m->encapsulation_key.len - 1))));
+      (m->nonce.len == 0 || \separated(b + (lo .. hi), m->nonce.data + (0 .. m->nonce.len - 1))));
 
     lemma wire_Initiation_suite_size_frame{L1,L2}: \forall wire_Initiation *m;
       wire_Initiation_dsame{L1,L2}(m) ==> \at(wire_Initiation_suite_size(m), L1) == \at(wire_Initiation_suite_size(m), L2);
@@ -1783,9 +1772,6 @@ wire_Initiation_cached_size(const wire_Initiation *m)
 
     lemma wire_Initiation_nonce_size_frame{L1,L2}: \forall wire_Initiation *m;
       wire_Initiation_dsame{L1,L2}(m) ==> \at(wire_Initiation_nonce_size(m), L1) == \at(wire_Initiation_nonce_size(m), L2);
-
-    lemma wire_Initiation_encapsulation_key_size_frame{L1,L2}: \forall wire_Initiation *m;
-      wire_Initiation_dsame{L1,L2}(m) ==> \at(wire_Initiation_encapsulation_key_size(m), L1) == \at(wire_Initiation_encapsulation_key_size(m), L2);
 
     lemma wire_Initiation_tsize_frame{L1,L2}: \forall wire_Initiation *m;
       wire_Initiation_dsame{L1,L2}(m) ==> \at(wire_Initiation_tsize(m), L1) == \at(wire_Initiation_tsize(m), L2);
@@ -1810,7 +1796,6 @@ wire_Initiation_cached_size(const wire_Initiation *m)
      ensures wire_Initiation_responder_size(m) >= 0;
      ensures wire_Initiation_sequence_size(m) >= 0;
      ensures wire_Initiation_nonce_size(m) >= 0;
-     ensures wire_Initiation_encapsulation_key_size(m) >= 0;
      ensures wire_Initiation_tsize(m) >= 0;
   @/
   void wire_Initiation_tsize_nonneg(wire_Initiation *m)
@@ -1821,7 +1806,6 @@ wire_Initiation_cached_size(const wire_Initiation *m)
     /@ assert wire_Initiation_responder_size(m) >= 0; @/
     /@ assert wire_Initiation_sequence_size(m) >= 0; @/
     /@ assert wire_Initiation_nonce_size(m) >= 0; @/
-    /@ assert wire_Initiation_encapsulation_key_size(m) >= 0; @/
   }
 */
 
@@ -1883,14 +1867,6 @@ wire_Initiation_size(const wire_Initiation *m)
 		   + m->nonce.len;
 	}
 	/*@ assert s == \at(s, _A5) + \at(wire_Initiation_nonce_size(m), Pre); */
-	/*@ ghost _A6: ; */
-	/*@ assert s + \at(wire_Initiation_encapsulation_key_size(m), Pre) <= \at(wire_Initiation_tsize(m), Pre); */
-	if (m->encapsulation_key.len > 0) {
-		s += 1
-		   + gremlin_varint_size(m->encapsulation_key.len)
-		   + m->encapsulation_key.len;
-	}
-	/*@ assert s == \at(s, _A6) + \at(wire_Initiation_encapsulation_key_size(m), Pre); */
 	/*@ assert s == \at(wire_Initiation_tsize(m), Pre); */
 	/*@ assert wire_Initiation_dsame{Pre,Here}(m); */
 	/*@ ghost _Aw: ; */
@@ -1901,7 +1877,6 @@ wire_Initiation_size(const wire_Initiation *m)
 	/*@ assert \at(m->responder.len, _Aw) == m->responder.len; */
 	/*@ assert \at(m->sequence, _Aw) == m->sequence; */
 	/*@ assert \at(m->nonce.len, _Aw) == m->nonce.len; */
-	/*@ assert \at(m->encapsulation_key.len, _Aw) == m->encapsulation_key.len; */
 	/*@ assert wire_Initiation_nown{_Aw,Here}((wire_Initiation *)m); */
 	/*@ assert wire_Initiation_own{_Aw,Here}((wire_Initiation *)m); */
 	/*@ assert wire_Initiation_dsame{_Aw,Here}(m); */
@@ -2030,26 +2005,6 @@ wire_Initiation_encode_nonce_at(const wire_Initiation *m, uint8_t * __restrict__
 }
 
 /*@ requires wire_Initiation_valid(m) && wire_Initiation_sized(m);
-    requires _off + wire_Initiation_encapsulation_key_size(m) <= 0x7fffffffffffffff;
-    requires wire_Initiation_encapsulation_key_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Initiation_encapsulation_key_size(m) - 1));
-    requires wire_Initiation_bufsep(m, _buf, _off, _off + wire_Initiation_encapsulation_key_size(m) - 1);
-    assigns _buf[_off .. _off + wire_Initiation_encapsulation_key_size(m) - 1];
-    ensures \result == \old(_off + wire_Initiation_encapsulation_key_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_Initiation_encode_encapsulation_key_at(const wire_Initiation *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_Initiation_tsize_nonneg((wire_Initiation *)m); */
-	/*@ ghost _A6: ; */
-	if (m->encapsulation_key.len > 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 58u);
-		_off = gremlin_varint_encode_at(_buf, _off, m->encapsulation_key.len);
-		_off = gremlin_write_bytes_at(_buf, _off, m->encapsulation_key.data, m->encapsulation_key.len);
-	}
-	return _off;
-}
-
-/*@ requires wire_Initiation_valid(m) && wire_Initiation_sized(m);
     requires _off + m->_size <= 0x7fffffffffffffff;
     requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
     requires wire_Initiation_bufsep(m, _buf, _off, _off + m->_size - 1);
@@ -2089,11 +2044,6 @@ wire_Initiation_encode_at(const wire_Initiation *m, uint8_t * __restrict__ _buf,
 	/*@ assert _off + \at(wire_Initiation_nonce_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
 	_off = wire_Initiation_encode_nonce_at(m, _buf, _off);
 	/*@ assert _off == \at(_off, _A5) + \at(wire_Initiation_nonce_size(m), Pre); */
-	/*@ ghost _A6: ; */
-	/*@ assert wire_Initiation_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_Initiation_encapsulation_key_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_Initiation_encode_encapsulation_key_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A6) + \at(wire_Initiation_encapsulation_key_size(m), Pre); */
 	/*@ assert _off == \at(_off, Pre) + \at(wire_Initiation_tsize(m), Pre); */
 	return _off;
 }
@@ -2123,7 +2073,6 @@ typedef struct wire_Initiation_reader {
 		unsigned	responder : 1;
 		unsigned	sequence : 1;
 		unsigned	nonce : 1;
-		unsigned	encapsulation_key : 1;
 	} _has;
 	struct gremlin_bytes	suite;
 	struct gremlin_bytes	association;
@@ -2131,7 +2080,6 @@ typedef struct wire_Initiation_reader {
 	struct gremlin_bytes	responder;
 	uint64_t	sequence;
 	struct gremlin_bytes	nonce;
-	struct gremlin_bytes	encapsulation_key;
 } wire_Initiation_reader;
 
 /*@ predicate wire_Initiation_reader_spans{L}(wire_Initiation_reader *r, uint8_t *s, integer n) =
@@ -2139,8 +2087,7 @@ typedef struct wire_Initiation_reader {
       (r->_has.association ==> gremlin_span_at((uint8_t *)r->association.data, r->association.len, s, n)) &&
       (r->_has.initiator ==> gremlin_span_at((uint8_t *)r->initiator.data, r->initiator.len, s, n)) &&
       (r->_has.responder ==> gremlin_span_at((uint8_t *)r->responder.data, r->responder.len, s, n)) &&
-      (r->_has.nonce ==> gremlin_span_at((uint8_t *)r->nonce.data, r->nonce.len, s, n)) &&
-      (r->_has.encapsulation_key ==> gremlin_span_at((uint8_t *)r->encapsulation_key.data, r->encapsulation_key.len, s, n));
+      (r->_has.nonce ==> gremlin_span_at((uint8_t *)r->nonce.data, r->nonce.len, s, n));
 */
 
 /*@ predicate wire_Initiation_reader_ok{L}(wire_Initiation_reader *r, integer n) =
@@ -2239,17 +2186,6 @@ wire_Initiation_reader_init(wire_Initiation_reader *r, const uint8_t *src, size_
 			r->_has.nonce = 1;
 			continue;
 		}
-		if (t.value == 58u /* field 7, GREMLIN_WIRE_LEN_PREFIX */) {
-			struct gremlin_bytes_decode_result d =
-				gremlin_bytes_decode_at(src, offset, len);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->encapsulation_key.data = d.bytes.data;
-			r->encapsulation_key.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->encapsulation_key.data, r->encapsulation_key.len, (uint8_t *)src, len); */
-			r->_has.encapsulation_key = 1;
-			continue;
-		}
 		unsigned _wt = (unsigned)(t.value % 8u);
 		if (_wt == 6u || _wt == 7u) return GREMLIN_ERROR_INVALID_WIRE_TYPE;
 		if (t.value / 8u == 0u) return GREMLIN_ERROR_INVALID_FIELD_NUM;
@@ -2332,18 +2268,6 @@ wire_Initiation_reader_get_nonce(const wire_Initiation_reader *r)
 {
 	if (r == NULL || !r->_has.nonce) return (struct gremlin_bytes){ NULL, 0 };
 	return r->nonce;
-}
-
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.encapsulation_key ==> \result == r->encapsulation_key;
-    ensures !(r != \null && r->_has.encapsulation_key) ==> \result.data == \null && \result.len == 0;
-*/
-static inline struct gremlin_bytes
-wire_Initiation_reader_get_encapsulation_key(const wire_Initiation_reader *r)
-{
-	if (r == NULL || !r->_has.encapsulation_key) return (struct gremlin_bytes){ NULL, 0 };
-	return r->encapsulation_key;
 }
 
 typedef struct wire_M1 {

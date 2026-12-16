@@ -6,6 +6,7 @@
 #include <openssl/aead.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/experimental/kem_deterministic_api.h>
 #include <openssl/hmac.h>
 #include <openssl/mem.h>
 #include <openssl/nid.h>
@@ -124,16 +125,19 @@ mesh_status mesh_crypto_random(uint8_t *out, uint32_t n)
     return RAND_bytes(out, n) == 1 ? MESH_OK : MESH_REJECT;
 }
 
-mesh_status mesh_crypto_kem_keygen(uint8_t *ek, uint8_t *dk)
+static mesh_status kem_load(uint8_t *ek, uint8_t *dk, const uint8_t *seed)
 {
     mesh_status status = MESH_REJECT;
+    size_t seed_len = 64;
     size_t ek_len = MESH_KEM_PK_SIZE;
     size_t dk_len = MESH_KEM_SK_SIZE;
     EVP_PKEY *key = NULL;
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_KEM, NULL);
 
     if (ctx != NULL && EVP_PKEY_CTX_kem_set_params(ctx, NID_MLKEM768) == 1 &&
-        EVP_PKEY_keygen_init(ctx) == 1 && EVP_PKEY_keygen(ctx, &key) == 1 &&
+        EVP_PKEY_keygen_init(ctx) == 1 &&
+        (seed ? EVP_PKEY_keygen_deterministic(ctx, &key, seed, &seed_len)
+              : EVP_PKEY_keygen(ctx, &key)) == 1 &&
         EVP_PKEY_get_raw_public_key(key, ek, &ek_len) == 1 &&
         ek_len == MESH_KEM_PK_SIZE &&
         EVP_PKEY_get_raw_private_key(key, dk, &dk_len) == 1 &&
@@ -146,6 +150,25 @@ mesh_status mesh_crypto_kem_keygen(uint8_t *ek, uint8_t *dk)
         OPENSSL_cleanse(dk, MESH_KEM_SK_SIZE);
     }
     return status;
+}
+
+mesh_status mesh_crypto_kem_keygen(uint8_t *ek, uint8_t *dk)
+{
+    return kem_load(ek, dk, NULL);
+}
+
+/* Provision an identity once, independently of the signing subkey. */
+mesh_status mesh_crypto_kem_identity(uint8_t *ek, uint8_t *dk, const uint8_t *root)
+{
+    static const uint8_t label[] = "mesh.encryption.mlkem768.v1";
+    uint8_t seed[64];
+    unsigned int n = 0;
+    mesh_status rc = MESH_REJECT;
+    if (HMAC(EVP_sha512(), root, MESH_SEED_SIZE, label, sizeof(label) - 1, seed, &n) &&
+        n == sizeof(seed))
+        rc = kem_load(ek, dk, seed);
+    OPENSSL_cleanse(seed, sizeof seed);
+    return rc;
 }
 
 mesh_status mesh_crypto_kem_encaps(uint8_t *ct, uint8_t *ss, const uint8_t *ek)

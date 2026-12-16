@@ -9,14 +9,16 @@ begin
   The network chooses bodies, can replay frames, and can obtain keys
   through Reveal. An accepted frame covers kind, sequence and body.
 */
-functions: mac/2
+functions: mac/2, data_key/1
 
 rule Rekey:
   [ Fr(~old), Fr(~new), Fr(~seq) ]
   --[ Pair(~old,~new,~seq) ]->
   [ !Key(~old), !Key(~new),
     Send(~old,~seq), Send(~new,~seq),
-    Slot(~old,~seq), Slot(~new,~seq), Out(~seq) ]
+    Slot(~old,~seq), Slot(~new,~seq),
+    Send(data_key(~old),~seq), Send(data_key(~new),~seq),
+    Slot(data_key(~old),~seq), Slot(data_key(~new),~seq), Out(~seq) ]
 
 rule Transmit:
   let message = <kind,s,b> in
@@ -31,7 +33,7 @@ rule Receive:
   []
 
 rule Reveal:
-  [ !Key(k) ] --[ Leaked(k) ]-> [ Out(k) ]
+  [ !Key(k) ] --[ Leaked(k), Leaked(data_key(k)) ]-> [ Out(k) ]
 
 lemma authenticated_hop:
   "All k s kind b #i. Accepted(k,s,kind,b)@i ==>
@@ -44,7 +46,13 @@ lemma once_per_generation:
 lemma independent_rekey:
   exists-trace
   "Ex k l s b c #p #i #j.
-     Pair(k,l,s)@p & Accepted(k,s,'trunk',b)@i &
-     Accepted(l,s,'trunk',c)@j & i < j & not (Ex u #r. Leaked(u)@r)"
+     Pair(k,l,s)@p & Accepted(data_key(k),s,'trunk',b)@i &
+     Accepted(data_key(l),s,'trunk',c)@j & i < j & not (Ex u #r. Leaked(u)@r)"
+
+lemma independent_traffic:
+  exists-trace
+  "Ex k l s b c #p #i #j.
+     Pair(k,l,s)@p & Accepted(data_key(l),s,'trunk',b)@i &
+     Accepted(l,s,'ping',c)@j & i < j & not (Ex u #r. Leaked(u)@r)"
 
 end

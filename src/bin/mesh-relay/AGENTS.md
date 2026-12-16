@@ -2,29 +2,33 @@
 
 ## Enforced Invariants (`src/lib.rs`, `src/federation.rs`)
 
-- Keep client slot ingress `O(1)`, authenticate every `TRUNK_FORWARD` hop envelope (never
+- Avoid new scans on ingress. Authenticate every `TRUNK_FORWARD` hop envelope (never
   source-IP-only UDP), and block unauthenticated eviction of live bridges/return paths.
 - Isolate per-key replay windows on `AuthenticatedNeighbor` (`rx` and
   `previous: Option<(ReceiveKey, u64)>`, `ReceiveKey.key: Secret<32>`) so old-epoch frames
   cannot advance/lock out the new epoch; keep `cookie_secret`/`tx_key`/receive keys in
   `Secret<N>`.
+- Keep a verified `AuthInit` in `pending_neighbors` until the dialer uses the new key. It
+  must not change routes or reserve an ID. A different path never displaces a live one,
+  because a relay in the middle can forward the first frame too.
 - Canonicalize (`canonicalize_socket_addr`) and scope-check gossip endpoints relative to
   peer scope, preserving loopback tests (`tests/relay_node.rs`).
 - Keep `fed_ticker` unconditional; track TCP/trunk workers under one owner with bounded
   shutdown join, and couple split reader/writer halves to cancel siblings and free permits.
+- Keep control and data keys and replay windows separate. Reserve both frames and
+  charge both envelopes for a split packet. Reserve outbox capacity for control work.
+- Never limit hellos by their unproven source. Keep the reply stateless and no larger
+  than the request. After the cookie, bound work per source and globally, with separate
+  capacity for seeds and current neighbors.
+- Keep direct neighbors ahead of indirect graph keys. When the table is full, evict from
+  the neighbor with the largest share. Remove stale endpoint mappings and retire silent TCP sockets before redial.
+- Refresh table counts on the maintenance tick even with statistics logging disabled.
+  Back off transient socket errors and propagate fatal listener errors.
 
 ## Known Gaps (Do Not Assume)
 
-- `flush_federation_io` (`src/lib.rs`) calls `bridges.active_count` (`O(N)` scan); control
-  and data share one 64-seq replay window, and split chunks charge 1x PPS for 2 frames.
-- `hello_work`/`auth_work` (`src/federation.rs`) debit global windows without per-source
-  caps (only `inbound_hs` has a per-IP/subnet cap); `outbox` is a flat `Vec` with no
-  control priority or general atomic multi-chunk enqueue.
-- `relay_pks` eviction can lock out direct neighbors; `neighbor_by_ep` can keep orphan
-  entries across restarts.
-- `spawn_outbound_tcp_trunk` (`src/lib.rs`) holds `reader` across the 800 ms
-  `TCP_TRUNK_RECONNECT_DELAY`; TCP `accept()` uses a fixed 250 ms error sleep and UDP
-  `recv_from` errors have no backoff.
+- Table counts can lag a tick. The C relay still scans slots for some path and
+  circuit lookups. Bulk limits reserve capacity but do not reorder the outbox.
 
 ## Local Verification
 

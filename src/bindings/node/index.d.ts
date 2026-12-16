@@ -41,8 +41,6 @@ export interface MeshClientConfig {
   relays?: string[];
   tcpRelays?: string[];
   useDefaultRelays?: boolean;
-  allowIds?: string[];
-  openPeers?: boolean;
   maxPeers?: number;
   autoUpgradeDirect?: boolean;
   relayOnly?: boolean;
@@ -114,6 +112,7 @@ export declare class MeshClient {
   readonly nodeId: string;
   readonly shareableUri: string;
   readonly isClosed: boolean;
+  /** Activate the private two-key address. Earlier copies become valid again. */
   createInvite(options?: CreateInviteOptions): Promise<ParsedMeshAddress>;
   openStationTunnel(uri: string, options?: OpenStationTunnelOptions): Promise<MeshTunnelInfo>;
   closeTunnel(target: string | number): Promise<{ closed: boolean }>;

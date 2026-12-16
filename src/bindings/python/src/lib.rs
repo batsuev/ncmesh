@@ -90,7 +90,6 @@ fn start<'py>(
             .map(|value| peer_id(value))
             .collect::<PyResult<Vec<_>>>()?,
     );
-    config.allowed_peer_ids.clone_from(&allowed);
     future_into_py(py, async move {
         let (handle, events, worker) = MeshService::start(config).await?;
         let (mux, _) = MeshStreamMux::new(handle, events);
@@ -147,6 +146,20 @@ impl Endpoint {
         })
     }
 
+    fn create_invite<'py>(&self, py: Python<'py>, ttl: u32) -> PyResult<Bound<'py, PyAny>> {
+        if ttl == 0 {
+            return Err(PyValueError::new_err("expected a positive lifetime"));
+        }
+        let handle = self.mux.handle().clone();
+        future_into_py(py, async move {
+            handle
+                .create_invite(Duration::from_secs(u64::from(ttl)), true, false)
+                .await
+                .map(|contact| contact.to_uri())
+                .map_err(mesh_error)
+        })
+    }
+
     fn connect<'py>(
         &self,
         py: Python<'py>,
@@ -155,14 +168,23 @@ impl Endpoint {
         direct: Vec<String>,
         timeout: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let id = address_id(uri)?;
+        let parsed =
+            MeshAddress::parse(uri).map_err(|_| PyValueError::new_err("invalid mesh address"))?;
+        let id = parsed.node_id;
+        if parsed.invite.is_none() {
+            address_id(uri)?;
+        } else if uri != parsed.to_uri() || uri.contains(['@', '?', '#']) {
+            return Err(PyValueError::new_err(
+                "expected a private address without routing hints",
+            ));
+        }
         if port == 0 || !timeout.is_finite() || !(0.0 < timeout && timeout <= 86400.0) {
             return Err(PyValueError::new_err(
                 "expected a nonzero port and a timeout in (0, 86400] seconds",
             ));
         }
         let (ips, hosts) = Hosts::parse(&[], &[], &direct)?;
-        let mut address = MeshAddress::new(id).with_direct_addrs(ips.direct);
+        let mut address = parsed.with_direct_addrs(ips.direct);
         address.hosts = hosts;
         let mux = self.mux.clone();
         let limit = Duration::from_secs_f64(timeout);

@@ -1,8 +1,10 @@
 use crate::dns::{Hosts, add_endpoint};
+use crate::introduction::{Contact, SHARE_CHARS};
 use std::fmt;
 use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
-use crate::{MeshError, NodeId, canonicalize_socket_addr, random_bytes, sys};
+use crate::{MeshError, NodeId, canonicalize_socket_addr, sys};
 
 /// Default public open Tier-2 UDP relays used when no explicit relay list is supplied.
 pub const DEFAULT_RELAY_HOSTS: &[&str] = &[
@@ -120,15 +122,9 @@ pub fn decode_b64url(s: &str, out: &mut [u8]) -> Result<usize, MeshError> {
     Ok(out_idx)
 }
 
-/// 32-byte single-use or TTL-scoped pairing token for `ncmesh://...?invite=<token>`.
-/// Hand-written `Drop` wipes the secret bytes; `Debug` is intentionally omitted.
-pub struct InviteSecret([u8; sys::MESH_INVITE_SECRET_SIZE]);
-
-impl Clone for InviteSecret {
-    fn clone(&self) -> Self {
-        Self(self.0)
-    }
-}
+/// Pairing credential for a confidential contact address.
+#[derive(Clone)]
+pub struct InviteSecret([u8; sys::MESH_INVITE_SECRET_SIZE], pub(crate) Arc<Contact>);
 
 impl Drop for InviteSecret {
     fn drop(&mut self) {
@@ -139,32 +135,36 @@ impl Drop for InviteSecret {
 }
 
 impl InviteSecret {
-    pub fn generate() -> Result<Self, MeshError> {
-        let mut s = Self([0u8; sys::MESH_INVITE_SECRET_SIZE]);
-        random_bytes(&mut s.0)?;
-        if s.0.iter().all(|&b| b == 0) {
-            s.0[0] = 1;
-        }
-        Ok(s)
+    pub(crate) fn from_contact(contact: Arc<Contact>) -> Self {
+        Self(contact.credential(), contact)
     }
 
-    pub fn from_bytes(bytes: [u8; sys::MESH_INVITE_SECRET_SIZE]) -> Self {
-        Self(bytes)
+    /// Encode one encrypted introduction for a validated enrollment cookie.
+    /// Retransmit the returned datagrams unchanged for the same attempt.
+    pub fn introduction(
+        &self,
+        cookie: &[u8],
+        nonce: &[u8; sys::MESH_ENROLL_NONCE_SIZE],
+        local: &crate::PublicKey,
+    ) -> Result<[[u8; sys::MESH_INTRO_PUSH_SIZE]; sys::MESH_INTRO_PARTS], MeshError> {
+        let contact = &self.1;
+        let sealed = contact.seal(local, nonce)?;
+        crate::introduction::pushes(
+            cookie,
+            &local.node_id(),
+            &contact.verification.node_id(),
+            nonce,
+            &sealed,
+            self.as_bytes(),
+        )
     }
 
     pub fn from_b64url(s: &str) -> Result<Self, MeshError> {
-        let mut out = Self([0u8; sys::MESH_INVITE_SECRET_SIZE]);
-        let n = decode_b64url(s, &mut out.0)?;
-        if n != sys::MESH_INVITE_SECRET_SIZE {
-            return Err(MeshError::InvalidArgument(
-                "invite token must decode to 32 bytes",
-            ));
-        }
-        Ok(out)
+        Contact::decode(s).map(Self::from_contact)
     }
 
     pub fn to_b64url(&self) -> String {
-        encode_b64url(&self.0)
+        self.1.encode()
     }
 
     pub fn as_bytes(&self) -> &[u8; sys::MESH_INVITE_SECRET_SIZE] {
@@ -223,7 +223,7 @@ impl NodeId {
     }
 }
 
-/// Shareable peer address (`ncmesh://<id>[?relay=...&tcp=...&direct=...&invite=...][#<name>]`).
+/// Shareable peer address (`ncmesh://<id-or-private-share>[?relay=...&tcp=...&direct=...][#<name>]`).
 ///
 /// When `relays` and `tcp_relays` are empty, callers discover the target via their
 /// default / configured open relays; optional relay and direct hints allow
@@ -292,7 +292,7 @@ impl MeshAddress {
         self
     }
 
-    /// Formats a public shareable version of this address (stripping any secret `invite` token).
+    /// Formats a public shareable version of this address (omitting the private share).
     pub fn without_invite(&self) -> Self {
         Self {
             node_id: self.node_id,
@@ -313,9 +313,13 @@ impl MeshAddress {
         }
     }
 
-    /// Renders `ncmesh://<64-char-id>[@relay][?relay=...&tcp=...&direct=...&invite=...][#name]`.
+    /// Renders `ncmesh://<id-or-private-share>[@relay][?relay=...&tcp=...&direct=...][#name]`.
     pub fn to_uri(&self) -> String {
-        let mut out = format!("{URI_PREFIX}{}", self.node_id.to_b64url());
+        let authority = self
+            .invite
+            .as_ref()
+            .map_or_else(|| self.node_id.to_b64url(), InviteSecret::to_b64url);
+        let mut out = format!("{URI_PREFIX}{authority}");
         let mut params: Vec<String> = Vec::new();
 
         if self.relays.len() == 1 {
@@ -335,9 +339,6 @@ impl MeshAddress {
         params.extend(self.hosts.udp.iter().map(|h| format!("relay={h}")));
         params.extend(self.hosts.tcp.iter().map(|h| format!("tcp={h}")));
         params.extend(self.hosts.direct.iter().map(|h| format!("direct={h}")));
-        if let Some(inv) = &self.invite {
-            params.push(format!("invite={}", inv.to_b64url()));
-        }
         if !params.is_empty() {
             out.push('?');
             out.push_str(&params.join("&"));
@@ -349,13 +350,10 @@ impl MeshAddress {
         out
     }
 
-    /// Accepts `ncmesh://` links, previously issued `mesh://` links and bare node IDs.
+    /// Accept an ncmesh URI, a bare contact or a routing ID.
     pub fn parse(input: &str) -> Result<Self, MeshError> {
         let raw = input.trim();
-        let body = raw
-            .strip_prefix(URI_PREFIX)
-            .or_else(|| raw.strip_prefix("mesh://"))
-            .unwrap_or(raw);
+        let body = raw.strip_prefix(URI_PREFIX).unwrap_or(raw);
 
         let (before_frag, frag_opt) = match body.split_once('#') {
             Some((b, f)) => (b, Some(f)),
@@ -371,8 +369,13 @@ impl MeshAddress {
             None => (authority, None),
         };
 
-        let node_id = NodeId::from_b64url_or_hex(id_part)?;
-        let mut addr = Self::new(node_id);
+        let mut addr = if id_part.len() == SHARE_CHARS {
+            let contact = Contact::decode(id_part)?;
+            Self::new(contact.verification.node_id())
+                .with_invite(InviteSecret::from_contact(contact))
+        } else {
+            Self::new(NodeId::from_b64url_or_hex(id_part)?)
+        };
 
         if let Some(r_str) = at_relay_opt {
             add_endpoint(r_str, &mut addr.relays, &mut addr.hosts.udp)
@@ -394,14 +397,9 @@ impl MeshAddress {
                         .map_err(|_| MeshError::InvalidArgument("invalid relay endpoint"))?,
                     "tcp" => add_endpoint(v, &mut addr.tcp_relays, &mut addr.hosts.tcp)
                         .map_err(|_| MeshError::InvalidArgument("invalid TCP relay endpoint"))?,
-                    "direct" | "lan" => {
-                        add_endpoint(v, &mut addr.direct_addrs, &mut addr.hosts.direct)
-                            .map_err(|_| MeshError::InvalidArgument("invalid direct endpoint"))?
-                    }
-                    "invite" | "token" => {
-                        addr.invite = Some(InviteSecret::from_b64url(v)?);
-                    }
-                    _ => {}
+                    "direct" => add_endpoint(v, &mut addr.direct_addrs, &mut addr.hosts.direct)
+                        .map_err(|_| MeshError::InvalidArgument("invalid direct endpoint"))?,
+                    _ => return Err(MeshError::InvalidArgument("unknown peer address parameter")),
                 }
             }
         }
@@ -415,7 +413,7 @@ impl MeshAddress {
 
 impl fmt::Display for MeshAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_uri())
+        f.write_str(&self.without_invite().to_uri())
     }
 }
 
@@ -445,18 +443,35 @@ mod tests {
 
     #[test]
     fn canonical_peer_links_preserve_hints_and_invites() {
-        let id = NodeId([42; 48]).to_b64url();
+        let keys = crate::SigningSeed::derive_from_root(&[42; 32])
+            .public_key()
+            .unwrap();
+        let id = keys.node_id().to_b64url();
         let hints = "@127.0.0.1:47620?tcp=[::1]:443&direct=127.0.0.1:47611";
-        let token = InviteSecret::generate().unwrap().to_b64url();
-        let link = format!("{id}{hints}&invite={token}#peer");
-        for prefix in ["ncmesh://", "mesh://", ""] {
+        let token = InviteSecret::from_contact(Contact::new(keys)).to_b64url();
+        assert_eq!(token.len(), 4196);
+        let link = format!("{token}{hints}#peer");
+        for prefix in ["ncmesh://", ""] {
             let addr = MeshAddress::parse(&format!("{prefix}{link}")).unwrap();
             assert!(addr.to_uri() == format!("ncmesh://{link}"));
+            assert_eq!(addr.node_id, keys.node_id());
+            assert!(!addr.to_string().contains(&token));
             assert_eq!(
                 addr.without_invite().to_uri(),
                 format!("ncmesh://{id}{hints}#peer")
             );
         }
         assert!(MeshAddress::parse(&format!("https://{id}")).is_err());
+        assert!(MeshAddress::parse(&format!("mesh://{link}")).is_err());
+        assert!(MeshAddress::parse(&format!("{id}?token=unused")).is_err());
+        assert!(MeshAddress::parse(&format!("{id}?invite={}", encode_b64url(&[7; 32]))).is_err());
+        let mut bytes = vec![0; SHARE_CHARS * 3 / 4];
+        decode_b64url(&token, &mut bytes).unwrap();
+        bytes[1] = 2;
+        assert!(MeshAddress::parse(&encode_b64url(&bytes)).is_err());
+        bytes[1] = 1;
+        let start = bytes.len() - crate::KEM_EK_SIZE;
+        bytes[start..].fill(0);
+        assert!(MeshAddress::parse(&encode_b64url(&bytes)).is_err());
     }
 }

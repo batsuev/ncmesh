@@ -1,18 +1,15 @@
 /* Several processes, one unconnected UDP socket each, connected in a mesh.
 
      mesh-demo keygen NAME
-         writes NAME.seed (secret) and NAME.pub
+         writes NAME.seed (secret) and NAME.contact
      mesh-demo relay LOCAL_PORT [SECONDS]
          runs an untrusted UDP relay and discovery daemon
-     mesh-demo run [--roam|--wait-roam|--relay HOST:PORT] NAME LOCAL_PORT PEER.pub[@HOST:PORT] ...
+     mesh-demo run [--roam|--wait-roam|--relay HOST:PORT] NAME LOCAL_PORT PEER.contact[@HOST:PORT] ...
          connects to every listed peer on one socket via mesh_hub_receive,
          exchanges a message each way with each peer, and:
            --roam       rebinds its UDP socket mid-session and migrates routes
            --relay H:P  discovers peers and bootstraps via the untrusted relay,
                         then upgrades active sessions to direct peer-to-peer UDP
-     mesh-demo run NAME PEER.pub LOCAL_PORT PEER_HOST PEER_PORT [SECONDS]
-         legacy two-peer form.
-
    IPv4 only. A demonstration of the calling pattern, not a tool: it trusts
    the files it is given and keeps its sequence numbers in plain files. */
 #define _POSIX_C_SOURCE 200809L
@@ -39,7 +36,7 @@ typedef struct {
     char label[64];
     char seq_file[512];
     char floor_file[512];
-    uint8_t pk[MESH_PK_SIZE];
+    uint8_t pk[MESH_CONTACT_SIZE];
     uint8_t peer_id[MESH_ID_SIZE];
     int have_addr;
     struct sockaddr_in initial;
@@ -61,7 +58,7 @@ static mesh_node node;
 static mesh_link links[MAX_PEERS];
 static mesh_entry pool[POOL_SIZE];
 static peer_slot peers[MAX_PEERS];
-static uint8_t own_pk[MESH_PK_SIZE];
+static uint8_t own_pk[MESH_CONTACT_SIZE], own_dk[MESH_KEM_SK_SIZE];
 static uint8_t own_id[MESH_ID_SIZE];
 
 static void die(const char *what)
@@ -124,21 +121,30 @@ static uint64_t clock_ms(void)
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
 }
 
+static void derive_identity(const uint8_t *root, uint8_t *signing)
+{
+    mesh_seed_derive(signing, root);
+    if (mesh_crypto_kem_identity(own_pk + MESH_PK_SIZE, own_dk, root) != MESH_OK ||
+        mesh_crypto_sign_public_key(own_pk, signing) != MESH_OK)
+        die("key derivation failed");
+}
+
 static int keygen(const char *name)
 {
-    uint8_t seed[MESH_SEED_SIZE];
+    uint8_t root[MESH_SEED_SIZE], seed[MESH_SEED_SIZE];
     char path[512];
 
-    if (mesh_crypto_random(seed, sizeof seed) != MESH_OK ||
-        mesh_crypto_sign_public_key(own_pk, seed) != MESH_OK) {
+    if (mesh_crypto_random(root, sizeof root) != MESH_OK)
         die("key generation failed");
-    }
+    derive_identity(root, seed);
     snprintf(path, sizeof path, "%s.seed", name);
-    write_durable(path, seed, sizeof seed, 0600);
-    snprintf(path, sizeof path, "%s.pub", name);
-    write_durable(path, own_pk, sizeof own_pk, 0644);
+    write_durable(path, root, sizeof root, 0600);
+    mesh_crypto_wipe(root, sizeof root);
+    mesh_crypto_wipe(own_dk, sizeof own_dk);
+    snprintf(path, sizeof path, "%s.contact", name);
+    write_durable(path, own_pk, sizeof own_pk, 0600);
     mesh_crypto_wipe(seed, sizeof seed);
-    printf("wrote %s.seed and %s.pub\n", name, name);
+    printf("wrote %s.seed and %s.contact\n", name, name);
     return 0;
 }
 
@@ -233,7 +239,7 @@ static void send_on_path(int fd, const uint8_t *d, uint32_t len,
     }
 }
 
-/* Parses "PEER.pub" or "PEER.pub@HOST:PORT". */
+/* Parses "PEER.contact" or "PEER.contact@HOST:PORT". */
 static void parse_peer(peer_slot *slot, const char *own_name, const char *spec)
 {
     char copy[512];
@@ -388,9 +394,11 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
     uint64_t now = clock_ms(), end = now + seconds * 1000u;
 
     snprintf(file, sizeof file, "%s.seed", name);
-    read_exact(file, seed, sizeof seed);
-    if (mesh_crypto_sign_public_key(own_pk, seed) != MESH_OK ||
-        mesh_crypto_random(boot, sizeof boot) != MESH_OK ||
+    uint8_t root[MESH_SEED_SIZE];
+    read_exact(file, root, sizeof root);
+    derive_identity(root, seed);
+    mesh_crypto_wipe(root, sizeof root);
+    if (mesh_crypto_random(boot, sizeof boot) != MESH_OK ||
         mesh_crypto_random(socket_id, sizeof socket_id) != MESH_OK) {
         die("crypto backend failed");
     }
@@ -400,9 +408,9 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
     mesh_pool_init(pool, POOL_SIZE);
     for (uint32_t i = 0; i < count; i++) {
         uint64_t floor = read_counter(peers[i].floor_file, 1);
-        if (mesh_link_init(&links[i], seed, own_pk, peers[i].pk, floor) !=
+        if (mesh_link_init(&links[i], seed, own_pk, peers[i].pk, own_dk, peers[i].pk + MESH_PK_SIZE, floor) !=
             MESH_OK) {
-            die("invalid peer public key");
+            die("invalid peer contact");
         }
         if (links[i].local_is_a && !peers[i].have_addr && !use_relay) {
             die("side A needs HOST:PORT or --relay for its peer");
@@ -729,18 +737,7 @@ int main(int argc, char **argv)
         return run_relay((uint16_t)atoi(argv[2]),
                          argc == 4 ? (uint64_t)atoi(argv[3]) : 15);
     }
-    /* Legacy 2-peer form: run NAME PEER.pub LOCAL_PORT HOST PORT [SECONDS] */
-    if ((argc == 7 || argc == 8) && strcmp(argv[1], "run") == 0 &&
-        strchr(argv[3], '.') != NULL && strchr(argv[3], '@') == NULL &&
-        strchr(argv[5], '.') != NULL) {
-        char spec[512];
-        snprintf(spec, sizeof spec, "%s@%s:%s", argv[3], argv[5], argv[6]);
-        memset(peers, 0, sizeof peers);
-        parse_peer(&peers[0], argv[2], spec);
-        return run_hub(argv[2], (uint16_t)atoi(argv[4]), 1, 0, 0, 0, NULL,
-                       argc == 8 ? (uint64_t)atoi(argv[7]) : 15);
-    }
-    /* Multi-peer form: run [--roam|--wait-roam|--relay H:P] NAME LOCAL_PORT PEER.pub[@H:P] ... */
+    /* Multi-peer form: run [--roam|--wait-roam|--relay H:P] NAME LOCAL_PORT PEER.contact[@H:P] ... */
     if (argc >= 5 && strcmp(argv[1], "run") == 0) {
         int argi = 2, roam = 0, wait_roam = 0, use_relay = 0;
         struct sockaddr_in relay_addr = {0};
@@ -764,7 +761,7 @@ int main(int argc, char **argv)
             }
         }
         if (argc - argi < 3) {
-            die("expected NAME LOCAL_PORT PEER.pub[@HOST:PORT] ...");
+            die("expected NAME LOCAL_PORT PEER.contact[@HOST:PORT] ...");
         }
         name = argv[argi++];
         port = (uint16_t)atoi(argv[argi++]);
@@ -781,6 +778,6 @@ int main(int argc, char **argv)
     fprintf(stderr,
             "usage: mesh-demo keygen NAME\n"
             "       mesh-demo relay LOCAL_PORT [SECONDS]\n"
-            "       mesh-demo run [--roam|--relay H:P] NAME LOCAL_PORT PEER.pub[@H:P] ...\n");
+            "       mesh-demo run [--roam|--relay H:P] NAME LOCAL_PORT PEER.contact[@H:P] ...\n");
     return 2;
 }

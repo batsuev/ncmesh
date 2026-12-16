@@ -335,28 +335,6 @@ static inline uint32_t packet_write_EnrollPush(wire_EnrollPush *m, uint8_t *out,
     size_t n = wire_Packet_size(&p);
     return n <= cap && n <= MESH_UDP_CAP ? (uint32_t)wire_Packet_encode_at(&p,out,0) : 0;
 }
-#define PACKET_ENROLL_REPLY 24u
-/*@ requires \valid(r);
-    requires n == 0 || \valid_read(d + (0 .. n - 1));
-    requires \separated(r, d + (0 .. n - 1));
-    assigns *r;
-    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
-            wire_EnrollReply_reader_ok(r, r->src_len) &&
-            \valid_read(r->src + (0 .. r->src_len - 1)) &&
-            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
-static inline bool packet_read_EnrollReply(wire_EnrollReply_reader *r, const uint8_t *d, size_t n)
-{
-    wire_Packet_reader p;
-    return n <= MESH_UDP_CAP && wire_Packet_reader_init(&p,d,n) == GREMLIN_OK &&
-        p._has.enroll_reply && packet_single(&p, p.enroll_reply, PACKET_ENROLL_REPLY) &&
-        wire_Packet_reader_get_enroll_reply(&p,r) == GREMLIN_OK;
-}
-static inline uint32_t packet_write_EnrollReply(wire_EnrollReply *m, uint8_t *out, size_t cap)
-{
-    wire_Packet p = {.enroll_reply = m};
-    size_t n = wire_Packet_size(&p);
-    return n <= cap && n <= MESH_UDP_CAP ? (uint32_t)wire_Packet_encode_at(&p,out,0) : 0;
-}
 #define PACKET_NEIGHBOR_HELLO 31u
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));

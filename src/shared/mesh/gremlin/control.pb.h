@@ -9433,4 +9433,631 @@ wire_Query_reader_get_target(const wire_Query_reader *r)
 	return r->target;
 }
 
+typedef struct wire_PrivateAddress {
+	uint32_t	version;
+	struct gremlin_bytes	content;
+	size_t	_size;
+} wire_PrivateAddress;
+
+/*@ requires \valid_read(m);
+    assigns \nothing;
+    ensures \result == m->_size;
+*/
+static inline size_t
+wire_PrivateAddress_cached_size(const wire_PrivateAddress *m)
+{
+	return m->_size;
+}
+
+/*@ axiomatic wire_PrivateAddress_tsize_ax {
+    logic integer wire_PrivateAddress_version_size{L}(wire_PrivateAddress *m) =
+      m->version != 0 ? 1 + varint_size(m->version) : 0;
+
+    logic integer wire_PrivateAddress_content_size{L}(wire_PrivateAddress *m) =
+      m->content.len > 0 ? 1 + varint_size(m->content.len) + m->content.len : 0;
+
+    logic integer wire_PrivateAddress_tsize{L}(wire_PrivateAddress *m) =
+      wire_PrivateAddress_version_size(m) +
+      wire_PrivateAddress_content_size(m);
+
+    predicate wire_PrivateAddress_own{L1,L2}(wire_PrivateAddress *m) =
+      \at(m->version, L1) == \at(m->version, L2) &&
+      \at(m->content.len, L1) == \at(m->content.len, L2) &&
+      \at(m->content.data, L1) == \at(m->content.data, L2);
+
+    predicate wire_PrivateAddress_nown{L1,L2}(wire_PrivateAddress *m) =
+      \at(m->version, L1) == \at(m->version, L2) &&
+      \at(m->content.len, L1) == \at(m->content.len, L2) &&
+      \at(m->content.data, L1) == \at(m->content.data, L2);
+
+    predicate wire_PrivateAddress_dsame{L1,L2}(wire_PrivateAddress *m) =
+      wire_PrivateAddress_own{L1,L2}(m);
+
+    predicate wire_PrivateAddress_csame{L1,L2}(wire_PrivateAddress *m) =
+      \at(m->_size, L1) == \at(m->_size, L2);
+
+    predicate wire_PrivateAddress_sized{L}(wire_PrivateAddress *m) =
+      m->_size == wire_PrivateAddress_tsize(m);
+
+    predicate wire_PrivateAddress_valid{L}(wire_PrivateAddress *m) =
+      \valid(m) &&
+      (m->content.len == 0 || \valid_read(m->content.data + (0 .. m->content.len - 1)));
+
+    predicate wire_PrivateAddress_bufsep{L}(wire_PrivateAddress *m, uint8_t *b, integer lo, integer hi) =
+      hi < lo || (\separated(b + (lo .. hi), m) &&
+      (m->content.len == 0 || \separated(b + (lo .. hi), m->content.data + (0 .. m->content.len - 1))));
+
+    lemma wire_PrivateAddress_version_size_frame{L1,L2}: \forall wire_PrivateAddress *m;
+      wire_PrivateAddress_dsame{L1,L2}(m) ==> \at(wire_PrivateAddress_version_size(m), L1) == \at(wire_PrivateAddress_version_size(m), L2);
+
+    lemma wire_PrivateAddress_content_size_frame{L1,L2}: \forall wire_PrivateAddress *m;
+      wire_PrivateAddress_dsame{L1,L2}(m) ==> \at(wire_PrivateAddress_content_size(m), L1) == \at(wire_PrivateAddress_content_size(m), L2);
+
+    lemma wire_PrivateAddress_tsize_frame{L1,L2}: \forall wire_PrivateAddress *m;
+      wire_PrivateAddress_dsame{L1,L2}(m) ==> \at(wire_PrivateAddress_tsize(m), L1) == \at(wire_PrivateAddress_tsize(m), L2);
+
+    lemma wire_PrivateAddress_sized_frame{L1,L2}: \forall wire_PrivateAddress *m;
+      wire_PrivateAddress_dsame{L1,L2}(m) ==> wire_PrivateAddress_csame{L1,L2}(m) ==> wire_PrivateAddress_sized{L1}(m) ==> wire_PrivateAddress_sized{L2}(m);
+
+    lemma wire_PrivateAddress_dsame_trans{L1,L2,L3}: \forall wire_PrivateAddress *m;
+      wire_PrivateAddress_dsame{L1,L2}(m) ==> wire_PrivateAddress_dsame{L2,L3}(m) ==> wire_PrivateAddress_dsame{L1,L3}(m);
+
+    lemma wire_PrivateAddress_bufsep_sub{L}: \forall wire_PrivateAddress *m, uint8_t *b, integer lo, hi, lo2, hi2;
+      lo <= lo2 ==> hi2 <= hi ==> wire_PrivateAddress_bufsep(m, b, lo, hi) ==> wire_PrivateAddress_bufsep(m, b, lo2, hi2);
+  }
+*/
+
+/*@ ghost
+  /@ requires wire_PrivateAddress_valid(m);
+     assigns \nothing;
+     ensures wire_PrivateAddress_version_size(m) >= 0;
+     ensures wire_PrivateAddress_content_size(m) >= 0;
+     ensures wire_PrivateAddress_tsize(m) >= 0;
+  @/
+  void wire_PrivateAddress_tsize_nonneg(wire_PrivateAddress *m)
+  {
+    /@ assert wire_PrivateAddress_version_size(m) >= 0; @/
+    /@ assert wire_PrivateAddress_content_size(m) >= 0; @/
+  }
+*/
+
+/*@ requires wire_PrivateAddress_valid(m);
+    requires wire_PrivateAddress_tsize(m) <= 0x7fffffffffffffff;
+    assigns m->_size;
+    ensures \result == \old(wire_PrivateAddress_tsize(m));
+    ensures wire_PrivateAddress_sized(m);
+    ensures wire_PrivateAddress_dsame{Pre,Post}(m);
+*/
+__attribute__((noinline, unused)) static size_t
+wire_PrivateAddress_size(const wire_PrivateAddress *m)
+{
+	size_t s = 0;
+	/*@ ghost wire_PrivateAddress_tsize_nonneg((wire_PrivateAddress *)m); */
+	/*@ ghost _A0: ; */
+	/*@ assert s + \at(wire_PrivateAddress_version_size(m), Pre) <= \at(wire_PrivateAddress_tsize(m), Pre); */
+	if (m->version != 0) {
+		s += 1 + gremlin_varint32_size(m->version);
+	}
+	/*@ assert s == \at(s, _A0) + \at(wire_PrivateAddress_version_size(m), Pre); */
+	/*@ ghost _A1: ; */
+	/*@ assert s + \at(wire_PrivateAddress_content_size(m), Pre) <= \at(wire_PrivateAddress_tsize(m), Pre); */
+	if (m->content.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->content.len)
+		   + m->content.len;
+	}
+	/*@ assert s == \at(s, _A1) + \at(wire_PrivateAddress_content_size(m), Pre); */
+	/*@ assert s == \at(wire_PrivateAddress_tsize(m), Pre); */
+	/*@ assert wire_PrivateAddress_dsame{Pre,Here}(m); */
+	/*@ ghost _Aw: ; */
+	((wire_PrivateAddress *)m)->_size = s;
+	/*@ assert \at(m->content.len, _Aw) == m->content.len; */
+	/*@ assert wire_PrivateAddress_nown{_Aw,Here}((wire_PrivateAddress *)m); */
+	/*@ assert wire_PrivateAddress_own{_Aw,Here}((wire_PrivateAddress *)m); */
+	/*@ assert wire_PrivateAddress_dsame{_Aw,Here}(m); */
+	/*@ assert wire_PrivateAddress_dsame{Pre,Here}(m); */
+	/*@ assert wire_PrivateAddress_tsize(m) == \at(wire_PrivateAddress_tsize(m), Pre); */
+	return s;
+}
+
+/*@ requires wire_PrivateAddress_valid(m) && wire_PrivateAddress_sized(m);
+    requires _off + wire_PrivateAddress_version_size(m) <= 0x7fffffffffffffff;
+    requires wire_PrivateAddress_version_size(m) == 0 || \valid(_buf + (_off .. _off + wire_PrivateAddress_version_size(m) - 1));
+    requires wire_PrivateAddress_bufsep(m, _buf, _off, _off + wire_PrivateAddress_version_size(m) - 1);
+    assigns _buf[_off .. _off + wire_PrivateAddress_version_size(m) - 1];
+    ensures \result == \old(_off + wire_PrivateAddress_version_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_PrivateAddress_encode_version_at(const wire_PrivateAddress *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_PrivateAddress_tsize_nonneg((wire_PrivateAddress *)m); */
+	/*@ ghost _A0: ; */
+	if (m->version != 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 8u);
+		_off = gremlin_varint32_encode_at(_buf, _off, m->version);
+	}
+	return _off;
+}
+
+/*@ requires wire_PrivateAddress_valid(m) && wire_PrivateAddress_sized(m);
+    requires _off + wire_PrivateAddress_content_size(m) <= 0x7fffffffffffffff;
+    requires wire_PrivateAddress_content_size(m) == 0 || \valid(_buf + (_off .. _off + wire_PrivateAddress_content_size(m) - 1));
+    requires wire_PrivateAddress_bufsep(m, _buf, _off, _off + wire_PrivateAddress_content_size(m) - 1);
+    assigns _buf[_off .. _off + wire_PrivateAddress_content_size(m) - 1];
+    ensures \result == \old(_off + wire_PrivateAddress_content_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_PrivateAddress_encode_content_at(const wire_PrivateAddress *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_PrivateAddress_tsize_nonneg((wire_PrivateAddress *)m); */
+	/*@ ghost _A1: ; */
+	if (m->content.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 18u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->content.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->content.data, m->content.len);
+	}
+	return _off;
+}
+
+/*@ requires wire_PrivateAddress_valid(m) && wire_PrivateAddress_sized(m);
+    requires _off + m->_size <= 0x7fffffffffffffff;
+    requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
+    requires wire_PrivateAddress_bufsep(m, _buf, _off, _off + m->_size - 1);
+    assigns _buf[_off .. _off + m->_size - 1];
+    ensures \result == \old(_off + m->_size);
+*/
+__attribute__((unused)) static size_t
+wire_PrivateAddress_encode_at(const wire_PrivateAddress *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_PrivateAddress_tsize_nonneg((wire_PrivateAddress *)m); */
+	/*@ ghost _A0: ; */
+	/*@ assert _off + \at(wire_PrivateAddress_version_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_PrivateAddress_encode_version_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A0) + \at(wire_PrivateAddress_version_size(m), Pre); */
+	/*@ ghost _A1: ; */
+	/*@ assert wire_PrivateAddress_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_PrivateAddress_content_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_PrivateAddress_encode_content_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A1) + \at(wire_PrivateAddress_content_size(m), Pre); */
+	/*@ assert _off == \at(_off, Pre) + \at(wire_PrivateAddress_tsize(m), Pre); */
+	return _off;
+}
+
+/*@ requires wire_PrivateAddress_valid(m) && wire_PrivateAddress_sized(m);
+    requires \valid(w);
+    requires w->offset + m->_size <= 0x7fffffffffffffff;
+    requires m->_size == 0 || \valid(w->buf + (w->offset .. w->offset + m->_size - 1));
+    requires wire_PrivateAddress_bufsep(m, w->buf, w->offset, w->offset + m->_size - 1);
+    requires \separated(w, w->buf + (w->offset .. w->offset + m->_size - 1));
+    assigns w->offset, w->buf[w->offset .. w->offset + m->_size - 1];
+    ensures w->offset == \old(w->offset + m->_size);
+*/
+__attribute__((unused)) static void
+wire_PrivateAddress_encode(const wire_PrivateAddress *m, struct gremlin_writer *w)
+{
+	w->offset = wire_PrivateAddress_encode_at(m, w->buf, w->offset);
+}
+
+typedef struct wire_PrivateAddress_reader {
+	const uint8_t	*src;
+	size_t		 src_len;
+	struct {
+		unsigned	version : 1;
+		unsigned	content : 1;
+	} _has;
+	uint32_t	version;
+	struct gremlin_bytes	content;
+} wire_PrivateAddress_reader;
+
+/*@ predicate wire_PrivateAddress_reader_spans{L}(wire_PrivateAddress_reader *r, uint8_t *s, integer n) =
+      (r->_has.content ==> gremlin_span_at((uint8_t *)r->content.data, r->content.len, s, n));
+*/
+
+/*@ predicate wire_PrivateAddress_reader_ok{L}(wire_PrivateAddress_reader *r, integer n) =
+      r->src_len >= n &&
+      wire_PrivateAddress_reader_spans(r, (uint8_t *)r->src, n);
+*/
+
+/*@ requires \valid(r);
+    requires len == 0 || \valid_read(src + (0 .. len - 1));
+    requires \separated(r, src + (0 .. len - 1));
+    assigns *r;
+    ensures r->src == src && r->src_len == len;
+    ensures \result == GREMLIN_OK ==> wire_PrivateAddress_reader_ok(r, len);
+    ensures \result == GREMLIN_OK || \result == GREMLIN_ERROR_TRUNCATED ||
+            \result == GREMLIN_ERROR_OVERFLOW ||
+            \result == GREMLIN_ERROR_INVALID_WIRE_TYPE ||
+            \result == GREMLIN_ERROR_INVALID_FIELD_NUM;
+*/
+static inline enum gremlin_error
+wire_PrivateAddress_reader_init(wire_PrivateAddress_reader *r, const uint8_t *src, size_t len)
+{
+	*r = (wire_PrivateAddress_reader){ .src = src, .src_len = len };
+	size_t offset = 0;
+	/*@ loop invariant offset_in: 0 <= offset <= len;
+	    loop invariant src_kept: r->src == src && r->src_len == len;
+	    loop invariant wire_PrivateAddress_reader_spans: wire_PrivateAddress_reader_spans(r, (uint8_t *)src, len);
+	    loop assigns offset, *r;
+	    loop variant len - offset;
+	*/
+	while (offset < len) {
+		struct gremlin_varint32_decode_result t =
+			gremlin_varint32_decode(src + offset, len - offset);
+		if (t.error != GREMLIN_OK) return t.error;
+		offset += t.consumed;
+		if (t.value == 8u /* field 1, GREMLIN_WIRE_VARINT */) {
+			struct gremlin_varint32_decode_result d =
+				gremlin_varint32_decode(src + offset, len - offset);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->version = d.value;
+			r->_has.version = true;
+			continue;
+		}
+		if (t.value == 18u /* field 2, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->content.data = d.bytes.data;
+			r->content.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->content.data, r->content.len, (uint8_t *)src, len); */
+			r->_has.content = 1;
+			continue;
+		}
+		unsigned _wt = (unsigned)(t.value % 8u);
+		if (_wt == 6u || _wt == 7u) return GREMLIN_ERROR_INVALID_WIRE_TYPE;
+		if (t.value / 8u == 0u) return GREMLIN_ERROR_INVALID_FIELD_NUM;
+		struct gremlin_skip_result sk =
+			gremlin_skip_data(src + offset, len - offset,
+			                  (enum gremlin_wire_type)_wt);
+		if (sk.error != GREMLIN_OK) return sk.error;
+		offset += sk.consumed;
+	}
+	return GREMLIN_OK;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.version ==> \result == r->version;
+    ensures !(r != \null && r->_has.version) ==> \result == 0;
+*/
+static inline uint32_t
+wire_PrivateAddress_reader_get_version(const wire_PrivateAddress_reader *r)
+{
+	if (r == NULL || !r->_has.version) return 0;
+	return r->version;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.content ==> \result == r->content;
+    ensures !(r != \null && r->_has.content) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_PrivateAddress_reader_get_content(const wire_PrivateAddress_reader *r)
+{
+	if (r == NULL || !r->_has.content) return (struct gremlin_bytes){ NULL, 0 };
+	return r->content;
+}
+
+typedef struct wire_ContactKeys {
+	struct gremlin_bytes	verification_key;
+	struct gremlin_bytes	encapsulation_key;
+	size_t	_size;
+} wire_ContactKeys;
+
+/*@ requires \valid_read(m);
+    assigns \nothing;
+    ensures \result == m->_size;
+*/
+static inline size_t
+wire_ContactKeys_cached_size(const wire_ContactKeys *m)
+{
+	return m->_size;
+}
+
+/*@ axiomatic wire_ContactKeys_tsize_ax {
+    logic integer wire_ContactKeys_verification_key_size{L}(wire_ContactKeys *m) =
+      m->verification_key.len > 0 ? 1 + varint_size(m->verification_key.len) + m->verification_key.len : 0;
+
+    logic integer wire_ContactKeys_encapsulation_key_size{L}(wire_ContactKeys *m) =
+      m->encapsulation_key.len > 0 ? 1 + varint_size(m->encapsulation_key.len) + m->encapsulation_key.len : 0;
+
+    logic integer wire_ContactKeys_tsize{L}(wire_ContactKeys *m) =
+      wire_ContactKeys_verification_key_size(m) +
+      wire_ContactKeys_encapsulation_key_size(m);
+
+    predicate wire_ContactKeys_own{L1,L2}(wire_ContactKeys *m) =
+      \at(m->verification_key.len, L1) == \at(m->verification_key.len, L2) &&
+      \at(m->verification_key.data, L1) == \at(m->verification_key.data, L2) &&
+      \at(m->encapsulation_key.len, L1) == \at(m->encapsulation_key.len, L2) &&
+      \at(m->encapsulation_key.data, L1) == \at(m->encapsulation_key.data, L2);
+
+    predicate wire_ContactKeys_nown{L1,L2}(wire_ContactKeys *m) =
+      \at(m->verification_key.len, L1) == \at(m->verification_key.len, L2) &&
+      \at(m->verification_key.data, L1) == \at(m->verification_key.data, L2) &&
+      \at(m->encapsulation_key.len, L1) == \at(m->encapsulation_key.len, L2) &&
+      \at(m->encapsulation_key.data, L1) == \at(m->encapsulation_key.data, L2);
+
+    predicate wire_ContactKeys_dsame{L1,L2}(wire_ContactKeys *m) =
+      wire_ContactKeys_own{L1,L2}(m);
+
+    predicate wire_ContactKeys_csame{L1,L2}(wire_ContactKeys *m) =
+      \at(m->_size, L1) == \at(m->_size, L2);
+
+    predicate wire_ContactKeys_sized{L}(wire_ContactKeys *m) =
+      m->_size == wire_ContactKeys_tsize(m);
+
+    predicate wire_ContactKeys_valid{L}(wire_ContactKeys *m) =
+      \valid(m) &&
+      (m->verification_key.len == 0 || \valid_read(m->verification_key.data + (0 .. m->verification_key.len - 1))) &&
+      (m->encapsulation_key.len == 0 || \valid_read(m->encapsulation_key.data + (0 .. m->encapsulation_key.len - 1)));
+
+    predicate wire_ContactKeys_bufsep{L}(wire_ContactKeys *m, uint8_t *b, integer lo, integer hi) =
+      hi < lo || (\separated(b + (lo .. hi), m) &&
+      (m->verification_key.len == 0 || \separated(b + (lo .. hi), m->verification_key.data + (0 .. m->verification_key.len - 1))) &&
+      (m->encapsulation_key.len == 0 || \separated(b + (lo .. hi), m->encapsulation_key.data + (0 .. m->encapsulation_key.len - 1))));
+
+    lemma wire_ContactKeys_verification_key_size_frame{L1,L2}: \forall wire_ContactKeys *m;
+      wire_ContactKeys_dsame{L1,L2}(m) ==> \at(wire_ContactKeys_verification_key_size(m), L1) == \at(wire_ContactKeys_verification_key_size(m), L2);
+
+    lemma wire_ContactKeys_encapsulation_key_size_frame{L1,L2}: \forall wire_ContactKeys *m;
+      wire_ContactKeys_dsame{L1,L2}(m) ==> \at(wire_ContactKeys_encapsulation_key_size(m), L1) == \at(wire_ContactKeys_encapsulation_key_size(m), L2);
+
+    lemma wire_ContactKeys_tsize_frame{L1,L2}: \forall wire_ContactKeys *m;
+      wire_ContactKeys_dsame{L1,L2}(m) ==> \at(wire_ContactKeys_tsize(m), L1) == \at(wire_ContactKeys_tsize(m), L2);
+
+    lemma wire_ContactKeys_sized_frame{L1,L2}: \forall wire_ContactKeys *m;
+      wire_ContactKeys_dsame{L1,L2}(m) ==> wire_ContactKeys_csame{L1,L2}(m) ==> wire_ContactKeys_sized{L1}(m) ==> wire_ContactKeys_sized{L2}(m);
+
+    lemma wire_ContactKeys_dsame_trans{L1,L2,L3}: \forall wire_ContactKeys *m;
+      wire_ContactKeys_dsame{L1,L2}(m) ==> wire_ContactKeys_dsame{L2,L3}(m) ==> wire_ContactKeys_dsame{L1,L3}(m);
+
+    lemma wire_ContactKeys_bufsep_sub{L}: \forall wire_ContactKeys *m, uint8_t *b, integer lo, hi, lo2, hi2;
+      lo <= lo2 ==> hi2 <= hi ==> wire_ContactKeys_bufsep(m, b, lo, hi) ==> wire_ContactKeys_bufsep(m, b, lo2, hi2);
+  }
+*/
+
+/*@ ghost
+  /@ requires wire_ContactKeys_valid(m);
+     assigns \nothing;
+     ensures wire_ContactKeys_verification_key_size(m) >= 0;
+     ensures wire_ContactKeys_encapsulation_key_size(m) >= 0;
+     ensures wire_ContactKeys_tsize(m) >= 0;
+  @/
+  void wire_ContactKeys_tsize_nonneg(wire_ContactKeys *m)
+  {
+    /@ assert wire_ContactKeys_verification_key_size(m) >= 0; @/
+    /@ assert wire_ContactKeys_encapsulation_key_size(m) >= 0; @/
+  }
+*/
+
+/*@ requires wire_ContactKeys_valid(m);
+    requires wire_ContactKeys_tsize(m) <= 0x7fffffffffffffff;
+    assigns m->_size;
+    ensures \result == \old(wire_ContactKeys_tsize(m));
+    ensures wire_ContactKeys_sized(m);
+    ensures wire_ContactKeys_dsame{Pre,Post}(m);
+*/
+__attribute__((noinline, unused)) static size_t
+wire_ContactKeys_size(const wire_ContactKeys *m)
+{
+	size_t s = 0;
+	/*@ ghost wire_ContactKeys_tsize_nonneg((wire_ContactKeys *)m); */
+	/*@ ghost _A0: ; */
+	/*@ assert s + \at(wire_ContactKeys_verification_key_size(m), Pre) <= \at(wire_ContactKeys_tsize(m), Pre); */
+	if (m->verification_key.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->verification_key.len)
+		   + m->verification_key.len;
+	}
+	/*@ assert s == \at(s, _A0) + \at(wire_ContactKeys_verification_key_size(m), Pre); */
+	/*@ ghost _A1: ; */
+	/*@ assert s + \at(wire_ContactKeys_encapsulation_key_size(m), Pre) <= \at(wire_ContactKeys_tsize(m), Pre); */
+	if (m->encapsulation_key.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->encapsulation_key.len)
+		   + m->encapsulation_key.len;
+	}
+	/*@ assert s == \at(s, _A1) + \at(wire_ContactKeys_encapsulation_key_size(m), Pre); */
+	/*@ assert s == \at(wire_ContactKeys_tsize(m), Pre); */
+	/*@ assert wire_ContactKeys_dsame{Pre,Here}(m); */
+	/*@ ghost _Aw: ; */
+	((wire_ContactKeys *)m)->_size = s;
+	/*@ assert \at(m->verification_key.len, _Aw) == m->verification_key.len; */
+	/*@ assert \at(m->encapsulation_key.len, _Aw) == m->encapsulation_key.len; */
+	/*@ assert wire_ContactKeys_nown{_Aw,Here}((wire_ContactKeys *)m); */
+	/*@ assert wire_ContactKeys_own{_Aw,Here}((wire_ContactKeys *)m); */
+	/*@ assert wire_ContactKeys_dsame{_Aw,Here}(m); */
+	/*@ assert wire_ContactKeys_dsame{Pre,Here}(m); */
+	/*@ assert wire_ContactKeys_tsize(m) == \at(wire_ContactKeys_tsize(m), Pre); */
+	return s;
+}
+
+/*@ requires wire_ContactKeys_valid(m) && wire_ContactKeys_sized(m);
+    requires _off + wire_ContactKeys_verification_key_size(m) <= 0x7fffffffffffffff;
+    requires wire_ContactKeys_verification_key_size(m) == 0 || \valid(_buf + (_off .. _off + wire_ContactKeys_verification_key_size(m) - 1));
+    requires wire_ContactKeys_bufsep(m, _buf, _off, _off + wire_ContactKeys_verification_key_size(m) - 1);
+    assigns _buf[_off .. _off + wire_ContactKeys_verification_key_size(m) - 1];
+    ensures \result == \old(_off + wire_ContactKeys_verification_key_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_ContactKeys_encode_verification_key_at(const wire_ContactKeys *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_ContactKeys_tsize_nonneg((wire_ContactKeys *)m); */
+	/*@ ghost _A0: ; */
+	if (m->verification_key.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 10u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->verification_key.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->verification_key.data, m->verification_key.len);
+	}
+	return _off;
+}
+
+/*@ requires wire_ContactKeys_valid(m) && wire_ContactKeys_sized(m);
+    requires _off + wire_ContactKeys_encapsulation_key_size(m) <= 0x7fffffffffffffff;
+    requires wire_ContactKeys_encapsulation_key_size(m) == 0 || \valid(_buf + (_off .. _off + wire_ContactKeys_encapsulation_key_size(m) - 1));
+    requires wire_ContactKeys_bufsep(m, _buf, _off, _off + wire_ContactKeys_encapsulation_key_size(m) - 1);
+    assigns _buf[_off .. _off + wire_ContactKeys_encapsulation_key_size(m) - 1];
+    ensures \result == \old(_off + wire_ContactKeys_encapsulation_key_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_ContactKeys_encode_encapsulation_key_at(const wire_ContactKeys *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_ContactKeys_tsize_nonneg((wire_ContactKeys *)m); */
+	/*@ ghost _A1: ; */
+	if (m->encapsulation_key.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 18u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->encapsulation_key.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->encapsulation_key.data, m->encapsulation_key.len);
+	}
+	return _off;
+}
+
+/*@ requires wire_ContactKeys_valid(m) && wire_ContactKeys_sized(m);
+    requires _off + m->_size <= 0x7fffffffffffffff;
+    requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
+    requires wire_ContactKeys_bufsep(m, _buf, _off, _off + m->_size - 1);
+    assigns _buf[_off .. _off + m->_size - 1];
+    ensures \result == \old(_off + m->_size);
+*/
+__attribute__((unused)) static size_t
+wire_ContactKeys_encode_at(const wire_ContactKeys *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_ContactKeys_tsize_nonneg((wire_ContactKeys *)m); */
+	/*@ ghost _A0: ; */
+	/*@ assert _off + \at(wire_ContactKeys_verification_key_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_ContactKeys_encode_verification_key_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A0) + \at(wire_ContactKeys_verification_key_size(m), Pre); */
+	/*@ ghost _A1: ; */
+	/*@ assert wire_ContactKeys_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_ContactKeys_encapsulation_key_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_ContactKeys_encode_encapsulation_key_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A1) + \at(wire_ContactKeys_encapsulation_key_size(m), Pre); */
+	/*@ assert _off == \at(_off, Pre) + \at(wire_ContactKeys_tsize(m), Pre); */
+	return _off;
+}
+
+/*@ requires wire_ContactKeys_valid(m) && wire_ContactKeys_sized(m);
+    requires \valid(w);
+    requires w->offset + m->_size <= 0x7fffffffffffffff;
+    requires m->_size == 0 || \valid(w->buf + (w->offset .. w->offset + m->_size - 1));
+    requires wire_ContactKeys_bufsep(m, w->buf, w->offset, w->offset + m->_size - 1);
+    requires \separated(w, w->buf + (w->offset .. w->offset + m->_size - 1));
+    assigns w->offset, w->buf[w->offset .. w->offset + m->_size - 1];
+    ensures w->offset == \old(w->offset + m->_size);
+*/
+__attribute__((unused)) static void
+wire_ContactKeys_encode(const wire_ContactKeys *m, struct gremlin_writer *w)
+{
+	w->offset = wire_ContactKeys_encode_at(m, w->buf, w->offset);
+}
+
+typedef struct wire_ContactKeys_reader {
+	const uint8_t	*src;
+	size_t		 src_len;
+	struct {
+		unsigned	verification_key : 1;
+		unsigned	encapsulation_key : 1;
+	} _has;
+	struct gremlin_bytes	verification_key;
+	struct gremlin_bytes	encapsulation_key;
+} wire_ContactKeys_reader;
+
+/*@ predicate wire_ContactKeys_reader_spans{L}(wire_ContactKeys_reader *r, uint8_t *s, integer n) =
+      (r->_has.verification_key ==> gremlin_span_at((uint8_t *)r->verification_key.data, r->verification_key.len, s, n)) &&
+      (r->_has.encapsulation_key ==> gremlin_span_at((uint8_t *)r->encapsulation_key.data, r->encapsulation_key.len, s, n));
+*/
+
+/*@ predicate wire_ContactKeys_reader_ok{L}(wire_ContactKeys_reader *r, integer n) =
+      r->src_len >= n &&
+      wire_ContactKeys_reader_spans(r, (uint8_t *)r->src, n);
+*/
+
+/*@ requires \valid(r);
+    requires len == 0 || \valid_read(src + (0 .. len - 1));
+    requires \separated(r, src + (0 .. len - 1));
+    assigns *r;
+    ensures r->src == src && r->src_len == len;
+    ensures \result == GREMLIN_OK ==> wire_ContactKeys_reader_ok(r, len);
+    ensures \result == GREMLIN_OK || \result == GREMLIN_ERROR_TRUNCATED ||
+            \result == GREMLIN_ERROR_OVERFLOW ||
+            \result == GREMLIN_ERROR_INVALID_WIRE_TYPE ||
+            \result == GREMLIN_ERROR_INVALID_FIELD_NUM;
+*/
+static inline enum gremlin_error
+wire_ContactKeys_reader_init(wire_ContactKeys_reader *r, const uint8_t *src, size_t len)
+{
+	*r = (wire_ContactKeys_reader){ .src = src, .src_len = len };
+	size_t offset = 0;
+	/*@ loop invariant offset_in: 0 <= offset <= len;
+	    loop invariant src_kept: r->src == src && r->src_len == len;
+	    loop invariant wire_ContactKeys_reader_spans: wire_ContactKeys_reader_spans(r, (uint8_t *)src, len);
+	    loop assigns offset, *r;
+	    loop variant len - offset;
+	*/
+	while (offset < len) {
+		struct gremlin_varint32_decode_result t =
+			gremlin_varint32_decode(src + offset, len - offset);
+		if (t.error != GREMLIN_OK) return t.error;
+		offset += t.consumed;
+		if (t.value == 10u /* field 1, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->verification_key.data = d.bytes.data;
+			r->verification_key.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->verification_key.data, r->verification_key.len, (uint8_t *)src, len); */
+			r->_has.verification_key = 1;
+			continue;
+		}
+		if (t.value == 18u /* field 2, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->encapsulation_key.data = d.bytes.data;
+			r->encapsulation_key.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->encapsulation_key.data, r->encapsulation_key.len, (uint8_t *)src, len); */
+			r->_has.encapsulation_key = 1;
+			continue;
+		}
+		unsigned _wt = (unsigned)(t.value % 8u);
+		if (_wt == 6u || _wt == 7u) return GREMLIN_ERROR_INVALID_WIRE_TYPE;
+		if (t.value / 8u == 0u) return GREMLIN_ERROR_INVALID_FIELD_NUM;
+		struct gremlin_skip_result sk =
+			gremlin_skip_data(src + offset, len - offset,
+			                  (enum gremlin_wire_type)_wt);
+		if (sk.error != GREMLIN_OK) return sk.error;
+		offset += sk.consumed;
+	}
+	return GREMLIN_OK;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.verification_key ==> \result == r->verification_key;
+    ensures !(r != \null && r->_has.verification_key) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_ContactKeys_reader_get_verification_key(const wire_ContactKeys_reader *r)
+{
+	if (r == NULL || !r->_has.verification_key) return (struct gremlin_bytes){ NULL, 0 };
+	return r->verification_key;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.encapsulation_key ==> \result == r->encapsulation_key;
+    ensures !(r != \null && r->_has.encapsulation_key) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_ContactKeys_reader_get_encapsulation_key(const wire_ContactKeys_reader *r)
+{
+	if (r == NULL || !r->_has.encapsulation_key) return (struct gremlin_bytes){ NULL, 0 };
+	return r->encapsulation_key;
+}
+
 #endif

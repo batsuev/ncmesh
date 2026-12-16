@@ -11,6 +11,7 @@ for `make` targets, toolchains, and Frama-C/Tamarin proofs:
 | `src/bin/mesh-relay/` | [src/bin/mesh-relay/AGENTS.md](src/bin/mesh-relay/AGENTS.md) | Relay forwarding, federation trunks, gossip, TCP workers |
 | `src/shared/meshgo/` | [src/shared/meshgo/AGENTS.md](src/shared/meshgo/AGENTS.md) | Pure-Go peer (`CGO_ENABLED=0`), `GOWORK=off`, C11 parity |
 | `src/bindings/` | [src/bindings/AGENTS.md](src/bindings/AGENTS.md) | `mesh-napi` (N-API/libuv), Node wrapper, Python PyO3 binding |
+| `src/sim/` | [src/sim/AGENTS.md](src/sim/AGENTS.md) | Isolated Docker and Podman tests, TCP handover, Go path tests |
 
 ## Boundaries & Codegen
 
@@ -49,7 +50,12 @@ for `make` targets, toolchains, and Frama-C/Tamarin proofs:
 
 ## Verification
 
-- Iterate with the smallest test, then run `make check` (`make lint` also checks
-  `GOWORK=off go mod tidy -diff` and `python3 -BS src/sim/python/test_wire.py`).
+- Start with the focused test from the scoped guide, then run `make check` for the
+  workspace. It includes lint, loopback and binding tests, C sanitizers and Go/C parity.
+  Lint includes `GOWORK=off go mod tidy -diff` and `python3 -BS src/sim/python/test_wire.py`.
+- For peer, relay or routing changes, follow the [network checks](src/sim/AGENTS.md)
+  even when no simulator files changed. Container tests run separately.
+- For C or protocol changes, select the [proof targets](CONTRIBUTING.md#proofs).
+  Check the [native Windows job](CONTRIBUTING.md#github-checks) for store changes.
 - Add deterministic regression tests (no sleeps) for the failure mode(s) touched.
 - Report executed checks and skipped proofs; run `git diff --check` and `git status`.

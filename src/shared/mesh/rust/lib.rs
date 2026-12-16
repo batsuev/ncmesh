@@ -3,11 +3,13 @@ use aws_lc_sys as _;
 pub mod address;
 pub mod chunk;
 pub mod dns;
+mod introduction;
 pub mod protobuf;
 pub mod quality;
 mod trace;
 pub use trace::{RelayHop, RelayTrace};
 pub mod service;
+mod settings;
 pub mod store;
 pub mod stream;
 pub mod sys;
@@ -44,9 +46,8 @@ pub const KEM_DK_SIZE: usize = sys::MESH_KEM_DK_SIZE;
 pub const KEM_CT_SIZE: usize = sys::MESH_KEM_CT_SIZE;
 pub const KEM_SS_SIZE: usize = sys::MESH_KEM_SS_SIZE;
 pub const ENROLL_HELLO_SIZE: usize = sys::MESH_ENROLL_HELLO_SIZE;
-pub const ENROLL_PUSH_SIZE: usize = sys::MESH_ENROLL_PUSH_SIZE;
-pub const ENROLL_REPLY_SIZE: usize = sys::MESH_ENROLL_REPLY_SIZE;
-pub const ENROLL_PART_SIZE: usize = sys::MESH_ENROLL_PART_SIZE;
+pub const ENROLL_PUSH_SIZE: usize = sys::MESH_INTRO_PUSH_SIZE;
+pub const ENROLL_PART_SIZE: usize = sys::MESH_INTRO_PART_SIZE;
 
 /// Default node-wide multi-key AEAD verification attempt horizon (`2^50` attempts).
 ///
@@ -164,6 +165,12 @@ pub fn sha384(data: &[u8]) -> [u8; sys::MESH_HASH_SIZE] {
 
 pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; sys::MESH_HASH_SIZE] {
     let mut out = [0u8; sys::MESH_HASH_SIZE];
+    hmac_sha384_into(key, data, &mut out);
+    out
+}
+
+/// Write directly into caller-owned storage for sensitive derived keys.
+pub fn hmac_sha384_into(key: &[u8], data: &[u8], out: &mut [u8; sys::MESH_HASH_SIZE]) {
     let dummy = [0u8; 1];
     let kptr = if key.is_empty() {
         dummy.as_ptr()
@@ -180,7 +187,6 @@ pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; sys::MESH_HASH_SIZE] {
     unsafe {
         sys::mesh_crypto_hmac_sha384(out.as_mut_ptr(), kptr, klen, dptr, dlen);
     }
-    out
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -196,7 +202,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     unsafe { sys::mesh_crypto_equal(a.as_ptr(), b.as_ptr(), len) != 0 }
 }
 
-/// Ephemeral ML-KEM-768 decapsulation key; wiped on drop.
+/// ML-KEM-768 decapsulation key, wiped on drop.
 pub struct KemDecapsKey([u8; KEM_DK_SIZE]);
 
 impl Drop for KemDecapsKey {
@@ -283,28 +289,69 @@ fn hex_nibble(b: u8) -> Result<u8, MeshError> {
     }
 }
 
-/// 32-byte ML-DSA-65 signing seed; wiped via `mesh_crypto_wipe` on drop.
-pub struct SigningSeed([u8; sys::MESH_SEED_SIZE]);
+/// Identity signing seed and independently provisioned ML-KEM key material.
+pub struct SigningSeed([u8; sys::MESH_SEED_SIZE], Option<Box<EncryptionIdentity>>);
+
+struct EncryptionIdentity {
+    ek: [u8; KEM_EK_SIZE],
+    dk: KemDecapsKey,
+}
+
+impl Drop for EncryptionIdentity {
+    fn drop(&mut self) {
+        unsafe { sys::mesh_crypto_wipe(self.ek.as_mut_ptr(), KEM_EK_SIZE as u32) };
+    }
+}
+
+struct RootSeed([u8; sys::MESH_SEED_SIZE]);
+
+impl RootSeed {
+    fn generate() -> Result<Self, MeshError> {
+        let mut root = Self([0; sys::MESH_SEED_SIZE]);
+        random_bytes(&mut root.0)?;
+        Ok(root)
+    }
+}
+
+impl Drop for RootSeed {
+    fn drop(&mut self) {
+        unsafe { sys::mesh_crypto_wipe(self.0.as_mut_ptr(), sys::MESH_SEED_SIZE as u32) };
+    }
+}
 
 impl SigningSeed {
     pub fn generate() -> Result<Self, MeshError> {
-        let mut seed = [0u8; sys::MESH_SEED_SIZE];
-        random_bytes(&mut seed)?;
-        Ok(Self(seed))
+        let result = Self::derive_from_root(&RootSeed::generate()?.0);
+        result.encryption()?;
+        Ok(result)
     }
 
-    pub fn from_bytes(bytes: [u8; sys::MESH_SEED_SIZE]) -> Self {
-        Self(bytes)
+    fn provision(signing: [u8; sys::MESH_SEED_SIZE], root: &[u8; sys::MESH_SEED_SIZE]) -> Self {
+        let mut keys = Box::new(EncryptionIdentity {
+            ek: [0; KEM_EK_SIZE],
+            dk: KemDecapsKey([0; KEM_DK_SIZE]),
+        });
+        let result = unsafe {
+            sys::mesh_crypto_kem_identity(
+                keys.ek.as_mut_ptr(),
+                keys.dk.0.as_mut_ptr(),
+                root.as_ptr(),
+            )
+        };
+        Self(signing, (result == sys::MESH_OK).then_some(keys))
     }
 
-    /// Derives an isolated 32-byte ML-DSA-65 mesh signing seed from a 32-byte root
-    /// `.crypto_seed` using HKDF-SHA-384 with domain `"mesh.signing.mldsa65.v1"`.
+    fn encryption(&self) -> Result<&EncryptionIdentity, MeshError> {
+        self.1.as_deref().ok_or(MeshError::Rejected)
+    }
+
+    /// Derive the two persistent identity keys under distinct domains.
     pub fn derive_from_root(root_seed: &[u8; sys::MESH_SEED_SIZE]) -> Self {
-        let mut derived = Self([0u8; sys::MESH_SEED_SIZE]);
-        unsafe {
-            sys::mesh_seed_derive(derived.0.as_mut_ptr(), root_seed.as_ptr());
-        }
-        derived
+        let mut signing = [0u8; sys::MESH_SEED_SIZE];
+        unsafe { sys::mesh_seed_derive(signing.as_mut_ptr(), root_seed.as_ptr()) };
+        let identity = Self::provision(signing, root_seed);
+        unsafe { sys::mesh_crypto_wipe(signing.as_mut_ptr(), signing.len() as u32) };
+        identity
     }
 
     pub fn as_bytes(&self) -> &[u8; sys::MESH_SEED_SIZE] {
@@ -315,7 +362,7 @@ impl SigningSeed {
         let mut pk = [0u8; sys::MESH_PK_SIZE];
         let rc = unsafe { sys::mesh_crypto_sign_public_key(pk.as_mut_ptr(), self.0.as_ptr()) };
         if rc == sys::MESH_OK {
-            Ok(PublicKey(pk))
+            Ok(PublicKey(pk, self.encryption()?.ek))
         } else {
             Err(MeshError::Rejected)
         }
@@ -346,20 +393,51 @@ impl Drop for SigningSeed {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PublicKey([u8; sys::MESH_PK_SIZE]);
+pub struct PublicKey([u8; sys::MESH_PK_SIZE], [u8; KEM_EK_SIZE]);
 
 impl PublicKey {
     pub const SIZE: usize = sys::MESH_PK_SIZE;
 
+    pub const CONTACT_SIZE: usize = Self::SIZE + KEM_EK_SIZE;
+
+    /// Verification-only key, suitable for identity and signature checks.
     pub fn from_bytes(bytes: [u8; sys::MESH_PK_SIZE]) -> Self {
-        Self(bytes)
+        Self(bytes, [0; KEM_EK_SIZE])
     }
 
     pub fn try_from_slice(slice: &[u8]) -> Result<Self, MeshError> {
-        let arr: [u8; sys::MESH_PK_SIZE] = slice
+        let vk = slice
             .try_into()
-            .map_err(|_| MeshError::InvalidArgument("invalid ML-DSA-65 public key length"))?;
-        Ok(Self(arr))
+            .map_err(|_| MeshError::InvalidArgument("invalid verification key length"))?;
+        Ok(Self::from_bytes(vk))
+    }
+
+    /// Parse a private two-key pin. A verification key alone cannot start a session.
+    pub fn from_contact_bytes(slice: &[u8]) -> Result<Self, MeshError> {
+        if slice.len() != Self::CONTACT_SIZE {
+            return Err(MeshError::InvalidArgument("invalid contact length"));
+        }
+        let (vk, ek) = slice.split_at(Self::SIZE);
+        let key = Self(vk.try_into().unwrap(), ek.try_into().unwrap());
+        key.encapsulation()?;
+        Ok(key)
+    }
+
+    fn encapsulation(&self) -> Result<&[u8; KEM_EK_SIZE], MeshError> {
+        if self.1.iter().all(|&b| b == 0) {
+            return Err(MeshError::InvalidArgument(
+                "pairing requires both public keys",
+            ));
+        }
+        Ok(&self.1)
+    }
+
+    /// Private peer pin. Keep it off the wire and out of logs.
+    pub fn contact_bytes(&self) -> Result<[u8; Self::CONTACT_SIZE], MeshError> {
+        let mut keys = [0; Self::CONTACT_SIZE];
+        keys[..Self::SIZE].copy_from_slice(self.as_bytes());
+        keys[Self::SIZE..].copy_from_slice(self.encapsulation()?);
+        Ok(keys)
     }
 
     pub fn as_bytes(&self) -> &[u8; sys::MESH_PK_SIZE] {
@@ -454,7 +532,7 @@ impl fmt::Debug for CircuitId {
 }
 
 /// Normalizes an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) into canonical IPv4,
-/// matching `mesh_path_encode`'s R1 canonical route rule.
+/// matching `mesh_path_encode`'s R2 canonical route rule.
 pub fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V4(_) => addr,
@@ -490,7 +568,7 @@ fn raw_to_addr(family: u8, ip: &[u8; 16], port: u16) -> Result<SocketAddr, MeshE
     }
 }
 
-/// Canonical R1 encoded path (`80..=168` bytes), stack-allocated.
+/// Canonical R2 encoded path (`80..=168` bytes), stack-allocated.
 #[derive(Clone, Copy)]
 pub struct EncodedPath {
     buf: [u8; sys::MESH_PATH_MAX_SIZE],
@@ -1120,7 +1198,11 @@ pub struct TrunkBudget {
 
 impl RelayState {
     pub fn trunk_budget(&self, now: u64) -> TrunkBudget {
-        let init = |cap, rate| unsafe {
+        // Trunks multiplex circuits. Limit a single neighbor to eight
+        // circuit allowances, still subject to the relay-wide ceiling.
+        let init = |cap: u32, rate: u32| unsafe {
+            let cap = cap.saturating_mul(8);
+            let rate = rate.saturating_mul(8);
             let mut bucket = std::mem::MaybeUninit::uninit();
             sys::mesh_rate_bucket_init(bucket.as_mut_ptr(), cap, rate, now);
             bucket.assume_init()
@@ -1131,16 +1213,69 @@ impl RelayState {
         }
     }
 
-    /// Apply the per-circuit allowance to the whole neighbor first, then
-    /// charge the same global counters as locally originated forwards.
+    /// Charge one authenticated frame, including incomplete split packets.
     pub fn charge_trunk(&mut self, neighbor: &mut TrunkBudget, bytes: u32, now: u64) -> bool {
-        let take = |bucket: &mut sys::mesh_rate_bucket, cost| unsafe {
-            sys::mesh_rate_bucket_take(bucket, cost, now) == sys::MESH_OK
+        Self::charge_frames(
+            &mut self.relay,
+            &mut neighbor.packets,
+            &mut neighbor.bytes,
+            1,
+            bytes,
+            now,
+        )
+    }
+
+    /// Charge a previously resolved source circuit for the complete wire batch.
+    pub fn charge_trunk_source(
+        &mut self,
+        source: &RelaySlotSnapshot,
+        frames: u32,
+        bytes: u32,
+        now: u64,
+    ) -> bool {
+        let Some(slot) = self.slots.get_mut(usize::from(source.slot_idx)) else {
+            return false;
         };
-        take(&mut neighbor.packets, sys::MESH_RELAY_PKT_COST)
-            && take(&mut neighbor.bytes, bytes)
-            && take(&mut self.relay.total_pkts, sys::MESH_RELAY_PKT_COST)
-            && take(&mut self.relay.total_bytes, bytes)
+        if !(1..=2).contains(&frames)
+            || slot.active == 0
+            || slot.expires <= now
+            || slot.circuit_id != source.circuit_id.0
+        {
+            return false;
+        }
+        Self::charge_frames(
+            &mut self.relay,
+            &mut slot.fwd_pkts,
+            &mut slot.fwd_bytes,
+            frames,
+            bytes,
+            now,
+        )
+    }
+
+    fn charge_frames(
+        relay: &mut sys::mesh_relay,
+        packets: &mut sys::mesh_rate_bucket,
+        bytes: &mut sys::mesh_rate_bucket,
+        count: u32,
+        size: u32,
+        now: u64,
+    ) -> bool {
+        // Stage all four C bucket operations before committing any of them.
+        let mut next = [*packets, *bytes, relay.total_pkts, relay.total_bytes];
+        let costs = [
+            count * sys::MESH_RELAY_PKT_COST,
+            size,
+            count * sys::MESH_RELAY_PKT_COST,
+            size,
+        ];
+        for (bucket, cost) in next.iter_mut().zip(costs) {
+            if unsafe { sys::mesh_rate_bucket_take(bucket, cost, now) } != sys::MESH_OK {
+                return false;
+            }
+        }
+        [*packets, *bytes, relay.total_pkts, relay.total_bytes] = next;
+        true
     }
 
     pub fn new(
@@ -1495,7 +1630,6 @@ pub enum EnrollDatagramKind {
     Probe,
     Cookie,
     Push,
-    Reply,
 }
 
 impl EnrollDatagramKind {
@@ -1505,7 +1639,6 @@ impl EnrollDatagramKind {
             sys::MESH_ENROLL_KIND_PROBE => Some(Self::Probe),
             sys::MESH_ENROLL_KIND_COOKIE => Some(Self::Cookie),
             sys::MESH_ENROLL_KIND_PUSH => Some(Self::Push),
-            sys::MESH_ENROLL_KIND_REPLY => Some(Self::Reply),
             _ => None,
         }
     }
@@ -1513,11 +1646,10 @@ impl EnrollDatagramKind {
 
 pub struct VerifiedEnrollPush {
     pub part: u8,
-    pub has_invite: bool,
     pub nonce: [u8; sys::MESH_ENROLL_NONCE_SIZE],
     pub sender_id: NodeId,
     pub invite_tag: [u8; sys::MESH_HASH_SIZE],
-    pub pk_part: [u8; ENROLL_PART_SIZE],
+    pub chunk: [u8; ENROLL_PART_SIZE],
 }
 
 /// Stateless rotating cookie issuer/verifier for enrollment decentralized key exchange.
@@ -1595,11 +1727,10 @@ impl EnrollCookieBox {
         let _ = unsafe { sys::mesh_cookie_keys_refresh(&mut self.cookies, now_ms) };
         let dlen = u32::try_from(datagram.len()).map_err(|_| MeshError::Rejected)?;
         let mut part = 0u8;
-        let mut has_invite = 0u8;
         let mut nonce = [0u8; sys::MESH_ENROLL_NONCE_SIZE];
         let mut sender = [0u8; sys::MESH_ID_SIZE];
         let mut invite_tag = [0u8; sys::MESH_HASH_SIZE];
-        let mut pk_part = [0u8; ENROLL_PART_SIZE];
+        let mut chunk = [0u8; ENROLL_PART_SIZE];
         let rc = unsafe {
             sys::mesh_enroll_push_verify(
                 &self.cookies,
@@ -1611,21 +1742,19 @@ impl EnrollCookieBox {
                 path.as_bytes().len() as u32,
                 now_ms,
                 &mut part,
-                &mut has_invite,
                 nonce.as_mut_ptr(),
                 sender.as_mut_ptr(),
                 invite_tag.as_mut_ptr(),
-                pk_part.as_mut_ptr(),
+                chunk.as_mut_ptr(),
             )
         };
         if rc == sys::MESH_OK {
             Ok(VerifiedEnrollPush {
                 part,
-                has_invite: has_invite != 0,
                 nonce,
                 sender_id: NodeId(sender),
                 invite_tag,
-                pk_part,
+                chunk,
             })
         } else {
             Err(MeshError::Rejected)
@@ -1646,115 +1775,6 @@ pub fn enroll_probe_encode(
             sender_id.as_bytes().as_ptr(),
             target_id.as_bytes().as_ptr(),
         );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn enroll_push_encode(
-    part: u8,
-    cookie_pkt: &[u8],
-    sender_id: &NodeId,
-    target_id: &NodeId,
-    nonce: &[u8; sys::MESH_ENROLL_NONCE_SIZE],
-    sender_pk: &PublicKey,
-    invite: Option<&InviteSecret>,
-    out: &mut [u8; ENROLL_PUSH_SIZE],
-) -> Result<(), MeshError> {
-    let clen = u32::try_from(cookie_pkt.len()).map_err(|_| MeshError::Rejected)?;
-    let zero_sec = [0u8; sys::MESH_INVITE_SECRET_SIZE];
-    let (has_inv, sec_ptr) = match invite {
-        Some(sec) => (1u8, sec.as_bytes().as_ptr()),
-        None => (0u8, zero_sec.as_ptr()),
-    };
-    let rc = unsafe {
-        sys::mesh_enroll_push_encode(
-            out.as_mut_ptr(),
-            part,
-            cookie_pkt.as_ptr(),
-            clen,
-            sender_id.as_bytes().as_ptr(),
-            target_id.as_bytes().as_ptr(),
-            nonce.as_ptr(),
-            sender_pk.as_bytes().as_ptr(),
-            has_inv,
-            sec_ptr,
-        )
-    };
-    if rc == sys::MESH_OK {
-        Ok(())
-    } else {
-        Err(MeshError::Rejected)
-    }
-}
-
-pub fn enroll_invite_check(
-    invite: &InviteSecret,
-    nonce: &[u8; sys::MESH_ENROLL_NONCE_SIZE],
-    sender_id: &NodeId,
-    local_id: &NodeId,
-    invite_tag: &[u8; sys::MESH_HASH_SIZE],
-) -> bool {
-    let rc = unsafe {
-        sys::mesh_enroll_invite_check(
-            invite.as_bytes().as_ptr(),
-            nonce.as_ptr(),
-            sender_id.as_bytes().as_ptr(),
-            local_id.as_bytes().as_ptr(),
-            invite_tag.as_ptr(),
-        )
-    };
-    rc == sys::MESH_OK
-}
-
-pub fn enroll_reply_encode(
-    part: u8,
-    nonce: &[u8; sys::MESH_ENROLL_NONCE_SIZE],
-    local_id: &NodeId,
-    recipient_id: &NodeId,
-    local_pk: &PublicKey,
-    out: &mut [u8; ENROLL_REPLY_SIZE],
-) -> Result<(), MeshError> {
-    let rc = unsafe {
-        sys::mesh_enroll_reply_encode(
-            out.as_mut_ptr(),
-            part,
-            nonce.as_ptr(),
-            local_id.as_bytes().as_ptr(),
-            recipient_id.as_bytes().as_ptr(),
-            local_pk.as_bytes().as_ptr(),
-        )
-    };
-    if rc == sys::MESH_OK {
-        Ok(())
-    } else {
-        Err(MeshError::Rejected)
-    }
-}
-
-pub fn enroll_reply_decode(
-    datagram: &[u8],
-    expected_nonce: &[u8; sys::MESH_ENROLL_NONCE_SIZE],
-    expected_sender_id: &NodeId,
-    local_id: &NodeId,
-) -> Result<(u8, [u8; ENROLL_PART_SIZE]), MeshError> {
-    let dlen = u32::try_from(datagram.len()).map_err(|_| MeshError::Rejected)?;
-    let mut part = 0u8;
-    let mut pk_part = [0u8; ENROLL_PART_SIZE];
-    let rc = unsafe {
-        sys::mesh_enroll_reply_decode(
-            datagram.as_ptr(),
-            dlen,
-            expected_nonce.as_ptr(),
-            expected_sender_id.as_bytes().as_ptr(),
-            local_id.as_bytes().as_ptr(),
-            &mut part,
-            pk_part.as_mut_ptr(),
-        )
-    };
-    if rc == sys::MESH_OK {
-        Ok((part, pk_part))
-    } else {
-        Err(MeshError::Rejected)
     }
 }
 
@@ -1805,7 +1825,7 @@ pub struct HubOutcome {
     pub on_current_session: bool,
 }
 
-/// Multi-peer R1 secure channel hub (`mesh_node` + `mesh_link` array + M1 reassembly pool).
+/// Multi-peer R2 secure channel hub (`mesh_node` + `mesh_link` array + M1 reassembly pool).
 pub struct Hub {
     node: Box<sys::mesh_node>,
     local_pk: PublicKey,
@@ -1922,6 +1942,8 @@ impl Hub {
                 seed.as_bytes().as_ptr(),
                 self.local_pk.as_bytes().as_ptr(),
                 peer_pk.as_bytes().as_ptr(),
+                seed.encryption()?.dk.0.as_ptr(),
+                peer_pk.encapsulation()?.as_ptr(),
                 initial_floor.max(1),
             );
             if rc != sys::MESH_OK {
@@ -2223,7 +2245,7 @@ impl Hub {
         }
     }
 
-    /// Wraps a `1..=1024`-byte application message in a single-chunk R1 `DATA` envelope
+    /// Wraps a `1..=1024`-byte application message in a single-chunk R2 `DATA` envelope
     /// using the current session's next packet number, and seals it into `out`.
     pub fn send_message(
         &mut self,
@@ -2251,7 +2273,7 @@ impl Hub {
         self.send_raw_data(peer_idx, &framed[..total_len], out, now_ms)
     }
 
-    /// Fragments and seals a `1..=8192`-byte application message into `1..=8` R1 `DATA`
+    /// Fragments and seals a `1..=8192`-byte application message into `1..=8` R2 `DATA`
     /// records starting at the current session's next packet number (`base + index`).
     pub fn seal_multi_chunk_message(
         &mut self,
@@ -2408,7 +2430,7 @@ impl Hub {
     }
 }
 
-/// Extracts the payload from a single-chunk 14-byte R1 `DATA` envelope.
+/// Extracts the payload from a single-chunk 14-byte R2 `DATA` envelope.
 pub fn extract_single_chunk_message(pt: &[u8]) -> Result<&[u8], MeshError> {
     let mut meta = MaybeUninit::<sys::mesh_data>::zeroed();
     let len = u32::try_from(pt.len()).map_err(|_| MeshError::Rejected)?;
@@ -2425,7 +2447,10 @@ impl Drop for Hub {
     fn drop(&mut self) {
         for link in &mut self.links {
             unsafe {
-                sys::mesh_link_wipe(link);
+                sys::mesh_crypto_wipe(
+                    std::ptr::from_mut(link).cast(),
+                    size_of::<sys::mesh_link>() as u32,
+                );
             }
         }
         unsafe {
@@ -2437,23 +2462,69 @@ impl Drop for Hub {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn charging_two_frames_is_atomic_at_each_limit() {
+        let mut state = RelayState::new(1, 1, 1, 1, 0).unwrap();
+        let bucket = |tokens| sys::mesh_rate_bucket {
+            capacity: tokens,
+            tokens,
+            refill_per_ms: 1,
+            last: 0,
+        };
+        let cost = sys::MESH_RELAY_PKT_COST;
+        for i in 0..4 {
+            let mut limits = [2 * cost, 1300, 2 * cost, 1300];
+            limits[i] -= 1;
+            let [mut packets, mut bytes, total_packets, total_bytes] = limits.map(bucket);
+            state.relay.total_pkts = total_packets;
+            state.relay.total_bytes = total_bytes;
+            assert!(!RelayState::charge_frames(
+                &mut state.relay,
+                &mut packets,
+                &mut bytes,
+                2,
+                1300,
+                0
+            ));
+            assert_eq!(
+                [
+                    packets.tokens,
+                    bytes.tokens,
+                    state.relay.total_pkts.tokens,
+                    state.relay.total_bytes.tokens
+                ],
+                limits
+            );
+            assert!(RelayState::charge_frames(
+                &mut state.relay,
+                &mut packets,
+                &mut bytes,
+                1,
+                1100,
+                0
+            ));
+        }
+    }
+
+    #[test]
     fn trunk_budgets_limit_each_neighbor_and_share_global_counters() {
         let mut relay = RelayState::new(4, 4, 64, 1, 0).unwrap();
         relay
-            .set_limits(RelayRateLimits::from_mbps_and_pps(0, 10, 0, 100), 0)
+            .set_limits(RelayRateLimits::from_mbps_and_pps(0, 10, 0, 660), 0)
             .unwrap();
         let mut a = relay.trunk_budget(0);
         let mut b = relay.trunk_budget(0);
-        // 8-packet minimum burst per neighbor, 10 packets total.
+        // Eight minimum bursts per neighbor, 66 packets total.
         assert_eq!(
-            (0..30)
+            (0..80)
                 .filter(|_| relay.charge_trunk(&mut a, 100, 0))
                 .count(),
-            8
+            64
         );
         assert!(relay.charge_trunk(&mut b, 100, 0));
         assert!(relay.charge_trunk(&mut b, 100, 0));
+        let before = b.packets.tokens;
         assert!(!relay.charge_trunk(&mut b, 100, 0));
+        assert_eq!(b.packets.tokens, before);
         assert_eq!(relay.relay.total_pkts.tokens, 0);
         assert!(relay.charge_trunk(&mut a, 100, 100));
         relay
@@ -2473,6 +2544,28 @@ mod tests {
     #[test]
     fn check_ffi_layouts() {
         unsafe {
+            let state_layout = [
+                size_of::<sys::mesh_cookie_keys>(),
+                align_of::<sys::mesh_cookie_keys>(),
+                size_of::<sys::mesh_rate_bucket>(),
+                align_of::<sys::mesh_rate_bucket>(),
+                size_of::<sys::mesh_send>(),
+                align_of::<sys::mesh_send>(),
+                size_of::<sys::mesh_verify>(),
+                align_of::<sys::mesh_verify>(),
+                size_of::<sys::mesh_slot>(),
+                align_of::<sys::mesh_slot>(),
+                size_of::<sys::mesh_session>(),
+                align_of::<sys::mesh_session>(),
+            ];
+            for (index, expected) in state_layout.into_iter().enumerate() {
+                assert_eq!(
+                    sys::mesh_ffi_state_layout(index),
+                    expected,
+                    "state ABI index {index}"
+                );
+            }
+            assert_eq!(sys::mesh_ffi_state_layout(state_layout.len()), usize::MAX);
             assert_eq!(size_of::<sys::mesh_path>(), sys::mesh_ffi_sizeof_path());
             assert_eq!(align_of::<sys::mesh_path>(), sys::mesh_ffi_alignof_path());
 
@@ -2752,7 +2845,7 @@ mod tests {
         assert_eq!(peers_a.candidates[0].circuit_id, peers_b.self_circuit);
         assert_eq!(relay.active_circuits(now), 2);
 
-        // Run the 4-flight R1 handshake + READY/READY_ACK entirely through the relay!
+        // Run the 4-flight R2 handshake + READY/READY_ACK entirely through the relay!
         let a_via_relay = EncodedPath::from_sockets(
             &a_sock_id,
             1,

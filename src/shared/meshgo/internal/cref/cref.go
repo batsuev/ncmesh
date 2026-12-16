@@ -41,7 +41,7 @@ type Side struct {
 	b     C.mesh_responder
 }
 
-func New(root, peer []byte) *Side {
+func New(root, peer, peerEK []byte) *Side {
 	s := new(Side)
 	copy(s.other[:], peer)
 	C.mesh_seed_derive(ptr(s.seed[:]), ptr(root))
@@ -49,7 +49,13 @@ func New(root, peer []byte) *Side {
 		panic("C public key")
 	}
 	C.mesh_identity(ptr(s.id[:]), ptr(s.pk[:]))
-	if C.mesh_pair_init(&s.pair, ptr(s.pk[:]), ptr(peer)) != C.MESH_OK {
+	var ek [1184]byte
+	var dk [2400]byte
+	defer clear(dk[:])
+	if len(peerEK) != len(ek) || C.mesh_crypto_kem_identity(ptr(ek[:]), ptr(dk[:]), ptr(root)) != C.MESH_OK {
+		panic("C encryption key")
+	}
+	if C.mesh_pair_init(&s.pair, ptr(s.pk[:]), ptr(peer), ptr(dk[:]), ptr(peerEK)) != C.MESH_OK {
 		panic("C pair")
 	}
 	return s
@@ -138,9 +144,15 @@ func FragmentOK(b []byte) bool {
 	return C.fragment_valid(ptr(b), C.uint32_t(len(b))) != 0
 }
 
-func ValidInvite(secret, nonce, sender, target, tag []byte) bool {
-	return C.mesh_enroll_invite_check(ptr(secret), ptr(nonce), ptr(sender), ptr(target), ptr(tag)) == C.MESH_OK
+func IntroTag(secret, nonce, sender, target []byte, part byte, chunk []byte) []byte {
+	if len(secret) != 32 || len(nonce) != 16 || len(sender) != 48 || len(target) != 48 || len(chunk) != C.MESH_INTRO_PART_SIZE {
+		panic("invalid introduction test input")
+	}
+	tag := make([]byte, 48)
+	C.mesh_intro_tag(ptr(tag), ptr(secret), ptr(nonce), ptr(sender), ptr(target), C.uint8_t(part), ptr(chunk))
+	return tag
 }
+
 func Data(base uint64, data []byte, index int) []byte {
 	out := make([]byte, 1200)
 	n := C.mesh_data_encode(ptr(out), C.uint64_t(base), ptr(data), C.uint32_t(len(data)), C.uint32_t(index), C.MESH_SESSION_RECORDS)

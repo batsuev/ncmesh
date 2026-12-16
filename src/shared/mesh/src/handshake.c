@@ -12,20 +12,20 @@ static const uint8_t MESH_H_ASSOC[19] = {
    is hashed along the way is a prefix or an inner slice of it, differing
    only in a field count that is patched as the next field arrives:
 
-     [0]      count, len 9248
-     [6]      t1 = count, len 5877
-     [12]       t0 = 00 03, len 4743
-     [18]         m1_inner (4743)
-     [4761]       len 32, nb; len 1088, ct          t0 ends at 5889
-     [5889]     len 3309, sigB                      E(t0,sigB) ends at 9202
-     [9202]     len 48, finB                        t1 ends at 9254
-     [9254]   len 3309, sigA                        E(t1,sigA) ends at 12567
-     [12567]  len 48, finA                          ends at 12619            */
+     [0]      count, len 8061
+     [6]      t1 = count, len 4690
+     [12]       t0 = 00 03, len 3556
+     [18]         m1_inner (3556)
+     [3574]       len 32, nb; len 1088, ct          t0 ends at 4702
+     [4702]     len 3309, sigB                      E(t0,sigB) ends at 8015
+     [8015]     len 48, finB                        t1 ends at 8067
+     [8067]   len 3309, sigA                        E(t1,sigA) ends at 11380
+     [11380]  len 48, finA                          ends at 11432            */
 
-/*@ requires \valid(w + (0 .. 12618));
-    requires \valid_read(m1 + (0 .. 4748));
-    requires \separated(w + (0 .. 12618), m1 + (0 .. 4748));
-    assigns w[12 .. 4760]; */
+/*@ requires \valid(w + (0 .. 11431));
+    requires \valid_read(m1 + (0 .. 3561));
+    requires \separated(w + (0 .. 11431), m1 + (0 .. 3561));
+    assigns w[12 .. 3573]; */
 static void mesh_tr_m1(uint8_t *w, const uint8_t *m1)
 {
     w[12] = 0;
@@ -35,79 +35,79 @@ static void mesh_tr_m1(uint8_t *w, const uint8_t *m1)
 }
 
 /* Appends nb and ct; sid = H(t0). */
-/*@ requires \valid(w + (0 .. 12618));
+/*@ requires \valid(w + (0 .. 11431));
     requires \valid(sid + (0 .. 47));
     requires \valid_read(nb + (0 .. 31));
     requires \valid_read(ct + (0 .. 1087));
-    requires \separated(w + (0 .. 12618), nb + (0 .. 31));
-    requires \separated(w + (0 .. 12618), ct + (0 .. 1087));
-    requires \separated(w + (0 .. 12618), sid + (0 .. 47));
-    assigns w[4761 .. 5888], sid[0 .. 47]; */
+    requires \separated(w + (0 .. 11431), nb + (0 .. 31));
+    requires \separated(w + (0 .. 11431), ct + (0 .. 1087));
+    requires \separated(w + (0 .. 11431), sid + (0 .. 47));
+    assigns w[3574 .. 4701], sid[0 .. 47]; */
 static void mesh_tr_m2(uint8_t *w, uint8_t *sid, const uint8_t *nb,
                        const uint8_t *ct)
 {
-    mesh_put_field(w, 4761, nb, MESH_NONCE_SIZE);
-    mesh_put_field(w, 4797, ct, MESH_KEM_CT_SIZE);
+    mesh_put_field(w, 3574, nb, MESH_NONCE_SIZE);
+    mesh_put_field(w, 3610, ct, MESH_KEM_CT_SIZE);
     mesh_crypto_sha384(sid, w + 12, MESH_T0_SIZE);
 }
 
 /* Appends sigB; digest = H(E(t0,sigB)). */
-/*@ requires \valid(w + (0 .. 12618));
+/*@ requires \valid(w + (0 .. 11431));
     requires \valid(digest + (0 .. 47));
     requires \valid_read(sig + (0 .. 3308));
-    requires \separated(w + (0 .. 12618), sig + (0 .. 3308));
-    requires \separated(w + (0 .. 12618), digest + (0 .. 47));
-    assigns w[6 .. 11], w[5889 .. 9201], digest[0 .. 47]; */
+    requires \separated(w + (0 .. 11431), sig + (0 .. 3308));
+    requires \separated(w + (0 .. 11431), digest + (0 .. 47));
+    assigns w[6 .. 11], w[4702 .. 8014], digest[0 .. 47]; */
 static void mesh_tr_sig_b(uint8_t *w, uint8_t *digest, const uint8_t *sig)
 {
     w[6] = 0;
     w[7] = 2;
     mesh_put_u32(w + 8, MESH_T0_SIZE);
-    mesh_put_field(w, 5889, sig, MESH_SIG_SIZE);
+    mesh_put_field(w, 4702, sig, MESH_SIG_SIZE);
     mesh_crypto_sha384(digest, w + 6, MESH_T0_SIGNED_SIZE);
 }
 
 /* Appends finB; digest = H(t1). */
-/*@ requires \valid(w + (0 .. 12618));
+/*@ requires \valid(w + (0 .. 11431));
     requires \valid(digest + (0 .. 47));
     requires \valid_read(fin + (0 .. 47));
-    requires \separated(w + (0 .. 12618), fin + (0 .. 47));
-    requires \separated(w + (0 .. 12618), digest + (0 .. 47));
-    assigns w[7], w[9202 .. 9253], digest[0 .. 47]; */
+    requires \separated(w + (0 .. 11431), fin + (0 .. 47));
+    requires \separated(w + (0 .. 11431), digest + (0 .. 47));
+    assigns w[7], w[8015 .. 8066], digest[0 .. 47]; */
 static void mesh_tr_fin_b(uint8_t *w, uint8_t *digest, const uint8_t *fin)
 {
     w[7] = 3;
-    mesh_put_field(w, 9202, fin, MESH_MAC_SIZE);
+    mesh_put_field(w, 8015, fin, MESH_MAC_SIZE);
     mesh_crypto_sha384(digest, w + 6, MESH_T1_SIZE);
 }
 
 /* Appends sigA; digest = H(E(t1,sigA)). */
-/*@ requires \valid(w + (0 .. 12618));
+/*@ requires \valid(w + (0 .. 11431));
     requires \valid(digest + (0 .. 47));
     requires \valid_read(sig + (0 .. 3308));
-    requires \separated(w + (0 .. 12618), sig + (0 .. 3308));
-    requires \separated(w + (0 .. 12618), digest + (0 .. 47));
-    assigns w[0 .. 5], w[9254 .. 12566], digest[0 .. 47]; */
+    requires \separated(w + (0 .. 11431), sig + (0 .. 3308));
+    requires \separated(w + (0 .. 11431), digest + (0 .. 47));
+    assigns w[0 .. 5], w[8067 .. 11379], digest[0 .. 47]; */
 static void mesh_tr_sig_a(uint8_t *w, uint8_t *digest, const uint8_t *sig)
 {
     w[0] = 0;
     w[1] = 2;
     mesh_put_u32(w + 2, MESH_T1_SIZE);
-    mesh_put_field(w, 9254, sig, MESH_SIG_SIZE);
+    mesh_put_field(w, 8067, sig, MESH_SIG_SIZE);
     mesh_crypto_sha384(digest, w, MESH_T1_SIGNED_SIZE);
 }
 
 /* Appends finA; digest = H(E(t1,sigA,finA)). */
-/*@ requires \valid(w + (0 .. 12618));
+/*@ requires \valid(w + (0 .. 11431));
     requires \valid(digest + (0 .. 47));
     requires \valid_read(fin + (0 .. 47));
-    requires \separated(w + (0 .. 12618), fin + (0 .. 47));
-    requires \separated(w + (0 .. 12618), digest + (0 .. 47));
-    assigns w[1], w[12567 .. 12618], digest[0 .. 47]; */
+    requires \separated(w + (0 .. 11431), fin + (0 .. 47));
+    requires \separated(w + (0 .. 11431), digest + (0 .. 47));
+    assigns w[1], w[11380 .. 11431], digest[0 .. 47]; */
 static void mesh_tr_fin_a(uint8_t *w, uint8_t *digest, const uint8_t *fin)
 {
     w[1] = 3;
-    mesh_put_field(w, 12567, fin, MESH_MAC_SIZE);
+    mesh_put_field(w, 11380, fin, MESH_MAC_SIZE);
     mesh_crypto_sha384(digest, w, MESH_T1_FINAL_SIZE);
 }
 
@@ -193,7 +193,8 @@ static int mesh_id_order(const uint8_t *a, const uint8_t *b)
 }
 
 mesh_status mesh_pair_init(mesh_pair *out, const uint8_t *local_pk,
-                           const uint8_t *peer_pk)
+                           const uint8_t *peer_pk, const uint8_t *local_dk,
+                           const uint8_t *peer_ek)
 {
     uint8_t local[48];
     uint8_t peer[48];
@@ -210,10 +211,13 @@ mesh_status mesh_pair_init(mesh_pair *out, const uint8_t *local_pk,
         mesh_copy(out->a_id, local, 48);
         mesh_copy(out->b_id, peer, 48);
         out->local_is_a = 1;
+        mesh_copy(out->kem, local_dk, MESH_KEM_SK_SIZE);
     } else {
         mesh_copy(out->a_id, peer, 48);
         mesh_copy(out->b_id, local, 48);
         out->local_is_a = 0;
+        mesh_crypto_wipe(out->kem, MESH_KEM_SK_SIZE);
+        mesh_copy(out->kem, peer_ek, MESH_KEM_PK_SIZE);
     }
     input[0] = 0;
     input[1] = 3;
@@ -271,7 +275,6 @@ static mesh_status mesh_initiator_start_steps(mesh_initiator *h,
                                               const uint8_t *seed,
                                               uint64_t seq)
 {
-    uint8_t ek[MESH_KEM_PK_SIZE];
     uint8_t header[MESH_HEADER_SIZE];
     uint8_t digest[48];
     uint8_t sig[MESH_SIG_SIZE];
@@ -279,13 +282,13 @@ static mesh_status mesh_initiator_start_steps(mesh_initiator *h,
     if (pair->local_is_a != 1) {
         return MESH_REJECT;
     }
-    if (mesh_crypto_random(h->na, MESH_NONCE_SIZE) != MESH_OK ||
-        mesh_crypto_kem_keygen(ek, h->dk) != MESH_OK) {
+    mesh_copy(h->dk, pair->kem, MESH_KEM_SK_SIZE);
+    if (mesh_crypto_random(h->na, MESH_NONCE_SIZE) != MESH_OK) {
         mesh_crypto_wipe(h->dk, 2400);
         return MESH_REJECT;
     }
     if (mesh_header_encode(header, pair->association, pair->a_id, pair->b_id,
-                           seq, h->na, ek) != MESH_OK) {
+                           seq, h->na) != MESH_OK) {
         mesh_crypto_wipe(h->dk, 2400);
         return MESH_REJECT;
     }
@@ -416,11 +419,13 @@ static mesh_status mesh_responder_m1_auth(const mesh_pair *pair,
     requires \valid_read(m1 + (0 .. MESH_M1_SIZE - 1));
     requires \separated(h, seed + (0 .. 31));
     requires \separated(h, m1 + (0 .. MESH_M1_SIZE - 1));
+    requires \valid_read(peer_ek + (0 .. 1183));
+    requires \separated(h, peer_ek + (0 .. 1183));
     assigns *h;
     ensures \result == MESH_OK || \result == MESH_REJECT; */
 static mesh_status mesh_responder_m1_steps(mesh_responder *h,
                                            const uint8_t *seed,
-                                           const uint8_t *m1)
+                                           const uint8_t *m1, const uint8_t *peer_ek)
 {
     uint8_t digest[48];
     uint8_t mac[48];
@@ -428,9 +433,7 @@ static mesh_status mesh_responder_m1_steps(mesh_responder *h,
     uint8_t ct[MESH_KEM_CT_SIZE];
     uint8_t sig[MESH_SIG_SIZE];
 
-    if (mesh_crypto_kem_encaps(ct, h->ss,
-                               m1 + MESH_M1_HEADER_OFFSET +
-                                   MESH_HEADER_EK_OFFSET) != MESH_OK ||
+    if (mesh_crypto_kem_encaps(ct, h->ss, peer_ek) != MESH_OK ||
         mesh_crypto_random(nb, MESH_NONCE_SIZE) != MESH_OK) {
         mesh_crypto_wipe(h->ss, 32);
         return MESH_REJECT;
@@ -462,7 +465,7 @@ mesh_status mesh_responder_m1(mesh_responder *h, const mesh_pair *pair,
         return MESH_REJECT;
     }
     /* Authenticated from here on: only now is KEM and session state spent. */
-    if (mesh_responder_m1_steps(h, seed, m1) != MESH_OK) {
+    if (mesh_responder_m1_steps(h, seed, m1, pair->kem) != MESH_OK) {
         mesh_responder_wipe(h);
         return MESH_REJECT;
     }

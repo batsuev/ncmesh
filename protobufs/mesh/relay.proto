@@ -99,10 +99,8 @@ message Trunk {
     uint32 tcp_mask         = 8;
 }
 
-// Enrollment precedes the handshake, so Packet.version selects the key
-// format before Initiation.suite arrives. Each peer checks the key against
-// the expected Node ID, which binds the algorithm and public key.
-// v0: EnrollProbe -> EnrollCookie -> EnrollPush x2 -> EnrollReply x2.
+// EnrollProbe -> EnrollCookie -> five sealed EnrollPush fragments.
+// The receiver checks the caller verification key against the sender ID.
 
 // Use the target ID from the peer address. Reuse nonce throughout enrollment.
 message EnrollProbe {
@@ -122,33 +120,26 @@ message EnrollCookie {
     bytes cookie     = 5; // 48 bytes
 }
 
-// v0 reconstructs the 1,952-byte ML-DSA-65 key at offsets 0 and 976.
-// A full EnrollPush leaves exactly 37 bytes for the outer Trunk.
-enum KeyPart {
-    KEY_PART_UNSPECIFIED = 0;
-    KEY_PART_FIRST       = 1;
-    KEY_PART_SECOND      = 2;
+// Each value selects one authenticated fragment of a sealed introduction.
+enum SealedPart {
+    reserved 1, 2;
+    SEALED_PART_UNSPECIFIED = 0;
+    SEALED_PART_1           = 3;
+    SEALED_PART_2           = 4;
+    SEALED_PART_3           = 5;
+    SEALED_PART_4           = 6;
+    SEALED_PART_5           = 7;
 }
 
-// Requester -> target. Echo the cookie with each half of the requester's
-// key. Invite enrollment sends a proof of the secret, never the secret.
+// Requester -> target. The five 848-byte chunks carry the ML-KEM
+// ciphertext and the sealed verification and encapsulation keys.
 message EnrollPush {
-    bytes   nonce      = 1;
-    bytes   sender     = 2;
-    bytes   generation = 3;
-    bytes   cookie     = 4;
-    bytes   invite     = 5; // 48-byte invite tag if required
-    KeyPart part       = 6;
-    bytes   key_chunk  = 7;
-    bytes   padding    = 8; // 48 zero bytes when invite is absent
-}
-
-// The target returns its signing key in two replies with the original
-// nonce and the sender and target IDs reversed.
-message EnrollReply {
-    bytes   nonce     = 1;
-    bytes   sender    = 2;
-    bytes   target    = 3;
-    KeyPart part      = 4;
-    bytes   key_chunk = 5;
+    bytes      nonce      = 1;
+    bytes      sender     = 2;
+    bytes      generation = 3;
+    bytes      cookie     = 4;
+    bytes      tag        = 5; // 48-byte fragment authentication tag
+    SealedPart part       = 6;
+    bytes      chunk      = 7;
+    reserved 8;
 }

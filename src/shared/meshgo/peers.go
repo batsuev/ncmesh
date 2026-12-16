@@ -14,7 +14,7 @@ import (
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
-// PeerConfig pins a public key and optional bootstrap addresses.
+// PeerConfig pins both keys from ContactKeys and optional bootstrap addresses.
 type PeerConfig struct {
 	PublicKey []byte
 	Name      string
@@ -23,22 +23,24 @@ type PeerConfig struct {
 
 func (e *Endpoint) PublicKey() []byte { return bytes.Clone(e.local.public) }
 
+// ContactKeys is a confidential pin for provisioning another endpoint.
+func (e *Endpoint) ContactKeys() []byte {
+	return append(bytes.Clone(e.local.public), e.local.dk.EncapsulationKey().Bytes()...)
+}
+
+var errContactRequired = errors.New("first pairing requires a private address with both public keys")
+
 func (e *Endpoint) configurePeers(c Config) error {
-	for _, id := range c.AllowPeers {
-		if e.peerFor(id, true) == nil {
-			return errors.New("invalid peer allow list")
-		}
-	}
 	pin := func(cfg PeerConfig) (*peer, error) {
-		key := new(mldsa65.PublicKey)
-		if key.UnmarshalBinary(cfg.PublicKey) != nil {
-			return nil, errors.New("invalid peer public key")
+		contact, err := parsePin(cfg.PublicKey)
+		if err != nil {
+			return nil, err
 		}
-		p := e.peerFor(identity(cfg.PublicKey), true)
+		p := e.peerFor(identity(contact.verify.Bytes()), true)
 		if p == nil {
 			return nil, errors.New("invalid peer or too many peers")
 		}
-		p.key = key
+		p.key, p.ek = contact.verify, contact.ek
 		p.auto = !c.DisableAutoConnect
 		p.name = cfg.Name
 		if !e.relayOnly {
@@ -61,10 +63,10 @@ func (e *Endpoint) configurePeers(c Config) error {
 			return err
 		}
 		for _, f := range files {
-			if !strings.HasSuffix(f.Name(), ".pub") {
+			if !strings.HasSuffix(f.Name(), ".contact") {
 				continue
 			}
-			raw, err := hex.DecodeString(strings.TrimSuffix(f.Name(), ".pub"))
+			raw, err := hex.DecodeString(strings.TrimSuffix(f.Name(), ".contact"))
 			if err != nil || len(raw) != 48 {
 				continue
 			}
@@ -76,7 +78,7 @@ func (e *Endpoint) configurePeers(c Config) error {
 			}
 			path := filepath.Join(e.store.dir, "peers", f.Name())
 			pub, err := os.ReadFile(path)
-			if err != nil || identity(pub) != ID(raw) {
+			if err != nil || len(pub) != pinSize || identity(pub[:mldsa65.PublicKeySize]) != ID(raw) {
 				return errors.New("invalid stored peer key")
 			}
 			p, err := pin(PeerConfig{PublicKey: pub})
@@ -84,7 +86,7 @@ func (e *Endpoint) configurePeers(c Config) error {
 				return err
 			}
 			p.saved = true
-			meta, _ := os.ReadFile(strings.TrimSuffix(path, ".pub") + ".meta")
+			meta, _ := os.ReadFile(strings.TrimSuffix(path, ".contact") + ".meta")
 			for _, line := range strings.Split(string(meta), "\n") {
 				kind, val, _ := strings.Cut(line, "=")
 				switch kind {
@@ -102,6 +104,9 @@ func (e *Endpoint) configurePeers(c Config) error {
 		d, err := parseDestination(address, nil)
 		if err != nil {
 			return err
+		}
+		if d.contact == nil && (e.peers[d.id] == nil || e.peers[d.id].ek == nil) {
+			return errContactRequired
 		}
 		p := e.peerFor(d.id, true)
 		if p == nil {
@@ -123,6 +128,9 @@ func (p *peer) apply(d destination, relayOnly bool) {
 		p.name = d.name
 	}
 	if len(d.secret) > 0 {
+		clear(p.outbound)
+		p.contact = d.contact
+		p.sealed = nil
 		p.outbound = d.secret
 		p.nonce = random(16)
 	}
@@ -144,21 +152,23 @@ func (p *peer) apply(d destination, relayOnly bool) {
 }
 
 // Admission is provisional until the peer proves possession of its signing
-// key and completes R1. A captured enrollment push cannot consume an invite.
+// key and confirms the session. A captured enrollment push cannot consume an invite.
 func (e *Endpoint) commitPeer(p *peer) bool {
 	if inv := p.invite; inv != nil {
-		if !e.invites[inv] || !time.Now().Before(inv.until) {
+		if e.activeInvite != inv || !time.Now().Before(inv.until) {
 			return false
 		}
 		if inv.once {
-			delete(e.invites, inv)
-			clear(inv.secret)
+			e.activeInvite = nil
 		}
 		p.invite = nil
 	}
 	clear(p.outbound)
 	p.outbound = nil
-	p.push, p.parts = [2][]byte{}, [2][]byte{}
+	p.contact = nil
+	p.partialInvite = nil
+	p.intro = [introParts][]byte{}
+	p.sealed = nil
 	p.pinned = true
 	if p.saved {
 		return true
@@ -181,7 +191,9 @@ func (e *Endpoint) commitPeer(p *peer) bool {
 			p.err = writeState(path+".meta", []byte(meta.String()))
 		}
 		if p.err == nil {
-			p.err = writeState(path+".pub", p.key.Bytes())
+			raw := append(p.key.Bytes(), p.ek.Bytes()...)
+			p.err = writeState(path+".contact", raw)
+			clear(raw)
 		}
 		if p.err != nil {
 			e.signal()

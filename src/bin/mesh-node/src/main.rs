@@ -8,12 +8,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use log::{info, warn};
-use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig, PeerConfig};
+use ncmesh::service::{
+    MeshEvent, MeshService, MeshServiceConfig, PeerConfig, PeerEvent, TransportKind,
+};
 use ncmesh::store::DurableStore;
 use ncmesh::stream::{MeshStreamMux, PORT_NORMFS, PORT_WEB, proxy_tcp_listener};
 use ncmesh::{MeshAddress, NodeId, PublicKey};
 
-/// Standalone NormaCore mesh peer node binary (R1 post-quantum secure channel).
+/// Standalone NormaCore mesh peer node binary (post-quantum secure channel).
 #[derive(Debug, Parser)]
 #[command(name = "mesh-node", version, about)]
 struct Cli {
@@ -36,6 +38,9 @@ enum Commands {
         /// Optional path to also write a copy of the 1,952-byte public key.
         #[arg(long)]
         out_pub: Option<PathBuf>,
+        /// Write a confidential two-key contact for out-of-band provisioning with --peer.
+        #[arg(long)]
+        out_contact: Option<PathBuf>,
     },
 
     /// Print this node's shareable `ncmesh://` address (with optional relay / LAN hints).
@@ -95,31 +100,19 @@ enum Commands {
         #[arg(long)]
         use_default_relays: bool,
 
-        /// Explicit opt-out for default public relays (retained for CLI compatibility).
-        #[arg(long)]
-        no_default_relays: bool,
-
-        /// Pinned peer public-key file with optional direct UDP address: `<PUB_PATH>[@HOST:PORT]`.
+        /// Private two-key contact file with optional direct UDP address: `<CONTACT_PATH>[@HOST:PORT]`.
         #[arg(short = 'p', long = "peer")]
         peers: Vec<String>,
 
-        /// Shareable `ncmesh://...` peer address or invite URI to resolve & exchange keys dynamically.
+        /// Private two-key URI for first pairing or public ID for a saved peer.
         #[arg(short = 'c', long = "connect")]
         connect_addrs: Vec<String>,
 
-        /// Pre-approved self-certifying `NodeId` (64-char base64url or 96-char hex) allowed to enroll without invite.
-        #[arg(long = "allow-id")]
-        allow_ids: Vec<String>,
-
-        /// Accept dynamic key exchange from any valid self-certifying `NodeId` up to `--max-peers`.
-        #[arg(long)]
-        open_peers: bool,
-
-        /// Maximum number of peers when `--open-peers` or invite enrollment is enabled.
+        /// Maximum number of peers.
         #[arg(long, default_value_t = 128)]
         max_peers: usize,
 
-        /// Mint and print a single-use `ncmesh://...?invite=...` pairing URI on stdout at startup.
+        /// Mint and print a single-use private pairing URI on stdout at startup.
         #[arg(long)]
         print_invite: bool,
 
@@ -146,6 +139,10 @@ enum Commands {
         /// Use relayed transport and suppress local direct endpoint hints.
         #[arg(long)]
         relay_only: bool,
+
+        /// Emit path updates without identifiers for transport diagnostics.
+        #[arg(long)]
+        observe_paths: bool,
 
         /// Optional UTF-8 payload (`1..=8192` B) to send periodically to connected peers.
         #[arg(long)]
@@ -199,7 +196,7 @@ enum Commands {
         #[arg(short = 'c', long = "connect")]
         connect: Option<String>,
 
-        /// Target Station pinned `.pub` file (`<PUB_PATH>[@HOST:PORT]`, alternative to `--connect`).
+        /// Target Station private `.contact` file (`<CONTACT_PATH>[@HOST:PORT]`, alternative to `--connect`).
         #[arg(short = 'p', long = "peer")]
         peer: Option<String>,
 
@@ -233,35 +230,23 @@ fn open_store(state_dir: &Path, seed_dir: Option<&Path>) -> Result<DurableStore>
     }
 }
 
-/// Redacts query parameters (such as `?invite=<secret>`) before formatting a
-/// `ncmesh://` URI into any CLI error or log diagnostic.
-fn redact_uri_for_diag(raw: &str) -> String {
-    let trimmed = raw.trim();
-    match trimmed.split_once('?') {
-        Some((before_q, after_q)) => {
-            let frag_suffix = match after_q.split_once('#') {
-                Some((_, frag)) if !frag.is_empty() => format!("#{frag}"),
-                _ => String::new(),
-            };
-            let prefix: String = before_q.chars().take(128).collect();
-            format!("{prefix}?[REDACTED]{frag_suffix}")
-        }
-        None => trimmed.chars().take(128).collect(),
-    }
+// Never include a private share or user-supplied label in diagnostics.
+fn redact_uri_for_diag(_: &str) -> &'static str {
+    "ncmesh://[REDACTED]?[REDACTED]"
 }
 
 fn parse_peer_spec(spec: &str) -> Result<(PeerConfig, Option<MeshAddress>)> {
-    let (pub_path_str, direct) = match spec.rsplit_once('@') {
+    let (contact_path_str, direct) = match spec.rsplit_once('@') {
         Some((left, right)) if right.contains(':') => (left, vec![right.to_owned()]),
         _ => (spec, Vec::new()),
     };
     let (ips, hosts) = ncmesh::dns::Hosts::parse(&[], &[], &direct)?;
-    let pub_path = Path::new(pub_path_str);
-    let raw = fs::read(pub_path)
-        .with_context(|| format!("failed to read peer public key {}", pub_path.display()))?;
-    let public_key = PublicKey::try_from_slice(&raw)
-        .with_context(|| format!("invalid 1,952-byte ML-DSA-65 key in {}", pub_path.display()))?;
-    let name = pub_path
+    let contact_path = Path::new(contact_path_str);
+    let raw = fs::read(contact_path)
+        .with_context(|| format!("failed to read peer contact {}", contact_path.display()))?;
+    let public_key = PublicKey::from_contact_bytes(&raw)
+        .with_context(|| format!("invalid peer contact in {}", contact_path.display()))?;
+    let name = contact_path
         .file_stem()
         .and_then(|s| s.to_str())
         .map(str::to_owned);
@@ -312,11 +297,15 @@ async fn main() -> Result<()> {
             state_dir,
             seed_dir,
             out_pub,
+            out_contact,
         } => {
             let store = open_store(&state_dir, seed_dir.as_deref())?;
             let (_seed, pk) = store
                 .load_or_generate_identity()
                 .context("failed to load or generate ML-DSA-65 identity")?;
+            if let Some(out) = out_contact {
+                DurableStore::write_contact(&out, &pk)?;
+            }
             if let Some(out) = out_pub {
                 if let Some(parent) = out.parent()
                     && !parent.as_os_str().is_empty()
@@ -376,11 +365,8 @@ async fn main() -> Result<()> {
             relays,
             tcp_relays,
             use_default_relays,
-            no_default_relays,
             peers,
             connect_addrs,
-            allow_ids,
-            open_peers,
             max_peers,
             print_invite,
             invite_ttl_secs,
@@ -389,6 +375,7 @@ async fn main() -> Result<()> {
             discovery_keepalive_ms,
             no_direct_upgrade,
             relay_only,
+            observe_paths,
             send_message,
             send_interval_ms,
             exit_after_messages,
@@ -397,14 +384,9 @@ async fn main() -> Result<()> {
                 if target == 0 {
                     bail!("--exit-after-messages requires >= 1");
                 }
-                if peers.is_empty()
-                    && connect_addrs.is_empty()
-                    && allow_ids.is_empty()
-                    && !open_peers
-                    && !print_invite
-                {
+                if peers.is_empty() && connect_addrs.is_empty() && !print_invite {
                     bail!(
-                        "--exit-after-messages requires at least one --peer, --connect, --allow-id, --open-peers, or --print-invite"
+                        "--exit-after-messages requires at least one --peer, --connect, or --print-invite"
                     );
                 }
             }
@@ -426,25 +408,15 @@ async fn main() -> Result<()> {
                 parsed_addresses.push(addr);
             }
 
-            let mut parsed_allow_ids = Vec::with_capacity(allow_ids.len());
-            for raw_id in &allow_ids {
-                let id = NodeId::from_b64url_or_hex(raw_id)
-                    .map_err(|e| anyhow!("invalid --allow-id {raw_id:?}: {e}"))?;
-                parsed_allow_ids.push(id);
-            }
-
-            let has_explicit_relays = !relays.is_empty()
-                || !tcp_relays.is_empty()
-                || (use_default_relays && !no_default_relays);
+            let has_explicit_relays =
+                !relays.is_empty() || !tcp_relays.is_empty() || use_default_relays;
             let mut cfg = MeshServiceConfig::new(state_dir, listen);
             cfg.root_seed_dir = seed_dir;
             cfg.node_name = name;
             cfg.set_relays(&relays, &tcp_relays)?;
-            cfg.use_default_relays = use_default_relays && !no_default_relays;
+            cfg.use_default_relays = use_default_relays;
             cfg.peers = parsed_peers;
             cfg.peer_addresses = parsed_addresses;
-            cfg.allowed_peer_ids = parsed_allow_ids;
-            cfg.open_peers = open_peers;
             cfg.max_peers = max_peers.max(1);
             if no_direct_upgrade {
                 cfg.auto_upgrade_direct = false;
@@ -470,17 +442,18 @@ async fn main() -> Result<()> {
                     expected_peers.push(addr.node_id);
                 }
             }
-            for &id in &cfg.allowed_peer_ids {
-                if !expected_peers.contains(&id) {
-                    expected_peers.push(id);
-                }
-            }
             let mut recv_counts: HashMap<NodeId, usize> =
                 expected_peers.iter().map(|&id| (id, 0usize)).collect();
 
-            let (handle, mut events, join) = MeshService::start(cfg)
-                .await
-                .context("failed to start mesh-node service")?;
+            let (handle, mut events, mut paths, join) = if observe_paths {
+                let (handle, events, paths, join) = MeshService::start_observed(cfg).await?;
+                (handle, events, Some(paths), join)
+            } else {
+                let (handle, events, join) = MeshService::start(cfg)
+                    .await
+                    .context("failed to start mesh-node service")?;
+                (handle, events, None, join)
+            };
             let public_addr = handle
                 .shareable_address(has_explicit_relays)
                 .await
@@ -512,6 +485,7 @@ async fn main() -> Result<()> {
             let send_enabled = send_message.is_some();
             let mut send_ticker =
                 tokio::time::interval(Duration::from_millis(send_interval_ms.max(20)));
+            send_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut goal_met_at: Option<tokio::time::Instant> = None;
 
             loop {
@@ -528,6 +502,33 @@ async fn main() -> Result<()> {
                             tokio::time::sleep_until(deadline).await;
                         }
                     }, if goal_met_at.is_some() => break,
+                    _ = send_ticker.tick(), if send_enabled => {
+                        if let Some(msg) = &send_message {
+                            for st in handle.all_statuses().await {
+                                if st.connected
+                                    && let Err(err) = handle.send_message(st.peer_id, msg.as_bytes().to_vec()).await
+                                {
+                                    warn!("send_message to {} failed: {err}", st.peer_id);
+                                }
+                            }
+                        }
+                    }
+                    path = async { paths.as_mut().unwrap().recv().await }, if paths.is_some() => {
+                        match path {
+                            Some(PeerEvent::Active(status)) => {
+                                let kind = match status.transport {
+                                    Some(TransportKind::RelayedTcp { .. }) => "tcp-relay",
+                                    Some(TransportKind::Relayed { .. }) => "udp-relay",
+                                    Some(TransportKind::Direct(_)) => "direct",
+                                    None => "unknown",
+                                };
+                                let hops = status.relay_trace.map_or(0, |trace| trace.hops().count());
+                                println!("PATH active {kind} hops={hops}");
+                            }
+                            Some(PeerEvent::Closed { .. }) => println!("PATH closed"),
+                            None => paths = None,
+                        }
+                    }
                     maybe_ev = events.recv() => {
                         let Some(ev) = maybe_ev else { break; };
                         match ev {
@@ -543,7 +544,7 @@ async fn main() -> Result<()> {
                                 println!("MIGRATED peer={peer_id} transport={transport:?}");
                                 let _ = io::stdout().flush();
                             }
-                            MeshEvent::MessageReceived { peer_id, payload } => {
+                            MeshEvent::MessageReceived { peer_id, payload, .. } => {
                                 let text = String::from_utf8_lossy(&payload);
                                 println!("MESSAGE peer={peer_id} len={} text={text:?}", payload.len());
                                 let _ = io::stdout().flush();
@@ -568,21 +569,12 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    _ = send_ticker.tick(), if send_enabled => {
-                        if let Some(msg) = &send_message {
-                            for st in handle.all_statuses().await {
-                                if st.connected
-                                    && let Err(err) = handle.send_message(st.peer_id, msg.as_bytes().to_vec()).await
-                                {
-                                    warn!("send_message to {} failed: {err}", st.peer_id);
-                                }
-                            }
-                        }
-                    }
+
                 }
             }
 
             drop(events);
+            drop(paths);
             handle.shutdown().await;
             let _ = join.await;
             Ok(())
@@ -620,7 +612,7 @@ async fn main() -> Result<()> {
                 }
                 _ => {
                     bail!(
-                        "`mesh-node proxy` requires exactly one target: `--connect <ncmesh://...>` or `--peer <pub>`"
+                        "`mesh-node proxy` requires exactly one target: `--connect <ncmesh://...>` or `--peer <contact>`"
                     );
                 }
             };
@@ -716,7 +708,7 @@ async fn main() -> Result<()> {
                         };
                     }
                     maybe_ev = pass_events.recv() => {
-                        let Some(ev) = maybe_ev else { break Ok(()); };
+                        let Some(ev) = maybe_ev else { break Err(anyhow!("mesh proxy event stream closed unexpectedly")); };
                         match ev {
                             MeshEvent::PeerConnected { peer_id, transport } => {
                                 info!("target station {peer_id} connected ({transport:?})");

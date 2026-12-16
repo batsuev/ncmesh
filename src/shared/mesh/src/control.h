@@ -115,6 +115,14 @@ struct RawQuery {
     uint64_t id;
     struct gremlin_bytes target;
 };
+struct RawPrivateAddress {
+    uint32_t version;
+    struct gremlin_bytes content;
+};
+struct RawContactKeys {
+    struct gremlin_bytes verification_key;
+    struct gremlin_bytes encapsulation_key;
+};
 struct RawProbe {
     struct gremlin_bytes nonce;
     struct gremlin_bytes commitment;
@@ -298,6 +306,12 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawQuery, requester),
     offsetof(struct RawQuery, id),
     offsetof(struct RawQuery, target),
+    sizeof(struct RawPrivateAddress), _Alignof(struct RawPrivateAddress),
+    offsetof(struct RawPrivateAddress, version),
+    offsetof(struct RawPrivateAddress, content),
+    sizeof(struct RawContactKeys), _Alignof(struct RawContactKeys),
+    offsetof(struct RawContactKeys, verification_key),
+    offsetof(struct RawContactKeys, encapsulation_key),
     sizeof(struct RawProbe), _Alignof(struct RawProbe),
     offsetof(struct RawProbe, nonce),
     offsetof(struct RawProbe, commitment),

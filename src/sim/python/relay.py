@@ -14,10 +14,13 @@ class RelayReports(enum.IntEnum):
     RELAY_REPORTS_NONE = 0
     RELAY_REPORTS_PATH = 1
 
-class KeyPart(enum.IntEnum):
-    KEY_PART_UNSPECIFIED = 0
-    KEY_PART_FIRST = 1
-    KEY_PART_SECOND = 2
+class SealedPart(enum.IntEnum):
+    SEALED_PART_UNSPECIFIED = 0
+    SEALED_PART_1 = 3
+    SEALED_PART_2 = 4
+    SEALED_PART_3 = 5
+    SEALED_PART_4 = 6
+    SEALED_PART_5 = 7
 
 
 # messages
@@ -1006,10 +1009,9 @@ class EnrollPush:
     sender: typing.Optional[bytes] = None
     generation: typing.Optional[bytes] = None
     cookie: typing.Optional[bytes] = None
-    invite: typing.Optional[bytes] = None
-    part: KeyPart = KeyPart(0)
-    key_chunk: typing.Optional[bytes] = None
-    padding: typing.Optional[bytes] = None
+    tag: typing.Optional[bytes] = None
+    part: SealedPart = SealedPart(0)
+    chunk: typing.Optional[bytes] = None
 
     def calc_protobuf_size(self) -> int:
         res = 0
@@ -1029,18 +1031,14 @@ class EnrollPush:
             bytes_len = len(self.cookie)
             bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
             res += 1 + bytes_len_size + bytes_len
-        if self.invite is not None and len(self.invite) > 0:
-            bytes_len = len(self.invite)
+        if self.tag is not None and len(self.tag) > 0:
+            bytes_len = len(self.tag)
             bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
             res += 1 + bytes_len_size + bytes_len
-        if self.part != KeyPart(0):
+        if self.part != SealedPart(0):
             res += 1 + (((self.part.value | 1).bit_length() + 6) // 7)
-        if self.key_chunk is not None and len(self.key_chunk) > 0:
-            bytes_len = len(self.key_chunk)
-            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
-            res += 1 + bytes_len_size + bytes_len
-        if self.padding is not None and len(self.padding) > 0:
-            bytes_len = len(self.padding)
+        if self.chunk is not None and len(self.chunk) > 0:
+            bytes_len = len(self.chunk)
             bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
             res += 1 + bytes_len_size + bytes_len
         return res
@@ -1063,14 +1061,12 @@ class EnrollPush:
             target.append_bytes(b'\x1a', self.generation)
         if self.cookie is not None and len(self.cookie) > 0:
             target.append_bytes(b'"', self.cookie)
-        if self.invite is not None and len(self.invite) > 0:
-            target.append_bytes(b'*', self.invite)
-        if self.part != KeyPart(0):
+        if self.tag is not None and len(self.tag) > 0:
+            target.append_bytes(b'*', self.tag)
+        if self.part != SealedPart(0):
             target.append_int32(b'0', self.part.value)
-        if self.key_chunk is not None and len(self.key_chunk) > 0:
-            target.append_bytes(b':', self.key_chunk)
-        if self.padding is not None and len(self.padding) > 0:
-            target.append_bytes(b'B', self.padding)
+        if self.chunk is not None and len(self.chunk) > 0:
+            target.append_bytes(b':', self.chunk)
 
 
 class EnrollPushReader:
@@ -1079,10 +1075,9 @@ class EnrollPushReader:
         self._sender: typing.Optional[memoryview] = None
         self._generation: typing.Optional[memoryview] = None
         self._cookie: typing.Optional[memoryview] = None
-        self._invite: typing.Optional[memoryview] = None
-        self._part: KeyPart = KeyPart(0)
-        self._key_chunk: typing.Optional[memoryview] = None
-        self._padding: typing.Optional[memoryview] = None
+        self._tag: typing.Optional[memoryview] = None
+        self._part: SealedPart = SealedPart(0)
+        self._chunk: typing.Optional[memoryview] = None
 
         if not src:
             return
@@ -1111,19 +1106,15 @@ class EnrollPushReader:
                 case 5:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
-                    self._invite = result.value
+                    self._tag = result.value
                 case 6:
                     result = self._buf.read_int32(offset)
                     offset += result.size
-                    self._part = KeyPart(result.value)
+                    self._part = SealedPart(result.value)
                 case 7:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
-                    self._key_chunk = result.value
-                case 8:
-                    result = self._buf.read_bytes_view(offset)
-                    offset += result.size
-                    self._padding = result.value
+                    self._chunk = result.value
                 case _:
                     offset = self._buf.skip_data(offset, tag.wire)
 
@@ -1139,122 +1130,11 @@ class EnrollPushReader:
     def get_cookie(self) -> memoryview:
         return self._cookie if self._cookie is not None else memoryview(b'')
 
-    def get_invite(self) -> memoryview:
-        return self._invite if self._invite is not None else memoryview(b'')
+    def get_tag(self) -> memoryview:
+        return self._tag if self._tag is not None else memoryview(b'')
 
-    def get_part(self) -> KeyPart:
+    def get_part(self) -> SealedPart:
         return self._part
 
-    def get_key_chunk(self) -> memoryview:
-        return self._key_chunk if self._key_chunk is not None else memoryview(b'')
-
-    def get_padding(self) -> memoryview:
-        return self._padding if self._padding is not None else memoryview(b'')
-
-
-@dataclasses.dataclass
-class EnrollReply:
-    # fields
-    nonce: typing.Optional[bytes] = None
-    sender: typing.Optional[bytes] = None
-    target: typing.Optional[bytes] = None
-    part: KeyPart = KeyPart(0)
-    key_chunk: typing.Optional[bytes] = None
-
-    def calc_protobuf_size(self) -> int:
-        res = 0
-        if self.nonce is not None and len(self.nonce) > 0:
-            bytes_len = len(self.nonce)
-            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
-            res += 1 + bytes_len_size + bytes_len
-        if self.sender is not None and len(self.sender) > 0:
-            bytes_len = len(self.sender)
-            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
-            res += 1 + bytes_len_size + bytes_len
-        if self.target is not None and len(self.target) > 0:
-            bytes_len = len(self.target)
-            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
-            res += 1 + bytes_len_size + bytes_len
-        if self.part != KeyPart(0):
-            res += 1 + (((self.part.value | 1).bit_length() + 6) // 7)
-        if self.key_chunk is not None and len(self.key_chunk) > 0:
-            bytes_len = len(self.key_chunk)
-            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
-            res += 1 + bytes_len_size + bytes_len
-        return res
-
-    def encode(self) -> bytes:
-        size = self.calc_protobuf_size()
-        if size == 0:
-            return b''
-        buf = bytearray(size)
-        writer = gremlin.Writer(buf)
-        self.encode_to(writer)
-        return bytes(buf)
-
-    def encode_to(self, target: typing.Union[gremlin.Writer, gremlin.StreamingWriter]):
-        if self.nonce is not None and len(self.nonce) > 0:
-            target.append_bytes(b'\n', self.nonce)
-        if self.sender is not None and len(self.sender) > 0:
-            target.append_bytes(b'\x12', self.sender)
-        if self.target is not None and len(self.target) > 0:
-            target.append_bytes(b'\x1a', self.target)
-        if self.part != KeyPart(0):
-            target.append_int32(b' ', self.part.value)
-        if self.key_chunk is not None and len(self.key_chunk) > 0:
-            target.append_bytes(b'*', self.key_chunk)
-
-
-class EnrollReplyReader:
-    def __init__(self, src: memoryview):
-        self._nonce: typing.Optional[memoryview] = None
-        self._sender: typing.Optional[memoryview] = None
-        self._target: typing.Optional[memoryview] = None
-        self._part: KeyPart = KeyPart(0)
-        self._key_chunk: typing.Optional[memoryview] = None
-
-        if not src:
-            return
-        self._buf = gremlin.Reader(src)
-        offset = 0
-        while offset < len(src):
-            tag = self._buf.read_tag_at(offset)
-            offset += tag.size
-            match tag.number:
-                case 1:
-                    result = self._buf.read_bytes_view(offset)
-                    offset += result.size
-                    self._nonce = result.value
-                case 2:
-                    result = self._buf.read_bytes_view(offset)
-                    offset += result.size
-                    self._sender = result.value
-                case 3:
-                    result = self._buf.read_bytes_view(offset)
-                    offset += result.size
-                    self._target = result.value
-                case 4:
-                    result = self._buf.read_int32(offset)
-                    offset += result.size
-                    self._part = KeyPart(result.value)
-                case 5:
-                    result = self._buf.read_bytes_view(offset)
-                    offset += result.size
-                    self._key_chunk = result.value
-                case _:
-                    offset = self._buf.skip_data(offset, tag.wire)
-
-    def get_nonce(self) -> memoryview:
-        return self._nonce if self._nonce is not None else memoryview(b'')
-
-    def get_sender(self) -> memoryview:
-        return self._sender if self._sender is not None else memoryview(b'')
-
-    def get_target(self) -> memoryview:
-        return self._target if self._target is not None else memoryview(b'')
-
-    def get_part(self) -> KeyPart:
-        return self._part
-
-    def get_key_chunk(self) -> memoryview:
-        return self._key_chunk if self._key_chunk is not None else memoryview(b'')
+    def get_chunk(self) -> memoryview:
+        return self._chunk if self._chunk is not None else memoryview(b'')

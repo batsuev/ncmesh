@@ -22,15 +22,17 @@ async def fetch(address, relay):
             while chunk := await stream.read():
                 print(len(chunk))
 
-# asyncio.run(fetch("ncmesh://<mesh-id>", "relay.example.org:443"))
+# asyncio.run(fetch("ncmesh://<private-contact>", "relay.example.org:443"))
 ```
 
 Use one private state directory per running client. Reopening it preserves
 `client.mesh_id` and `client.address`. Keep its seed and peer records private.
 A client can share its connection across multiple virtual ports. For direct
 UDP with no relay pass `direct_addrs=["192.0.2.1:47621"]` to `open_stream`.
-Addresses contain only the case-sensitive base64url Mesh ID. Configure UDP
-and TCP relays separately. Use `relay_only=True` to suppress direct upgrades.
+For first pairing, the host calls `await client.create_invite(ttl=300)` and
+sends the resulting URI privately to the caller. Use that URI for
+`open_stream`. Once paired, use the public `client.address` to reconnect.
+Configure UDP and TCP relays separately. Use `relay_only=True` to suppress direct upgrades.
 
 Inspect the active path with `status = await client.peer_status(stream.peer_id)`.
 For a connected peer, `status.transport` is `direct`, `relay-udp` or `relay-tcp`.

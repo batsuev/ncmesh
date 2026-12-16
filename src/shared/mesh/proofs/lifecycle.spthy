@@ -75,7 +75,7 @@ rule Loophole_Volatile_Floor_Reboot:
 // --------------- persistent-PK M1 admission & session slot establishment
 
 rule Initiator_Send_Signed_M1:
-  let header = <'mesh_session_r1', idA, idB, ~seq, ~na>
+  let header = <'mesh_session_r2', idA, idB, ~seq, ~na>
       sig0   = sign(<'initiation', h(header)>, skA)
       m1     = <header, sig0>
   in
@@ -88,7 +88,7 @@ rule Initiator_Send_Signed_M1:
 // Responder verifies M1 under A's persistent public key and checks `seq >= floor`
 // in durable epoch `'ep0'` (surviving all durable restarts and session closes).
 rule Responder_Admit_M1:
-  let header = <'mesh_session_r1', idA, idB, seq, na>
+  let header = <'mesh_session_r2', idA, idB, seq, na>
       m1     = <header, sig0>
   in
   [ !Ltk(idB, skB), !Pin(idA, vkA), In(<'m1', m1>) ]
@@ -101,7 +101,7 @@ rule Responder_Admit_M1:
 // After a buggy volatile reboot (`Loophole_Volatile_Floor_Reboot`), responder's
 // wiped floor admits in `'ep1'` with no memory of `'ep0'`.
 rule Responder_Admit_M1_Volatile_Epoch:
-  let header = <'mesh_session_r1', idA, idB, seq, na>
+  let header = <'mesh_session_r2', idA, idB, seq, na>
       m1     = <header, sig0>
   in
   [ !Ltk(idB, skB)

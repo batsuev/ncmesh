@@ -60,15 +60,80 @@ type Event struct {
 }
 
 // Events delivers lifecycle changes and best-effort datagrams. A full buffer
-// drops new events so an idle consumer cannot block streams or session timers.
+// drops messages, so an idle consumer cannot block streams or session timers.
+// Each peer's last close and the connection or migration after it wait for
+// room. Earlier changes for that peer are merged into them.
 func (e *Endpoint) Events() <-chan Event { return e.events }
 func (e *Endpoint) emit(p *peer, kind EventKind, data []byte, reason byte) {
 	if e.closed {
 		return
 	}
-	select {
-	case e.events <- Event{kind, e.status(p), data, reason}:
+	event := Event{kind, e.status(p), data, reason}
+	e.flushEvents()
+	// Nothing may overtake a waiting session boundary.
+	if len(e.unsent) == 0 && e.offer(event) || kind == MessageReceived {
+		return
+	}
+	i := slices.IndexFunc(e.unsent, func(w unsentEvents) bool { return w.id == p.id })
+	if i < 0 {
+		// Peers can be forgotten after a close. At the limit, at least one
+		// entry belongs to such a peer, because p itself has none.
+		if len(e.unsent) >= e.maxPeers {
+			if old := slices.IndexFunc(e.unsent, func(w unsentEvents) bool { return e.peers[w.id] == nil }); old >= 0 {
+				e.unsent = slices.Delete(e.unsent, old, old+1)
+			}
+		}
+		i = len(e.unsent)
+		e.unsent = append(e.unsent, unsentEvents{id: p.id})
+	}
+	e.unsent[i].add(event)
+}
+
+// unsentEvents holds the lifecycle changes of one peer that did not fit in
+// the event buffer: its last close, then what followed it.
+type unsentEvents struct {
+	id           ID
+	closed, then *Event
+}
+
+func (w *unsentEvents) add(event Event) {
+	switch {
+	case event.Kind == PeerClosed:
+		w.closed, w.then = &event, nil
+	case event.Kind == PeerMigrated && w.then != nil:
+		// Report an unseen connection once, on its current route.
+		event.Kind = w.then.Kind
+		w.then = &event
 	default:
+		w.then = &event
+	}
+}
+
+func (e *Endpoint) offer(event Event) bool {
+	select {
+	case e.events <- event:
+		return true
+	default:
+		return false
+	}
+}
+
+// flushEvents runs on every tick and before each new event, with e.mu held.
+func (e *Endpoint) flushEvents() {
+	if e.closed {
+		return
+	}
+	for len(e.unsent) > 0 {
+		w := &e.unsent[0]
+		for _, next := range []**Event{&w.closed, &w.then} {
+			if *next != nil {
+				if !e.offer(**next) {
+					return
+				}
+				*next = nil
+			}
+		}
+		e.unsent = slices.Delete(e.unsent, 0, 1)
 	}
 }
 

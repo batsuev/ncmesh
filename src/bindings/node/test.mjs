@@ -115,18 +115,15 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
       includeRelays: true,
     });
     assert.equal(invite.hasInvite, true);
-    assert.ok(invite.uri.startsWith(`ncmesh://${station.nodeId}`));
-    assert.ok(invite.cleanUri.startsWith(`ncmesh://${station.nodeId}`));
-    assert.ok(!invite.cleanUri.includes('invite='));
-
-    // Strip LAN direct hint from query so traffic strictly traverses the UDP relay.
-    const queryNoDirect = invite.uri
-      .split('?')[1]
-      .split('&')
-      .filter((kv) => !kv.startsWith('direct='))
-      .join('&');
-    assert.ok(queryNoDirect.includes('relay=localhost:'));
-    const relayOnlyUri = `ncmesh://${station.nodeId}?${queryNoDirect}`;
+    const privateShare = invite.uri.slice('ncmesh://'.length).split(/[@?#]/)[0];
+    assert.equal(privateShare.length, 4196);
+    assert.equal(parseAddress(invite.uri).nodeId, station.nodeId);
+    assert.equal(parseAddress(invite.cleanUri).hasInvite, false);
+    assert.ok(!invite.cleanUri.includes(privateShare));
+    assert.deepEqual(invite.relays, [relay.listenAddr.replace('127.0.0.1:', 'localhost:')]);
+    assert.throws(() => parseAddress(`ncmesh://${privateShare}?relay=bad`), (err) => !String(err).includes(privateShare));
+    // Use the advertised DNS relay without forwarding any LAN candidates.
+    const relayOnlyUri = `ncmesh://${privateShare}?relay=${invite.relays[0]}#rover-beta`;
 
     cockpit = await MeshClient.start({
       stateDir: path.join(tmpDir, 'cockpit-mesh'),
@@ -142,7 +139,7 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
     });
     assert.equal(tunnel.nodeId, station.nodeId);
     assert.equal(tunnel.label, `rover-beta#${station.info.shortPrefix}`);
-    assert.ok(!tunnel.cleanUri.includes('invite='));
+    assert.equal(parseAddress(tunnel.cleanUri).hasInvite, false);
     assert.ok(tunnel.wsUrl.startsWith('ws://127.0.0.1:'));
     assert.ok(tunnel.wsUrl.endsWith('/api'));
     assert.ok(tunnel.normfsListenAddr !== null);
@@ -187,5 +184,17 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
     if (station) await station.close();
     await relay.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('stopping a local relay releases its UDP port before resolving', async () => {
+  const relay = await startLocalRelay('127.0.0.1:0');
+  assert.deepEqual(await relay.stop(), { stopped: true });
+  const replacement = await startLocalRelay(relay.listenAddr);
+  try {
+    assert.deepEqual(await relay.stop(), { stopped: false });
+    assert.equal(replacement.listenAddr, relay.listenAddr);
+  } finally {
+    await replacement.stop();
   }
 });

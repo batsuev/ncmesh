@@ -1,0 +1,74 @@
+//! Resource and retry policies for relay sockets and federation.
+use std::time::Duration;
+
+pub(crate) const fn socket_retry_delay() -> Duration {
+    Duration::from_millis(100)
+}
+
+pub(crate) struct Federation;
+
+impl Federation {
+    // At 100 ms per tick, 8192 records refresh within 25.6 s of a 35 s lifetime.
+    pub(crate) const fn presence_batch() -> usize {
+        32
+    }
+    pub(crate) const fn bind_reserve() -> usize {
+        4
+    }
+    pub(crate) const fn query_batch() -> usize {
+        4
+    }
+    pub(crate) const fn queries_per_neighbor() -> usize {
+        Self::query_batch() / 2
+    }
+    pub(crate) const fn outbox_capacity() -> usize {
+        2048
+    }
+    pub(crate) const fn bulk_limit() -> usize {
+        Self::outbox_capacity() - 64
+    }
+    pub(crate) const fn replay_width() -> u64 {
+        256
+    }
+    pub(crate) const fn target_cooldown_ms() -> u64 {
+        60_000
+    }
+    pub(crate) const fn max_failed_dials() -> u8 {
+        8
+    }
+    pub(crate) const fn max_cooldowns(target_limit: usize) -> usize {
+        target_limit * 16
+    }
+    pub(crate) const fn per_neighbor_share(limit: usize) -> usize {
+        limit / 4
+    }
+    pub(crate) const fn pending_per_source() -> usize {
+        4
+    }
+    // At 24 verified handshakes per second from strangers and 24 from known
+    // addresses, the oldest entry survives over 5 s.
+    pub(crate) const fn pending_neighbors() -> usize {
+        256
+    }
+    pub(crate) const fn auth_per_source() -> usize {
+        4
+    }
+    pub(crate) const fn pongs_per_neighbor() -> usize {
+        8
+    }
+    pub(crate) const fn queries_per_second() -> usize {
+        32
+    }
+    pub(crate) const fn ping_interval_ms() -> u64 {
+        2_000
+    }
+    pub(crate) const fn neighbor_timeout_ms(tcp: bool) -> u64 {
+        // TCP needs a fresh connection after losing the route. UDP can
+        // resume on the same socket, so retain its longer grace period.
+        if tcp {
+            3 * Self::ping_interval_ms()
+        } else {
+            18_000
+        }
+    }
+}

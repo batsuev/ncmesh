@@ -1,7 +1,6 @@
 package ncmesh
 
 import (
-	"crypto/hmac"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -21,8 +20,11 @@ func (e *Endpoint) ShareableAddress(includeEndpoints bool) string {
 	return e.share(includeEndpoints, nil)
 }
 
-func (e *Endpoint) share(include bool, secret []byte) string {
+func (e *Endpoint) share(include bool, share []byte) string {
 	address := e.Address()
+	if share != nil {
+		address = "ncmesh://" + base64.RawURLEncoding.EncodeToString(share)
+	}
 	var params []string
 	if include {
 		for t := range e.names {
@@ -33,9 +35,6 @@ func (e *Endpoint) share(include bool, secret []byte) string {
 				params = append(params, "direct="+ap.String())
 			}
 		}
-	}
-	if len(secret) > 0 {
-		params = append(params, "invite="+base64.RawURLEncoding.EncodeToString(secret))
 	}
 	if len(params) > 0 {
 		sort.Strings(params)
@@ -48,6 +47,7 @@ func (e *Endpoint) share(include bool, secret []byte) string {
 }
 
 type destination struct {
+	contact *contact
 	id      ID
 	targets targets
 	secret  []byte
@@ -59,15 +59,25 @@ func parseDestination(address string, direct []string) (destination, error) {
 	raw, fragment, _ := strings.Cut(strings.TrimSpace(address), "#")
 	base, query, _ := strings.Cut(raw, "?")
 	authority, relay, at := strings.Cut(strings.TrimRight(base, "/"), "@")
-	id := strings.TrimPrefix(strings.TrimPrefix(authority, "ncmesh://"), "mesh://")
-	buf, err := base64.RawURLEncoding.Strict().DecodeString(id)
-	if len(id) == 96 {
-		buf, err = hex.DecodeString(id)
+	id := strings.TrimPrefix(authority, "ncmesh://")
+	var err error
+	if len(id) == shareChars {
+		if err = d.readShare(id); err != nil {
+			return d, err
+		}
+	} else {
+		if len(id) > 96 {
+			return d, errors.New("invalid peer ID")
+		}
+		buf, err := base64.RawURLEncoding.Strict().DecodeString(id)
+		if len(id) == 96 {
+			buf, err = hex.DecodeString(id)
+		}
+		if err != nil || len(buf) != 48 || ID(buf) == (ID{}) {
+			return d, errors.New("invalid peer ID")
+		}
+		d.id = ID(buf)
 	}
-	if err != nil || len(buf) != 48 || ID(buf) == (ID{}) {
-		return d, errors.New("invalid peer ID")
-	}
-	d.id = ID(buf)
 	d.targets = targets{}
 	if at {
 		if err = d.targets.add(relay, "relay"); err != nil {
@@ -88,21 +98,12 @@ func parseDestination(address string, direct []string) (destination, error) {
 			return d, errors.New("malformed peer address")
 		}
 		switch k {
-		case "invite", "token":
-			if d.secret != nil {
-				return d, errors.New("duplicate invite")
-			}
-			d.secret, err = base64.RawURLEncoding.Strict().DecodeString(strings.TrimRight(v, "="))
-			if err != nil || len(d.secret) != 32 {
-				return d, errors.New("invalid invite")
-			}
-		case "relay", "tcp", "direct", "lan":
-			if k == "lan" {
-				k = "direct"
-			}
+		case "relay", "tcp", "direct":
 			if err = d.targets.add(v, k); err != nil {
 				return d, err
 			}
+		default:
+			return d, errors.New("unknown peer address parameter")
 		}
 	}
 	if fragment != "" {
@@ -112,9 +113,8 @@ func parseDestination(address string, direct []string) (destination, error) {
 }
 
 type invite struct {
-	secret []byte
-	until  time.Time
-	once   bool
+	until time.Time
+	once  bool
 }
 
 // CreateInvite authorizes a new peer until expiry. A single-use invite is
@@ -125,35 +125,20 @@ func (e *Endpoint) CreateInvite(ttl time.Duration, singleUse, includeEndpoints b
 	if e.closed {
 		return "", net.ErrClosed
 	}
-	e.expireInvites(time.Now())
-	if ttl <= 0 || len(e.invites) >= 64 {
-		return "", errors.New("invalid invite lifetime or too many live invites")
+	e.expireInvite(time.Now())
+	if ttl <= 0 || e.activeInvite != nil {
+		return "", errors.New("invalid lifetime or private address already active")
 	}
-	v := &invite{random(32), time.Now().Add(ttl), singleUse}
-	e.invites[v] = true
-	return e.share(includeEndpoints, v.secret), nil
+	raw := privateAddress(e.local.public, e.local.dk.EncapsulationKey().Bytes())
+	defer clear(raw)
+	e.activeInvite = &invite{until: time.Now().Add(ttl), once: singleUse}
+	return e.share(includeEndpoints, raw), nil
 }
 
-func (e *Endpoint) expireInvites(now time.Time) {
-	for v := range e.invites {
-		if !now.Before(v.until) {
-			delete(e.invites, v)
-			clear(v.secret)
-		}
+func (e *Endpoint) expireInvite(now time.Time) {
+	if v := e.activeInvite; v != nil && !now.Before(v.until) {
+		e.activeInvite = nil
 	}
-}
-
-func inviteTag(secret, nonce, sender, target []byte) []byte {
-	return mac(secret, tuple([]byte("mesh-invite-r1"), nonce, sender, target))
-}
-
-func (e *Endpoint) matchInvite(tag, nonce, sender []byte) *invite {
-	for v := range e.invites {
-		if time.Now().Before(v.until) && hmac.Equal(tag, inviteTag(v.secret, nonce, sender, e.local.id[:])) {
-			return v
-		}
-	}
-	return nil
 }
 
 // Addresses advertised by another machine must not direct local probes

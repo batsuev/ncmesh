@@ -31,11 +31,11 @@ pub const MESH_DATA_HEADER_SIZE: usize = 19;
 pub const MESH_SESSION_RECORDS: u64 = 16_777_216;
 pub const MESH_REPLAY_WIDTH: usize = 1024;
 
-pub const MESH_M1_SIZE: usize = 4749;
+pub const MESH_M1_SIZE: usize = 3562;
 pub const MESH_M2_SIZE: usize = 4537;
 pub const MESH_M3_SIZE: usize = 3425;
 pub const MESH_M4_SIZE: usize = 112;
-pub const MESH_TRANSCRIPT_SIZE: usize = 12619;
+pub const MESH_TRANSCRIPT_SIZE: usize = 11432;
 
 pub const MESH_PATH_MAX_SIZE: usize = 168;
 pub const MESH_RELAY_LABEL_MAX: usize = 64;
@@ -82,12 +82,12 @@ pub const MESH_RELAY_PKT_COST: u32 = 1_000;
 pub const MESH_ENROLL_KIND_PROBE: u8 = 1;
 pub const MESH_ENROLL_KIND_COOKIE: u8 = 2;
 pub const MESH_ENROLL_KIND_PUSH: u8 = 3;
-pub const MESH_ENROLL_KIND_REPLY: u8 = 4;
 pub const MESH_ENROLL_NONCE_SIZE: usize = 16;
 pub const MESH_ENROLL_HELLO_SIZE: usize = 182;
-pub const MESH_ENROLL_PART_SIZE: usize = 976;
-pub const MESH_ENROLL_PUSH_SIZE: usize = 1163;
-pub const MESH_ENROLL_REPLY_SIZE: usize = 1103;
+pub const MESH_INTRO_SIZE: usize = 4240;
+pub const MESH_INTRO_PARTS: usize = 5;
+pub const MESH_INTRO_PART_SIZE: usize = MESH_INTRO_SIZE / MESH_INTRO_PARTS;
+pub const MESH_INTRO_PUSH_SIZE: usize = 1035;
 pub const MESH_INVITE_SECRET_SIZE: usize = 32;
 
 pub const MESH_STREAM_HEADER_SIZE: usize = 40;
@@ -143,6 +143,7 @@ pub struct mesh_pair {
     pub a_id: [u8; MESH_ID_SIZE],
     pub b_id: [u8; MESH_ID_SIZE],
     pub local_is_a: u8,
+    pub kem: [u8; 2400],
 }
 
 #[repr(C)]
@@ -227,7 +228,7 @@ pub struct mesh_assembly {
     pub na: [u8; MESH_NONCE_SIZE],
     pub commitment: [u8; MESH_HASH_SIZE],
     pub deadline: u64,
-    pub data: [u8; MESH_M1_SIZE],
+    pub data: [u8; MESH_M2_SIZE],
 }
 
 #[repr(C)]
@@ -434,6 +435,7 @@ pub struct mesh_relay {
 
 unsafe extern "C" {
     #[cfg(test)]
+    pub fn mesh_ffi_state_layout(index: usize) -> usize;
     pub fn mesh_ffi_control_layout(index: usize) -> usize;
     pub fn mesh_crypto_wipe(p: *mut u8, n: u32);
     pub fn mesh_crypto_equal(a: *const u8, b: *const u8, n: u32) -> i32;
@@ -458,6 +460,7 @@ unsafe extern "C" {
         len: u32,
         sig: *const u8,
     ) -> mesh_status;
+    pub fn mesh_crypto_kem_identity(ek: *mut u8, dk: *mut u8, root: *const u8) -> mesh_status;
     pub fn mesh_crypto_kem_keygen(ek: *mut u8, dk: *mut u8) -> mesh_status;
     pub fn mesh_crypto_kem_encaps(ct: *mut u8, ss: *mut u8, ek: *const u8) -> mesh_status;
     pub fn mesh_crypto_kem_decaps(ss: *mut u8, ct: *const u8, dk: *const u8) -> mesh_status;
@@ -526,6 +529,8 @@ unsafe extern "C" {
         seed: *const u8,
         local_pk: *const u8,
         peer_pk: *const u8,
+        local_dk: *const u8,
+        peer_ek: *const u8,
         floor: u64,
     ) -> mesh_status;
 
@@ -813,19 +818,41 @@ unsafe extern "C" {
         now: u64,
     ) -> mesh_status;
 
-    pub fn mesh_enroll_push_encode(
+    pub fn mesh_intro_seal(
+        out: *mut u8,
+        ek: *const u8,
+        nonce: *const u8,
+        sender: *const u8,
+        target: *const u8,
+        pk: *const u8,
+    ) -> i32;
+    pub fn mesh_intro_open(
+        pk: *mut u8,
+        dk: *const u8,
+        nonce: *const u8,
+        sender: *const u8,
+        target: *const u8,
+        sealed: *const u8,
+    ) -> i32;
+    pub fn mesh_intro_tag(
+        tag: *mut u8,
+        secret: *const u8,
+        nonce: *const u8,
+        sender: *const u8,
+        target: *const u8,
+        part: u8,
+        chunk: *const u8,
+    );
+    pub fn mesh_intro_push(
         out: *mut u8,
         part: u8,
-        cookie_pkt: *const u8,
-        cookie_len: u32,
-        sender_id: *const u8,
-        target_id: *const u8,
+        cookie: *const u8,
+        sender: *const u8,
+        target: *const u8,
         nonce: *const u8,
-        sender_pk: *const u8,
-        has_invite: u8,
-        invite_secret: *const u8,
-    ) -> mesh_status;
-
+        sealed: *const u8,
+        secret: *const u8,
+    ) -> i32;
     pub fn mesh_enroll_push_verify(
         k: *const mesh_cookie_keys,
         d: *const u8,
@@ -836,38 +863,10 @@ unsafe extern "C" {
         path_len: u32,
         now: u64,
         part_out: *mut u8,
-        has_invite_out: *mut u8,
         nonce_out: *mut u8,
         sender_id_out: *mut u8,
         invite_tag_out: *mut u8,
-        pk_part_out: *mut u8,
-    ) -> mesh_status;
-
-    pub fn mesh_enroll_invite_check(
-        invite_secret: *const u8,
-        nonce: *const u8,
-        sender_id: *const u8,
-        local_id: *const u8,
-        invite_tag: *const u8,
-    ) -> mesh_status;
-
-    pub fn mesh_enroll_reply_encode(
-        out: *mut u8,
-        part: u8,
-        nonce: *const u8,
-        local_id: *const u8,
-        recipient_id: *const u8,
-        local_pk: *const u8,
-    ) -> mesh_status;
-
-    pub fn mesh_enroll_reply_decode(
-        d: *const u8,
-        len: u32,
-        expected_nonce: *const u8,
-        expected_sender_id: *const u8,
-        local_id: *const u8,
-        part_out: *mut u8,
-        pk_part_out: *mut u8,
+        chunk_out: *mut u8,
     ) -> mesh_status;
 
     pub fn mesh_enroll_key_check(

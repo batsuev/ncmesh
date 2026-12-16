@@ -78,7 +78,7 @@ uint16_t mesh_flight_length(uint8_t flight)
 {
     switch (flight) {
     case 1:
-        return 4749;
+        return 3562;
     case 2:
         return 4537;
     case 3:

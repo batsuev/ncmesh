@@ -4999,3 +4999,354 @@ func (s *Query) XXX_PbContentSize() int {
 
 	return size
 }
+
+const (
+	wirePrivateAddress_Version gremlin.ProtoWireNumber = 1
+	wirePrivateAddress_Content gremlin.ProtoWireNumber = 2
+)
+
+type PrivateAddressReader struct {
+	buf *gremlin.Reader
+
+	dataVersion uint32
+	dataContent []byte
+
+	offsetVersion int
+	offsetContent int
+
+	parsedVersion bool
+	parsedContent bool
+}
+
+func NewPrivateAddressReader() *PrivateAddressReader {
+	return &PrivateAddressReader{}
+}
+
+func (m *PrivateAddressReader) GetVersion() uint32 {
+	if m == nil {
+		return 0
+	}
+	return m.readVersion()
+}
+
+func (m *PrivateAddressReader) readVersion() uint32 {
+	if m.parsedVersion {
+		return m.dataVersion
+	}
+	wOffset := m.offsetVersion
+
+	var entry uint32
+	if wOffset > 0 {
+		entry = m.buf.ReadUint32(wOffset)
+	}
+
+	m.dataVersion = entry
+	m.parsedVersion = true
+	return entry
+}
+
+func (m *PrivateAddressReader) GetContent() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readContent()
+}
+
+func (m *PrivateAddressReader) readContent() []byte {
+	if m.parsedContent {
+		return m.dataContent
+	}
+	wOffset := m.offsetContent
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataContent = entry
+	m.parsedContent = true
+	return entry
+}
+
+func (m *PrivateAddressReader) Unmarshal(data []byte) error {
+	m.buf = gremlin.NewReader(data)
+	offset := 0
+	for m.buf.HasNext(offset, 0) {
+		tag, wire, tagSize, err := m.buf.ReadTagAt(offset)
+		if err != nil {
+			return err
+		}
+
+		offset += tagSize
+		switch tag {
+		case wirePrivateAddress_Version:
+			m.offsetVersion = offset
+		case wirePrivateAddress_Content:
+			m.offsetContent = offset
+		}
+
+		offset, err = m.buf.SkipData(offset, wire)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *PrivateAddressReader) ToStruct() *PrivateAddress {
+	if m == nil {
+		return nil
+	}
+	res := &PrivateAddress{}
+	res.Version = m.GetVersion()
+	res.Content = m.GetContent()
+
+	return res
+}
+
+func (s *PrivateAddressReader) SourceBytes() []byte {
+	if s == nil {
+		return nil
+	}
+	return s.buf.Bytes()
+}
+
+type PrivateAddress struct {
+	Version uint32 `json:"version,omitempty"`
+	Content []byte `json:"content,omitempty"`
+}
+
+func (s *PrivateAddress) Marshal() []byte {
+	if s == nil {
+		return nil
+	}
+	size := s.XXX_PbContentSize()
+	if size == 0 {
+		return nil
+	}
+	res := gremlin.NewWriter(size)
+	s.MarshalTo(res)
+	return res.Bytes()
+}
+
+func (s *PrivateAddress) MarshalTo(res *gremlin.Writer) {
+	if s == nil {
+		return
+	}
+
+	if s.Version != 0 {
+		res.AppendUint32(wirePrivateAddress_Version, s.Version)
+	}
+	if len(s.Content) != 0 {
+		res.AppendBytes(wirePrivateAddress_Content, s.Content)
+	}
+}
+
+func (s *PrivateAddress) Copy() *PrivateAddress {
+	if s == nil {
+		return nil
+	}
+	res := &PrivateAddress{}
+	res.Version = s.Version
+	res.Content = s.Content
+
+	return res
+}
+
+func (s *PrivateAddress) XXX_PbContentSize() int {
+	if s == nil {
+		return 0
+	}
+	var size = 0
+
+	if s.Version != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeTag(wirePrivateAddress_Version) + gremlin.SizeUint32(s.Version)
+		size += entrySize
+	}
+
+	if len(s.Content) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Content)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wirePrivateAddress_Content)
+		size += entrySize
+	}
+
+	return size
+}
+
+const (
+	wireContactKeys_VerificationKey  gremlin.ProtoWireNumber = 1
+	wireContactKeys_EncapsulationKey gremlin.ProtoWireNumber = 2
+)
+
+type ContactKeysReader struct {
+	buf *gremlin.Reader
+
+	dataVerificationKey  []byte
+	dataEncapsulationKey []byte
+
+	offsetVerificationKey  int
+	offsetEncapsulationKey int
+
+	parsedVerificationKey  bool
+	parsedEncapsulationKey bool
+}
+
+func NewContactKeysReader() *ContactKeysReader {
+	return &ContactKeysReader{}
+}
+
+func (m *ContactKeysReader) GetVerificationKey() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readVerificationKey()
+}
+
+func (m *ContactKeysReader) readVerificationKey() []byte {
+	if m.parsedVerificationKey {
+		return m.dataVerificationKey
+	}
+	wOffset := m.offsetVerificationKey
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataVerificationKey = entry
+	m.parsedVerificationKey = true
+	return entry
+}
+
+func (m *ContactKeysReader) GetEncapsulationKey() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readEncapsulationKey()
+}
+
+func (m *ContactKeysReader) readEncapsulationKey() []byte {
+	if m.parsedEncapsulationKey {
+		return m.dataEncapsulationKey
+	}
+	wOffset := m.offsetEncapsulationKey
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataEncapsulationKey = entry
+	m.parsedEncapsulationKey = true
+	return entry
+}
+
+func (m *ContactKeysReader) Unmarshal(data []byte) error {
+	m.buf = gremlin.NewReader(data)
+	offset := 0
+	for m.buf.HasNext(offset, 0) {
+		tag, wire, tagSize, err := m.buf.ReadTagAt(offset)
+		if err != nil {
+			return err
+		}
+
+		offset += tagSize
+		switch tag {
+		case wireContactKeys_VerificationKey:
+			m.offsetVerificationKey = offset
+		case wireContactKeys_EncapsulationKey:
+			m.offsetEncapsulationKey = offset
+		}
+
+		offset, err = m.buf.SkipData(offset, wire)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *ContactKeysReader) ToStruct() *ContactKeys {
+	if m == nil {
+		return nil
+	}
+	res := &ContactKeys{}
+	res.VerificationKey = m.GetVerificationKey()
+	res.EncapsulationKey = m.GetEncapsulationKey()
+
+	return res
+}
+
+func (s *ContactKeysReader) SourceBytes() []byte {
+	if s == nil {
+		return nil
+	}
+	return s.buf.Bytes()
+}
+
+type ContactKeys struct {
+	VerificationKey  []byte `json:"verification_key,omitempty"`
+	EncapsulationKey []byte `json:"encapsulation_key,omitempty"`
+}
+
+func (s *ContactKeys) Marshal() []byte {
+	if s == nil {
+		return nil
+	}
+	size := s.XXX_PbContentSize()
+	if size == 0 {
+		return nil
+	}
+	res := gremlin.NewWriter(size)
+	s.MarshalTo(res)
+	return res.Bytes()
+}
+
+func (s *ContactKeys) MarshalTo(res *gremlin.Writer) {
+	if s == nil {
+		return
+	}
+
+	if len(s.VerificationKey) != 0 {
+		res.AppendBytes(wireContactKeys_VerificationKey, s.VerificationKey)
+	}
+	if len(s.EncapsulationKey) != 0 {
+		res.AppendBytes(wireContactKeys_EncapsulationKey, s.EncapsulationKey)
+	}
+}
+
+func (s *ContactKeys) Copy() *ContactKeys {
+	if s == nil {
+		return nil
+	}
+	res := &ContactKeys{}
+	res.VerificationKey = s.VerificationKey
+	res.EncapsulationKey = s.EncapsulationKey
+
+	return res
+}
+
+func (s *ContactKeys) XXX_PbContentSize() int {
+	if s == nil {
+		return 0
+	}
+	var size = 0
+
+	if len(s.VerificationKey) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.VerificationKey)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireContactKeys_VerificationKey)
+		size += entrySize
+	}
+
+	if len(s.EncapsulationKey) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.EncapsulationKey)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireContactKeys_EncapsulationKey)
+		size += entrySize
+	}
+
+	return size
+}

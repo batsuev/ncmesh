@@ -376,7 +376,6 @@ class Initiation:
     responder: typing.Optional[bytes] = None
     sequence: int = 0
     nonce: typing.Optional[bytes] = None
-    encapsulation_key: typing.Optional[bytes] = None
 
     def calc_protobuf_size(self) -> int:
         res = 0
@@ -400,10 +399,6 @@ class Initiation:
             res += 9
         if self.nonce is not None and len(self.nonce) > 0:
             bytes_len = len(self.nonce)
-            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
-            res += 1 + bytes_len_size + bytes_len
-        if self.encapsulation_key is not None and len(self.encapsulation_key) > 0:
-            bytes_len = len(self.encapsulation_key)
             bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
             res += 1 + bytes_len_size + bytes_len
         return res
@@ -430,8 +425,6 @@ class Initiation:
             target.append_fixed64(b')', self.sequence)
         if self.nonce is not None and len(self.nonce) > 0:
             target.append_bytes(b'2', self.nonce)
-        if self.encapsulation_key is not None and len(self.encapsulation_key) > 0:
-            target.append_bytes(b':', self.encapsulation_key)
 
 
 class InitiationReader:
@@ -442,7 +435,6 @@ class InitiationReader:
         self._responder: typing.Optional[memoryview] = None
         self._sequence: int = 0
         self._nonce: typing.Optional[memoryview] = None
-        self._encapsulation_key: typing.Optional[memoryview] = None
 
         if not src:
             return
@@ -476,10 +468,6 @@ class InitiationReader:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
                     self._nonce = result.value
-                case 7:
-                    result = self._buf.read_bytes_view(offset)
-                    offset += result.size
-                    self._encapsulation_key = result.value
                 case _:
                     offset = self._buf.skip_data(offset, tag.wire)
 
@@ -500,9 +488,6 @@ class InitiationReader:
 
     def get_nonce(self) -> memoryview:
         return self._nonce if self._nonce is not None else memoryview(b'')
-
-    def get_encapsulation_key(self) -> memoryview:
-        return self._encapsulation_key if self._encapsulation_key is not None else memoryview(b'')
 
 
 @dataclasses.dataclass

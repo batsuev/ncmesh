@@ -4,7 +4,9 @@ use std::time::Duration;
 use tokio::process::Command;
 
 fn node() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mesh-node"));
+    let node = std::env::var_os("NCMESH_TEST_NODE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_mesh-node").into());
+    let mut cmd = Command::new(node);
     cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -22,6 +24,8 @@ async fn receive_only_goal_exits_while_sender_keeps_sending() {
             node()
                 .args(["keygen", "--state-dir"])
                 .arg(state)
+                .arg("--out-contact")
+                .arg(state.join("identity.contact"))
                 .status()
                 .await
                 .unwrap()
@@ -34,10 +38,10 @@ async fn receive_only_goal_exits_while_sender_keeps_sending() {
             .arg(&states[i])
             .arg("--listen")
             .arg(addresses[i].to_string())
-            .args(["--no-default-relays", "--peer"])
+            .arg("--peer")
             .arg(format!(
                 "{}@{}",
-                states[1 - i].join("identity.pub").display(),
+                states[1 - i].join("identity.contact").display(),
                 addresses[1 - i]
             ));
         cmd

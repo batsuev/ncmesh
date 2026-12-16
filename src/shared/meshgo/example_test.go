@@ -23,7 +23,6 @@ func ExampleEndpoint() {
 	defer client.Close()
 	server, err := ncmesh.Open(ncmesh.Config{
 		StateDir: root + "/server", Listen: "127.0.0.1:0",
-		AllowPeers: []ncmesh.ID{client.ID()},
 	})
 	if err != nil {
 		panic(err)
@@ -37,7 +36,11 @@ func ExampleEndpoint() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	context.AfterFunc(ctx, func() { listener.Close() })
-	out, err := client.Dial(ctx, server.Address(), 17, server.LocalAddr().String())
+	share, err := server.CreateInvite(time.Minute, true, false)
+	if err != nil {
+		panic(err)
+	}
+	out, err := client.Dial(ctx, share, 17, server.LocalAddr().String())
 	if err != nil {
 		panic(err)
 	}

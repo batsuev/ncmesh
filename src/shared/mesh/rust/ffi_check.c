@@ -24,6 +24,19 @@ _Static_assert(sizeof(mesh_status) == sizeof(int32_t) &&
                _Alignof(mesh_status) == _Alignof(int32_t) &&
                MESH_OK == 0 && MESH_REJECT == 1, "mesh_status ABI");
 
+size_t mesh_ffi_state_layout(size_t index)
+{
+    static const size_t layout[] = {
+        sizeof(mesh_cookie_keys), _Alignof(mesh_cookie_keys),
+        sizeof(mesh_rate_bucket), _Alignof(mesh_rate_bucket),
+        sizeof(mesh_send), _Alignof(mesh_send),
+        sizeof(mesh_verify), _Alignof(mesh_verify),
+        sizeof(mesh_slot), _Alignof(mesh_slot),
+        sizeof(mesh_session), _Alignof(mesh_session),
+    };
+    return index < sizeof layout / sizeof *layout ? layout[index] : SIZE_MAX;
+}
+
 size_t mesh_ffi_control_layout(size_t index)
 {
     return index < sizeof mesh_control_layout / sizeof *mesh_control_layout
@@ -53,10 +66,18 @@ _Static_assert(_Generic(&mesh_rate_bucket_take,
 size_t mesh_ffi_sizeof_path(void) { return sizeof(mesh_path); }
 size_t mesh_ffi_alignof_path(void) { return _Alignof(mesh_path); }
 
+_Static_assert(MESH_M1_SIZE == 3562 && MESH_HEADER_SIZE == 237 && MESH_TRANSCRIPT_SIZE == 11432,
+               "pinned handshake ABI");
+_Static_assert(_Generic(&mesh_link_init,
+    mesh_status (*)(mesh_link *, const uint8_t *, const uint8_t *, const uint8_t *,
+                    const uint8_t *, const uint8_t *, uint64_t): 1, default: 0), "link keys ABI");
+
 /* Largest M1 fragment includes the cookie and a nonzero index. */
 _Static_assert(MESH_FLIGHT_CHUNK + 154 <= MESH_RELAY_TRUNK_MAX_INNER, "handshake trunk MTU");
-_Static_assert(2 * MESH_ENROLL_PART_SIZE == MESH_PK_SIZE, "v0 signing key geometry");
-_Static_assert(MESH_ENROLL_PUSH_SIZE <= MESH_RELAY_TRUNK_MAX_INNER, "enrollment trunk MTU");
+_Static_assert(MESH_INTRO_SIZE == 4240 && MESH_INTRO_PART_SIZE == 848 &&
+               MESH_INTRO_PUSH_SIZE == 1035, "sealed introduction ABI");
+_Static_assert(MESH_INTRO_PARTS * MESH_INTRO_PART_SIZE == MESH_INTRO_SIZE, "whole fragments");
+_Static_assert(MESH_INTRO_PUSH_SIZE <= MESH_RELAY_TRUNK_MAX_INNER, "enrollment trunk MTU");
 _Static_assert(MESH_DATA_HEADER_SIZE + MESH_CHUNK + MESH_RECORD_OVERHEAD <=
                    MESH_RELAY_TRUNK_MAX_INNER,
                "record trunk MTU");

@@ -150,7 +150,7 @@ EOF
 esac
 
 echo "[router] READY mode=${MODE} wan=${WAN_IF}(${WAN_IP}) lan=${LAN_IF}(${LAN_IP})"
-touch /tmp/router.ready
+touch /state/router.ready
 
 trap 'exit 0' TERM INT
 while true; do

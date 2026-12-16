@@ -1,10 +1,11 @@
 // Package ncmesh implements encrypted peer-to-peer streams over UDP and relays.
-// It uses the R1 wire protocol without a C runtime or an external daemon.
+// It uses the R2 wire protocol without a C runtime or an external daemon.
 package ncmesh
 
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha512"
 	"encoding/base64"
@@ -15,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -44,7 +46,7 @@ func random(n int) []byte        { b := make([]byte, n); rand.Read(b); return b 
 func hash(data []byte) []byte    { x := sha512.Sum384(data); return x[:] }
 func mac(key, msg []byte) []byte { h := hmac.New(sha512.New384, key); h.Write(msg); return h.Sum(nil) }
 
-// tuple is the R1 transcript encoding E, independent of the protobuf wire format.
+// tuple is the R2 transcript encoding E, independent of the protobuf wire format.
 func tuple(parts ...[]byte) []byte {
 	b := binary.BigEndian.AppendUint16(nil, uint16(len(parts)))
 	for _, p := range parts {
@@ -68,6 +70,8 @@ type credentials struct {
 	id     ID
 	public []byte
 	key    *mldsa65.PrivateKey
+	dk     *mlkem.DecapsulationKey768
+	auth   []byte
 }
 
 func fromSeed(root []byte) credentials {
@@ -77,7 +81,17 @@ func fromSeed(root []byte) credentials {
 	defer clear(seed)
 	pk, sk := mldsa65.NewKeyFromSeed((*[32]byte)(seed))
 	raw := pk.Bytes()
-	return credentials{identity(raw), raw, sk}
+	mac512 := hmac.New(sha512.New, root)
+	mac512.Write([]byte("mesh.encryption.mlkem768.v1"))
+	kemSeed := mac512.Sum(nil)
+	defer clear(kemSeed)
+	dk, err := mlkem.NewDecapsulationKey768(kemSeed)
+	if err != nil {
+		panic("fixed ML-KEM seed length")
+	}
+	share := privateAddress(raw, dk.EncapsulationKey().Bytes())
+	defer clear(share)
+	return credentials{identity(raw), raw, sk, dk, credential(share)}
 }
 
 func (c credentials) sign(label string, digest []byte) ([]byte, error) {
@@ -94,15 +108,25 @@ type store struct {
 	lock *os.File
 }
 
+type directoryKind uint8
+
+const (
+	ownedDir directoryKind = iota
+	externalDir
+)
+
 func openStore(dir, seedDir string) (*store, credentials, error) {
 	var zero credentials
 	if dir == "" {
 		return nil, zero, errors.New("state directory required")
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "peers"), 0700); err != nil {
+	if err := ensureDir(dir, ownedDir); err != nil {
 		return nil, zero, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, ".store.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err := ensureDir(filepath.Join(dir, "peers"), ownedDir); err != nil {
+		return nil, zero, err
+	}
+	f, err := openRegular(filepath.Join(dir, ".store.lock"), os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return nil, zero, err
 	}
@@ -110,15 +134,23 @@ func openStore(dir, seedDir string) (*store, credentials, error) {
 		f.Close()
 		return nil, zero, fmt.Errorf("lock Mesh state: %w", err)
 	}
+	// The store lock excludes every other writer of these directories. Other
+	// stores may still stage a shared seed here, so leave those files.
+	for _, d := range []string{dir, filepath.Join(dir, "peers")} {
+		removeStaged(d, func(name string) bool { return stagedFile.MatchString(name) && !stagedSeed.MatchString(name) })
+	}
 	s := &store{dir, f}
 	if seedDir == "" {
 		seedDir = dir
 	}
-	if err := os.MkdirAll(seedDir, 0700); err != nil {
-		f.Close()
-		return nil, zero, err
+	if seedDir != dir {
+		if err := ensureDir(seedDir, externalDir); err != nil {
+			f.Close()
+			return nil, zero, err
+		}
 	}
-	seed, err := loadSeed(filepath.Join(seedDir, ".crypto_seed"))
+	removeStaleSeeds(seedDir)
+	seed, err := loadSeed(filepath.Join(seedDir, ".crypto_seed"), dir)
 	if err != nil {
 		f.Close()
 		return nil, zero, err
@@ -132,40 +164,117 @@ func openStore(dir, seedDir string) (*store, credentials, error) {
 	return s, local, nil
 }
 
-func loadSeed(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err == nil {
-		root := random(32)
-		if _, err = f.Write(root); err == nil {
-			err = f.Sync()
-		}
-		closeErr := f.Close()
-		if err != nil {
-			return nil, err
-		}
-		if closeErr != nil {
-			return nil, closeErr
-		}
-		return root, syncDir(filepath.Dir(path))
-	}
-	if !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
-	stat, err := os.Lstat(path)
+func openRegular(path string, flags int) (*os.File, error) {
+	f, err := openNoFollow(path, flags)
 	if err != nil {
 		return nil, err
 	}
-	if !stat.Mode().IsRegular() || stat.Size() != 32 {
-		return nil, errors.New("invalid Mesh seed file")
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("expected a regular state file")
 	}
-	f, err = os.Open(path)
+	return f, nil
+}
+
+func loadSeed(path, stateDir string) ([]byte, error) {
+	f, err := openRegular(path, os.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		// Avoid replacing the identity of a signing-only store.
+		if _, statErr := os.Lstat(filepath.Join(stateDir, "identity.seed")); statErr == nil {
+			return nil, errors.New("a standalone signing seed is not a two-key identity")
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
+		if err = publishSeed(path); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		f, err = openRegular(path, os.O_RDONLY)
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if stat.Size() != 32 {
+		return nil, errors.New("invalid Mesh seed file")
+	}
 	seed := make([]byte, 32)
-	_, err = io.ReadFull(f, seed)
-	return seed, err
+	if _, err := io.ReadFull(f, seed); err != nil {
+		clear(seed)
+		return nil, err
+	}
+	return seed, nil
+}
+
+// Staging names used by this package and DurableStore. Both use the same one
+// for seeds, so either can clean up after the other.
+var (
+	stagedFile = regexp.MustCompile(`^\.(mesh-[0-9a-fA-F]+|.+\.[0-9a-fA-F]{16})\.tmp$`)
+	stagedSeed = regexp.MustCompile(`^\.\.crypto_seed\.[0-9a-fA-F]{16}\.tmp$`)
+)
+
+// Remove files left by a crash. The caller must know that no live writer owns
+// a match. Failure is harmless and must not stop the store from opening.
+func removeStaged(dir string, stale func(string) bool) {
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.Type().IsRegular() && stale(e.Name()) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func createSeedTemp(dir string) (*os.File, error) {
+	name := filepath.Join(dir, "..crypto_seed."+hex.EncodeToString(random(8))+".tmp")
+	return openNoFollow(name, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+}
+
+// Publish only a complete file. Another store sharing this directory may
+// already have won, in which case every caller loads the winning seed.
+func publishSeed(path string) error {
+	root := random(32)
+	defer clear(root)
+	if handled, err := publishUnnamed(path, root); handled {
+		return err
+	}
+	return stageSeed(path, root, publishNoReplace)
+}
+
+// Hold the directory lock while the named file exists, so that cleanup by
+// another store cannot remove it before publication.
+func stageSeed(path string, root []byte, publish func(from, to string, locked bool) error) error {
+	dir := filepath.Dir(path)
+	unlock, locked := lockSeedDir(dir, seedLockAttempts())
+	defer unlock()
+	f, err := createSeedTemp(dir)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(root); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = publish(f.Name(), path, locked); err != nil {
+		return err
+	}
+	if err = os.Remove(f.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDir(dir)
 }
 
 // Persist a sequence before sending M1 or answering a verified M1. Use the
@@ -201,7 +310,7 @@ func (s *store) advance(id ID, received uint64) (uint64, error) {
 
 func writeState(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".mesh-*")
+	f, err := createPrivateTemp(dir)
 	if err != nil {
 		return err
 	}

@@ -7,7 +7,7 @@ import "relay.proto";
 import "control.proto";
 
 // One payload per datagram, up to 1,200 bytes. TCP prepends a varint length.
-// Known peers start with probe. New peers exchange signing keys first.
+// Paired peers start with a probe. First pairing uses a sealed introduction.
 // For a relayed session, bind before sending peer packets in Forward.inner.
 message Packet {
     // Place version before record so the AEAD tag covers it.
@@ -27,11 +27,11 @@ message Packet {
     Forward   forward   = 15;
     Trunk     trunk     = 16;
 
-    // Peer signing keys (relay.proto).
+    // Encrypted contact delivery (relay.proto).
     EnrollProbe  enroll_probe  = 21;
     EnrollCookie enroll_cookie = 22;
     EnrollPush   enroll_push   = 23;
-    EnrollReply  enroll_reply  = 24;
+    reserved 24;
 
     // Relay authentication and routing updates (control.proto).
     NeighborHello  neighbor_hello  = 31;

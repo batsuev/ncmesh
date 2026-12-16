@@ -12,7 +12,6 @@ pub const PACKET_TRUNK: u32 = 16;
 pub const PACKET_ENROLL_PROBE: u32 = 21;
 pub const PACKET_ENROLL_COOKIE: u32 = 22;
 pub const PACKET_ENROLL_PUSH: u32 = 23;
-pub const PACKET_ENROLL_REPLY: u32 = 24;
 pub const PACKET_NEIGHBOR_HELLO: u32 = 31;
 pub const PACKET_NEIGHBOR_COOKIE: u32 = 32;
 pub const PACKET_AUTH_INIT: u32 = 33;
@@ -41,9 +40,12 @@ pub const CHANNEL_PATH_PING: u32 = 3;
 pub const CHANNEL_PATH_PONG: u32 = 4;
 pub const RELAY_REPORTS_NONE: u32 = 0;
 pub const RELAY_REPORTS_PATH: u32 = 1;
-pub const KEY_PART_UNSPECIFIED: u32 = 0;
-pub const KEY_PART_FIRST: u32 = 1;
-pub const KEY_PART_SECOND: u32 = 2;
+pub const SEALED_PART_UNSPECIFIED: u32 = 0;
+pub const SEALED_PART_1: u32 = 3;
+pub const SEALED_PART_2: u32 = 4;
+pub const SEALED_PART_3: u32 = 5;
+pub const SEALED_PART_4: u32 = 6;
+pub const SEALED_PART_5: u32 = 7;
 pub const CONTROL_UNSPECIFIED: u32 = 0;
 pub const CONTROL_PING: u32 = 1;
 pub const CONTROL_PONG: u32 = 2;
@@ -155,6 +157,13 @@ impl<'a> Hints<'a> {
                 "repeated field exceeds 24 entries",
             ));
         }
+        check_byte_lengths(
+            self.direct
+                .iter()
+                .map(|b| b.len())
+                .chain(self.udp.iter().map(|b| b.len()))
+                .chain(self.tcp.iter().map(|b| b.len())),
+        )?;
         let mut raw = RawHints {
             channel: self.channel,
             flags: self.flags,
@@ -617,6 +626,7 @@ impl<'a> Gossip<'a> {
                 "repeated field exceeds 24 entries",
             ));
         }
+        check_byte_lengths(self.entries.iter().map(|b| b.len()))?;
         let mut raw = RawGossip {
             entries: Spans::from_slices(&self.entries),
         };
@@ -753,6 +763,13 @@ impl<'a> LinkState<'a> {
                 "repeated field exceeds 24 entries",
             ));
         }
+        check_byte_lengths(
+            std::iter::once(self.domain.len())
+                .chain(std::iter::once(self.origin.len()))
+                .chain(std::iter::once(self.udp.len()))
+                .chain(std::iter::once(self.tcp.len()))
+                .chain(self.neighbors.iter().map(|b| b.len())),
+        )?;
         let mut raw = RawLinkState {
             domain: self.domain.into(),
             origin: self.origin.into(),
@@ -871,6 +888,74 @@ impl<'a> Query<'a> {
             requester: raw.requester.borrow(input)?,
             id: raw.id,
             target: raw.target.borrow(input)?,
+        })
+    }
+}
+#[derive(Default)]
+pub struct PrivateAddress<'a> {
+    pub version: u32,
+    pub content: &'a [u8],
+}
+#[repr(C)]
+#[derive(Default)]
+struct RawPrivateAddress {
+    version: u32,
+    content: Span,
+}
+unsafe extern "C" {
+    fn mesh_pb_write_PrivateAddress(m: *mut RawPrivateAddress, dst: *mut u8, cap: usize) -> usize;
+    fn mesh_pb_read_PrivateAddress(m: *mut RawPrivateAddress, src: *const u8, len: usize) -> bool;
+}
+impl<'a> PrivateAddress<'a> {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut raw = RawPrivateAddress {
+            version: self.version,
+            content: self.content.into(),
+        };
+        write_message(&mut raw, mesh_pb_write_PrivateAddress)
+    }
+    pub fn read(input: &'a [u8]) -> Option<Self> {
+        let mut raw = RawPrivateAddress::default();
+        if !unsafe { mesh_pb_read_PrivateAddress(&mut raw, input.as_ptr(), input.len()) } {
+            return None;
+        }
+        Some(Self {
+            version: raw.version,
+            content: raw.content.borrow(input)?,
+        })
+    }
+}
+#[derive(Default)]
+pub struct ContactKeys<'a> {
+    pub verification_key: &'a [u8],
+    pub encapsulation_key: &'a [u8],
+}
+#[repr(C)]
+#[derive(Default)]
+struct RawContactKeys {
+    verification_key: Span,
+    encapsulation_key: Span,
+}
+unsafe extern "C" {
+    fn mesh_pb_write_ContactKeys(m: *mut RawContactKeys, dst: *mut u8, cap: usize) -> usize;
+    fn mesh_pb_read_ContactKeys(m: *mut RawContactKeys, src: *const u8, len: usize) -> bool;
+}
+impl<'a> ContactKeys<'a> {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut raw = RawContactKeys {
+            verification_key: self.verification_key.into(),
+            encapsulation_key: self.encapsulation_key.into(),
+        };
+        write_message(&mut raw, mesh_pb_write_ContactKeys)
+    }
+    pub fn read(input: &'a [u8]) -> Option<Self> {
+        let mut raw = RawContactKeys::default();
+        if !unsafe { mesh_pb_read_ContactKeys(&mut raw, input.as_ptr(), input.len()) } {
+            return None;
+        }
+        Some(Self {
+            verification_key: raw.verification_key.borrow(input)?,
+            encapsulation_key: raw.encapsulation_key.borrow(input)?,
         })
     }
 }
@@ -1522,6 +1607,14 @@ fn check_control_layouts() {
         offset_of!(RawQuery, requester),
         offset_of!(RawQuery, id),
         offset_of!(RawQuery, target),
+        size_of::<RawPrivateAddress>(),
+        align_of::<RawPrivateAddress>(),
+        offset_of!(RawPrivateAddress, version),
+        offset_of!(RawPrivateAddress, content),
+        size_of::<RawContactKeys>(),
+        align_of::<RawContactKeys>(),
+        offset_of!(RawContactKeys, verification_key),
+        offset_of!(RawContactKeys, encapsulation_key),
         size_of::<RawProbe>(),
         align_of::<RawProbe>(),
         offset_of!(RawProbe, nonce),
@@ -1604,6 +1697,10 @@ fn check_control_layouts() {
         offset_of!(RawEnrollProbe, target),
         offset_of!(RawEnrollProbe, padding),
     ];
+    assert_eq!(
+        unsafe { crate::sys::mesh_ffi_control_layout(expected.len()) },
+        usize::MAX
+    );
     for (index, value) in expected.into_iter().enumerate() {
         assert_eq!(
             unsafe { crate::sys::mesh_ffi_control_layout(index) },

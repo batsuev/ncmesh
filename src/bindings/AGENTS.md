@@ -10,6 +10,8 @@
   secrets never leak into diagnostics.
 - In Python (`python/src/lib.rs`, `python/ncmesh/__init__.py`), enforce `allowed_peers` on
   `accept()`, raise `PyValueError` on bad inputs, and keep `MeshClient.aclose()`.
+- Discard finished tunnel workers before reuse. Retry UDP receive errors with backoff.
+  Resolve local relay stop only after the socket has been released.
 
 ## Known Gaps (Do Not Assume)
 
@@ -17,9 +19,6 @@
   `rx.blocking_recv()` (no TSFN bridge).
 - `mesh-napi/src/lib.rs`: `extern "C"` entrypoints lack `catch_unwind`; no
   `napi_add_env_cleanup_hook` is registered for Worker/Electron reloads.
-- `mesh-napi/src/lib.rs`: proxy setup can swallow fatal errors and cache dead `tunnels`;
-  `napi_start_local_relay_json` exits on first UDP `recv_from` error and
-  `napi_stop_local_relay_json` aborts without joining the relay worker.
 - `python/src/lib.rs` / `python/ncmesh/__init__.py`: `future_into_py` tasks are not
   cancelled on `CancelledError`; `MeshStream.close()` only clears `self._stream = None`.
 

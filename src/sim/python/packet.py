@@ -29,7 +29,6 @@ class Packet:
     enroll_probe: typing.Optional[relay.EnrollProbe] = None
     enroll_cookie: typing.Optional[relay.EnrollCookie] = None
     enroll_push: typing.Optional[relay.EnrollPush] = None
-    enroll_reply: typing.Optional[relay.EnrollReply] = None
     neighbor_hello: typing.Optional[control.NeighborHello] = None
     neighbor_cookie: typing.Optional[control.NeighborCookie] = None
     auth_init: typing.Optional[control.AuthInit] = None
@@ -90,10 +89,6 @@ class Packet:
                 res += 2 + (((size | 1).bit_length() + 6) // 7) + size
         if self.enroll_push is not None:
             size = self.enroll_push.calc_protobuf_size()
-            if size > 0:
-                res += 2 + (((size | 1).bit_length() + 6) // 7) + size
-        if self.enroll_reply is not None:
-            size = self.enroll_reply.calc_protobuf_size()
             if size > 0:
                 res += 2 + (((size | 1).bit_length() + 6) // 7) + size
         if self.neighbor_hello is not None:
@@ -195,11 +190,6 @@ class Packet:
             if size > 0:
                 target.append_bytes_size_with_tag(b'\xba\x01', size)
                 self.enroll_push.encode_to(target)
-        if self.enroll_reply is not None:
-            size = self.enroll_reply.calc_protobuf_size()
-            if size > 0:
-                target.append_bytes_size_with_tag(b'\xc2\x01', size)
-                self.enroll_reply.encode_to(target)
         if self.neighbor_hello is not None:
             size = self.neighbor_hello.calc_protobuf_size()
             if size > 0:
@@ -243,7 +233,6 @@ class PacketReader:
         self._enroll_probe_buf: typing.Optional[memoryview] = None
         self._enroll_cookie_buf: typing.Optional[memoryview] = None
         self._enroll_push_buf: typing.Optional[memoryview] = None
-        self._enroll_reply_buf: typing.Optional[memoryview] = None
         self._neighbor_hello_buf: typing.Optional[memoryview] = None
         self._neighbor_cookie_buf: typing.Optional[memoryview] = None
         self._auth_init_buf: typing.Optional[memoryview] = None
@@ -314,10 +303,6 @@ class PacketReader:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
                     self._enroll_push_buf = result.value
-                case 24:
-                    result = self._buf.read_bytes_view(offset)
-                    offset += result.size
-                    self._enroll_reply_buf = result.value
                 case 31:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
@@ -408,11 +393,6 @@ class PacketReader:
         if self._enroll_push_buf is not None:
             return relay.EnrollPushReader(self._enroll_push_buf)
         return relay.EnrollPushReader(b'')
-
-    def get_enroll_reply(self) -> relay.EnrollReplyReader:
-        if self._enroll_reply_buf is not None:
-            return relay.EnrollReplyReader(self._enroll_reply_buf)
-        return relay.EnrollReplyReader(b'')
 
     def get_neighbor_hello(self) -> control.NeighborHelloReader:
         if self._neighbor_hello_buf is not None:

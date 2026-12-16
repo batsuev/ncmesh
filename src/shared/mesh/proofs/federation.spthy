@@ -20,8 +20,8 @@ begin
   3. Strict finite `hop_ttl` (`'ttl3' -> 'ttl2' -> 'ttl1'`, with `'ttl1'` only
      eligible for final egress unwrap to `'ttl0'` and never transited further),
      matching `mesh_relay_trunk_step` (`hop_ttl >= 2`) in `src/relay.c`.
-  4. End-to-end 4-flight R1 mutual authentication, key confirmation, and
-     post-compromise forward secrecy across a multi-hop untrusted/compromised
+  4. End-to-end 4-flight pinned-key mutual authentication, key confirmation, and
+     secrecy assuming the pinned decryption key stays private across a multi-hop untrusted/compromised
      relay chain (`Client A -> R_a -> R_m -> R_b -> Client B`), where every hop
      exposes full wire traffic via `Out(...)` and every client receives from the
      adversarial Dolev-Yao network `In(...)`.
@@ -41,9 +41,9 @@ restriction Distinct:
 
 rule Register_Client:
   let id = h(<'mesh_user_id_v1', pk(~sk)>) in
-  [ Fr(~sk) ]
-  -->
-  [ !ClientLtk(id, ~sk), !ClientPin(id, pk(~sk)), Out(<id, pk(~sk)>) ]
+  [ Fr(~sk), Fr(~dk) ]
+  --[ ClientRegistered(id) ]->
+  [ !ClientLtk(id, ~sk), !ClientPin(id, pk(~sk)), !Decrypt(id,~dk), !Encrypt(id,kem_pk(~dk)), Out(<id, pk(~sk)>) ]
 
 rule Reveal_Client:
   [ !ClientLtk(id, sk) ]
@@ -141,7 +141,7 @@ rule Relay_Ingress_Wrap_To_Trunk:
   , !RelayPin(ridDst, rvkDst)
   , WireFwd(ridEntry, vcid, 'ttl4', inner) ]
   --[ Neq(ridEntry, ridDst)
-    , RelayIngressWrapped(ridEntry, ridDst, 'ttl3') ]->
+    , RelayIngressWrapped(ridEntry, ridDst, vcid, inner) ]->
   [ WireTrunk('ttl3', ridEntry, ridDst, $srcSlot, $dstSlot, inner)
   , Out(<'relay_trunk_hdr', 'ttl3', ridEntry, ridDst, $srcSlot, $dstSlot>) ]
 
@@ -152,7 +152,8 @@ rule Relay_Transit_Step_Ttl3_To_Ttl2:
   , WireTrunk('ttl3', ridSrc, ridDst, $sSlot, $dSlot, inner) ]
   --[ Neq(ridSrc, ridDst)
     , Neq(ridMid, ridDst)
-    , RelayTransited(ridMid, 'ttl3', 'ttl2') ]->
+    , RelayTransited(ridMid, 'ttl3', 'ttl2')
+    , Forwarded(ridSrc, ridMid, ridNext, ridDst, inner) ]->
   [ WireTrunk('ttl2', ridSrc, ridDst, $sSlot, $dSlot, inner)
   , Out(<'relay_trunk_hdr', 'ttl2', ridSrc, ridDst, $sSlot, $dSlot>) ]
 
@@ -188,15 +189,14 @@ rule Relay_Egress_Deliver_Ttl2:
   , WireTrunk('ttl2', ridSrc, ridDst, $srcSlot, $dstSlot, inner)
   , Fr(~rev_vcid) ]
   --[ Neq(ridSrc, ridDst)
-    , RelayEgressDelivered(ridDst, idDst, 'ttl2', 'ttl1') ]->
+    , RelayEgressDelivered(ridDst, idDst, ~rev_vcid, inner) ]->
   [ !BridgeSlot(ridDst, ~rev_vcid, ridSrc, $srcSlot)
   , Out(<'relay_deliver_hdr', ridDst, idDst, ~rev_vcid, 'ttl1'>) ]
 
-// ----------------- End-to-End 4-Flight R1 Session Over Multi-Hop Relay Chain
+// ----------------- End-to-End 4-Flight Pinned-Key Session Over Multi-Hop Relay Chain
 
 rule Initiator_M1_Multihop:
-  let ek     = kem_pk(~esk)
-      header = <'mesh_session_r1', idA, idB, ~na, ek>
+  let header = <'mesh_session_r2', idA, idB, ~na>
       sig0   = sign(<'initiation', h(header)>, skA)
       m1     = <header, sig0>
   in
@@ -204,14 +204,14 @@ rule Initiator_M1_Multihop:
   , !ClientPin(idB, vkB)
   , !ClientBoundAt(idA, ridA, cidA)
   , In(<'relay_peers_bridge', ridA, idB, vcidB>)
-  , Fr(~na), Fr(~esk) ]
-  --[ Neq(idA, idB) ]->
-  [ InitWaitM2(idA, idB, skA, vkB, ridA, ~na, ~esk, m1)
+  , Fr(~na), !Decrypt(idA,~dk) ]
+  --[ Neq(idA, idB), RoutedM1(ridA, idA, idB, vcidB, ~na, <'m1', m1>) ]->
+  [ InitWaitM2(idA, idB, skA, vkB, ridA, ~na, ~dk, m1)
   , WireFwd(ridA, vcidB, 'ttl4', <'m1', m1>)
   , Out(<'relay_fwd', ridA, 'ttl4', <'m1', m1>>) ]
 
 rule Responder_M2_Multihop:
-  let header = <'mesh_session_r1', idA, idB, na, ek>
+  let header = <'mesh_session_r2', idA, idB, na>
       m1     = <header, sig0>
       ct     = kem_ct(ek, ~ss)
       t0     = <m1, ~nb, ct>
@@ -222,25 +222,27 @@ rule Responder_M2_Multihop:
   in
   [ !ClientLtk(idB, skB)
   , !ClientPin(idA, vkA)
+  , !Encrypt(idA,ek)
   , !ClientBoundAt(idB, ridB, cidB)
   , In(<'relay_deliver', ridB, idB, rev_vcid, ttl_in, <'m1', m1>>)
   , Fr(~nb), Fr(~ss) ]
   --[ Neq(idA, idB)
     , Eq(verify(sig0, <'initiation', h(header)>, vkA), true)
-    , ResponderResponded(idB, idA, na, ~nb, sid) ]->
+    , ResponderResponded(idB, idA, na, ~nb, sid)
+    , ReceivedM1(ridB, rev_vcid, <'m1', m1>, sid) ]->
   [ RespWaitM3(idB, idA, vkA, ridB, na, ~nb, sid, ~ss, t1)
   , Out(<'relay_fwd', ridB, 'ttl4', <'m2', ~nb, ct, sigB, finB>>) ]
 
 rule Initiator_M3_Multihop:
   let t0   = <m1, nb, ct>
       sid  = h(t0)
-      ss   = kem_dec(ct, ~esk)
+      ss   = kem_dec(ct, ~dk)
       t1   = <t0, sigB, finB>
       sigA = sign(<'initiator', h(t1)>, skA)
       finA = mac(h(<t1, sigA>), kdf(ss, 'finished_A', sid))
       root = kdf(ss, 'session_root', h(<t1, sigA, finA>))
   in
-  [ InitWaitM2(idA, idB, skA, vkB, ridA, ~na, ~esk, m1)
+  [ InitWaitM2(idA, idB, skA, vkB, ridA, ~na, ~dk, m1)
   , In(<'relay_deliver', ridA, idA, rx_vcid2, ttl_in, <'m2', nb, ct, sigB, finB>>) ]
   --[ Eq(verify(sigB, <'responder', sid>, vkB), true)
     , Eq(finB, mac(h(<t0, sigB>), kdf(ss, 'finished_B', sid)))
@@ -289,14 +291,26 @@ rule Reveal_Session:
 
 // ------------------------------------------------------------------ Lemmas
 
+// Follow one signed first flight through three distinct relays to the
+// responder that confirms this session. Later flights use the open network.
 lemma honest_multihop_3relay_session_exists:
   exists-trace
-  "Ex idA idB ridA ridB sid rk #e #i #a.
-      RelayEgressDelivered(ridB, idB, 'ttl2', 'ttl1') @e
+  "Ex idA idB ridA mid ridB slot vcid rev na msg sid rk #b #s #w #t #e #r #i #a.
+      BridgeCircuitIssued(ridA,idB,ridB,slot,vcid) @b
+    & RoutedM1(ridA,idA,idB,vcid,na,msg) @s
+    & RelayIngressWrapped(ridA,ridB,vcid,msg) @w
+    & Forwarded(ridA,mid,ridB,ridB,msg) @t
+    & RelayEgressDelivered(ridB,idB,rev,msg) @e
+    & ReceivedM1(ridB,rev,msg,sid) @r
     & MultihopSessionEstablished(idA, idB, ridA, sid) @i
     & ResponderActivated(idB, idA, ridB, sid, rk) @a
-    & e < i & i < a
-    & not (ridA = ridB)
+    & b < s & s < w & w < t & t < e & e < r & r < i & i < a
+    & not (ridA = ridB) & not (mid = ridA) & not (mid = ridB)
+    & (All c #x. ClientRegistered(c) @x ==> c = idA | c = idB)
+    & (All r #x. HonestRelayRegistered(r) @x ==> r = ridA | r = mid | r = ridB)
+    & not (Ex u v c m #x. RelayIngressWrapped(u,v,c,m) @x & not (#x = #w))
+    & not (Ex u v z d m #x. Forwarded(u,v,z,d,m) @x & not (#x = #t))
+    & not (Ex u v c m #x. RelayEgressDelivered(u,v,c,m) @x & not (#x = #e))
     & not (Ex #l. UsedOneWayLsaLoophole() @l)
     & not (Ex c #r. RevealClient(c) @r)
     & not (Ex r #kr. RevealRelay(r) @kr)

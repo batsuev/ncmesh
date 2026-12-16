@@ -1,4 +1,5 @@
 mod napi_sys;
+mod settings;
 
 use ncmesh::dns::Hosts;
 use std::collections::HashMap;
@@ -51,30 +52,19 @@ struct ClientContext {
 }
 
 struct LocalRelayEntry {
-    addr: SocketAddr,
-    runtime: Mutex<Option<tokio::runtime::Runtime>>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    runtime: tokio::runtime::Runtime,
+    task: JoinHandle<()>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static CLIENTS: LazyLock<Mutex<HashMap<u64, Arc<ClientContext>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static LOCAL_RELAYS: LazyLock<Mutex<HashMap<u64, Arc<LocalRelayEntry>>>> =
+static LOCAL_RELAYS: LazyLock<Mutex<HashMap<u64, LocalRelayEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn redact_uri_for_diag(uri: &str) -> String {
-    let trimmed = uri.trim();
-    let (before_frag, frag_opt) = match trimmed.split_once('#') {
-        Some((b, f)) => (b, Some(f)),
-        None => (trimmed, None),
-    };
-    let Some((base, _query)) = before_frag.split_once('?') else {
-        return trimmed.to_string();
-    };
-    match frag_opt {
-        Some(f) => format!("{base}?<redacted>#{f}"),
-        None => format!("{base}?<redacted>"),
-    }
+// A private share occupies the URI authority. Redact the entire input.
+fn redact_uri_for_diag(_: &str) -> &'static str {
+    "ncmesh://<redacted>?<redacted>"
 }
 
 #[derive(Serialize)]
@@ -160,7 +150,7 @@ struct DeriveFromPkArgs {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StartClientConfig {
     state_dir: String,
     seed_dir: Option<String>,
@@ -172,10 +162,6 @@ struct StartClientConfig {
     tcp_relays: Vec<String>,
     #[serde(default)]
     use_default_relays: bool,
-    #[serde(default)]
-    allow_ids: Vec<String>,
-    #[serde(default)]
-    open_peers: bool,
     max_peers: Option<usize>,
     auto_upgrade_direct: Option<bool>,
     #[serde(default)]
@@ -230,6 +216,20 @@ struct TunnelInfoOut {
 }
 
 impl TunnelEntry {
+    fn live(tunnels: &mut HashMap<NodeId, Self>, target: NodeId) -> Option<&mut Self> {
+        use std::collections::hash_map::Entry;
+        let Entry::Occupied(entry) = tunnels.entry(target) else {
+            return None;
+        };
+        if entry.get().tasks.iter().any(JoinHandle::is_finished) {
+            for task in entry.remove().tasks {
+                task.abort();
+            }
+            return None;
+        }
+        Some(entry.into_mut())
+    }
+
     fn to_out(&self) -> TunnelInfoOut {
         let web_str = self.web_listen_addr.to_string();
         TunnelInfoOut {
@@ -463,15 +463,6 @@ unsafe extern "C" fn napi_start_client_json(env: napi_env, info: napi_callback_i
             let listen_addr: SocketAddr = listen_str
                 .parse()
                 .map_err(|e| format!("invalid listen SocketAddr {listen_str:?}: {e}"))?;
-            let mut allow_ids = Vec::with_capacity(cfg.allow_ids.len());
-            for raw_id in &cfg.allow_ids {
-                let id = NodeId::from_b64url_or_hex(raw_id)
-                    .map_err(|e| format!("invalid allowIds entry {raw_id:?}: {e}"))?;
-                if !allow_ids.contains(&id) {
-                    allow_ids.push(id);
-                }
-            }
-
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -488,8 +479,6 @@ unsafe extern "C" fn napi_start_client_json(env: napi_env, info: napi_callback_i
                 .set_relays(&cfg.relays, &cfg.tcp_relays)
                 .map_err(|e| e.to_string())?;
             svc_cfg.use_default_relays = cfg.use_default_relays;
-            svc_cfg.allowed_peer_ids = allow_ids;
-            svc_cfg.open_peers = cfg.open_peers;
             if let Some(mp) = cfg.max_peers {
                 svc_cfg.max_peers = mp.max(1);
             }
@@ -639,12 +628,12 @@ unsafe extern "C" fn napi_open_tunnel_json(env: napi_env, info: napi_callback_in
                 ctx.mux
                     .wait_peer_connected(target_id, timeout)
                     .await
-                    .map_err(|e| format!("timed out establishing R1 session to {label}: {e}"))?;
+                    .map_err(|e| format!("timed out establishing session to {label}: {e}"))?;
             }
 
             {
                 let mut guard = ctx.tunnels.lock().unwrap();
-                if let Some(existing) = guard.get_mut(&target_id)
+                if let Some(existing) = TunnelEntry::live(&mut guard, target_id)
                     && (!args.open_normfs || existing.normfs_listen_addr.is_some())
                 {
                     existing.label = label;
@@ -661,30 +650,36 @@ unsafe extern "C" fn napi_open_tunnel_json(env: napi_env, info: napi_callback_in
                 .local_addr()
                 .map_err(|e| format!("local_addr failed: {e}"))?;
 
-            let mut tasks = Vec::new();
-            let mux_web = ctx.mux.clone();
-            tasks.push(tokio::spawn(async move {
-                let _ =
-                    proxy_tcp_listener(web_listener, mux_web, target_id, PORT_WEB, max_conns).await;
-            }));
-
-            let normfs_listen_addr = if args.open_normfs {
-                let nf_listener = TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .map_err(|e| format!("failed to bind loopback NormFS proxy: {e}"))?;
-                let nf_addr = nf_listener
-                    .local_addr()
-                    .map_err(|e| format!("local_addr failed: {e}"))?;
-                let mux_nf = ctx.mux.clone();
-                tasks.push(tokio::spawn(async move {
-                    let _ =
-                        proxy_tcp_listener(nf_listener, mux_nf, target_id, PORT_NORMFS, max_conns)
-                            .await;
-                }));
-                Some(nf_addr)
+            // Bind every requested port before starting any listener.
+            let normfs_listener = if args.open_normfs {
+                Some(
+                    TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|e| format!("failed to bind loopback NormFS proxy: {e}"))?,
+                )
             } else {
                 None
             };
+            let normfs_listen_addr = normfs_listener
+                .as_ref()
+                .map(TcpListener::local_addr)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let mut tasks = Vec::new();
+            for (listener, port) in [
+                (Some(web_listener), PORT_WEB),
+                (normfs_listener, PORT_NORMFS),
+            ] {
+                let Some(listener) = listener else { continue };
+                let mux = ctx.mux.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Err(e) =
+                        proxy_tcp_listener(listener, mux, target_id, port, max_conns).await
+                    {
+                        eprintln!("mesh tunnel listener stopped: {e}");
+                    }
+                }));
+            }
 
             let tunnel_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let entry = TunnelEntry {
@@ -960,9 +955,17 @@ unsafe extern "C" fn napi_start_local_relay_json(
                 relay.set_trace_hop(ncmesh::RelayHop::ephemeral_udp().map_err(|e| e.to_string())?);
                 let sock_id = [7u8; 16];
                 let t = tokio::spawn(async move {
-                    let mut in_buf = [0u8; UDP_CAP];
+                    let mut in_buf = [0u8; UDP_CAP + 1];
                     let mut out_buf = [0u8; UDP_CAP];
-                    while let Ok((n, peer)) = sock.recv_from(&mut in_buf).await {
+                    loop {
+                        let (n, peer) = match sock.recv_from(&mut in_buf).await {
+                            Ok((n, peer)) if n <= UDP_CAP => (n, peer),
+                            Ok(_) => continue,
+                            Err(_) => {
+                                tokio::time::sleep(settings::local_relay_retry_delay()).await;
+                                continue;
+                            }
+                        };
                         let Ok(in_path) = EncodedPath::from_sockets(&sock_id, 1, local, peer, &[])
                         else {
                             continue;
@@ -978,11 +981,7 @@ unsafe extern "C" fn napi_start_local_relay_json(
                 Ok::<_, String>((local, t))
             })?;
             let relay_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let entry = Arc::new(LocalRelayEntry {
-                addr,
-                runtime: Mutex::new(Some(rt)),
-                task: Mutex::new(Some(task)),
-            });
+            let entry = LocalRelayEntry { runtime: rt, task };
             LOCAL_RELAYS.lock().unwrap().insert(relay_id, entry);
             Ok(format!(
                 "{{\"relayId\":{relay_id},\"listenAddr\":\"{addr}\"}}"
@@ -1003,15 +1002,17 @@ unsafe extern "C" fn napi_stop_local_relay_json(
     };
     let (tx, rx) = oneshot::channel::<Result<String, String>>();
     let relay_id = raw.trim().parse::<u64>().unwrap_or(0);
-    if let Some(entry) = LOCAL_RELAYS.lock().unwrap().remove(&relay_id) {
-        let _ = entry.addr;
-        if let Some(t) = entry.task.lock().unwrap().take() {
-            t.abort();
-        }
-        if let Some(rt) = entry.runtime.lock().unwrap().take() {
-            rt.shutdown_background();
-        }
-        let _ = tx.send(Ok("{\"stopped\":true}".into()));
+    let entry = LOCAL_RELAYS.lock().unwrap().remove(&relay_id);
+    if let Some(entry) = entry {
+        // Resolve stop only after the worker has released its UDP socket.
+        // Leave the JavaScript thread free while cancellation completes.
+        let handle = entry.runtime.handle().clone();
+        entry.task.abort();
+        handle.spawn(async move {
+            let _ = entry.task.await;
+            entry.runtime.shutdown_background();
+            let _ = tx.send(Ok("{\"stopped\":true}".into()));
+        });
     } else {
         let _ = tx.send(Ok("{\"stopped\":false}".into()));
     }
@@ -1054,4 +1055,42 @@ pub unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_va
         }
     }
     exports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_finished_listener_invalidates_the_pair_and_stops_its_sibling() {
+        let id = NodeId::ZERO;
+        let (mut stop, closed) = oneshot::channel::<()>();
+        let sibling = tokio::spawn(async move {
+            let _ = closed.await;
+        });
+        let (finish, finished) = oneshot::channel::<()>();
+        let listener = tokio::spawn(async move {
+            let _ = finished.await;
+        });
+        let mut tunnels = HashMap::from([(
+            id,
+            TunnelEntry {
+                tunnel_id: 1,
+                node_id: id,
+                label: String::new(),
+                clean_uri: String::new(),
+                web_listen_addr: "127.0.0.1:1".parse().unwrap(),
+                normfs_listen_addr: Some("127.0.0.1:2".parse().unwrap()),
+                tasks: vec![listener, sibling],
+            },
+        )]);
+        let entry = TunnelEntry::live(&mut tunnels, id).unwrap();
+        finish.send(()).unwrap();
+        (&mut entry.tasks[0]).await.unwrap();
+        assert!(TunnelEntry::live(&mut tunnels, id).is_none());
+        assert!(tunnels.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), stop.closed())
+            .await
+            .unwrap();
+    }
 }

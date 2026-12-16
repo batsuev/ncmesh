@@ -2,7 +2,7 @@ theory Mesh_Path
 begin
 
 /*
-  Symbolic model of post-handshake path validation (R1 session profile).
+  Symbolic model of post-handshake path validation.
 
   Scope: an established session (root, sid) between initiator A (direction 0)
   and responder B (direction 1) communicating over explicit network routes.

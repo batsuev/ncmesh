@@ -4,11 +4,44 @@ Mesh peers use `mesh-relay` for UDP/TCP forwarding and endpoint discovery.
 Each relay has its own federation signing key. Pass `--state-dir` to keep its
 relay ID across restarts. Endpoint session keys stay with the two peers.
 
+Relays establish a trunk independently of peer pairing. The dialing relay
+signs the listener ID, the path-bound cookie, its nonce and a temporary
+ML-KEM encapsulation key. The listener checks the cookie and signature,
+then signs its reply with both IDs, both nonces and the KEM ciphertext.
+The listener adds the trunk only when the dialer's first authenticated
+frame arrives. While a trunk to that relay is live, a handshake from a
+different address or transport is refused. A relay that moves can
+reconnect once the old trunk times out, after 18 seconds without traffic
+on UDP or 6 seconds on TCP. If both relays dial at once, they keep the
+session dialed by the lower relay ID.
+
+Cookie requests keep no state and are answered without a rate limit, because
+their source address can be forged. After the cookie proves the address, a
+relay verifies up to 24 handshakes per second from strangers and reserves as
+many again for configured seeds and current neighbors. Strangers with many
+real subnets can still delay another unknown relay. Listing it as a seed
+avoids that.
+
+A relay tracks up to 128 relays. One neighbor may fill the spare places. When
+the table is full, the neighbor using the most gives way until others hold an
+equal share. Direct neighbors always come first.
+
 A relay verifies client return-routability with `HELLO` / `CHALLENGE` cookies,
 maintains 30-second circuit bindings capped per client IP (`--per-ip`), and
 returns peer circuits and observed UDP addresses in `PEERS`. Federated relays
 use signed link-state advertisements and rendezvous lookups to route opaque
 datagrams across up to three inter-relay trunks within the 1,200-byte cap.
+
+Each relay authenticates incoming Trunk packets over UDP and TCP.
+Trunk packets above 1,120 bytes travel in two authenticated frames. Both
+must arrive before forwarding. Data and control use separate keys,
+counters and 256-frame replay windows. The originating relay charges
+the client circuit for every framed packet. A rejected batch consumes
+no sequence numbers. Receiving relays charge
+each authenticated frame to the immediate neighbor and the relay-wide
+budget, including the MAC and any TCP length prefix. A neighbor shares
+eight circuit allowances across its clients. One neighbor can create
+up to 2,048 reverse bridges out of 8,192 total.
 
 ## How a relay chooses the next hop
 

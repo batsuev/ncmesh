@@ -1,0 +1,171 @@
+theory Mesh_Neighbor
+begin
+
+/*
+  Relay-to-relay AuthInit, separate from private peer enrollment. The network
+  chooses the recipient ID and cookie presented to the dialer. A listener
+  recomputes its MAC for the observed transport path and time bucket. Each
+  outbound attempt signs at most one cookie. The network may forward every
+  message, including the first authenticated frame. Confirmation proves
+  possession of the new key, without attesting physical location.
+
+  Model one listener handover decision per tracked live slot. The incumbent
+  may be present before the attempt or become live while it is pending. It may
+  also be the listener's own dial, which Rust installs on the signed reply and
+  treats as unconfirmed until the peer's first frame. If both relays dial at
+  once, only the higher ID gives up its own unconfirmed dial. Let the network
+  choose when own dials appear, which allows more behavior than Rust.
+  Rust handles timeouts, admission limits, replay windows and fragment assembly.
+*/
+builtins: signing, hashing
+functions: cookie/2, kem_pk/1, kem_ct/2, kem_dec/2, kdf/2, mac/2
+equations: kem_dec(kem_ct(kem_pk(sk), ss), sk) = ss
+
+rule Create_Relay:
+  let id = h(pk(~sk)) in
+  [ Fr(~sk), Fr(~secret) ]
+  -->
+  [ !Relay(id,~sk,~secret), Out(<id,pk(~sk)>) ]
+
+rule Start:
+  [ !Relay(a,sk,secret), Fr(~n), Fr(~dk) ]
+  -->
+  [ Dial(a,sk,~n,~dk), Out(<a,~n>) ]
+
+rule Challenge:
+  let c = cookie(secret,<path,bucket,a,n>) in
+  [ !Relay(b,sk,secret), In(<path,bucket,a,n>) ]
+  --[ Issued(b,path,bucket,a,n,c) ]->
+  [ Out(<b,n,c>) ]
+
+rule Sign_Init:
+  let ek = kem_pk(dk)
+      m = <'init',a,b,n,c,ek> in
+  [ Dial(a,sk,n,dk), In(<b,n,c>) ]
+  --[ SignedInit(a,b,n,c,ek) ]->
+  [ AwaitReply(a,b,n,dk), Out(<m,sign(m,sk)>) ]
+
+rule Check_Init:
+  let c = cookie(secret,<path,bucket,a,n>)
+      m = <'init',a,b,n,c,ek>
+      reply = <'resp',b,a,n,~rn,kem_ct(ek,~ss)>
+      key = kdf(~ss,<a,b,n,~rn>)
+  in
+  [ !Relay(b,sk,secret), !Relay(a,ak,other), Fr(~ss), Fr(~rn),
+    In(<path,bucket,m,sign(m,ak)>) ]
+  --[ CheckedInit(a,b,path,bucket,n,c,ek), Staged(a,b,path,n,~rn) ]->
+  [ Pending(a,b,path,n,~rn,key), Out(<reply,sign(reply,sk)>) ]
+
+rule First_Frame:
+  let reply = <'resp',b,a,n,rn,ct>
+      key = kdf(kem_dec(ct,dk),<a,b,n,rn>)
+  in
+  [ AwaitReply(a,b,n,dk), !Relay(b,sk,secret), In(<reply,sign(reply,sk)>) ]
+  --[ DialerSent(a,b,n,rn) ]->
+  [ Out(mac(key,<'frame',a>)) ]
+
+// Allow a valid first frame to be forwarded on the candidate path even
+// while another path is live. Check the incumbent independently at commit.
+rule Confirm:
+  [ Pending(a,b,path,n,rn,key), In(<path,mac(key,<'frame',a>)>) ]
+  --[ Confirmed(a,b,path,n,rn) ]->
+  [ Candidate(a,b,path,n,rn) ]
+
+rule Track_Incumbent:
+  [ Fr(~slot), In(<a,b,old>) ]
+  --[ Incumbent(~slot,a,b,old) ]->
+  [ Live(~slot,a,b,old) ]
+
+rule Expire:
+  [ Live(slot,a,b,old) ]
+  --[ Expired(slot) ]->
+  [ Vacant(slot,a,b) ]
+
+rule Track_Own_Dial:
+  [ Fr(~slot), In(<a,b,old>) ]
+  --[ OwnDial(~slot,a,b,old) ]->
+  [ Dialed(~slot,a,b,old) ]
+
+// The peer's first frame makes the dial an ordinary live session.
+rule Confirm_Own_Dial:
+  [ Dialed(slot,a,b,old) ]
+  --[ Incumbent(slot,a,b,old) ]->
+  [ Live(slot,a,b,old) ]
+
+rule Expire_Own_Dial:
+  [ Dialed(slot,a,b,old) ]
+  --[ Expired(slot) ]->
+  [ Vacant(slot,a,b) ]
+
+rule Yield_Own_Dial:
+  [ Dialed(slot,a,b,old), Candidate(a,b,path,n,rn) ]
+  --[ LowerID(a,b), Yielded(slot,a,b), Installed(slot,a,b,path,n,rn) ]->
+  []
+
+// IDs have a strict order.
+restriction lower_id_is_asymmetric:
+  "All a b #i #j. LowerID(a,b)@i & LowerID(b,a)@j ==> F"
+
+rule Rekey_In_Place:
+  [ Live(slot,a,b,path), Candidate(a,b,path,n,rn) ]
+  --[ Installed(slot,a,b,path,n,rn) ]->
+  []
+
+rule Replace_Expired:
+  [ Vacant(slot,a,b), Candidate(a,b,path,n,rn) ]
+  --[ Installed(slot,a,b,path,n,rn) ]->
+  []
+
+lemma bound_listener_and_cookie:
+  "All a b path epoch n c ek #i. CheckedInit(a,b,path,epoch,n,c,ek)@i ==>
+     (Ex #j #k. Issued(b,path,epoch,a,n,c)@j & SignedInit(a,b,n,c,ek)@k &
+                 j < k & k < i)"
+
+lemma single_context_per_attempt:
+  "All a b d p q x y n c f ek g #i #j.
+     CheckedInit(a,b,p,x,n,c,ek)@i & CheckedInit(a,d,q,y,n,f,g)@j ==>
+     b = d & p = q & x = y & ek = g"
+
+lemma distinct_relays_authenticate:
+  exists-trace
+  "Ex a b p x n c ek #i. CheckedInit(a,b,p,x,n,c,ek)@i & not (a = b)"
+
+lemma installation_requires_fresh_key_confirmation:
+  "All slot a b p n r #i. Installed(slot,a,b,p,n,r)@i ==>
+     (Ex #j #k #l. Staged(a,b,p,n,r)@j & DialerSent(a,b,n,r)@k &
+                   Confirmed(a,b,p,n,r)@l & j < k & k < l & l < i)"
+
+lemma different_path_requires_expiry:
+  "All slot a b old p n r #j #i.
+     Incumbent(slot,a,b,old)@j & Installed(slot,a,b,p,n,r)@i & not (old = p) ==>
+       (Ex #k. Expired(slot)@k & j < k & k < i)"
+
+lemma confirmation_can_coexist_with_a_different_live_path:
+  exists-trace
+  "Ex slot a b old p n r #j #i.
+     Incumbent(slot,a,b,old)@j & Confirmed(a,b,p,n,r)@i & j < i &
+     not (a = b) & not (old = p) & not (Ex #k. Expired(slot)@k)"
+
+lemma confirmed_failover_succeeds_after_expiry:
+  exists-trace
+  "Ex slot a b old p n r #j #i.
+     Incumbent(slot,a,b,old)@j & Installed(slot,a,b,p,n,r)@i &
+     not (old = p) & not (a = b)"
+
+lemma own_dial_yields_only_to_a_confirmed_lower_id:
+  "All slot a b old p n r #j #i.
+     OwnDial(slot,a,b,old)@j & Installed(slot,a,b,p,n,r)@i & not (old = p) ==>
+       (Ex #k. Expired(slot)@k & j < k & k < i) |
+       (LowerID(a,b)@i & not (Ex #k. Incumbent(slot,a,b,old)@k) &
+        (Ex #c. Confirmed(a,b,p,n,r)@c & c < i))"
+
+lemma simultaneous_dials_never_both_yield:
+  "All s t a b #i #j. Yielded(s,a,b)@i & Yielded(t,b,a)@j ==> F"
+
+lemma own_dial_can_yield_without_expiry:
+  exists-trace
+  "Ex slot a b old p n r #j #i.
+     OwnDial(slot,a,b,old)@j & Installed(slot,a,b,p,n,r)@i &
+     not (old = p) & not (a = b) & not (Ex #k. Expired(slot)@k)"
+
+end

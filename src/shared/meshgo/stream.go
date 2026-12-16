@@ -1,6 +1,7 @@
 package ncmesh
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -149,6 +150,8 @@ type Conn struct {
 	cwnd                                     uint32
 	srtt, rto                                time.Duration
 	lastProgress                             time.Time
+	writers                                  int
+	probeDelay                               time.Duration
 	e                                        *Endpoint
 	p                                        *peer
 	id                                       uint64
@@ -157,6 +160,8 @@ type Conn struct {
 	open, closed, writeClosed, eof           bool
 	err                                      error
 	sendNext, recvNext, peerACK, peerWindow  uint32
+	windowSession                            []byte
+	nextWindowRecord                         uint64
 	sent                                     map[uint32]*segment
 	reorder                                  map[uint32]*w.Stream
 	queue                                    [][]byte
@@ -249,6 +254,16 @@ func (s *Conn) window() uint32 { return window - uint32(len(s.queue)+len(s.reord
 func (s *Conn) Write(data []byte) (int, error) {
 	s.e.mu.Lock()
 	defer s.e.mu.Unlock()
+	// A zero window can block the very first byte, before there is a
+	// segment in sent. Keep the same deadline across wakes and writers.
+	if len(data) != 0 {
+		if s.writers == 0 && len(s.sent) == 0 {
+			s.lastProgress = time.Now()
+			s.probeDelay = 0
+		}
+		s.writers++
+		defer func() { s.writers-- }()
+	}
 	n := 0
 	for {
 		if s.closed || s.writeClosed {
@@ -414,20 +429,24 @@ func (s *Conn) tick(now time.Time) {
 		}
 		return
 	}
-	if s.closed && now.Sub(s.closeTime) > 30*time.Second {
+	if s.closed && now.Sub(s.closeTime) >= s.e.timers.streamStallTimeout() {
 		s.abort(net.ErrClosed, true)
 		return
 	}
+	if len(s.sent) == 0 && s.writers == 0 {
+		return
+	}
+	if now.Sub(s.lastProgress) >= s.e.timers.streamStallTimeout() {
+		s.abort(os.ErrDeadlineExceeded, true)
+		return
+	}
 	if s.peerWindow == 0 {
-		if now.Sub(s.lastProbe) < 200*time.Millisecond {
+		if now.Sub(s.lastProbe) < s.probeDelay {
 			return
 		}
 		s.send(probe|ack, s.sendNext, nil)
 		s.lastProbe = now
-		return
-	}
-	if len(s.sent) > 0 && now.Sub(s.lastProgress) > 30*time.Second {
-		s.abort(os.ErrDeadlineExceeded, true)
+		s.probeDelay = min(s.e.timers.maxWindowProbeInterval(), max(s.e.timers.windowProbeInterval(), 2*s.probeDelay))
 		return
 	}
 	timedOut := false
@@ -448,16 +467,25 @@ func (s *Conn) tick(now time.Time) {
 
 // Apply cumulative ACKs and the 64 SACK bits. Retransmitted segments do not
 // yield an unambiguous RTT measurement.
-func (s *Conn) acknowledge(v *w.Stream) {
+func (s *Conn) acknowledge(v *w.Stream, source *session, number uint64) {
 	if v.AckNext < s.peerACK || v.AckNext > s.sendNext {
 		return
 	}
 	now := time.Now()
-	if v.AckNext > s.peerACK || s.peerWindow == 0 {
+	if v.AckNext > s.peerACK {
 		s.lastProgress = now
 	}
 	s.peerACK = v.AckNext
-	s.peerWindow = v.Window
+	// A stale advertisement can still carry useful ACKs or data. Track the
+	// newest window per stream, with record numbering restarting on rekey.
+	if source == s.p.current && (number >= s.nextWindowRecord || !bytes.Equal(source.sid, s.windowSession)) {
+		if v.Window > 0 {
+			s.probeDelay = 0
+		}
+		s.windowSession = source.sid
+		s.nextWindowRecord = number + 1
+		s.peerWindow = v.Window
+	}
 	highest := v.AckNext
 	var sample time.Duration
 	var sampled uint32
@@ -492,7 +520,7 @@ func (s *Conn) acknowledge(v *w.Stream) {
 	s.e.signal()
 }
 
-func (e *Endpoint) receiveSegment(p *peer, v *w.Stream) {
+func (e *Endpoint) receiveSegment(p *peer, v *w.Stream, source *session, number uint64) {
 	id := v.StreamId
 	s := p.streams[id]
 	if s == nil {
@@ -545,7 +573,7 @@ func (e *Endpoint) receiveSegment(p *peer, v *w.Stream) {
 			e.signal()
 		}
 	}
-	s.acknowledge(v)
+	s.acknowledge(v, source, number)
 	if v.Flags == ack|probe {
 		s.send(ack, s.sendNext, nil)
 	}

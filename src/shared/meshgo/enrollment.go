@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
 )
 
@@ -80,85 +79,37 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 		if _, ok := p.routes[r]; !ok {
 			return
 		}
-		var tag, padding []byte
-		if len(p.outbound) > 0 {
-			tag = inviteTag(p.outbound, v.Nonce, v.Sender, v.Target)
-		} else {
-			padding = make([]byte, 48)
+		if p.contact == nil && p.ek != nil && p.pinned {
+			p.contact = &contact{p.key, p.ek}
+			raw := privateAddress(p.key.Bytes(), p.ek.Bytes())
+			p.outbound = credential(raw)
+			clear(raw)
 		}
-		for i := range 2 {
-			e.send(r, &w.Packet{EnrollPush: &w.EnrollPush{Sender: v.Sender, Nonce: v.Nonce, Generation: v.Generation, Cookie: v.Cookie,
-				Part: w.KeyPart(i + 1), KeyChunk: e.local.public[i*976 : (i+1)*976], Padding: padding, Invite: tag}})
+		if p.contact != nil {
+			if p.sealed == nil {
+				raw := e.ContactKeys()
+				p.sealed = p.contact.seal(p.nonce, e.ID(), p.id, raw)
+				clear(raw)
+			}
+			for i := range introParts {
+				push := &w.EnrollPush{Sender: v.Sender, Nonce: v.Nonce, Generation: v.Generation, Cookie: v.Cookie, Part: firstSealed + w.SealedPart(i),
+					Chunk: p.sealed[i*introPartSize : (i+1)*introPartSize]}
+				push.Tag = sealedTag(p.outbound, push, p.id)
+				e.send(r, &w.Packet{EnrollPush: push})
+			}
+			p.key, p.ek = p.contact.verify, p.contact.ek
+			e.enrolled(p, r)
+			return
 		}
 	case m.EnrollPush != nil:
 		v := m.EnrollPush
-		if len(v.Sender) != 48 || len(v.Nonce) != 16 || v.Part < 1 || v.Part > 2 || len(v.KeyChunk) != 976 ||
-			!(len(v.Invite) == 48 && len(v.Padding) == 0 || len(v.Invite) == 0 && bytes.Equal(v.Padding, make([]byte, 48))) || !e.validTag(r, v.Generation, v.Nonce, v.Sender, v.Cookie) {
+		if len(v.Sender) != 48 || len(v.Nonce) != 16 || !e.validTag(r, v.Generation, v.Nonce, v.Sender, v.Cookie) {
 			return
 		}
-		id := ID(v.Sender)
-		var inv *invite
-		known := e.peers[id]
-		if !e.allowAll && (known == nil || !known.pinned && known.waiters == 0) {
-			inv = e.matchInvite(v.Invite, v.Nonce, v.Sender)
-			if inv == nil {
-				return
-			}
-		}
-		p := e.peerFor(id, false)
-		if p == nil {
-			return
-		}
-		if !bytes.Equal(p.pushNonce, v.Nonce) {
-			p.pushNonce = v.Nonce
-			p.push = [2][]byte{}
-		}
-		p.push[v.Part-1] = v.KeyChunk
-		if !p.learn(&p.push) {
-			return
-		}
-		p.invite = inv
-		for i := range 2 {
-			e.send(r, &w.Packet{EnrollReply: &w.EnrollReply{Sender: e.local.id[:], Target: v.Sender, Nonce: v.Nonce,
-				Part: w.KeyPart(i + 1), KeyChunk: e.local.public[i*976 : (i+1)*976]}})
-		}
-		e.enrolled(p, r)
-	case m.EnrollReply != nil:
-		v := m.EnrollReply
-		if len(v.Sender) != 48 || !bytes.Equal(v.Target, e.local.id[:]) || v.Part < 1 || v.Part > 2 || len(v.KeyChunk) != 976 {
-			return
-		}
-		p := e.peers[ID(v.Sender)]
-		if p == nil || !bytes.Equal(v.Nonce, p.nonce) {
-			return
-		}
-		if _, ok := p.routes[r]; !ok {
-			return
-		}
-		p.parts[v.Part-1] = v.KeyChunk
-		if p.learn(&p.parts) {
-			e.enrolled(p, r)
+		if ID(v.Sender) != (ID{}) && ID(v.Sender) != e.ID() {
+			e.receiveSealed(r, v)
 		}
 	}
-}
-
-func (p *peer) learn(parts *[2][]byte) bool {
-	if parts[0] == nil || parts[1] == nil {
-		return false
-	}
-	raw := bytes.Join(parts[:], nil)
-	*parts = [2][]byte{}
-	if identity(raw) != p.id {
-		return false
-	}
-	if p.key == nil {
-		pk := new(mldsa65.PublicKey)
-		if pk.UnmarshalBinary(raw) != nil {
-			return false
-		}
-		p.key = pk
-	}
-	return true
 }
 
 func (e *Endpoint) enrolled(p *peer, r route) {

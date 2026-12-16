@@ -1,8 +1,9 @@
 # ncmesh
 
 ncmesh connects Rust, Python, Node.js and Go applications over encrypted
-peer-to-peer links. Each peer has a stable identity and a shareable
-`ncmesh://` address.
+peer-to-peer links. A public `ncmesh://` ID locates a peer. To pair for the
+first time, send a private two-key address through a trusted channel.
+Paired peers can reconnect by ID.
 
 | Language | API | What you can build |
 | --- | --- | --- |
@@ -43,11 +44,11 @@ or [connect two relays](src/bin/mesh-relay/README.md#running-two-federated-relay
 ## Use the Rust crate
 
 Use a path dependency on `src/shared/mesh` to build from this checkout.
-For the 0.0.6 release, use the following dependency in `Cargo.toml`.
+For the 0.1.0 release, use the following dependency in `Cargo.toml`.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.6"
+ncmesh = "0.1.0"
 ```
 
 [MeshService](src/shared/mesh/rust/service.rs) manages connections and messages.

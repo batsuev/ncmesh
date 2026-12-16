@@ -16,7 +16,7 @@ void mesh_put_field(uint8_t *out, uint32_t off, const uint8_t *src, uint32_t n)
 
 // Fixed cryptographic profile. Validate exact spans before using the signed
 // bytes in the transcript. A different field order is a different transcript.
-#define SUITE "mesh/r1/ML-KEM-768/ML-DSA-65/SHA-384/proto"
+#define SUITE "mesh/r2/ML-KEM-768/ML-DSA-65/SHA-384/proto"
 #define D1 "mesh/sig"
 #define D2 "mesh/responder"
 #define D3 "mesh/finish"
@@ -26,8 +26,7 @@ void mesh_put_field(uint8_t *out, uint32_t off, const uint8_t *src, uint32_t n)
 _Static_assert(sizeof(SUITE) == 43, "suite length");
 
 mesh_status mesh_header_encode(uint8_t *out, const uint8_t *association, const uint8_t *a_id,
-                               const uint8_t *b_id, uint64_t seq, const uint8_t *na,
-                               const uint8_t *ek)
+                               const uint8_t *b_id, uint64_t seq, const uint8_t *na)
 {
     if (!seq || seq == UINT64_MAX)
         return MESH_REJECT;
@@ -36,8 +35,7 @@ mesh_status mesh_header_encode(uint8_t *out, const uint8_t *association, const u
                          .initiator = PB_BYTES(a_id, 48),
                          .responder = PB_BYTES(b_id, 48),
                          .sequence = seq,
-                         .nonce = PB_BYTES(na, 32),
-                         .encapsulation_key = PB_BYTES(ek, MESH_KEM_PK_SIZE)};
+                         .nonce = PB_BYTES(na, 32)};
     return PB_WRITE(Initiation, h, out, MESH_HEADER_SIZE) == MESH_HEADER_SIZE ? MESH_OK
                                                                               : MESH_REJECT;
 }
@@ -66,9 +64,7 @@ mesh_status mesh_m1_check(const uint8_t *d, uint32_t len,
         !SPAN(h.association, m.initiation.data + MESH_HEADER_ASSOCIATION_OFFSET, 48) ||
         !SPAN(h.initiator, m.initiation.data + MESH_HEADER_A_OFFSET, 48) ||
         !SPAN(h.responder, m.initiation.data + MESH_HEADER_B_OFFSET, 48) ||
-        !SPAN(h.nonce, m.initiation.data + MESH_HEADER_NA_OFFSET, 32) ||
-        !SPAN(h.encapsulation_key, m.initiation.data + MESH_HEADER_EK_OFFSET,
-              MESH_KEM_PK_SIZE))
+        !SPAN(h.nonce, m.initiation.data + MESH_HEADER_NA_OFFSET, 32))
         return MESH_REJECT;
     *seq = h.sequence;
     return MESH_OK;
@@ -157,7 +153,7 @@ void mesh_m1_inner(uint8_t *out, const uint8_t *m1)
     out[0] = 0;
     out[1] = 2;
     mesh_put_field(out, 2, m1 + MESH_M1_HEADER_OFFSET, MESH_HEADER_SIZE);
-    mesh_put_field(out, 1430, m1 + MESH_M1_SIG_OFFSET, MESH_SIG_SIZE);
+    mesh_put_field(out, 243, m1 + MESH_M1_SIG_OFFSET, MESH_SIG_SIZE);
 }
 
 uint32_t mesh_bound_input(uint8_t *out, uint8_t label, const uint8_t *digest)

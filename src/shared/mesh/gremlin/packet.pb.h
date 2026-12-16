@@ -22,7 +22,6 @@ typedef struct wire_Packet {
 	const wire_EnrollProbe *	enroll_probe;
 	const wire_EnrollCookie *	enroll_cookie;
 	const wire_EnrollPush *	enroll_push;
-	const wire_EnrollReply *	enroll_reply;
 	const wire_NeighborHello *	neighbor_hello;
 	const wire_NeighborCookie *	neighbor_cookie;
 	const wire_AuthInit *	auth_init;
@@ -118,12 +117,6 @@ wire_Packet_size(const wire_Packet *m)
 	}
 	if (m->enroll_push != NULL) {
 		size_t _child_size = wire_EnrollPush_size(m->enroll_push);
-		s += 2
-		   + gremlin_varint_size(_child_size)
-		   + _child_size;
-	}
-	if (m->enroll_reply != NULL) {
-		size_t _child_size = wire_EnrollReply_size(m->enroll_reply);
 		s += 2
 		   + gremlin_varint_size(_child_size)
 		   + _child_size;
@@ -234,11 +227,6 @@ wire_Packet_encode_at(const wire_Packet *m, uint8_t * __restrict__ _buf, size_t 
 		_off = gremlin_varint_encode_at(_buf, _off, wire_EnrollPush_cached_size(m->enroll_push));
 		_off = wire_EnrollPush_encode_at(m->enroll_push, _buf, _off);
 	}
-	if (m->enroll_reply != NULL) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 194u);
-		_off = gremlin_varint_encode_at(_buf, _off, wire_EnrollReply_cached_size(m->enroll_reply));
-		_off = wire_EnrollReply_encode_at(m->enroll_reply, _buf, _off);
-	}
 	if (m->neighbor_hello != NULL) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 250u);
 		_off = gremlin_varint_encode_at(_buf, _off, wire_NeighborHello_cached_size(m->neighbor_hello));
@@ -291,7 +279,6 @@ typedef struct wire_Packet_reader {
 		unsigned	enroll_probe : 1;
 		unsigned	enroll_cookie : 1;
 		unsigned	enroll_push : 1;
-		unsigned	enroll_reply : 1;
 		unsigned	neighbor_hello : 1;
 		unsigned	neighbor_cookie : 1;
 		unsigned	auth_init : 1;
@@ -312,7 +299,6 @@ typedef struct wire_Packet_reader {
 	struct gremlin_bytes	enroll_probe;
 	struct gremlin_bytes	enroll_cookie;
 	struct gremlin_bytes	enroll_push;
-	struct gremlin_bytes	enroll_reply;
 	struct gremlin_bytes	neighbor_hello;
 	struct gremlin_bytes	neighbor_cookie;
 	struct gremlin_bytes	auth_init;
@@ -326,21 +312,20 @@ typedef struct wire_Packet_reader {
       (r->_has.fragment ==> gremlin_span_at((uint8_t *)r->fragment.data, r->fragment.len, s, n)) &&
       (r->_has.record ==> gremlin_span_at((uint8_t *)r->record.data, r->record.len, s, n)) &&
       (r->_has.hello ==> gremlin_span_at((uint8_t *)r->hello.data, r->hello.len, s, n)) &&
-      (r->_has.challenge ==> gremlin_span_at((uint8_t *)r->challenge.data, r->challenge.len, s, n)) &&
-      (r->_has.bind ==> gremlin_span_at((uint8_t *)r->bind.data, r->bind.len, s, n));
+      (r->_has.challenge ==> gremlin_span_at((uint8_t *)r->challenge.data, r->challenge.len, s, n));
 */
 
 /*@ predicate wire_Packet_reader_spans_1{L}(wire_Packet_reader *r, uint8_t *s, integer n) =
+      (r->_has.bind ==> gremlin_span_at((uint8_t *)r->bind.data, r->bind.len, s, n)) &&
       (r->_has.peers ==> gremlin_span_at((uint8_t *)r->peers.data, r->peers.len, s, n)) &&
       (r->_has.forward ==> gremlin_span_at((uint8_t *)r->forward.data, r->forward.len, s, n)) &&
       (r->_has.trunk ==> gremlin_span_at((uint8_t *)r->trunk.data, r->trunk.len, s, n)) &&
       (r->_has.enroll_probe ==> gremlin_span_at((uint8_t *)r->enroll_probe.data, r->enroll_probe.len, s, n)) &&
-      (r->_has.enroll_cookie ==> gremlin_span_at((uint8_t *)r->enroll_cookie.data, r->enroll_cookie.len, s, n)) &&
-      (r->_has.enroll_push ==> gremlin_span_at((uint8_t *)r->enroll_push.data, r->enroll_push.len, s, n));
+      (r->_has.enroll_cookie ==> gremlin_span_at((uint8_t *)r->enroll_cookie.data, r->enroll_cookie.len, s, n));
 */
 
 /*@ predicate wire_Packet_reader_spans_2{L}(wire_Packet_reader *r, uint8_t *s, integer n) =
-      (r->_has.enroll_reply ==> gremlin_span_at((uint8_t *)r->enroll_reply.data, r->enroll_reply.len, s, n)) &&
+      (r->_has.enroll_push ==> gremlin_span_at((uint8_t *)r->enroll_push.data, r->enroll_push.len, s, n)) &&
       (r->_has.neighbor_hello ==> gremlin_span_at((uint8_t *)r->neighbor_hello.data, r->neighbor_hello.len, s, n)) &&
       (r->_has.neighbor_cookie ==> gremlin_span_at((uint8_t *)r->neighbor_cookie.data, r->neighbor_cookie.len, s, n)) &&
       (r->_has.auth_init ==> gremlin_span_at((uint8_t *)r->auth_init.data, r->auth_init.len, s, n)) &&
@@ -534,17 +519,6 @@ wire_Packet_reader_init(wire_Packet_reader *r, const uint8_t *src, size_t len)
 			r->enroll_push.len = d.bytes.len;
 			/*@ assert gremlin_span_at((uint8_t *)r->enroll_push.data, r->enroll_push.len, (uint8_t *)src, len); */
 			r->_has.enroll_push = 1;
-			continue;
-		}
-		if (t.value == 194u /* field 24, GREMLIN_WIRE_LEN_PREFIX */) {
-			struct gremlin_bytes_decode_result d =
-				gremlin_bytes_decode_at(src, offset, len);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->enroll_reply.data = d.bytes.data;
-			r->enroll_reply.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->enroll_reply.data, r->enroll_reply.len, (uint8_t *)src, len); */
-			r->_has.enroll_reply = 1;
 			continue;
 		}
 		if (t.value == 250u /* field 31, GREMLIN_WIRE_LEN_PREFIX */) {
@@ -988,34 +962,6 @@ wire_Packet_reader_get_enroll_push(const wire_Packet_reader *r, wire_EnrollPush_
 		return wire_EnrollPush_reader_init(out, NULL, 0);
 	}
 	return wire_EnrollPush_reader_init(out, r->enroll_push.data, r->enroll_push.len);
-}
-
-/*@ requires \valid(out);
-    requires r == \null || (\valid_read(r) && wire_Packet_reader_ok(r, r->src_len) &&
-               (r->src_len == 0 ||
-                \valid_read(r->src + (0 .. r->src_len - 1))) &&
-               \separated(out, r) &&
-               \separated(out, r->src + (0 .. r->src_len - 1)));
-    assigns *out;
-    ensures r != \null && r->_has.enroll_reply ==>
-              out->src == r->enroll_reply.data && out->src_len == r->enroll_reply.len;
-    ensures r == \null || !r->_has.enroll_reply ==> out->src_len == 0;
-    ensures \result == GREMLIN_OK ==>
-              wire_EnrollReply_reader_ok(out, out->src_len) &&
-              (out->src_len == 0 ||
-               \valid_read(out->src + (0 .. out->src_len - 1)));
-    ensures \result == GREMLIN_OK || \result == GREMLIN_ERROR_TRUNCATED ||
-            \result == GREMLIN_ERROR_OVERFLOW ||
-            \result == GREMLIN_ERROR_INVALID_WIRE_TYPE ||
-            \result == GREMLIN_ERROR_INVALID_FIELD_NUM;
-*/
-static inline enum gremlin_error
-wire_Packet_reader_get_enroll_reply(const wire_Packet_reader *r, wire_EnrollReply_reader *out)
-{
-	if (r == NULL || !r->_has.enroll_reply) {
-		return wire_EnrollReply_reader_init(out, NULL, 0);
-	}
-	return wire_EnrollReply_reader_init(out, r->enroll_reply.data, r->enroll_reply.len);
 }
 
 /*@ requires \valid(out);

@@ -14,6 +14,7 @@ class Streams(unittest.IsolatedAsyncioTestCase):
         self.root = Path(directory.name)
         self.client = await self.start("client")
         self.host = await self.start("server", allowed_peers=[self.client.mesh_id])
+        self.contact = await self.host.create_invite()
 
     async def start(self, name, **options):
         client = await MeshClient.start(self.root / name, listen="127.0.0.1:0", **options)
@@ -23,11 +24,12 @@ class Streams(unittest.IsolatedAsyncioTestCase):
     async def pair(self, port):
         listener = await self.host.listen(port)
         outgoing = await self.client.open_stream(
-            self.host.address, port, direct_addrs=[self.host.local_addr], timeout=5,
+            self.contact, port, direct_addrs=[self.host.local_addr], timeout=5,
         )
         incoming = await asyncio.wait_for(listener.accept(), 3)
         self.addCleanup(outgoing.close)
         self.addCleanup(incoming.close)
+        self.contact = self.host.address
         self.assertEqual(incoming.peer_id, self.client.mesh_id)
         self.assertEqual(outgoing.peer_id, self.host.mesh_id)
         return outgoing, incoming
@@ -96,5 +98,7 @@ class Streams(unittest.IsolatedAsyncioTestCase):
                 await self.client.open_stream(self.host.address + suffix, 1)
         with self.assertRaises(ValueError):
             await self.client.open_stream(self.host.address, 0)
+        with self.assertRaises(ValueError):
+            await self.client.open_stream(self.host.address, 1, direct_addrs=[self.host.local_addr])
         with self.assertRaises(TimeoutError):
-            await self.client.open_stream(self.host.address, 1, timeout=0.1)
+            await self.client.open_stream(self.contact, 1, timeout=0.1)

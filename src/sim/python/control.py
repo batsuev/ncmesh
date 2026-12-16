@@ -1817,3 +1817,131 @@ class QueryReader:
 
     def get_target(self) -> memoryview:
         return self._target if self._target is not None else memoryview(b'')
+
+
+@dataclasses.dataclass
+class PrivateAddress:
+    # fields
+    version: int = 0
+    content: typing.Optional[bytes] = None
+
+    def calc_protobuf_size(self) -> int:
+        res = 0
+        if self.version != 0:
+            res += 1 + gremlin.sizes.size_varint(self.version)
+        if self.content is not None and len(self.content) > 0:
+            bytes_len = len(self.content)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        return res
+
+    def encode(self) -> bytes:
+        size = self.calc_protobuf_size()
+        if size == 0:
+            return b''
+        buf = bytearray(size)
+        writer = gremlin.Writer(buf)
+        self.encode_to(writer)
+        return bytes(buf)
+
+    def encode_to(self, target: typing.Union[gremlin.Writer, gremlin.StreamingWriter]):
+        if self.version != 0:
+            target.append_uint32(b'\x08', self.version)
+        if self.content is not None and len(self.content) > 0:
+            target.append_bytes(b'\x12', self.content)
+
+
+class PrivateAddressReader:
+    def __init__(self, src: memoryview):
+        self._version: int = 0
+        self._content: typing.Optional[memoryview] = None
+
+        if not src:
+            return
+        self._buf = gremlin.Reader(src)
+        offset = 0
+        while offset < len(src):
+            tag = self._buf.read_tag_at(offset)
+            offset += tag.size
+            match tag.number:
+                case 1:
+                    result = self._buf.read_uint32(offset)
+                    offset += result.size
+                    self._version = result.value
+                case 2:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._content = result.value
+                case _:
+                    offset = self._buf.skip_data(offset, tag.wire)
+
+    def get_version(self) -> int:
+        return self._version
+
+    def get_content(self) -> memoryview:
+        return self._content if self._content is not None else memoryview(b'')
+
+
+@dataclasses.dataclass
+class ContactKeys:
+    # fields
+    verification_key: typing.Optional[bytes] = None
+    encapsulation_key: typing.Optional[bytes] = None
+
+    def calc_protobuf_size(self) -> int:
+        res = 0
+        if self.verification_key is not None and len(self.verification_key) > 0:
+            bytes_len = len(self.verification_key)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        if self.encapsulation_key is not None and len(self.encapsulation_key) > 0:
+            bytes_len = len(self.encapsulation_key)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        return res
+
+    def encode(self) -> bytes:
+        size = self.calc_protobuf_size()
+        if size == 0:
+            return b''
+        buf = bytearray(size)
+        writer = gremlin.Writer(buf)
+        self.encode_to(writer)
+        return bytes(buf)
+
+    def encode_to(self, target: typing.Union[gremlin.Writer, gremlin.StreamingWriter]):
+        if self.verification_key is not None and len(self.verification_key) > 0:
+            target.append_bytes(b'\n', self.verification_key)
+        if self.encapsulation_key is not None and len(self.encapsulation_key) > 0:
+            target.append_bytes(b'\x12', self.encapsulation_key)
+
+
+class ContactKeysReader:
+    def __init__(self, src: memoryview):
+        self._verification_key: typing.Optional[memoryview] = None
+        self._encapsulation_key: typing.Optional[memoryview] = None
+
+        if not src:
+            return
+        self._buf = gremlin.Reader(src)
+        offset = 0
+        while offset < len(src):
+            tag = self._buf.read_tag_at(offset)
+            offset += tag.size
+            match tag.number:
+                case 1:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._verification_key = result.value
+                case 2:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._encapsulation_key = result.value
+                case _:
+                    offset = self._buf.skip_data(offset, tag.wire)
+
+    def get_verification_key(self) -> memoryview:
+        return self._verification_key if self._verification_key is not None else memoryview(b'')
+
+    def get_encapsulation_key(self) -> memoryview:
+        return self._encapsulation_key if self._encapsulation_key is not None else memoryview(b'')

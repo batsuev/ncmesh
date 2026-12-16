@@ -48,8 +48,11 @@ fn main() {
             .and_then(|s| s.strip_prefix("DEP_AWS_LC_"))
             .and_then(|s| s.strip_suffix("_INCLUDE"))
             .is_some_and(|version| {
-                version.split('_').count() == 3
-                    && version.split('_').all(|part| part.parse::<u32>().is_ok())
+                let mut parts = version.strip_prefix("FIPS_").unwrap_or(version).split('_');
+                (0..3).all(|_| parts.next().is_some_and(|p| p.parse::<u32>().is_ok()))
+                    && parts.all(|part| {
+                        !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric())
+                    })
             })
     });
     let (name, awslc_inc) = includes

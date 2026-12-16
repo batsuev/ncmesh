@@ -3,7 +3,7 @@ package ncmesh
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
+	"crypto/mlkem"
 	"errors"
 	"io"
 	"net"
@@ -149,14 +149,14 @@ func TestMessageRekeyAndClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	a := testPeer(t, Config{})
-	b := testPeer(t, Config{Peers: []PeerConfig{{PublicKey: a.PublicKey()}}})
+	b := testPeer(t, Config{Peers: []PeerConfig{{PublicKey: a.ContactKeys()}}})
 	l, err := b.Listen(77)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Close()
 	context.AfterFunc(ctx, func() { l.Close() })
-	c, err := a.Dial(ctx, b.Address(), 77, b.LocalAddr().String())
+	c, err := a.Dial(ctx, testShare(t, b), 77, b.LocalAddr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestLoss(t *testing.T) {
 	// Forward traffic only through this socket. Lose an M2 fragment and a
 	// stream record, then duplicate a ciphertext during recovery.
 	a := testPeer(t, Config{DisableDirectUpgrade: true})
-	b := testPeer(t, Config{DisableDirectUpgrade: true, AllowPeers: []ID{a.ID()}})
+	b := testPeer(t, Config{DisableDirectUpgrade: true})
 	proxy, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -295,14 +295,14 @@ func TestRuntimeRelays(t *testing.T) {
 	defer cancel()
 	udp, tcp := rustRelay(t, ctx)
 	a := testPeer(t, Config{RelayOnly: true})
-	b := testPeer(t, Config{RelayOnly: true, AllowPeers: []ID{a.ID()}})
+	b := testPeer(t, Config{RelayOnly: true})
 	if err := a.SetRelays([]string{udp}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.AddRelay(udp, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Connect(ctx, b.Address()); err != nil {
+	if _, err := a.Connect(ctx, testShare(t, b)); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(a.ShareableAddress(true), "direct=") {
@@ -331,8 +331,8 @@ func TestRelayUpgrade(t *testing.T) {
 	defer cancel()
 	udp, _ := rustRelay(t, ctx)
 	a := testPeer(t, Config{Relays: []string{delayedUDP(t, udp)}})
-	b := testPeer(t, Config{Relays: []string{udp}, AllowPeers: []ID{a.ID()}})
-	if _, err := a.Connect(ctx, b.Address()); err != nil {
+	b := testPeer(t, Config{Relays: []string{udp}})
+	if _, err := a.Connect(ctx, testShare(t, b)); err != nil {
 		t.Fatal(err)
 	}
 	if first := event(t, ctx, a, PeerConnected).Peer; first.Transport != Relayed || len(first.RelayHops) != 1 {
@@ -507,7 +507,7 @@ func TestMalformedPackets(t *testing.T) {
 	}
 }
 
-func TestWrongInviteDoesNotConsumeToken(t *testing.T) {
+func TestWrongContactDoesNotConsumeActivation(t *testing.T) {
 	a := testPeer(t, Config{})
 	b := testPeer(t, Config{})
 	invite, err := b.CreateInvite(time.Minute, true, true)
@@ -518,8 +518,17 @@ func TestWrongInviteDoesNotConsumeToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dest.secret[0] ^= 1
-	invalid := strings.Replace(invite, strings.Split(strings.Split(invite, "invite=")[1], "&")[0], base64.RawURLEncoding.EncodeToString(dest.secret), 1)
+	other, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A valid but unissued share for the same signing identity.
+	if dest.id != b.ID() || dest.contact == nil {
+		t.Fatal("missing verification key")
+	}
+	b.mu.Lock()
+	invalid := b.share(true, privateAddress(b.local.public, other.EncapsulationKey().Bytes()))
+	b.mu.Unlock()
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	if _, err = a.Connect(ctx, invalid); !errors.Is(err, context.DeadlineExceeded) {
@@ -567,6 +576,35 @@ func delayedUDP(t *testing.T, server string) string {
 	return sock.LocalAddr().String()
 }
 
+func TestEqualACKRecordOrder(t *testing.T) {
+	e := &Endpoint{changed: make(chan struct{})}
+	p := &peer{current: &session{sid: []byte{1}}, streams: make(map[uint64]*Conn)}
+	c := e.newConn(p, 1, 1, true)
+	c.open = true
+	receive := func(s *session, number uint64, advertised uint32) {
+		payload := (&w.Stream{Protocol: protocol, StreamId: 1, Flags: ack, Sequence: 1, AckNext: 1, Window: advertised}).Marshal()
+		chunk := &w.Chunk{Channel: w.Channel_CHANNEL_CHUNK, Base: number, Total: uint32(len(payload)), Payload: payload}
+		e.receiveData(p, s, route{}, number, chunk.Marshal())
+	}
+	receive(p.current, 11, 0)
+	receive(p.current, 10, window)
+	if c.peerWindow != 0 {
+		t.Error("old ACK reopened a newer closed window")
+	}
+	receive(p.current, 13, window)
+	receive(p.current, 12, 0)
+	if c.peerWindow != window {
+		t.Error("old ACK closed a newer open window")
+	}
+	old := p.current
+	p.current = &session{sid: []byte{2}}
+	receive(p.current, 0, 3)
+	receive(old, 14, 0)
+	if c.peerWindow != 3 {
+		t.Error("retired session replaced the current window")
+	}
+}
+
 func TestLossScoring(t *testing.T) {
 	var loss probeLoss
 	for i, want := range []uint32{0, 31, 61, 57, 53} {
@@ -609,10 +647,10 @@ func TestFasterRelayBeatsDirect(t *testing.T) {
 		DirectDeadTimeout: time.Minute, DiscoveryKeepaliveInterval: 500 * time.Millisecond,
 	}}
 	a := testPeer(t, cfg)
-	cfg.AllowPeers = []ID{a.ID()}
+
 	b := testPeer(t, cfg)
 	slow := delayedUDP(t, b.LocalAddr().String())
-	if _, err := a.Connect(ctx, b.Address(), slow); err != nil {
+	if _, err := a.Connect(ctx, testShare(t, b), slow); err != nil {
 		t.Fatal(err)
 	}
 	if got := event(t, ctx, a, PeerConnected).Peer; got.Transport != Direct || got.Endpoint.String() != slow {

@@ -149,7 +149,7 @@ func (e *Endpoint) completeFlight(r route, f *w.Fragment, body []byte) {
 		if p == nil || p.key == nil || i.Sequence < p.floor || p.err != nil {
 			return
 		}
-		h, err := respond(e.local, p.key, m, i)
+		h, err := respond(e.local, p.key, p.ek, m, i)
 		if err != nil {
 			return
 		}

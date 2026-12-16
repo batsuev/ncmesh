@@ -2,7 +2,7 @@
 import unittest
 
 from packet import Packet, PacketReader
-from relay import EnrollPush, Forward, Hello, KeyPart, Trunk
+from relay import EnrollPush, Forward, Hello, SealedPart, Trunk
 from session import Channel, Chunk
 
 
@@ -18,21 +18,26 @@ class WireTests(unittest.TestCase):
         self.assertEqual(decoded.get_node(), node)
         self.assertIs(decoded.get_node().obj, raw)
 
-    def test_full_trunk(self):
+    def test_sealed_introduction_trunk(self):
         push = EnrollPush(nonce=bytes(16), sender=bytes(48), generation=bytes(8),
-                          cookie=bytes(48), invite=bytes(48),
-                          part=KeyPart.KEY_PART_FIRST, key_chunk=bytes(976))
+                          cookie=bytes(48), tag=bytes(48),
+                          part=SealedPart.SEALED_PART_1, chunk=bytes(848))
         inner = Packet(enroll_push=push).encode()
-        self.assertEqual(len(inner), 1163)
+        self.assertEqual(len(inner), 1035)
         frame = Trunk(ttl=3, source=b"a" * 8, destination=b"b" * 8,
                       source_slot=65534, destination_slot=65535, inner=inner)
         raw = Packet(trunk=frame).encode()
-        self.assertEqual(len(raw), 1200)
+        self.assertEqual(len(raw), 1072)
         view = PacketReader(memoryview(raw)).get_trunk().get_inner()
         self.assertIs(view.obj, raw)
         self.assertEqual(view, inner)
         forward = Forward(ttl=4, circuit=b"c" * 16, inner=view)
-        self.assertEqual(len(Packet(forward=forward).encode()), 1189)
+        self.assertEqual(len(Packet(forward=forward).encode()), 1061)
+
+    def test_full_trunk(self):
+        frame = Trunk(ttl=3, source=b"a" * 8, destination=b"b" * 8,
+                      source_slot=65534, destination_slot=65535, inner=bytes(1163))
+        self.assertEqual(len(Packet(trunk=frame).encode()), 1200)
 
     def test_chunk(self):
         chunk = Chunk(channel=Channel.CHANNEL_CHUNK, base=5, total=6, payload=b"packet")

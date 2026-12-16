@@ -115,6 +115,12 @@ class MeshClient:
             state_dir, listen, relays, tcp_relays, relay_only, allowed_peers,
         ))
 
+    async def create_invite(self, *, ttl: int = 300) -> str:
+        """Activate one pairing for ttl seconds. Share the returned address privately."""
+        if self._shutdown is not None:
+            raise ConnectionError("Mesh client closed")
+        return await self._endpoint.create_invite(ttl)
+
     async def peer_status(self, mesh_id: str) -> PeerStatus | None:
         """Return the last known route, or None if this peer is unknown."""
         if self._shutdown is not None:
@@ -133,7 +139,7 @@ class MeshClient:
         direct_addrs: Sequence[str] = (),
         timeout: float = 20.0,
     ) -> MeshStream:
-        """Connect to ncmesh://<mesh-id> on a virtual port within timeout seconds."""
+        """Pair with a private contact or reconnect to a saved peer by ID."""
         if self._shutdown is not None:
             raise ConnectionError("Mesh client closed")
         return MeshStream(await self._endpoint.connect(address, port, direct_addrs, timeout))

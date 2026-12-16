@@ -1,0 +1,126 @@
+theory Mesh_Introduction
+begin
+
+/*
+  One-way private share. B sends the canonical protobuf (verification
+  key, pinned encapsulation key) to A off the mesh. The
+  verification key and both NodeIds may be public. The whole share is a
+  bearer credential. Anyone who also obtains the encapsulation key
+  can reconstruct the share and prove possession.
+
+  Model the reassembled authenticated ciphertext as one message. The
+  enrollment model covers cookies, the session signature checks and pinning.
+  KEM ciphertexts are opaque in this ideal model. ML-KEM key privacy
+  is an assumption here, not a result about the concrete primitive.
+*/
+
+builtins: hashing, symmetric-encryption, signing
+functions: kem_pk/1, kem_ct/2, kem_dec/2, mac/2, kdf/2
+equations: kem_dec(kem_ct(kem_pk(sk), ss), sk) = ss
+
+rule Create_Contact:
+  let vk = pk(~sk)
+      id = h(<'mesh_user_id_v1',vk>)
+      ek = kem_pk(~dk)
+  in
+  [ Fr(~sk), Fr(~dk) ]
+  --[ Created(id,vk,ek) ]->
+  [ !Issuer(id,vk,~dk), PrivateShare(id,vk,ek), Out(<id,vk>) ]
+
+rule Provision_Caller:
+  [ Fr(~sk), Fr(~dk) ]
+  -->
+  [ !Caller(pk(~sk),kem_pk(~dk)) ]
+
+rule Deliver_Contact:
+  let caller = h(<'mesh_user_id_v1',callerKey>)
+  in
+  [ PrivateShare(id,vk,ek), !Caller(callerKey,callerEK) ]
+  --[ Delivered(id,ek,caller) ]->
+  [ !Contact(id,vk,ek,caller,callerKey,callerEK), Out(caller) ]
+
+// Model disclosure of the pinned encryption key independently
+// of disclosure of a signing key or a KEM decapsulation key.
+rule Disclose_Encapsulation_Key:
+  [ !Issuer(id,vk,dk) ]
+  --[ Disclosed(id,kem_pk(dk)) ]->
+  [ Out(kem_pk(dk)) ]
+
+// Model disclosure of the caller’s two public keys on another channel.
+rule Publish_Caller_Key:
+  [ !Contact(id,vk,ek,caller,callerKey,callerEK) ]
+  --[ Published(callerKey), Published(callerEK) ]->
+  [ Out(<callerKey,callerEK>) ]
+
+rule Seal_Introduction:
+  let auth = h(<'mesh_contact_v1',vk,ek>)
+      ctx  = <'mesh_introduction_v1',~n,caller,id>
+      ct   = kem_ct(ek,~ss)
+      box  = senc(<callerKey,callerEK>,kdf(~ss,<ctx,ct>))
+      tag  = mac(auth,<ctx,ct,box>)
+  in
+  [ !Contact(id,vk,ek,caller,callerKey,callerEK), Fr(~n), Fr(~ss) ]
+  --[ Sent(id,ek,caller,<callerKey,callerEK>,~n,ct,box)
+    , IntroductionSecrets(~n,~ss,kdf(~ss,<ctx,ct>)) ]->
+  [ Out(<~n,caller,id,ct,box,tag>) ]
+
+// Successful decapsulation and AEAD verification are represented by
+// matching the authenticated encryption under the encapsulated secret.
+rule Verify_Introduction:
+  let ek   = kem_pk(dk)
+      auth = h(<'mesh_contact_v1',vk,ek>)
+      ctx  = <'mesh_introduction_v1',n,caller,id>
+      ct   = kem_ct(ek,ss)
+      box  = senc(<callerKey,callerEK>,kdf(ss,<ctx,ct>))
+      tag  = mac(auth,<ctx,ct,box>)
+  in
+  [ !Issuer(id,vk,dk), In(<n,caller,id,ct,box,tag>) ]
+  --[ Eq(caller,h(<'mesh_user_id_v1',callerKey>))
+    , Verified(id,ek,caller,<callerKey,callerEK>,n,ct,box) ]->
+  [ ]
+
+restriction Equality:
+  "All x y #i. Eq(x,y) @i ==> x = y"
+
+lemma private_introduction_completes:
+  exists-trace
+  "Ex id ek a vk n ct box #s #v.
+      Sent(id,ek,a,vk,n,ct,box) @s
+    & Verified(id,ek,a,vk,n,ct,box) @v & s < v
+    & not (Ex x y #d. Disclosed(x,y) @d)"
+
+lemma private_share_stays_private:
+  "All id vk ek #i #j.
+     Created(id,vk,ek) @i & K(h(<'mesh_contact_v1',vk,ek>)) @j
+     ==> (Ex #d. Disclosed(id,ek) @d & d < j)"
+
+lemma sealed_introduction_origin:
+  "All id ek a vk n ct box #v.
+     Verified(id,ek,a,vk,n,ct,box) @v
+     ==> (Ex #s. Sent(id,ek,a,vk,n,ct,box) @s & s < v)
+       | (Ex #d. Disclosed(id,ek) @d & d < v)"
+
+lemma caller_key_confidential_in_introduction:
+  "All id ek a vk enc n ct box #s #k.
+     Sent(id,ek,a,<vk,enc>,n,ct,box) @s & K(vk) @k
+     ==> (Ex #p. Published(vk) @p & p < k)"
+
+lemma caller_encryption_key_confidential:
+  "All id ek a vk enc n ct box #s #k.
+     Sent(id,ek,a,<vk,enc>,n,ct,box) @s & K(enc) @k
+     ==> (Ex #p. Published(enc) @p & p < k)"
+
+// Neither the ML-KEM shared secret nor the derived AEAD key becomes
+// public, even if every public key and the plaintext are known.
+lemma introduction_key_secrecy:
+  "All n ss key #s. IntroductionSecrets(n,ss,key) @s
+   ==> not (Ex #k. K(ss) @k) & not (Ex #k. K(key) @k)"
+
+lemma public_keys_reconstruct_contact:
+  exists-trace
+  "Ex id vk ek a callerKey callerEK n ct box #c #s #d #p #k.
+     Created(id,vk,ek) @c & Sent(id,ek,a,<callerKey,callerEK>,n,ct,box) @s
+   & Disclosed(id,ek) @d & Published(callerKey) @p
+   & K(h(<'mesh_contact_v1',vk,ek>)) @k & c < s & s < d & d < p & p < k"
+
+end

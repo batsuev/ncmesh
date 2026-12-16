@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use crate::dns::{Dns, Endpoints, Hosts};
@@ -15,22 +16,20 @@ use crate::address::{DEFAULT_RELAY_HOSTS, DEFAULT_TCP_RELAY_HOSTS, InviteSecret,
 use crate::chunk::{
     DEFAULT_REASSEMBLY_SLOTS, MAX_MESSAGE_SIZE, MessageReassembler, record_wire_meta,
 };
+use crate::introduction::{self, Contact, Sealed};
+use crate::settings::{self, TcpRelay};
 use crate::store::DurableStore;
 use crate::{
-    CircuitId, DEFAULT_VERIFY_HORIZON, ENROLL_HELLO_SIZE, ENROLL_PART_SIZE, ENROLL_PUSH_SIZE,
-    ENROLL_REPLY_SIZE, EncodedPath, EnrollCookieBox, EnrollDatagramKind, Hub, LinkEvent,
-    MIN_VERIFY_HORIZON, MeshError, MonotonicClock, NodeId, PublicKey, RECORD_MAX_PLAINTEXT,
-    RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RELAY_TCP_IDLE_TIMEOUT, RelayDatagramKind,
-    SigningSeed, UDP_CAP, canonicalize_socket_addr, enroll_invite_check, enroll_key_check,
-    enroll_probe_encode, enroll_push_encode, enroll_reply_decode, enroll_reply_encode,
-    random_bytes, read_relay_tcp_frame, relay_bind_request_reports, relay_forward_unwrap,
-    relay_forward_wrap, relay_hello_encode, relay_peers_decode, relay_peers_nonce, sys,
-    write_relay_tcp_frame,
+    CircuitId, DEFAULT_VERIFY_HORIZON, ENROLL_HELLO_SIZE, EncodedPath, EnrollCookieBox,
+    EnrollDatagramKind, Hub, LinkEvent, MIN_VERIFY_HORIZON, MeshError, MonotonicClock, NodeId,
+    PublicKey, RECORD_MAX_PLAINTEXT, RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RelayDatagramKind,
+    SigningSeed, UDP_CAP, canonicalize_socket_addr, enroll_probe_encode, random_bytes,
+    read_relay_tcp_frame, relay_bind_request_reports, relay_forward_unwrap, relay_forward_wrap,
+    relay_hello_encode, relay_peers_decode, relay_peers_nonce, sys, write_relay_tcp_frame,
 };
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16;
 const MAX_PENDING_INBOUND_ENROLLS: usize = 16;
-const MAX_ACTIVE_INVITES: usize = 64;
 const MAX_PEER_LAN_HINTS: usize = 8;
 const MAX_PEER_EXTRA_UDP_RELAYS: usize = 4;
 const MAX_PEER_EXTRA_TCP_RELAYS: usize = 2;
@@ -54,11 +53,6 @@ const CHANNEL_PATH_PONG: u8 = crate::protobuf::CHANNEL_PATH_PONG as u8;
 const PATH_SAMPLE_TIMEOUT_MS: u64 = 2_000;
 const PATH_SAMPLE_INTERVAL_MS: u64 = 3_000;
 const PATH_CONFIRM_INTERVAL_MS: u64 = 250;
-
-const TCP_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const TCP_RELAY_RECONNECT_DELAY: Duration = Duration::from_millis(200);
-const TCP_RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const TCP_RELAY_TX_QUEUE: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportKind {
@@ -96,7 +90,8 @@ pub struct PeerStatus {
 /// neither application messages nor periodic RTT and loss measurements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerEvent {
-    /// An authenticated connection, migration or changed relay report.
+    /// An authenticated connection, migration, changed relay report or
+    /// confirmed TCP reconnection. The selected relay can be unchanged.
     Active(PeerStatus),
     /// Only a received, authenticated CLOSE supplies a peer code.
     Closed {
@@ -118,11 +113,74 @@ pub enum MeshEvent {
     MessageReceived {
         peer_id: NodeId,
         payload: Vec<u8>,
+        /// Authenticated (session sequence, record number) for the completing
+        /// record. Retired sessions can deliver data but cannot update flow control.
+        record_order: Option<(u64, u64)>,
     },
     PeerClosed {
         peer_id: NodeId,
         reason: u8,
     },
+}
+
+/// Lifecycle events that did not fit in the event queue. Each peer keeps its
+/// last close and what followed it, which is enough for a consumer to end the
+/// old session and adopt the current one. Memory is bounded by the peer table.
+#[derive(Default)]
+struct LifecycleBacklog {
+    order: VecDeque<NodeId>,
+    peers: HashMap<NodeId, PendingLifecycle>,
+}
+
+#[derive(Default)]
+struct PendingLifecycle {
+    closed: Option<MeshEvent>,
+    then: Option<MeshEvent>,
+}
+
+impl LifecycleBacklog {
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn push(&mut self, event: MeshEvent) {
+        let peer_id = match &event {
+            MeshEvent::MessageReceived { .. } => return,
+            MeshEvent::PeerConnected { peer_id, .. }
+            | MeshEvent::PeerMigrated { peer_id, .. }
+            | MeshEvent::PeerClosed { peer_id, .. } => *peer_id,
+        };
+        let pending = self.peers.entry(peer_id).or_insert_with(|| {
+            self.order.push_back(peer_id);
+            PendingLifecycle::default()
+        });
+        match (&event, &mut pending.then) {
+            (MeshEvent::PeerClosed { .. }, then) => {
+                *then = None;
+                pending.closed = Some(event);
+            }
+            // The consumer has yet to hear of this session. Report its
+            // connection once, on the current route.
+            (
+                MeshEvent::PeerMigrated { transport, .. },
+                Some(MeshEvent::PeerConnected {
+                    transport: current, ..
+                }),
+            ) => *current = transport.clone(),
+            (_, then) => *then = Some(event),
+        }
+    }
+
+    fn pop(&mut self) -> Option<MeshEvent> {
+        let peer_id = *self.order.front()?;
+        let pending = self.peers.get_mut(&peer_id)?;
+        let event = pending.closed.take().or_else(|| pending.then.take());
+        if pending.then.is_none() {
+            self.peers.remove(&peer_id);
+            self.order.pop_front();
+        }
+        event
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -149,15 +207,10 @@ pub struct MeshServiceConfig {
     pub relay_hosts: Hosts,
     /// Resolve and include `DEFAULT_RELAY_HOSTS` / `DEFAULT_TCP_RELAY_HOSTS`.
     pub use_default_relays: bool,
-    /// Pre-pinned peers with full `1,952`-byte public keys.
+    /// Pre-pinned peers with verification and encapsulation keys.
     pub peers: Vec<PeerConfig>,
     /// Shareable `ncmesh://...` peer addresses/invites to resolve and connect dynamically.
     pub peer_addresses: Vec<MeshAddress>,
-    /// Self-certifying 48-byte `NodeId`s allowed to exchange public keys without an invite token.
-    pub allowed_peer_ids: Vec<NodeId>,
-    /// Open decentralized admission (`identity-v3` mode): accept any valid self-certifying `NodeId`
-    /// up to `max_peers`.
-    pub open_peers: bool,
     pub max_peers: usize,
     pub auto_connect: bool,
     pub auto_upgrade_direct: bool,
@@ -186,7 +239,6 @@ impl std::fmt::Debug for MeshServiceConfig {
             .field("tcp_relays", &self.tcp_relays)
             .field("relay_hosts", &self.relay_hosts)
             .field("use_default_relays", &self.use_default_relays)
-            .field("open_peers", &self.open_peers)
             .field("max_peers", &self.max_peers)
             .finish()
     }
@@ -224,8 +276,6 @@ impl MeshServiceConfig {
             relay_hosts: Hosts::default(),
             peers: Vec::new(),
             peer_addresses: Vec::new(),
-            allowed_peer_ids: Vec::new(),
-            open_peers: false,
             max_peers: 128,
             auto_connect: true,
             auto_upgrade_direct: true,
@@ -331,9 +381,8 @@ impl MeshHandle {
         rx.await.map_err(|_| MeshError::Rejected)
     }
 
-    /// Mints a time-bounded pairing invite (`ncmesh://...?invite=<token>`). When `single_use`
-    /// is true, the invite is burned only after the caller completes the 4-flight R1
-    /// ML-DSA-65 handshake (`PeerConnected`).
+    /// Activates this identity’s private address for a limited time. Earlier copies
+    /// become valid again. Single use ends when the caller authenticates.
     pub async fn create_invite(
         &self,
         ttl: Duration,
@@ -353,9 +402,8 @@ impl MeshHandle {
         rx.await.map_err(|_| MeshError::Rejected)?
     }
 
-    /// Dynamically connects to a shareable `ncmesh://` address or invite, learning any
-    /// out-of-list relays / LAN hints, exchanging `1,952`-byte ML-DSA-65 public keys
-    /// peer-to-peer (enrollment), and establishing an R1 session.
+    /// Pair through an encrypted introduction or reconnect by a saved peer's ID.
+    /// The address can also supply direct and relay endpoints.
     pub async fn connect_address(&self, address: MeshAddress) -> Result<NodeId, MeshError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -512,12 +560,12 @@ struct DiscoveredCandidate {
 
 struct ActiveInvite {
     id: u64,
-    secret: InviteSecret,
     expires_ms: u64,
     single_use: bool,
 }
 
 struct OutboundEnroll {
+    sealed: Option<Box<Sealed>>,
     target_id: NodeId,
     name: Option<String>,
     invite: Option<InviteSecret>,
@@ -526,8 +574,7 @@ struct OutboundEnroll {
     extra_tcp_relays: Vec<SocketAddr>,
     candidates: Vec<DiscoveredCandidate>,
     nonce: [u8; sys::MESH_ENROLL_NONCE_SIZE],
-    have_part: [bool; 2],
-    pk_buf: [u8; sys::MESH_PK_SIZE],
+
     last_probe_ms: u64,
     attempt_step: usize,
 }
@@ -535,10 +582,9 @@ struct OutboundEnroll {
 struct InboundEnrollPartial {
     sender_id: NodeId,
     nonce: [u8; sys::MESH_ENROLL_NONCE_SIZE],
-    has_invite: bool,
-    invite_tag: [u8; sys::MESH_HASH_SIZE],
-    have_part: [bool; 2],
-    pk_buf: [u8; sys::MESH_PK_SIZE],
+    invite_id: Option<u64>,
+    have_part: [bool; sys::MESH_INTRO_PARTS],
+    buf: Box<Sealed>,
     created_ms: u64,
 }
 
@@ -705,6 +751,7 @@ struct PeerRuntime {
     attempt_counter: usize,
     direct_attempt: usize,
     trace: Option<(EncodedPath, crate::RelayTrace)>,
+    confirmed_tcp_generation: u64,
     last_trace_check_ms: u64,
     measurements: PathMeasurements,
     last_inbound_ms: u64,
@@ -842,25 +889,77 @@ const QUERY_TTL_MS: u64 = 5_000;
 struct PendingRelayQuery {
     target_peer_id: NodeId,
     sent_at_ms: u64,
+    bound: bool,
+}
+
+#[derive(Default)]
+struct QuerySchedule {
+    last_ms: Option<u64>,
+    delay_ms: u64,
+    idle_retry: bool,
 }
 
 struct InboundTcpRelayFrame {
     relay_addr: SocketAddr,
+    // TCP framing requires at least five bytes. Zero signals a replacement
+    // connection and triggers a new registration for just this relay.
     len: usize,
     buf: [u8; UDP_CAP],
 }
 
+#[derive(Default)]
+struct TcpHealth(AtomicU8);
+
+#[derive(Debug, PartialEq, Eq)]
+enum HealthAction {
+    Wait,
+    Probe,
+    Reconnect,
+}
+
+impl TcpHealth {
+    // Both halves run in the same task. A forward arms one check, even
+    // for a one-way stream. A discovery response disarms it. Further local
+    // writes cannot keep pushing the deadline back on a disconnected link.
+    fn received(&self, frame: &[u8]) {
+        self.0.store(
+            u8::from(RelayDatagramKind::classify(frame) == Some(RelayDatagramKind::Forward)),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn sending(&self, frame: &[u8]) {
+        if self.0.load(Ordering::Relaxed) == 0
+            && RelayDatagramKind::classify(frame) == Some(RelayDatagramKind::Forward)
+        {
+            self.0.store(1, Ordering::Relaxed);
+        }
+    }
+
+    fn tick(&self) -> HealthAction {
+        let age = self.0.load(Ordering::Relaxed);
+        if age == 0 {
+            return HealthAction::Wait;
+        }
+        self.0.store(age.saturating_add(1), Ordering::Relaxed);
+        match age {
+            1 => HealthAction::Wait,
+            age if age <= 1 + TcpRelay::health_probes() => HealthAction::Probe,
+            _ => HealthAction::Reconnect,
+        }
+    }
+}
+
 struct TcpRelayConnector {
+    generation: u64,
     tx: mpsc::Sender<Box<[u8]>>,
     task: tokio::task::JoinHandle<()>,
     is_global: bool,
 }
 
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
+impl Drop for TcpRelayConnector {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -868,106 +967,133 @@ fn spawn_tcp_relay_connector(
     relay_addr: SocketAddr,
     mut out_rx: mpsc::Receiver<Box<[u8]>>,
     in_tx: mpsc::Sender<InboundTcpRelayFrame>,
+    keepalive: Duration,
+    local_id: NodeId,
 ) -> tokio::task::JoinHandle<()> {
     use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 
     let relay_canon = canonicalize_socket_addr(relay_addr);
+    // Discovery requests expect a reply even for an idle peer. A silently
+    // disconnected socket can keep accepting writes for minutes. Allow a
+    // keepalive interval and a response grace period before redialing.
+    let read_timeout = TcpRelay::read_timeout(keepalive);
     tokio::spawn(async move {
+        let mut reconnecting = false;
         loop {
             if out_rx.is_closed() {
                 return;
             }
             let connect_res =
-                tokio::time::timeout(TCP_RELAY_CONNECT_TIMEOUT, TcpStream::connect(relay_addr))
+                tokio::time::timeout(TcpRelay::connect_timeout(), TcpStream::connect(relay_addr))
                     .await;
             let stream = match connect_res {
                 Ok(Ok(s)) => s,
                 _ => {
-                    tokio::time::sleep(TCP_RELAY_RECONNECT_DELAY).await;
+                    tokio::time::sleep(TcpRelay::reconnect_delay()).await;
                     if out_rx.is_closed() {
                         return;
                     }
+                    reconnecting = true;
                     while out_rx.try_recv().is_ok() {}
                     continue;
                 }
             };
+            if reconnecting {
+                // Pending writes belong to the old registration. Re-query
+                // immediately instead of waiting for the next refresh.
+                while out_rx.try_recv().is_ok() {}
+                if in_tx
+                    .send(InboundTcpRelayFrame {
+                        relay_addr: relay_canon,
+                        len: 0,
+                        buf: [0; UDP_CAP],
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            reconnecting = true;
             let _ = stream.set_nodelay(true);
             let (raw_reader, raw_writer) = stream.into_split();
-            let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
-            let mut writer = BufWriter::with_capacity(32 * 1024, raw_writer);
-
-            // Dedicated reader task so outbound writes never cancel `read_relay_tcp_frame`
-            // (`read_exact`) mid-frame inside `tokio::select!`.
-            let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-            let in_tx_conn = in_tx.clone();
-            let mut reader_guard = AbortOnDrop(tokio::spawn(async move {
-                let mut rx_buf = [0u8; UDP_CAP];
-                let mut service_closed = false;
-                loop {
-                    let read_res = tokio::time::timeout(
-                        RELAY_TCP_IDLE_TIMEOUT,
-                        read_relay_tcp_frame(&mut reader, &mut rx_buf),
-                    )
-                    .await;
-                    match read_res {
-                        Ok(Ok(Some(len))) => {
-                            let msg = InboundTcpRelayFrame {
-                                relay_addr: relay_canon,
-                                len,
-                                buf: rx_buf,
-                            };
-                            if in_tx_conn.send(msg).await.is_err() {
-                                service_closed = true;
-                                break;
-                            }
-                        }
-                        _ => break,
+            let health = TcpHealth::default();
+            // Own each half inside the corresponding future. A completed
+            // read or write loop drops the other half before reconnecting.
+            let read = async {
+                let mut reader = BufReader::with_capacity(TcpRelay::buffer_size(), raw_reader);
+                let mut buf = [0; UDP_CAP];
+                while let Ok(Ok(Some(len))) =
+                    tokio::time::timeout(read_timeout, read_relay_tcp_frame(&mut reader, &mut buf))
+                        .await
+                {
+                    health.received(&buf[..len]);
+                    if in_tx
+                        .send(InboundTcpRelayFrame {
+                            relay_addr: relay_canon,
+                            len,
+                            buf,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return true;
                     }
                 }
-                let _ = stop_tx.send(());
-                service_closed
-            }));
-
-            let mut writer_closed = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut stop_rx => {
-                        break;
-                    }
-                    maybe_out = out_rx.recv() => {
-                        match maybe_out {
-                            Some(first) => {
-                                let batch_res = tokio::time::timeout(TCP_RELAY_WRITE_TIMEOUT, async {
-                                    write_relay_tcp_frame(&mut writer, &first).await?;
-                                    for _ in 0..31 {
-                                        let Ok(more) = out_rx.try_recv() else {
-                                            break;
-                                        };
-                                        write_relay_tcp_frame(&mut writer, &more).await?;
-                                    }
-                                    writer.flush().await
-                                })
-                                .await;
-                                if !matches!(batch_res, Ok(Ok(()))) {
-                                    break;
+                false
+            };
+            let write = async {
+                let mut writer = BufWriter::with_capacity(TcpRelay::buffer_size(), raw_writer);
+                let mut timer = tokio::time::interval(TcpRelay::health_interval());
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    let first = tokio::select! {
+                        _ = timer.tick() => {
+                            // A full inbound channel is local backpressure.
+                            if in_tx.capacity() == 0 { continue; }
+                            match health.tick() {
+                                HealthAction::Wait => continue,
+                                HealthAction::Reconnect => return false,
+                                HealthAction::Probe => {
+                                    // A HELLO elicits a challenge with no target lookup,
+                                    // Bind, or change to normal discovery schedules.
+                                    let mut nonce = [0;16];
+                                    if random_bytes(&mut nonce).is_err() {continue;}
+                                    let mut hello = [0;RELAY_HELLO_SIZE];
+                                    relay_hello_encode(&local_id,&nonce,&mut hello);
+                                    Box::<[u8]>::from(hello)
                                 }
                             }
-                            None => {
-                                writer_closed = true;
-                                break;
-                            }
                         }
+                        packet = out_rx.recv() => match packet {
+                            Some(packet) => packet,
+                            None => return true,
+                        }
+                    };
+                    let batch = async {
+                        health.sending(&first);
+                        write_relay_tcp_frame(&mut writer, &first).await?;
+                        for _ in 1..TcpRelay::write_batch() {
+                            let Ok(more) = out_rx.try_recv() else {
+                                break;
+                            };
+                            health.sending(&more);
+                            write_relay_tcp_frame(&mut writer, &more).await?;
+                        }
+                        writer.flush().await
+                    };
+                    if !matches!(
+                        tokio::time::timeout(TcpRelay::write_timeout(), batch).await,
+                        Ok(Ok(()))
+                    ) {
+                        return false;
                     }
                 }
-            }
-
-            reader_guard.0.abort();
-            let reader_closed_service = matches!((&mut reader_guard.0).await, Ok(true));
-            if writer_closed || reader_closed_service {
+            };
+            if tokio::select! { done = read => done, done = write => done } {
                 return;
             }
-            tokio::time::sleep(TCP_RELAY_RECONNECT_DELAY).await;
+            tokio::time::sleep(TcpRelay::reconnect_delay()).await;
         }
     })
 }
@@ -1149,9 +1275,17 @@ fn is_non_routable_special_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_link_local()
                 || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
         }
         IpAddr::V6(v6) => {
-            v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            let seg = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xff80) == 0xfe80
+                || seg[0] == 0x2002
+                || seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+                || seg[..3] == [0x64, 0xff9b, 1]
         }
     }
 }
@@ -1239,27 +1373,28 @@ pub struct MeshService {
     hub: Hub,
     seed: SigningSeed,
     enroll_cookies: EnrollCookieBox,
-    active_invites: Vec<ActiveInvite>,
+    contact_key: InviteSecret,
+    active_invite: Option<ActiveInvite>,
     next_invite_id: u64,
     outbound_enrolls: HashMap<NodeId, OutboundEnroll>,
     inbound_enrolls: Vec<InboundEnrollPartial>,
     peers: Vec<PeerRuntime>,
     peer_by_id: HashMap<NodeId, usize>,
     pending_queries: HashMap<(RelayEndpointKey, [u8; 16]), PendingRelayQuery>,
-    discovery_retries: HashMap<NodeId, (u64, u64)>,
+    discovery_retries: HashMap<(RelayEndpointKey, NodeId), QuerySchedule>,
     next_retry_scan_ms: u64,
-    last_discovery_ms: Option<u64>,
-    retry_registration: bool,
     cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<MeshEvent>,
-    pending_event: Option<MeshEvent>,
+    lifecycle: LifecycleBacklog,
     peer_tx: Option<mpsc::Sender<PeerEvent>>,
+    pending_peer: VecDeque<PeerEvent>,
+    observer_lagged: bool,
 }
 
 impl MeshService {
     /// Drain events continuously. When the queue is full, new datagrams are
     /// discarded. A lifecycle change pauses packet intake until delivered,
-    /// while handle commands, shutdown and protocol timers remain live.
+    /// while handle commands and shutdown remain live. Path probes pause too.
     pub async fn start(
         config: MeshServiceConfig,
     ) -> io::Result<(
@@ -1275,9 +1410,10 @@ impl MeshService {
     /// journals connections. Unlike the mux's best-effort pass-through
     /// queue, raw messages cannot displace a close or a path change here.
     ///
-    /// Drain both receivers independently of handle commands. If the bounded
-    /// peer queue fills, the service waits for space. Drop its receiver to
-    /// stop observing. Use [MeshHandle::all_statuses] for a current snapshot.
+    /// Drain both receivers independently. A stalled observer never blocks packet
+    /// reads. If both bounded queues fill, the feed ends after its ordered prefix.
+    /// Use [MeshHandle::all_statuses] to resynchronize after early EOF. Dropping
+    /// the receiver stops observation without stopping the service.
     pub async fn start_observed(
         config: MeshServiceConfig,
     ) -> io::Result<(
@@ -1287,7 +1423,7 @@ impl MeshService {
         tokio::task::JoinHandle<()>,
     )> {
         let (handle, events, mut service) = Self::prepare(config).await?;
-        let (tx, rx) = mpsc::channel(512);
+        let (tx, rx) = mpsc::channel(settings::peer_event_capacity());
         service.peer_tx = Some(tx);
         Ok((handle, events, rx, tokio::spawn(service.run_loop())))
     }
@@ -1342,9 +1478,16 @@ impl MeshService {
         for &tcp_relay_raw in &known_tcp_relays {
             let tcp_canon = canonicalize_socket_addr(tcp_relay_raw);
             if let std::collections::hash_map::Entry::Vacant(v) = tcp_connectors.entry(tcp_canon) {
-                let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TCP_RELAY_TX_QUEUE);
-                let task = spawn_tcp_relay_connector(tcp_canon, out_rx, tcp_in_tx.clone());
+                let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TcpRelay::queue_capacity());
+                let task = spawn_tcp_relay_connector(
+                    tcp_canon,
+                    out_rx,
+                    tcp_in_tx.clone(),
+                    config.discovery_keepalive_interval,
+                    local_id,
+                );
                 v.insert(TcpRelayConnector {
+                    generation: 0,
                     tx: out_tx,
                     task,
                     is_global: true,
@@ -1411,6 +1554,7 @@ impl MeshService {
                 attempt_counter: 0,
                 direct_attempt: 0,
                 trace: None,
+                confirmed_tcp_generation: 0,
                 last_trace_check_ms: 0,
                 measurements: PathMeasurements::default(),
                 last_inbound_ms: now_init,
@@ -1488,6 +1632,7 @@ impl MeshService {
                     attempt_counter: 0,
                     direct_attempt: 0,
                     trace: None,
+                    confirmed_tcp_generation: 0,
                     last_trace_check_ms: 0,
                     measurements: PathMeasurements::default(),
                     last_inbound_ms: now_init,
@@ -1541,7 +1686,8 @@ impl MeshService {
             hub,
             seed,
             enroll_cookies,
-            active_invites: Vec::new(),
+            contact_key: InviteSecret::from_contact(Contact::new(local_pk)),
+            active_invite: None,
             next_invite_id: 1,
             outbound_enrolls: HashMap::new(),
             inbound_enrolls: Vec::new(),
@@ -1550,12 +1696,12 @@ impl MeshService {
             pending_queries: HashMap::new(),
             discovery_retries: HashMap::new(),
             next_retry_scan_ms: 0,
-            last_discovery_ms: None,
-            retry_registration: false,
             cmd_rx,
             event_tx,
-            pending_event: None,
+            lifecycle: LifecycleBacklog::default(),
             peer_tx: None,
+            pending_peer: VecDeque::new(),
+            observer_lagged: false,
         };
         let initial_peer_tcp: Vec<SocketAddr> = svc
             .peers
@@ -1566,7 +1712,8 @@ impl MeshService {
             svc.ensure_peer_tcp_connector(tr);
         }
         for addr in initial_addresses {
-            let _ = svc.register_target_address(addr, now_init);
+            svc.register_target_address(addr, now_init)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
 
         Ok((handle, event_rx, svc))
@@ -1587,9 +1734,16 @@ impl MeshService {
                 o.get_mut().is_global = true;
             }
             std::collections::hash_map::Entry::Vacant(v) => {
-                let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TCP_RELAY_TX_QUEUE);
-                let task = spawn_tcp_relay_connector(canon, out_rx, self.tcp_in_tx.clone());
+                let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TcpRelay::queue_capacity());
+                let task = spawn_tcp_relay_connector(
+                    canon,
+                    out_rx,
+                    self.tcp_in_tx.clone(),
+                    self.config.discovery_keepalive_interval,
+                    self.hub.local_node_id(),
+                );
                 v.insert(TcpRelayConnector {
+                    generation: 0,
                     tx: out_tx,
                     task,
                     is_global: true,
@@ -1655,7 +1809,7 @@ impl MeshService {
             e.candidates
                 .retain(|c| keep(e.target_id, c.relay, &e.extra_relays, &e.extra_tcp_relays));
         }
-        self.pending_queries.clear();
+        // The next discovery pass removes stale endpoint/target pairs.
     }
 
     fn gc_unused_dynamic_tcp_connectors(&mut self) {
@@ -1711,11 +1865,18 @@ impl MeshService {
         if dyn_count >= MAX_DYNAMIC_TCP_CONNECTORS {
             return false;
         }
-        let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TCP_RELAY_TX_QUEUE);
-        let task = spawn_tcp_relay_connector(canon, out_rx, self.tcp_in_tx.clone());
+        let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TcpRelay::queue_capacity());
+        let task = spawn_tcp_relay_connector(
+            canon,
+            out_rx,
+            self.tcp_in_tx.clone(),
+            self.config.discovery_keepalive_interval,
+            self.hub.local_node_id(),
+        );
         self.tcp_connectors.insert(
             canon,
             TcpRelayConnector {
+                generation: 0,
                 tx: out_tx,
                 task,
                 is_global: false,
@@ -1743,10 +1904,31 @@ impl MeshService {
 
     fn register_target_address(
         &mut self,
-        addr: MeshAddress,
+        mut addr: MeshAddress,
         now: u64,
     ) -> Result<NodeId, MeshError> {
         let target_id = addr.node_id;
+        if let Some(&idx) = self.peer_by_id.get(&target_id) {
+            let peer = &self.peers[idx];
+            if addr.invite.is_none() && peer.durable_committed {
+                addr.invite = Some(InviteSecret::from_contact(Contact::new(peer.peer_pk)));
+            }
+            if addr
+                .invite
+                .as_ref()
+                .is_some_and(|i| i.1.verification != peer.peer_pk)
+            {
+                return Err(MeshError::Rejected);
+            }
+        }
+        let Some(contact) = &addr.invite else {
+            return Err(MeshError::InvalidArgument(
+                "first pairing requires a private address with both public keys",
+            ));
+        };
+        if contact.1.verification.node_id() != target_id {
+            return Err(MeshError::Rejected);
+        }
         if target_id == NodeId::ZERO || target_id == self.hub.local_node_id() {
             return Err(MeshError::InvalidArgument(
                 "cannot connect to zero or own NodeId",
@@ -1813,11 +1995,9 @@ impl MeshService {
             for tr in tcp_to_open {
                 self.ensure_peer_tcp_connector(tr);
             }
-            if !refresh {
+            if !refresh && self.peers[idx].durable_committed {
                 return Ok(target_id);
             }
-        } else if addr.invite.is_none() && !self.config.allowed_peer_ids.contains(&target_id) {
-            self.config.allowed_peer_ids.push(target_id);
         }
 
         let mut nonce = [0u8; sys::MESH_ENROLL_NONCE_SIZE];
@@ -1832,6 +2012,7 @@ impl MeshService {
                 .outbound_enrolls
                 .entry(target_id)
                 .or_insert_with(|| OutboundEnroll {
+                    sealed: None,
                     target_id,
                     name: addr.name.clone(),
                     invite: addr.invite.clone(),
@@ -1840,12 +2021,14 @@ impl MeshService {
                     extra_tcp_relays: Vec::new(),
                     candidates: Vec::new(),
                     nonce,
-                    have_part: [false, false],
-                    pk_buf: [0u8; sys::MESH_PK_SIZE],
+
                     last_probe_ms: 0,
                     attempt_step: 0,
                 });
             if addr.invite.is_some() {
+                entry.sealed = None;
+                entry.nonce = nonce;
+
                 entry.invite = addr.invite;
             }
             if entry.name.is_none() && addr.name.is_some() {
@@ -2029,27 +2212,54 @@ impl MeshService {
         }
     }
 
-    async fn observe_path(&self, idx: usize) {
-        if let Some(tx) = &self.peer_tx {
-            let _ = tx.send(PeerEvent::Active(self.status(idx))).await;
+    fn observe(&mut self, event: PeerEvent) {
+        let Some(tx) = &self.peer_tx else { return };
+        if self.observer_lagged {
+            return;
+        }
+        // Never skip an event and then resume as if the journal were complete.
+        // On sustained overflow, finish the ordered prefix and close only this feed.
+        if self.pending_peer.len() == settings::peer_event_capacity() {
+            if let Ok(permit) = tx.try_reserve() {
+                permit.send(self.pending_peer.pop_front().unwrap());
+            } else {
+                self.observer_lagged = true;
+                warn!("peer observer backlog full, ending observation");
+                return;
+            }
+        }
+        if !self.pending_peer.is_empty() {
+            self.pending_peer.push_back(event);
+        } else if let Err(mpsc::error::TrySendError::Full(event)) = tx.try_send(event) {
+            self.pending_peer.push_back(event);
         }
     }
 
-    async fn observe_close(&self, peer_id: NodeId, peer_code: Option<u8>) {
-        if let Some(tx) = &self.peer_tx {
-            let _ = tx.send(PeerEvent::Closed { peer_id, peer_code }).await;
+    fn observe_path(&mut self, idx: usize) {
+        if self.peer_tx.is_some() {
+            self.observe(PeerEvent::Active(self.status(idx)));
         }
     }
 
+    fn observe_close(&mut self, peer_id: NodeId, peer_code: Option<u8>) {
+        self.observe(PeerEvent::Closed { peer_id, peer_code });
+    }
+
+    /// Never blocks packet intake. A full queue drops messages. Lifecycle
+    /// events wait, and later messages are dropped until they are delivered, so
+    /// no message can overtake the session boundary before it.
     fn emit_event(&mut self, ev: MeshEvent) {
-        if let Err(mpsc::error::TrySendError::Full(event)) = self.event_tx.try_send(ev)
-            && !matches!(event, MeshEvent::MessageReceived { .. })
-        {
-            // Packet handlers produce at most one lifecycle change. Pause reads
-            // until it is delivered so the mux never misses a session boundary.
-            debug_assert!(self.pending_event.is_none());
-            self.pending_event = Some(event);
-        }
+        let ev = if self.lifecycle.is_empty() {
+            match self.event_tx.try_send(ev) {
+                Err(mpsc::error::TrySendError::Full(ev)) => ev,
+                _ => return,
+            }
+        } else {
+            ev
+        };
+        self.lifecycle.push(ev);
+        // Only a committed peer emits events, and its slot is never removed.
+        debug_assert!(self.lifecycle.order.len() <= self.peers.len().max(1));
     }
 
     fn has_any_relays(&self) -> bool {
@@ -2073,21 +2283,20 @@ impl MeshService {
     /// while querying peer-scoped (`Hints` / `--connect`) relays strictly for their
     /// owning peer's `NodeId` so one peer's advertised relay never learns unrelated peer IDs.
     async fn send_relay_hellos(&mut self, now: u64) {
-        self.refresh_targets(now, true).await;
-    }
-
-    async fn refresh_targets(&mut self, now: u64, full: bool) {
-        if !self.has_any_relays() {
-            return;
-        }
         let fast = u64::try_from(self.config.discovery_fast_interval.as_millis())
             .unwrap_or(400)
             .max(1);
-        self.next_retry_scan_ms = now.saturating_add(fast);
-        self.pending_queries
-            .retain(|_, q| now.saturating_sub(q.sent_at_ms) < QUERY_TTL_MS);
+        let keepalive = u64::try_from(self.config.discovery_keepalive_interval.as_millis())
+            .unwrap_or(10_000)
+            .max(1);
+        self.next_retry_scan_ms = now.saturating_add(fast.min(keepalive));
+        if !self.has_any_relays() {
+            self.discovery_retries.clear();
+            self.pending_queries.clear();
+            return;
+        }
         let mut targets = std::collections::HashSet::new();
-        let mut retries = HashMap::new();
+        let mut retries = std::collections::HashSet::new();
         for (idx, p) in self.peers.iter().enumerate() {
             let upgrading = self.config.auto_upgrade_direct
                 && p.static_direct.is_none()
@@ -2096,49 +2305,20 @@ impl MeshService {
                     .active_relay_endpoint(idx)
                     .is_some_and(|(ep, cid)| !p.has_direct_for_circuit(ep, cid));
             if upgrading || !self.hub.link_is_connected(idx).unwrap_or(false) {
-                retries.insert(p.peer_id, (0, fast));
+                retries.insert(p.peer_id);
             }
-            if full {
-                targets.insert(p.peer_id);
-            }
+            targets.insert(p.peer_id);
         }
         for &id in self.outbound_enrolls.keys() {
-            retries.insert(id, (0, fast));
-        }
-        for (&id, schedule) in &mut retries {
-            let (due, delay) = self
-                .discovery_retries
-                .get(&id)
-                .copied()
-                .unwrap_or((0, fast));
-            if full || now >= due {
-                targets.insert(id);
-                *schedule = (
-                    now.saturating_add(delay),
-                    delay.saturating_mul(2).min(fast.saturating_mul(8)),
-                );
-            } else {
-                *schedule = (due, delay);
-            }
-        }
-        self.discovery_retries = retries;
-        if full {
-            self.last_discovery_ms = Some(now);
-            self.retry_registration = targets.is_empty();
-            if self.retry_registration {
-                targets.insert(NodeId::ZERO);
-            }
+            retries.insert(id);
+            targets.insert(id);
         }
         if targets.is_empty() {
-            return;
+            targets.insert(NodeId::ZERO);
         }
-
-        let mut query_pairs = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut push_pair = |relay: RelayEndpointKey, target: NodeId| {
-            if (full || targets.contains(&target)) && seen.insert((relay, target)) {
-                query_pairs.push((relay, target));
-            }
+            seen.insert((relay, target));
         };
 
         for &r in &self.known_relays {
@@ -2216,17 +2396,36 @@ impl MeshService {
             }
         }
 
-        self.send_relay_queries(query_pairs, now).await;
-    }
-
-    async fn send_relay_queries(&mut self, query_pairs: Vec<(RelayEndpointKey, NodeId)>, now: u64) {
+        // A newly learned endpoint can be queried immediately without
+        // resetting an unrelated target. A skipped pair keeps its turn.
+        self.discovery_retries.retain(|pair, _| seen.contains(pair));
+        self.pending_queries.retain(|(ep, _), q| {
+            seen.contains(&(*ep, q.target_peer_id))
+                && now.saturating_sub(q.sent_at_ms) < QUERY_TTL_MS
+        });
+        let mut due = Vec::new();
+        for pair in seen {
+            let schedule = self.discovery_retries.entry(pair).or_default();
+            if !retries.contains(&pair.1) {
+                schedule.delay_ms = 0;
+            }
+            let age = now.saturating_sub(schedule.last_ms.unwrap_or(0));
+            let regular = schedule.last_ms.is_none() || age >= keepalive;
+            let retry = (retries.contains(&pair.1) || schedule.idle_retry)
+                && age >= schedule.delay_ms.max(fast);
+            if regular || retry {
+                due.push((schedule.last_ms, pair, regular));
+            }
+        }
+        let capacity = MAX_PENDING_QUERIES.saturating_sub(self.pending_queries.len());
+        if due.len() > capacity {
+            due.select_nth_unstable_by_key(capacity, |&(last, _, _)| last);
+            due.truncate(capacity);
+        }
         let local_id = self.hub.local_node_id();
         let mut hello = [0u8; RELAY_HELLO_SIZE];
-        for (relay, target_peer_id) in query_pairs {
-            if self.pending_queries.len() >= MAX_PENDING_QUERIES {
-                break;
-            }
-            let mut nonce = [0u8; 16];
+        for (_, (relay, target_peer_id), regular) in due {
+            let mut nonce = [0; 16];
             if random_bytes(&mut nonce).is_err() {
                 continue;
             }
@@ -2236,8 +2435,23 @@ impl MeshService {
                 PendingRelayQuery {
                     target_peer_id,
                     sent_at_ms: now,
+                    bound: false,
                 },
             );
+            let schedule = self
+                .discovery_retries
+                .get_mut(&(relay, target_peer_id))
+                .unwrap();
+            schedule.idle_retry = target_peer_id == NodeId::ZERO && regular;
+            if retries.contains(&target_peer_id) {
+                schedule.delay_ms = schedule
+                    .delay_ms
+                    .saturating_mul(2)
+                    .clamp(fast, fast.saturating_mul(8));
+            }
+            if regular || target_peer_id != NodeId::ZERO {
+                schedule.last_ms = Some(now);
+            }
             self.raw_send_relay(&hello, relay).await;
         }
     }
@@ -2257,31 +2471,8 @@ impl MeshService {
             }
         }
 
-        if !self.has_any_relays() {
-            return;
-        }
-        let keepalive =
-            u64::try_from(self.config.discovery_keepalive_interval.as_millis()).unwrap_or(10_000);
-        if self
-            .last_discovery_ms
-            .is_none_or(|last| now.saturating_sub(last) >= keepalive)
-        {
+        if now >= self.next_retry_scan_ms {
             self.send_relay_hellos(now).await;
-        } else if now >= self.next_retry_scan_ms {
-            self.refresh_targets(now, false).await;
-            if self.retry_registration {
-                self.retry_registration = false;
-                let missing = self
-                    .pending_queries
-                    .iter()
-                    .filter(|(_, q)| {
-                        Some(q.sent_at_ms) == self.last_discovery_ms
-                            && q.target_peer_id == NodeId::ZERO
-                    })
-                    .map(|(&(relay, _), _)| (relay, NodeId::ZERO))
-                    .collect();
-                self.send_relay_queries(missing, now).await;
-            }
         }
     }
 
@@ -2329,23 +2520,77 @@ impl MeshService {
         false
     }
 
-    fn remove_peer_slot(&mut self, idx: usize) -> Option<PeerRuntime> {
-        if idx >= self.peers.len() {
-            return None;
+    // A simultaneous inbound enrollment may have installed the slot
+    // first. Transfer only our own dial settings, never a remote hint.
+    fn attach_outbound_intent(&mut self, idx: usize) {
+        let peer = &mut self.peers[idx];
+        let Some(intent) = self.outbound_enrolls.remove(&peer.peer_id) else {
+            return;
+        };
+        if !peer.durable_committed {
+            peer.requeue_outbound_on_expiry = true;
+            peer.pending_outbound_invite = intent.invite;
+            if let Some(name) = intent.name {
+                peer.name.clone_from(&name);
+                peer.raw_name = Some(name);
+            }
+            peer.static_direct = intent.direct_addrs.first().copied();
+            peer.lan_candidates = intent.direct_addrs;
+            peer.extra_relays = intent.extra_relays;
+            peer.extra_tcp_relays = intent.extra_tcp_relays;
+            peer.candidates = intent.candidates;
         }
+        self.gc_unused_dynamic_tcp_connectors();
+    }
+
+    fn remove_peer_slot(&mut self, idx: usize) {
         let _ = self.hub.remove_peer(idx);
         let removed = self.peers.swap_remove(idx);
         self.peer_by_id.remove(&removed.peer_id);
         if idx < self.peers.len() {
-            let moved_id = self.peers[idx].peer_id;
-            self.peer_by_id.insert(moved_id, idx);
+            self.peer_by_id.insert(self.peers[idx].peer_id, idx);
+        }
+        // Both expiry and a failed durable commit must restore the intent
+        // before collecting connectors, so live TCP paths are retained.
+        if removed.requeue_outbound_on_expiry {
+            let mut nonce = [0; sys::MESH_ENROLL_NONCE_SIZE];
+            if random_bytes(&mut nonce).is_ok() {
+                if nonce == [0; sys::MESH_ENROLL_NONCE_SIZE] {
+                    nonce[0] = 1;
+                }
+                self.outbound_enrolls
+                    .entry(removed.peer_id)
+                    .or_insert(OutboundEnroll {
+                        sealed: None,
+                        target_id: removed.peer_id,
+                        name: removed.raw_name,
+                        invite: removed.pending_outbound_invite,
+                        direct_addrs: removed.lan_candidates,
+                        extra_relays: removed.extra_relays,
+                        extra_tcp_relays: removed.extra_tcp_relays,
+                        candidates: removed.candidates,
+                        nonce,
+
+                        last_probe_ms: 0,
+                        attempt_step: 0,
+                    });
+            }
         }
         self.gc_unused_dynamic_tcp_connectors();
-        Some(removed)
+    }
+
+    fn expire_invite(&mut self, now: u64) {
+        if self
+            .active_invite
+            .as_ref()
+            .is_some_and(|inv| now >= inv.expires_ms)
+        {
+            self.active_invite = None;
+        }
     }
 
     fn reap_expired_provisional_peers(&mut self, now: u64) {
-        self.active_invites.retain(|inv| now < inv.expires_ms);
+        self.expire_invite(now);
         let mut idx = self.peers.len();
         while idx > 0 {
             idx -= 1;
@@ -2355,42 +2600,15 @@ impl MeshService {
             }
             let ttl_expired = now.saturating_sub(self.peers[idx].provisional_created_ms)
                 > PROVISIONAL_PEER_TTL_MS;
-            let invite_dead = self.peers[idx]
-                .pending_invite_id
-                .is_some_and(|inv_id| !self.active_invites.iter().any(|inv| inv.id == inv_id));
+            let invite_dead = self.peers[idx].pending_invite_id.is_some_and(|inv_id| {
+                self.active_invite
+                    .as_ref()
+                    .is_none_or(|inv| inv.id != inv_id)
+            });
             if !ttl_expired && !invite_dead {
                 continue;
             }
-            if let Some(removed) = self.remove_peer_slot(idx)
-                && removed.requeue_outbound_on_expiry
-            {
-                let mut nonce = [0u8; sys::MESH_ENROLL_NONCE_SIZE];
-                if random_bytes(&mut nonce).is_ok() {
-                    if nonce == [0u8; sys::MESH_ENROLL_NONCE_SIZE] {
-                        nonce[0] = 1;
-                    }
-                    let tcp_relays = removed.extra_tcp_relays.clone();
-                    self.outbound_enrolls
-                        .entry(removed.peer_id)
-                        .or_insert(OutboundEnroll {
-                            target_id: removed.peer_id,
-                            name: removed.raw_name,
-                            invite: removed.pending_outbound_invite,
-                            direct_addrs: removed.lan_candidates,
-                            extra_relays: removed.extra_relays,
-                            extra_tcp_relays: removed.extra_tcp_relays,
-                            candidates: removed.candidates,
-                            nonce,
-                            have_part: [false, false],
-                            pk_buf: [0u8; sys::MESH_PK_SIZE],
-                            last_probe_ms: 0,
-                            attempt_step: 0,
-                        });
-                    for tr in tcp_relays {
-                        self.ensure_peer_tcp_connector(tr);
-                    }
-                }
-            }
+            self.remove_peer_slot(idx);
         }
     }
 
@@ -2448,6 +2666,7 @@ impl MeshService {
             attempt_counter: 0,
             direct_attempt: 0,
             trace: None,
+            confirmed_tcp_generation: 0,
             last_trace_check_ms: 0,
             measurements: PathMeasurements::default(),
             last_inbound_ms: now,
@@ -2549,36 +2768,55 @@ impl MeshService {
                 let Some(target_id) = crate::enrollment_peer(datagram) else {
                     return;
                 };
-                let Some(out_e) = self.outbound_enrolls.get(&target_id) else {
+                let Some(out_e) = self.outbound_enrolls.get_mut(&target_id) else {
                     return;
                 };
-                let mut push0 = [0u8; ENROLL_PUSH_SIZE];
-                let mut push1 = [0u8; ENROLL_PUSH_SIZE];
-                if enroll_push_encode(
-                    0,
-                    datagram,
-                    &local_id,
-                    &target_id,
-                    &out_e.nonce,
-                    &self.local_pk,
-                    out_e.invite.as_ref(),
-                    &mut push0,
-                )
-                .is_ok()
-                    && enroll_push_encode(
-                        1,
+                if let Some(secret) = &out_e.invite {
+                    let contact = &secret.1;
+                    if out_e.sealed.is_none() {
+                        let Ok(sealed) = contact.seal(&self.local_pk, &out_e.nonce) else {
+                            return;
+                        };
+                        out_e.sealed = Some(sealed);
+                    }
+                    let Ok(packets) = introduction::pushes(
                         datagram,
                         &local_id,
                         &target_id,
                         &out_e.nonce,
-                        &self.local_pk,
-                        out_e.invite.as_ref(),
-                        &mut push1,
-                    )
-                    .is_ok()
-                {
-                    self.send_on_path(&push0, in_path).await;
-                    self.send_on_path(&push1, in_path).await;
+                        out_e.sealed.as_ref().unwrap(),
+                        secret.as_bytes(),
+                    ) else {
+                        return;
+                    };
+                    let pk = contact.verification;
+                    // Keep the dial intent for retries until the signed handshake completes.
+                    let Ok(idx) = self.install_dynamic_peer(
+                        pk,
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                        Some((*in_path, now)),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        now,
+                    ) else {
+                        return;
+                    };
+                    // A saved peer can move to another port too. Promote the
+                    // temporary path only after the handshake confirms it.
+                    if !self.hub.link_is_connected(idx).unwrap_or(false) {
+                        self.peers[idx].enroll_bootstrap_path = Some((*in_path, now));
+                    }
+                    for packet in packets {
+                        self.send_on_path(&packet, in_path).await;
+                    }
+                    self.drive_connects_and_upgrades(now).await;
+                    self.poll_all_peers(now).await;
                 }
             }
             EnrollDatagramKind::Push => {
@@ -2594,33 +2832,27 @@ impl MeshService {
                 if !already_known && self.peers.len() >= self.config.max_peers {
                     return;
                 }
-                let mut matched_invite_id = None;
-                let admitted = if already_known
-                    || self.config.allowed_peer_ids.contains(&verified.sender_id)
-                {
-                    true
-                } else if verified.has_invite {
-                    if let Some(inv) = self.active_invites.iter().find(|inv| {
-                        enroll_invite_check(
-                            &inv.secret,
-                            &verified.nonce,
-                            &verified.sender_id,
-                            &local_id,
-                            &verified.invite_tag,
-                        )
-                    }) {
-                        matched_invite_id = Some(inv.id);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    self.config.open_peers
-                };
-                if !admitted {
+                if !introduction::authenticates(&verified, &local_id, self.contact_key.as_bytes()) {
                     return;
                 }
-
+                let saved = self
+                    .peer_by_id
+                    .get(&verified.sender_id)
+                    .is_some_and(|&idx| self.peers[idx].durable_committed);
+                let matched_invite_id = if saved {
+                    None
+                } else {
+                    let Some(inv) = self
+                        .active_invite
+                        .as_ref()
+                        .filter(|inv| now < inv.expires_ms)
+                    else {
+                        return;
+                    };
+                    Some(inv.id)
+                };
+                let part = usize::from(verified.part);
+                let part_size = sys::MESH_INTRO_PART_SIZE;
                 let pos = self
                     .inbound_enrolls
                     .iter()
@@ -2634,10 +2866,9 @@ impl MeshService {
                         self.inbound_enrolls.push(InboundEnrollPartial {
                             sender_id: verified.sender_id,
                             nonce: verified.nonce,
-                            has_invite: verified.has_invite,
-                            invite_tag: verified.invite_tag,
-                            have_part: [false, false],
-                            pk_buf: [0u8; sys::MESH_PK_SIZE],
+                            invite_id: matched_invite_id,
+                            have_part: [false; sys::MESH_INTRO_PARTS],
+                            buf: Box::new([0; sys::MESH_INTRO_SIZE]),
                             created_ms: now,
                         });
                         self.inbound_enrolls.len() - 1
@@ -2645,31 +2876,35 @@ impl MeshService {
                 };
 
                 let entry = &mut self.inbound_enrolls[slot_idx];
-                if entry.has_invite != verified.has_invite
-                    || entry.invite_tag != verified.invite_tag
-                {
-                    self.inbound_enrolls.swap_remove(slot_idx);
+                if entry.invite_id != matched_invite_id {
                     return;
                 }
-                let p_idx = usize::from(verified.part);
-                let off = p_idx * ENROLL_PART_SIZE;
-                entry.pk_buf[off..off + ENROLL_PART_SIZE].copy_from_slice(&verified.pk_part);
-                entry.have_part[p_idx] = true;
-
-                if entry.have_part[0] && entry.have_part[1] {
+                let off = part * part_size;
+                entry.buf[off..off + part_size].copy_from_slice(&verified.chunk);
+                entry.have_part[part] = true;
+                if entry.have_part.iter().all(|v| *v) {
                     let completed = self.inbound_enrolls.swap_remove(slot_idx);
-                    let Ok(peer_pk) =
-                        enroll_key_check(&completed.pk_buf, &completed.sender_id, &local_id)
-                    else {
+                    let Ok(keys) = self.seed.encryption() else {
                         return;
                     };
-
+                    let Ok(peer_pk) = introduction::open(
+                        &keys.dk,
+                        &completed.nonce,
+                        &completed.sender_id,
+                        &local_id,
+                        &completed.buf,
+                    ) else {
+                        return;
+                    };
                     // P1-2: Never mutate a known peer's route table (`candidates`, `lan_candidates`,
                     // `static_direct`) on unauthenticated enrollment PUSH! Keep `in_path` purely as
-                    // a temporary `enroll_bootstrap_path` until 4-flight R1 proves private-key ownership.
+                    // a temporary `enroll_bootstrap_path` until the signed handshake proves private-key ownership.
                     let ready = if let Some(&existing_idx) =
                         self.peer_by_id.get(&completed.sender_id)
                     {
+                        if self.peers[existing_idx].peer_pk != peer_pk {
+                            return;
+                        }
                         if !self.hub.link_is_connected(existing_idx).unwrap_or(false) {
                             self.peers[existing_idx].enroll_bootstrap_path = Some((*in_path, now));
                         }
@@ -2693,104 +2928,9 @@ impl MeshService {
                     };
 
                     if ready {
-                        let mut rep0 = [0u8; ENROLL_REPLY_SIZE];
-                        let mut rep1 = [0u8; ENROLL_REPLY_SIZE];
-                        if enroll_reply_encode(
-                            0,
-                            &completed.nonce,
-                            &local_id,
-                            &completed.sender_id,
-                            &self.local_pk,
-                            &mut rep0,
-                        )
-                        .is_ok()
-                            && enroll_reply_encode(
-                                1,
-                                &completed.nonce,
-                                &local_id,
-                                &completed.sender_id,
-                                &self.local_pk,
-                                &mut rep1,
-                            )
-                            .is_ok()
-                        {
-                            self.send_on_path(&rep0, in_path).await;
-                            self.send_on_path(&rep1, in_path).await;
-                        }
                         self.drive_connects_and_upgrades(now).await;
                         self.poll_all_peers(now).await;
                     }
-                }
-            }
-            EnrollDatagramKind::Reply => {
-                if datagram.len() != ENROLL_REPLY_SIZE {
-                    return;
-                }
-                let Some(sender_id) = crate::enrollment_peer(datagram) else {
-                    return;
-                };
-                let Some(out_e) = self.outbound_enrolls.get_mut(&sender_id) else {
-                    return;
-                };
-                let Ok((part, pk_part)) =
-                    enroll_reply_decode(datagram, &out_e.nonce, &sender_id, &local_id)
-                else {
-                    return;
-                };
-                let p_idx = usize::from(part);
-                let off = p_idx * ENROLL_PART_SIZE;
-                out_e.pk_buf[off..off + ENROLL_PART_SIZE].copy_from_slice(&pk_part);
-                out_e.have_part[p_idx] = true;
-
-                if out_e.have_part[0] && out_e.have_part[1] {
-                    // Only the assembly belongs to this attempt. Keep the dial intent,
-                    // invite and connector references until a peer can take them over.
-                    out_e.have_part = [false; 2];
-                    let Ok(peer_pk) = enroll_key_check(&out_e.pk_buf, &sender_id, &local_id) else {
-                        return;
-                    };
-                    if let Some(&idx) = self.peer_by_id.get(&sender_id) {
-                        if !self.hub.link_is_connected(idx).unwrap_or(false) {
-                            self.peers[idx].enroll_bootstrap_path = Some((*in_path, now));
-                        }
-                        self.outbound_enrolls.remove(&sender_id);
-                        self.gc_unused_dynamic_tcp_connectors();
-                        return;
-                    }
-                    // P1-2: Outbound enrollment REPLY only proves public-key hash (`SHA-384`), not
-                    // private-key possession. Keep the peer provisional (`durable_committed = false`)
-                    // and `in_path` temporary until 4-flight R1 `LinkEvent::Connected` succeeds.
-                    let name = out_e.name.clone();
-                    let invite = out_e.invite.clone();
-                    let direct = out_e.direct_addrs.clone();
-                    let udp = out_e.extra_relays.clone();
-                    let tcp = out_e.extra_tcp_relays.clone();
-                    let candidates = out_e.candidates.clone();
-                    if self
-                        .install_dynamic_peer(
-                            peer_pk,
-                            name,
-                            false,
-                            None,
-                            true,
-                            invite,
-                            Some((*in_path, now)),
-                            direct,
-                            udp,
-                            tcp,
-                            candidates,
-                            now,
-                        )
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let completed = self.outbound_enrolls.remove(&sender_id).unwrap();
-                    for tr in completed.extra_tcp_relays {
-                        self.ensure_peer_tcp_connector(tr);
-                    }
-                    self.drive_connects_and_upgrades(now).await;
-                    self.poll_all_peers(now).await;
                 }
             }
         }
@@ -3273,10 +3413,11 @@ impl MeshService {
     async fn handle_relay_packet(
         &mut self,
         from: SocketAddr,
-        is_tcp: bool,
+        tcp_generation: Option<u64>,
         raw: &[u8],
         kind: RelayDatagramKind,
     ) {
+        let is_tcp = tcp_generation.is_some();
         let relay_ep = RelayEndpointKey {
             addr: canonicalize_socket_addr(from),
             is_tcp,
@@ -3290,7 +3431,8 @@ impl MeshService {
                 else {
                     return;
                 };
-                if let Some(q) = self.pending_queries.get(&(relay_ep, nonce))
+                if let Some(q) = self.pending_queries.get_mut(&(relay_ep, nonce))
+                    && !q.bound
                     && now.saturating_sub(q.sent_at_ms) < QUERY_TTL_MS
                 {
                     let mut buf = [0u8; RELAY_BIND_REPORT_SIZE];
@@ -3303,6 +3445,7 @@ impl MeshService {
                     ) else {
                         return;
                     };
+                    q.bound = true;
                     let sample_rtt = now.saturating_sub(q.sent_at_ms).max(1);
                     let ewma = match self.relay_rtt_ms.get(&relay_ep).copied() {
                         Some(old) => (old.saturating_mul(7).saturating_add(sample_rtt)) / 8,
@@ -3323,6 +3466,12 @@ impl MeshService {
                     && let Ok(peers_msg) = relay_peers_decode(raw, &nonce)
                     && peers_msg.peer_id == q.target_peer_id
                 {
+                    if q.target_peer_id == NodeId::ZERO
+                        && let Some(s) = self.discovery_retries.get_mut(&(relay_ep, NodeId::ZERO))
+                        && s.last_ms == Some(q.sent_at_ms)
+                    {
+                        s.idle_retry = false;
+                    }
                     self.pending_queries.remove(&key);
                     if peers_msg.peer_id != NodeId::ZERO && !peers_msg.candidates.is_empty() {
                         if let Some(&peer_idx) = self.peer_by_id.get(&peers_msg.peer_id) {
@@ -3393,8 +3542,13 @@ impl MeshService {
                     if let Some(ekind) = EnrollDatagramKind::classify(inner) {
                         self.handle_enroll_packet(inner, &in_path, ekind, now).await;
                     } else {
-                        self.handle_session_packet(inner, &in_path, Some(raw), now)
-                            .await;
+                        self.handle_session_packet(
+                            inner,
+                            &in_path,
+                            Some((raw, tcp_generation.unwrap_or_default())),
+                            now,
+                        )
+                        .await;
                     }
                 }
             }
@@ -3410,21 +3564,18 @@ impl MeshService {
         in_path: &EncodedPath,
         now: u64,
     ) -> Result<(), MeshError> {
-        self.active_invites.retain(|inv| now < inv.expires_ms);
+        self.expire_invite(now);
         if let Some(inv_id) = self.peers[idx].pending_invite_id
-            && !self.active_invites.iter().any(|inv| inv.id == inv_id)
+            && self
+                .active_invite
+                .as_ref()
+                .is_none_or(|inv| inv.id != inv_id)
         {
             return Err(MeshError::Rejected);
         }
 
         let auth_route = self.hub.route(idx).ok().flatten().unwrap_or(*in_path);
-        if self
-            .outbound_enrolls
-            .remove(&self.peers[idx].peer_id)
-            .is_some()
-        {
-            self.gc_unused_dynamic_tcp_connectors();
-        }
+        self.attach_outbound_intent(idx);
         let refreshed = self.seed_peer_inbound_path(idx, &auth_route, now);
 
         if !self.peers[idx].durable_committed || refreshed {
@@ -3450,10 +3601,12 @@ impl MeshService {
         }
 
         if let Some(inv_id) = self.peers[idx].pending_invite_id.take()
-            && let Some(pos) = self.active_invites.iter().position(|inv| inv.id == inv_id)
-            && self.active_invites[pos].single_use
+            && self
+                .active_invite
+                .as_ref()
+                .is_some_and(|inv| inv.id == inv_id && inv.single_use)
         {
-            self.active_invites.swap_remove(pos);
+            self.active_invite = None;
         }
         Ok(())
     }
@@ -3462,7 +3615,7 @@ impl MeshService {
         &mut self,
         datagram: &[u8],
         in_path: &EncodedPath,
-        forward: Option<&[u8]>,
+        forward: Option<(&[u8], u64)>,
         now: u64,
     ) {
         let record_meta = record_wire_meta(datagram).ok();
@@ -3508,18 +3661,30 @@ impl MeshService {
                 self.peers[idx].last_trace_check_ms = now;
             }
             if (changed || outcome.on_current_session)
-                && let Some(raw) = forward
-                && crate::RelayTrace::eligible(datagram)
-                && self.hub.route(idx).ok().flatten().as_ref() == Some(in_path)
+                && let Some((raw, generation)) = forward
             {
-                self.peers[idx].last_trace_check_ms = now;
-                let next = crate::RelayTrace::from_forward(raw).map(|trace| (*in_path, trace));
-                if next != self.peers[idx].trace {
-                    self.peers[idx].trace = next;
-                    // A READY_ACK or a check may complete a previously
-                    // unknown report without a new connection or migration.
-                    if !changed {
-                        self.observe_path(idx).await;
+                // A redial to the same relay can keep the same circuit.
+                // Only authenticated traffic on the selected path confirms
+                // the new socket. A challenge or standby probe cannot.
+                let confirm = generation != self.peers[idx].confirmed_tcp_generation
+                    && matches!(outcome.event, LinkEvent::Data(_));
+                let report = crate::RelayTrace::eligible(datagram);
+                if (changed || confirm || report)
+                    && self.hub.route(idx).ok().flatten().as_ref() == Some(in_path)
+                {
+                    if changed || confirm {
+                        self.peers[idx].confirmed_tcp_generation = generation;
+                    }
+                    let mut updated = confirm;
+                    if report {
+                        self.peers[idx].last_trace_check_ms = now;
+                        let next =
+                            crate::RelayTrace::from_forward(raw).map(|trace| (*in_path, trace));
+                        updated |= next != self.peers[idx].trace;
+                        self.peers[idx].trace = next;
+                    }
+                    if !changed && updated {
+                        self.observe_path(idx);
                     }
                 }
             }
@@ -3601,7 +3766,7 @@ impl MeshService {
                             self.send_on_path(&close_pkt[..n], &route).await;
                         }
                         if !self.peers[idx].durable_committed {
-                            let _ = self.remove_peer_slot(idx);
+                            self.remove_peer_slot(idx);
                         }
                         return;
                     }
@@ -3616,7 +3781,7 @@ impl MeshService {
                             "mesh peer {} connected ({:?})",
                             self.peers[idx].name, transport
                         );
-                        self.observe_path(idx).await;
+                        self.observe_path(idx);
                         self.emit_event(MeshEvent::PeerConnected {
                             peer_id: pid,
                             transport,
@@ -3643,7 +3808,7 @@ impl MeshService {
                             "mesh peer {} migrated route ({:?})",
                             self.peers[idx].name, transport
                         );
-                        self.observe_path(idx).await;
+                        self.observe_path(idx);
                         self.emit_event(MeshEvent::PeerMigrated {
                             peer_id: pid,
                             transport,
@@ -3765,6 +3930,9 @@ impl MeshService {
                         self.emit_event(MeshEvent::MessageReceived {
                             peer_id: pid,
                             payload: msg,
+                            record_order: outcome
+                                .on_current_session
+                                .then_some((self.hub.links[idx].session.activated, pkt_num)),
                         });
                     }
                 }
@@ -3774,7 +3942,7 @@ impl MeshService {
                         "mesh peer {} closed session (reason={reason})",
                         self.peers[idx].name
                     );
-                    self.observe_close(pid, Some(reason)).await;
+                    self.observe_close(pid, Some(reason));
                     self.emit_event(MeshEvent::PeerClosed {
                         peer_id: pid,
                         reason,
@@ -3871,7 +4039,7 @@ impl MeshService {
                     let n = self.hub.close(idx, reason, &mut out, now)?;
                     self.peers[idx].session_closed(now);
                     self.send_on_path(&out[..n], &route).await;
-                    self.observe_close(peer_id, None).await;
+                    self.observe_close(peer_id, None);
                     Ok(())
                 }
                 .await;
@@ -3891,18 +4059,19 @@ impl MeshService {
                 include_relays,
                 resp,
             } => {
-                self.active_invites.retain(|inv| now < inv.expires_ms);
+                self.expire_invite(now);
                 let res = (|| -> Result<MeshAddress, MeshError> {
-                    if self.active_invites.len() >= MAX_ACTIVE_INVITES {
-                        self.active_invites.remove(0);
+                    if self.active_invite.is_some() {
+                        return Err(MeshError::InvalidArgument(
+                            "the private address is already active",
+                        ));
                     }
-                    let secret = InviteSecret::generate()?;
+                    let secret = self.contact_key.clone();
                     let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(300_000).max(1_000);
                     let id = self.next_invite_id;
                     self.next_invite_id = self.next_invite_id.saturating_add(1);
-                    self.active_invites.push(ActiveInvite {
+                    self.active_invite = Some(ActiveInvite {
                         id,
-                        secret: secret.clone(),
                         expires_ms: now.saturating_add(ttl_ms),
                         single_use,
                     });
@@ -3978,12 +4147,17 @@ impl MeshService {
         self.drive_connects_and_upgrades(now).await;
         self.poll_all_peers(now).await;
 
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let events = self.event_tx.clone();
+        let mut observer = self.peer_tx.clone();
+        let mut udp_retry = None;
         loop {
+            if self.observer_lagged && self.pending_peer.is_empty() {
+                self.peer_tx = None;
+                observer = None;
+            }
             let sock = Arc::clone(&self.socket);
-            let reading = self.pending_event.is_none();
             tokio::select! {
-                biased;
                 maybe_cmd = self.cmd_rx.recv() => {
                     match maybe_cmd {
                         Some(cmd) => {
@@ -3997,10 +4171,19 @@ impl MeshService {
                         }
                     }
                 }
-                permit = events.reserve(), if !reading => {
-                    let event = self.pending_event.take().unwrap();
-                    if let Ok(permit) = permit {
-                        permit.send(event);
+                permit = events.reserve(), if !self.lifecycle.is_empty() => {
+                    match permit {
+                        Ok(permit) => permit.send(self.lifecycle.pop().unwrap()),
+                        Err(_) => self.lifecycle = LifecycleBacklog::default(),
+                    }
+                }
+                permit = async { observer.as_ref().unwrap().reserve().await }, if !self.pending_peer.is_empty() => {
+                    match permit {
+                        Ok(permit) => { permit.send(self.pending_peer.pop_front().unwrap()); }
+                        Err(_) => {
+                            self.pending_peer.clear();
+                            self.observer_lagged = true;
+                        }
                     }
                 }
                 changed = self.dns.refresh() => {
@@ -4009,13 +4192,18 @@ impl MeshService {
                         self.send_relay_hellos(self.now_ms()).await;
                     }
                 }
-                res = sock.recv_from(&mut rx_buf), if reading => {
+                _ = async { tokio::time::sleep_until(udp_retry.unwrap()).await }, if udp_retry.is_some() => udp_retry = None,
+                res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
+                    if let Err(err) = &res {
+                        warn!("UDP receive failed: {err}");
+                        udp_retry = Some(tokio::time::Instant::now() + settings::udp_retry_delay());
+                    }
                     if let Ok((len, from)) = res
                         && len <= UDP_CAP
                     {
                         let pkt = &rx_buf[..len];
                         if let Some(kind) = RelayDatagramKind::classify(pkt) {
-                            self.handle_relay_packet(from, false, pkt, kind).await;
+                            self.handle_relay_packet(from, None, pkt, kind).await;
                         } else if !self.config.relay_only
                             && let Ok(in_path) = self.encode_path(from, &[])
                         {
@@ -4028,13 +4216,23 @@ impl MeshService {
                         }
                     }
                 }
-                maybe_tcp = self.tcp_in_rx.recv(), if reading => {
+                maybe_tcp = self.tcp_in_rx.recv() => {
                     if let Some(frame) = maybe_tcp
-                        && self.tcp_connectors.contains_key(&frame.relay_addr)
+                        && let Some(connector) = self.tcp_connectors.get_mut(&frame.relay_addr)
                     {
+                        if frame.len == 0 {
+                            connector.generation = connector.generation.wrapping_add(1);
+                            let ep = RelayEndpointKey { addr: frame.relay_addr, is_tcp: true };
+                            self.pending_queries.retain(|(relay, _), _| *relay != ep);
+                            self.discovery_retries.retain(|(relay, _), _| *relay != ep);
+                            self.relay_rtt_ms.remove(&ep);
+                            self.send_relay_hellos(self.now_ms()).await;
+                            continue;
+                        }
                         let pkt = &frame.buf[..frame.len];
                         if let Some(kind) = RelayDatagramKind::classify(pkt) {
-                            self.handle_relay_packet(frame.relay_addr, true, pkt, kind).await;
+                            let generation = connector.generation;
+                            self.handle_relay_packet(frame.relay_addr, Some(generation), pkt, kind).await;
                         }
                     }
                 }
@@ -4048,8 +4246,9 @@ impl MeshService {
             }
         }
 
-        for (_, conn) in self.tcp_connectors {
+        for (_, mut conn) in self.tcp_connectors {
             conn.task.abort();
+            let _ = (&mut conn.task).await;
         }
     }
 }
@@ -4057,6 +4256,288 @@ impl MeshService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unknown_id_does_not_create_enrollment_or_peer_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let id = test_contact().node_id;
+        assert!(
+            svc.register_target_address(MeshAddress::new(id), 10)
+                .is_err()
+        );
+        assert!(svc.outbound_enrolls.is_empty());
+        assert!(svc.peers.is_empty());
+    }
+
+    #[test]
+    fn only_unanswered_active_tcp_relays_need_probes() {
+        let health = TcpHealth::default();
+        let mut hello = [0; RELAY_HELLO_SIZE];
+        relay_hello_encode(&NodeId([1; 48]), &[2; 16], &mut hello);
+        let mut buf = [0; UDP_CAP];
+        let mut probe = [0; ENROLL_HELLO_SIZE];
+        enroll_probe_encode(&[4; 16], &NodeId([1; 48]), &NodeId([2; 48]), &mut probe);
+        let len = relay_forward_wrap(&CircuitId([3; 16]), &probe, &mut buf).unwrap();
+        let forward = &buf[..len];
+
+        for _ in 0..10 {
+            health.sending(&hello);
+            assert_eq!(health.tick(), HealthAction::Wait);
+        }
+        for _ in 0..10 {
+            health.received(forward);
+            assert_eq!(health.tick(), HealthAction::Wait);
+        }
+        assert_eq!(health.tick(), HealthAction::Probe);
+        health.received(&hello);
+        for _ in 0..10 {
+            assert_eq!(health.tick(), HealthAction::Wait);
+        }
+        for action in [
+            HealthAction::Wait,
+            HealthAction::Probe,
+            HealthAction::Probe,
+            HealthAction::Reconnect,
+        ] {
+            health.sending(forward);
+            assert_eq!(health.tick(), action);
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_observer_orders_closes_without_blocking_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.relays.push("127.0.0.1:1".parse().unwrap());
+        let (handle, _events, mut service) = MeshService::prepare(cfg).await.unwrap();
+        let (tx, mut observer) = mpsc::channel(1);
+        service.peer_tx = Some(tx);
+        let id = handle.local_node_id();
+        for code in [Some(1), Some(2), None] {
+            service.observe_close(id, code);
+        }
+        assert_eq!(service.pending_peer.len(), 2);
+        let task = tokio::spawn(service.run_loop());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(handle.peer_status(id).await.is_none());
+            for code in [Some(1), Some(2), None] {
+                assert_eq!(
+                    observer.recv().await,
+                    Some(PeerEvent::Closed {
+                        peer_id: id,
+                        peer_code: code
+                    })
+                );
+            }
+            handle.shutdown().await;
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn observer_overflow_ends_an_ordered_prefix_without_stopping_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let (handle, _events, mut service) = MeshService::prepare(cfg).await.unwrap();
+        let (tx, mut observer) = mpsc::channel(1);
+        service.peer_tx = Some(tx);
+        let id = handle.local_node_id();
+        let limit = settings::peer_event_capacity();
+        for n in 0..limit + 3 {
+            service.observe_close(id, Some(n as u8));
+        }
+        assert_eq!(service.pending_peer.len(), limit);
+        let task = tokio::spawn(service.run_loop());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for n in 0..=limit {
+                assert!(matches!(observer.recv().await, Some(PeerEvent::Closed { peer_code: Some(code), .. }) if code == n as u8));
+            }
+            assert!(observer.recv().await.is_none());
+            assert!(handle.all_statuses().await.is_empty());
+            handle.shutdown().await;
+            task.await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_observer_does_not_stop_a_second_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            |name| MeshServiceConfig::new(dir.path().join(name), "127.0.0.1:0".parse().unwrap());
+        let (first, mut first_events, first_job) =
+            MeshService::start(config("first")).await.unwrap();
+        let (second, mut second_events, second_job) =
+            MeshService::start(config("second")).await.unwrap();
+        let cfg = config("hub");
+        let (hub, mut events, mut service) = MeshService::prepare(cfg).await.unwrap();
+        let (tx, mut observer) = mpsc::channel(1);
+        service.peer_tx = Some(tx);
+        let job = tokio::spawn(service.run_loop());
+        let address = hub
+            .create_invite(Duration::from_secs(60), false, false)
+            .await
+            .unwrap()
+            .with_direct_addrs([hub.local_addr()]);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            for (peer, source) in [(&first, &mut first_events), (&second, &mut second_events)] {
+                peer.connect_address(address.clone()).await.unwrap();
+                assert!(matches!(source.recv().await, Some(MeshEvent::PeerConnected { .. })));
+                assert!(matches!(events.recv().await, Some(MeshEvent::PeerConnected { peer_id, .. }) if peer_id == peer.local_node_id()));
+            }
+            assert_eq!(observer.capacity(), 0);
+            for (peer, value) in [(&second, 2), (&first, 1)] {
+                peer.send_message(hub.local_node_id(), vec![value]).await.unwrap();
+                assert!(matches!(events.recv().await, Some(MeshEvent::MessageReceived { peer_id, payload, .. }) if peer_id == peer.local_node_id() && payload == [value]));
+            }
+            for peer in [&first, &second] {
+                assert!(matches!(observer.recv().await, Some(PeerEvent::Active(status)) if status.peer_id == peer.local_node_id()));
+            }
+        }).await.expect("both peers must deliver while the observer is stalled");
+        for (peer, task) in [(first, first_job), (second, second_job), (hub, job)] {
+            peer.shutdown().await;
+            task.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn lifecycle_backlog_keeps_the_last_session_boundary_of_each_peer() {
+        let route = |port| TransportKind::Direct(([127, 0, 0, 1], port).into());
+        let connected = |peer_id, port| MeshEvent::PeerConnected {
+            peer_id,
+            transport: route(port),
+        };
+        let migrated = |peer_id, port| MeshEvent::PeerMigrated {
+            peer_id,
+            transport: route(port),
+        };
+        let closed = |peer_id, reason| MeshEvent::PeerClosed { peer_id, reason };
+        let (a, b, c) = (NodeId([1; 48]), NodeId([2; 48]), NodeId([3; 48]));
+        let mut backlog = LifecycleBacklog::default();
+        for round in 0..1000 {
+            backlog.push(migrated(b, round));
+            backlog.push(closed(a, round as u8));
+            backlog.push(connected(a, round));
+            backlog.push(migrated(a, round + 1));
+            backlog.push(connected(c, round));
+            backlog.push(closed(c, 9));
+            backlog.push(MeshEvent::MessageReceived {
+                peer_id: a,
+                payload: vec![1],
+                record_order: None,
+            });
+        }
+        assert_eq!((backlog.order.len(), backlog.peers.len()), (3, 3));
+        assert_eq!(backlog.pop(), Some(migrated(b, 999)));
+        assert_eq!(backlog.pop(), Some(closed(a, 231)));
+        // Another cycle while the previous one is only half delivered.
+        backlog.push(closed(a, 4));
+        backlog.push(connected(a, 5));
+        for event in [closed(a, 4), connected(a, 5), closed(c, 9)] {
+            assert_eq!(backlog.pop(), Some(event));
+        }
+        assert!(backlog.is_empty() && backlog.peers.is_empty());
+        assert_eq!(backlog.pop(), None);
+    }
+
+    #[tokio::test]
+    async fn stalled_event_queue_does_not_stop_other_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            |name| MeshServiceConfig::new(dir.path().join(name), "127.0.0.1:0".parse().unwrap());
+        let (first, mut first_events, first_job) =
+            MeshService::start(config("first")).await.unwrap();
+        let (second, mut second_events, second_job) =
+            MeshService::start(config("second")).await.unwrap();
+        let (hub, mut events, mut service) = MeshService::prepare(config("hub")).await.unwrap();
+        let filler = MeshEvent::MessageReceived {
+            peer_id: hub.local_node_id(),
+            payload: vec![0],
+            record_order: None,
+        };
+        for _ in 0..events.max_capacity() {
+            service.emit_event(filler.clone());
+        }
+        let job = tokio::spawn(service.run_loop());
+        let address = hub
+            .create_invite(Duration::from_secs(60), false, false)
+            .await
+            .unwrap()
+            .with_direct_addrs([hub.local_addr()]);
+        let hub_id = hub.local_node_id();
+        // Either side can finish the handshake first. Commands still work here.
+        let connected = async |peer: &MeshHandle| {
+            while hub
+                .peer_status(peer.local_node_id())
+                .await
+                .is_none_or(|status| !status.connected)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            // The hub's queue stays full throughout, so both connections and
+            // the first peer's reconnection depend on continued packet intake.
+            for (peer, source) in [(&first, &mut first_events), (&second, &mut second_events)] {
+                peer.connect_address(address.clone()).await.unwrap();
+                assert!(matches!(
+                    source.recv().await,
+                    Some(MeshEvent::PeerConnected { .. })
+                ));
+                connected(peer).await;
+            }
+            first.close_peer(hub_id, 3).await.unwrap();
+            while !matches!(
+                first_events.recv().await.unwrap(),
+                MeshEvent::PeerConnected { .. }
+            ) {}
+            connected(&first).await;
+            assert_eq!(events.capacity(), 0);
+            for _ in 0..events.max_capacity() {
+                assert_eq!(events.recv().await, Some(filler.clone()));
+            }
+            let (a, b) = (first.local_node_id(), second.local_node_id());
+            let mut seen: HashMap<NodeId, Vec<Option<u8>>> = HashMap::new();
+            while seen.values().map(Vec::len).sum::<usize>() < 3 {
+                match events.recv().await.unwrap() {
+                    MeshEvent::PeerConnected { peer_id, .. } => {
+                        seen.entry(peer_id).or_default().push(None)
+                    }
+                    MeshEvent::PeerClosed { peer_id, reason } => {
+                        seen.entry(peer_id).or_default().push(Some(reason))
+                    }
+                    MeshEvent::PeerMigrated { .. } => {}
+                    event => panic!("unexpected {event:?}"),
+                }
+            }
+            assert_eq!(
+                seen,
+                HashMap::from([(a, vec![Some(3), None]), (b, vec![None])])
+            );
+            first.send_message(hub_id, vec![5]).await.unwrap();
+            loop {
+                match events.recv().await.unwrap() {
+                    MeshEvent::MessageReceived {
+                        peer_id, payload, ..
+                    } => {
+                        assert_eq!((peer_id, payload), (a, vec![5]));
+                        break;
+                    }
+                    MeshEvent::PeerMigrated { .. } => {}
+                    event => panic!("unexpected {event:?}"),
+                }
+            }
+        })
+        .await
+        .expect("peers must connect while the event queue is stalled");
+        for (peer, task) in [(first, first_job), (second, second_job), (hub, job)] {
+            peer.shutdown().await;
+            task.await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn stalled_events_preserve_lifecycle_and_command_progress() {
@@ -4067,23 +4548,58 @@ mod tests {
         let data = MeshEvent::MessageReceived {
             peer_id,
             payload: vec![1],
+            record_order: None,
         };
         let close = MeshEvent::PeerClosed { peer_id, reason: 7 };
         for _ in 0..=events.max_capacity() {
             service.emit_event(data.clone());
         }
-        assert!(service.pending_event.is_none());
+        assert!(service.lifecycle.is_empty());
         service.emit_event(close.clone());
+        // A later message cannot take the free place ahead of the close.
+        assert_eq!(events.recv().await, Some(data.clone()));
+        service.emit_event(MeshEvent::MessageReceived {
+            peer_id,
+            payload: vec![2],
+            record_order: None,
+        });
+        assert_eq!(events.capacity(), 1);
         let task = tokio::spawn(service.run_loop());
         tokio::time::timeout(Duration::from_secs(2), async {
             assert!(handle.peer_status(peer_id).await.is_none());
             assert!(handle.send_message(peer_id, vec![1]).await.is_err());
-            for _ in 0..events.max_capacity() {
+            for _ in 1..events.max_capacity() {
                 assert_eq!(events.recv().await, Some(data.clone()));
             }
             assert_eq!(events.recv().await, Some(close));
             handle.shutdown().await;
             task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_connectors_with_a_pending_lifecycle_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.tcp_relays.push(addr);
+        let (handle, events, mut service) = MeshService::prepare(cfg).await.unwrap();
+        let task = service.tcp_connectors[&addr].task.abort_handle();
+        let peer_id = handle.local_node_id();
+        for _ in 0..=events.max_capacity() {
+            service.emit_event(MeshEvent::PeerClosed { peer_id, reason: 0 });
+        }
+        assert!(!service.lifecycle.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (_socket, _) = relay.accept().await.unwrap();
+            let run = async {
+                service.run_loop().await;
+                assert!(task.is_finished(), "connector outlived service shutdown");
+            };
+            tokio::join!(run, handle.shutdown());
         })
         .await
         .unwrap();
@@ -4099,10 +4615,25 @@ mod tests {
         let (_, _, mut service) = MeshService::prepare(cfg).await.unwrap();
         service.maybe_refresh_discovery(0).await;
         assert_eq!(service.pending_queries.len(), 2);
-        // A matching PEERS response removes the answered request.
-        service
+        let addr = answered.local_addr().unwrap();
+        let nonce = service
             .pending_queries
-            .retain(|(ep, _), _| ep.addr == lost.local_addr().unwrap());
+            .keys()
+            .find(|(ep, _)| ep.addr == addr)
+            .unwrap()
+            .1;
+        let msg = crate::RelayPeers {
+            nonce,
+            self_circuit: CircuitId([1; 16]),
+            self_addr: addr,
+            peer_id: NodeId::ZERO,
+            candidates: vec![],
+        };
+        let mut out = [0; UDP_CAP];
+        let n = crate::relay_peers_encode(&msg, &mut out).unwrap();
+        service
+            .handle_relay_packet(addr, None, &out[..n], RelayDatagramKind::Peers)
+            .await;
         service.maybe_refresh_discovery(399).await;
         assert_eq!(service.pending_queries.len(), 1);
         service.maybe_refresh_discovery(400).await;
@@ -4118,22 +4649,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adding_a_relay_only_queries_the_new_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second_addr = second.local_addr().unwrap();
+        cfg.relays.push(first_addr);
+        cfg.peer_addresses.push(test_contact());
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        svc.maybe_refresh_discovery(0).await;
+        let original = *svc.pending_queries.keys().next().unwrap();
+        svc.known_relays.push(second_addr);
+        svc.send_relay_hellos(1).await;
+        svc.send_relay_hellos(2).await;
+        assert_eq!(svc.pending_queries.len(), 2);
+        assert!(svc.pending_queries.contains_key(&original));
+        assert!(
+            svc.pending_queries
+                .keys()
+                .any(|(ep, _)| ep.addr == second_addr)
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_capacity_does_not_spend_a_skipped_relays_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let addr = relay.local_addr().unwrap();
+        cfg.relays.push(addr);
+        let address = test_contact();
+        let target = address.node_id;
+        cfg.peer_addresses.push(address);
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let ep = RelayEndpointKey {
+            addr,
+            is_tcp: false,
+        };
+        svc.maybe_refresh_discovery(0).await;
+        assert_eq!(svc.pending_queries.len(), 1);
+        svc.pending_queries.clear();
+        for n in 0..MAX_PENDING_QUERIES {
+            svc.pending_queries.insert(
+                (ep, (n as u128).to_be_bytes()),
+                PendingRelayQuery {
+                    target_peer_id: target,
+                    sent_at_ms: 0,
+                    bound: false,
+                },
+            );
+        }
+        svc.maybe_refresh_discovery(400).await;
+        assert!(svc.pending_queries.values().all(|q| q.sent_at_ms == 0));
+        svc.pending_queries.remove(&(ep, [0; 16]));
+        svc.maybe_refresh_discovery(800).await;
+        assert_eq!(svc.pending_queries.len(), MAX_PENDING_QUERIES);
+        assert!(svc.pending_queries.values().any(|q| q.sent_at_ms == 800));
+        svc.known_relays.clear();
+        svc.send_relay_hellos(801).await;
+        assert!(svc.pending_queries.is_empty() && svc.discovery_retries.is_empty());
+    }
+
+    #[tokio::test]
     async fn discovery_backoff_and_nonce_matching() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = relay.local_addr().unwrap();
         cfg.relays.push(addr);
-        let target = SigningSeed::generate()
-            .unwrap()
-            .public_key()
-            .unwrap()
-            .node_id();
-        cfg.peer_addresses.push(MeshAddress::new(target));
+        let address = test_contact();
+        let target = address.node_id;
+        cfg.peer_addresses.push(address);
         let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
         for now in [0, 400, 800] {
             svc.maybe_refresh_discovery(now).await;
         }
+        svc.send_relay_hellos(801).await;
         assert_eq!(svc.pending_queries.len(), 2);
         let &(ep, nonce) = svc.pending_queries.keys().next().unwrap();
         let mut msg = crate::RelayPeers {
@@ -4149,7 +4742,7 @@ mod tests {
             let n = crate::relay_peers_encode(&msg, &mut out).unwrap();
             assert_eq!(relay_peers_nonce(&out[..n]), Some(nonce));
             assert_eq!(relay_peers_nonce(&out[..n - 1]), None);
-            svc.handle_relay_packet(addr, false, &out[..n], RelayDatagramKind::Peers)
+            svc.handle_relay_packet(addr, None, &out[..n], RelayDatagramKind::Peers)
                 .await;
             assert_eq!(
                 svc.pending_queries.contains_key(&(ep, nonce)),
@@ -4167,10 +4760,12 @@ mod tests {
             &["two.test:62".into()],
         )
         .unwrap();
-        let target = NodeId([7; 48]);
+        let address = test_contact();
+        let target = address.node_id;
         cfg.peer_addresses.push(
             MeshAddress::parse(&format!(
-                "ncmesh://{target}?direct=node.test:63&relay=peer.test:64"
+                "{}?direct=node.test:63&relay=peer.test:64",
+                address.to_uri()
             ))
             .unwrap(),
         );
@@ -4461,8 +5056,83 @@ mod tests {
         ));
     }
 
+    fn test_contact() -> MeshAddress {
+        let pk = SigningSeed::generate().unwrap().public_key().unwrap();
+        MeshAddress::new(pk.node_id()).with_invite(InviteSecret::from_contact(Contact::new(pk)))
+    }
+
+    fn test_cookie(
+        svc: &MeshService,
+        target: NodeId,
+        path: &EncodedPath,
+    ) -> [u8; ENROLL_HELLO_SIZE] {
+        let mut probe = [0; ENROLL_HELLO_SIZE];
+        let mut cookie = [0; ENROLL_HELLO_SIZE];
+        enroll_probe_encode(
+            &svc.outbound_enrolls[&target].nonce,
+            &svc.hub.local_node_id(),
+            &target,
+            &mut probe,
+        );
+        EnrollCookieBox::new()
+            .unwrap()
+            .issue_cookie(&probe, &target, path, 100, &mut cookie)
+            .unwrap();
+        cookie
+    }
+
     #[tokio::test]
-    async fn enrollment_retries_after_invalid_assembly_and_full_capacity() {
+    async fn sealed_enrollment_retries_after_inconsistent_fragments() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let sender = SigningSeed::derive_from_root(&[7; 32])
+            .public_key()
+            .unwrap();
+        let target = svc.hub.local_node_id();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let path = svc.encode_path(socket.local_addr().unwrap(), &[]).unwrap();
+        let mut probe = [0; ENROLL_HELLO_SIZE];
+        let mut cookie = [0; ENROLL_HELLO_SIZE];
+        let nonce = [4; sys::MESH_ENROLL_NONCE_SIZE];
+        enroll_probe_encode(&nonce, &sender.node_id(), &target, &mut probe);
+        svc.enroll_cookies
+            .issue_cookie(&probe, &target, &path, 100, &mut cookie)
+            .unwrap();
+        svc.active_invite = Some(ActiveInvite {
+            id: 1,
+            expires_ms: 1000,
+            single_use: true,
+        });
+        let packets = svc
+            .contact_key
+            .introduction(&cookie, &nonce, &sender)
+            .unwrap();
+        let mut mixed = svc
+            .contact_key
+            .introduction(&cookie, &nonce, &sender)
+            .unwrap();
+        // Both sets have valid fragment tags. Only a consistent set can open.
+        mixed[0] = packets[0];
+        for packet in &mixed {
+            svc.handle_enroll_packet(packet, &path, EnrollDatagramKind::Push, 101)
+                .await;
+        }
+        assert!(svc.inbound_enrolls.is_empty());
+        assert!(svc.peers.is_empty());
+        assert!(svc.active_invite.is_some());
+        for packet in packets.iter().rev() {
+            svc.handle_enroll_packet(packet, &path, EnrollDatagramKind::Push, 102)
+                .await;
+        }
+        assert_eq!(svc.peers.len(), 1);
+        assert!(svc.peers[0].peer_pk == sender);
+        assert!(!svc.peers[0].durable_committed);
+        assert!(svc.active_invite.is_some());
+    }
+
+    #[tokio::test]
+    async fn enrollment_retries_after_invalid_cookie_and_full_capacity() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
         cfg.max_peers = 1;
@@ -4471,46 +5141,204 @@ mod tests {
             name: None,
             direct_addr: None,
         });
-        let target = SigningSeed::generate().unwrap().public_key().unwrap();
-        let id = target.node_id();
+        let addr = test_contact();
+        let id = addr.node_id;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let remote = socket.local_addr().unwrap();
-        let addr = MeshAddress::new(id).with_direct_addrs([remote]);
-        cfg.peer_addresses = vec![addr];
-        let (_handle, _events, mut service) = MeshService::prepare(cfg).await.unwrap();
-        let path = service.encode_path(remote, &[]).unwrap();
-        let nonce = service.outbound_enrolls[&id].nonce;
-        let other = SigningSeed::generate().unwrap().public_key().unwrap();
-        // Model an assembly left over from a failed attempt.
-        let entry = service.outbound_enrolls.get_mut(&id).unwrap();
-        entry.have_part[0] = true;
-        entry.pk_buf[..ENROLL_PART_SIZE].copy_from_slice(&other.as_bytes()[..ENROLL_PART_SIZE]);
-        for (attempt, parts) in [&[1][..], &[0, 1], &[1, 0]].into_iter().enumerate() {
-            for &part in parts {
-                let mut datagram = [0; ENROLL_REPLY_SIZE];
-                enroll_reply_encode(
-                    part,
-                    &nonce,
-                    &id,
-                    &service.hub.local_node_id(),
-                    &target,
-                    &mut datagram,
-                )
-                .unwrap();
-                service
-                    .handle_enroll_packet(&datagram, &path, EnrollDatagramKind::Reply, 100)
-                    .await;
-            }
-            if attempt < 2 {
-                assert_eq!(service.outbound_enrolls[&id].have_part, [false; 2]);
-                assert!(!service.peer_by_id.contains_key(&id));
-            }
-            if attempt == 1 {
-                service.remove_peer_slot(0).unwrap();
-            }
+        cfg.peer_addresses = vec![addr.with_direct_addrs([remote])];
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let path = svc.encode_path(remote, &[]).unwrap();
+        let cookie = test_cookie(&svc, id, &path);
+        svc.handle_enroll_packet(&cookie, &path, EnrollDatagramKind::Cookie, 100)
+            .await;
+        assert!(!svc.peer_by_id.contains_key(&id));
+        let sealed = svc.outbound_enrolls[&id].sealed.clone().unwrap();
+        svc.remove_peer_slot(0);
+        svc.handle_enroll_packet(
+            &[0; ENROLL_HELLO_SIZE],
+            &path,
+            EnrollDatagramKind::Cookie,
+            101,
+        )
+        .await;
+        assert!(svc.peers.is_empty());
+        svc.handle_enroll_packet(&cookie, &path, EnrollDatagramKind::Cookie, 102)
+            .await;
+        assert!(svc.peer_by_id.contains_key(&id));
+        assert!(!svc.peers[0].durable_committed);
+        assert!(svc.outbound_enrolls[&id].sealed.as_ref().unwrap() == &sealed);
+        svc.remove_peer_slot(0);
+        assert!(svc.outbound_enrolls.contains_key(&id));
+        assert!(
+            svc.register_target_address(MeshAddress::new(id), 103)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn simultaneous_sealed_introductions_keep_the_dial_through_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = relay.local_addr().unwrap();
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct = remote.local_addr().unwrap();
+        let sender = SigningSeed::generate().unwrap().public_key().unwrap();
+        let id = sender.node_id();
+        let contact = InviteSecret::from_contact(Contact::new(sender));
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.peer_addresses.push(
+            MeshAddress::new(id)
+                .with_name("home")
+                .with_invite(contact.clone())
+                .with_direct_addrs([direct])
+                .with_tcp_relays([tcp]),
+        );
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let connector = svc.tcp_connectors[&tcp].task.id();
+        let path = svc.encode_path(direct, &[]).unwrap();
+        let local = svc.hub.local_node_id();
+        svc.active_invite = Some(ActiveInvite {
+            id: 1,
+            expires_ms: 2 * PROVISIONAL_PEER_TTL_MS,
+            single_use: true,
+        });
+
+        // The other side's sealed introduction finishes before our own cookie arrives.
+        let nonce = [4; sys::MESH_ENROLL_NONCE_SIZE];
+        let mut probe = [0; ENROLL_HELLO_SIZE];
+        let mut cookie = [0; ENROLL_HELLO_SIZE];
+        enroll_probe_encode(&nonce, &id, &local, &mut probe);
+        svc.enroll_cookies
+            .issue_cookie(&probe, &local, &path, 100, &mut cookie)
+            .unwrap();
+        for part in svc
+            .contact_key
+            .introduction(&cookie, &nonce, &sender)
+            .unwrap()
+        {
+            svc.handle_enroll_packet(&part, &path, EnrollDatagramKind::Push, 101)
+                .await;
         }
-        assert!(service.peer_by_id.contains_key(&id));
-        assert!(service.outbound_enrolls.is_empty());
-        assert!(!service.peers[0].durable_committed);
+        assert_eq!(svc.peers[svc.peer_by_id[&id]].pending_invite_id, Some(1));
+        let reply = test_cookie(&svc, id, &path);
+        svc.handle_enroll_packet(&reply, &path, EnrollDatagramKind::Cookie, 102)
+            .await;
+        assert_eq!(svc.peers.len(), 1);
+        assert!(svc.outbound_enrolls[&id].sealed.is_some());
+
+        let now = PROVISIONAL_PEER_TTL_MS + 103;
+        svc.reap_expired_provisional_peers(now);
+        assert!(svc.peers.is_empty());
+        assert!(svc.active_invite.is_some());
+        let dial = &svc.outbound_enrolls[&id];
+        assert_eq!(dial.name.as_deref(), Some("home"));
+        assert_eq!(dial.direct_addrs, [direct]);
+        assert_eq!(dial.extra_tcp_relays, [tcp]);
+        assert!(dial.invite.as_ref().unwrap().as_bytes() == contact.as_bytes());
+        assert_eq!(svc.tcp_connectors[&tcp].task.id(), connector);
+
+        let retry = test_cookie(&svc, id, &path);
+        svc.handle_enroll_packet(&retry, &path, EnrollDatagramKind::Cookie, now)
+            .await;
+        assert!(svc.peers[svc.peer_by_id[&id]].peer_pk == sender);
+        assert_eq!(svc.tcp_connectors[&tcp].task.id(), connector);
+    }
+
+    #[tokio::test]
+    async fn failed_peer_save_restores_the_dial_and_reuses_its_connector() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = relay.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct = socket.local_addr().unwrap();
+        let target = SigningSeed::generate().unwrap().public_key().unwrap();
+        let id = target.node_id();
+        let invite = InviteSecret::from_contact(Contact::new(target));
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.peer_addresses.push(
+            MeshAddress::new(id)
+                .with_direct_addrs([direct])
+                .with_tcp_relays([tcp])
+                .with_invite(invite.clone()),
+        );
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let connector = svc.tcp_connectors[&tcp].task.id();
+        let path = svc.encode_path(direct, &[]).unwrap();
+        let destination = dir.path().join("peers").join(format!("{id}.contact"));
+        // A directory at the destination makes publication fail even as root.
+        std::fs::create_dir(&destination).unwrap();
+        let mut previous = None;
+        for attempt in 0..2 {
+            let nonce = svc.outbound_enrolls[&id].nonce;
+            assert_ne!(previous, Some(nonce));
+            previous = Some(nonce);
+            let cookie = test_cookie(&svc, id, &path);
+            svc.handle_enroll_packet(&cookie, &path, EnrollDatagramKind::Cookie, 100)
+                .await;
+            let idx = svc.peer_by_id[&id];
+            assert!(!svc.peers[idx].durable_committed);
+            let result = svc.commit_peer_if_provisional(idx, &path, 101).await;
+            if attempt == 0 {
+                assert!(result.is_err());
+                svc.remove_peer_slot(idx);
+                let retry = &svc.outbound_enrolls[&id];
+                assert_eq!(retry.direct_addrs, [direct]);
+                assert_eq!(retry.extra_tcp_relays, [tcp]);
+                assert!(retry.invite.as_ref().unwrap().as_bytes() == invite.as_bytes());
+                std::fs::remove_dir(&destination).unwrap();
+            } else {
+                result.unwrap();
+                assert!(svc.peers[idx].durable_committed);
+                assert!(svc.outbound_enrolls.is_empty());
+                assert!(destination.is_file());
+            }
+            assert_eq!(svc.tcp_connectors[&tcp].task.id(), connector);
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_relay_challenge_preserves_the_first_rtt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap();
+        cfg.relays = vec![addr];
+        cfg.discovery_fast_interval = Duration::from_millis(QUERY_TTL_MS);
+        cfg.discovery_keepalive_interval = Duration::from_secs(30);
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        svc.maybe_refresh_discovery(0).await;
+        let (ep, nonce) = *svc.pending_queries.keys().next().unwrap();
+        let mut state = crate::RelayState::new(4, 4, 64, 1, 0).unwrap();
+        let path = svc.encode_path(addr, &[]).unwrap();
+        let mut hello = [0; RELAY_HELLO_SIZE];
+        relay_hello_encode(&svc.hub.local_node_id(), &nonce, &mut hello);
+        let mut buf = [0; UDP_CAP];
+        let (n, _) = state.receive(&hello, &path, &mut buf, 1).unwrap();
+        svc.handle_relay_packet(addr, None, &buf[..n], RelayDatagramKind::Challenge)
+            .await;
+        let first = svc.relay_rtt_ms[&ep];
+        svc.clock.advance_by_ms(1000);
+        svc.handle_relay_packet(addr, None, &buf[..n], RelayDatagramKind::Challenge)
+            .await;
+        assert_eq!(svc.relay_rtt_ms[&ep], first);
+    }
+
+    #[tokio::test]
+    async fn idle_retry_survives_query_expiry_and_stops_on_relay_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cfg.relays.push(relay.local_addr().unwrap());
+        cfg.discovery_fast_interval = Duration::from_millis(QUERY_TTL_MS);
+        cfg.discovery_keepalive_interval = Duration::from_secs(30);
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        svc.maybe_refresh_discovery(0).await;
+        let (ep, nonce) = *svc.pending_queries.keys().next().unwrap();
+        svc.maybe_refresh_discovery(QUERY_TTL_MS).await;
+        assert_eq!(svc.pending_queries.len(), 1);
+        assert!(!svc.pending_queries.contains_key(&(ep, nonce)));
+        svc.known_relays.clear();
+        svc.send_relay_hellos(QUERY_TTL_MS + 1).await;
+        assert!(svc.pending_queries.is_empty());
     }
 }

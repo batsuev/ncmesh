@@ -17,6 +17,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  enrollment:
+    name: Enrollment authorization (Tamarin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Tamarin and Maude
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir proof-tools
+          curl -fsSL --retry 3 -o tamarin.tar.gz https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz
+          curl -fsSL --retry 3 -o maude.zip https://github.com/maude-lang/Maude/releases/download/Maude3.5.1/Maude-3.5.1-linux-x86_64.zip
+          echo '201be06f469e47cff554df6ca93db8366fc2c69d70c61fcbd1370a1074b469c6  tamarin.tar.gz' | sha256sum --check
+          echo '72ed1ca87e3b3d0dfc6ee1436baf154bf04c45ff97d521bec040c5e8dfc8f92c  maude.zip' | sha256sum --check
+          tar -xzf tamarin.tar.gz -C proof-tools
+          unzip -q maude.zip -d proof-tools
+          echo "$PWD/proof-tools" >> "$GITHUB_PATH"
+
+      - name: Prove enrollment and session properties
+        run: make -C src/shared/mesh symbolic SYMBOLIC_MODELS="enroll introduction handshake" TAMARIN_RTS="-N2 -M5G"
+
+      - name: Prove relay neighbor authentication
+        run: make -C src/shared/mesh symbolic SYMBOLIC_MODELS="neighbor trunk" TAMARIN_RTS="-N2 -M5G"
+
   test:
     name: ${{ matrix.platform }} (Rust ${{ matrix.rust }})
     env:
@@ -99,8 +126,46 @@ jobs:
       - name: Validate the simulator configuration
         if: matrix.runner == 'ubuntu-24.04'
         run: |
-          for script in src/sim/run_sim.sh src/sim/scripts/*.sh; do
+          for script in src/sim/run_*.sh src/sim/scripts/*.sh; do
             bash -n "$script"
           done
-          python3 -m py_compile src/sim/scripts/wan_impair.py
+          python3 -m py_compile src/sim/scripts/*.py
+          python3 -m unittest discover -s src/sim/scripts
           docker compose -f src/sim/compose.yaml config --quiet
+
+      - name: Run isolated Docker regressions and TCP handover
+        if: matrix.runner == 'ubuntu-24.04'
+        run: make test-sim
+
+  windows-store:
+    name: Windows x86-64 store permissions
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: src/shared/meshgo/go.sum
+
+      - name: Install Rust
+        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      - name: Build the Rust peer and test seed publication
+        run: |
+          cargo build --locked -p mesh-node
+          cargo test --locked -p ncmesh --lib store::tests::
+
+      - name: Verify native Rust and Go store permissions on creation and reopen
+        working-directory: src/shared/meshgo
+        env:
+          GOWORK: "off"
+          CGO_ENABLED: "0"
+        run: |
+          $env:NCMESH_NODE = (Resolve-Path ../../../target/debug/mesh-node.exe).Path
+          go test -v -count=1 -run 'TestWindowsStorePermissions|TestConcurrentSeedPublication' .

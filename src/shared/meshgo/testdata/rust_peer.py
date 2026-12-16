@@ -15,7 +15,7 @@ async def run():
     with tempfile.TemporaryDirectory() as state:
         async with await MeshClient.start(state, **args) as client:
             listener = await client.listen(17)
-            print(client.address, client.local_addr, flush=True)
+            print(await client.create_invite(), client.local_addr, flush=True)
             async with await listener.accept() as first:
                 request = await first.readexactly(65536)
                 status = await client.peer_status(first.peer_id)

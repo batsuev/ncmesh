@@ -1,4 +1,4 @@
-# mesh: secure peer-to-peer link (R1 session profile).
+# mesh: secure peer-to-peer link (R2 session profile).
 #
 #   make lib     static and shared libraries
 #   make awslc   build AWS-LC, needed by lib and test
@@ -97,14 +97,14 @@ $(BUILD)/mesh-demo: $(SRC) $(BACKEND) $(HDR) tools/mesh-demo.c $(AWSLC)/crypto/l
 demo: $(BUILD)/mesh-demo
 	rm -rf $(BUILD)/demo && mkdir -p $(BUILD)/demo
 	cd $(BUILD)/demo && ../mesh-demo keygen one && ../mesh-demo keygen two && ../mesh-demo keygen three
-	cd $(BUILD)/demo && { ../mesh-demo run --roam one $(DEMO_PORT_A) two.pub@127.0.0.1:$(DEMO_PORT_B) three.pub@127.0.0.1:$(DEMO_PORT_C) & p1=$$!; \
-		../mesh-demo run --wait-roam two $(DEMO_PORT_B) one.pub@127.0.0.1:$(DEMO_PORT_A) three.pub@127.0.0.1:$(DEMO_PORT_C) & p2=$$!; \
-		../mesh-demo run --wait-roam three $(DEMO_PORT_C) one.pub@127.0.0.1:$(DEMO_PORT_A) two.pub@127.0.0.1:$(DEMO_PORT_B); s3=$$?; \
+	cd $(BUILD)/demo && { ../mesh-demo run --roam one $(DEMO_PORT_A) two.contact@127.0.0.1:$(DEMO_PORT_B) three.contact@127.0.0.1:$(DEMO_PORT_C) & p1=$$!; \
+		../mesh-demo run --wait-roam two $(DEMO_PORT_B) one.contact@127.0.0.1:$(DEMO_PORT_A) three.contact@127.0.0.1:$(DEMO_PORT_C) & p2=$$!; \
+		../mesh-demo run --wait-roam three $(DEMO_PORT_C) one.contact@127.0.0.1:$(DEMO_PORT_A) two.contact@127.0.0.1:$(DEMO_PORT_B); s3=$$?; \
 		wait $$p1; s1=$$?; wait $$p2; s2=$$?; [ $$s1 -eq 0 ] && [ $$s2 -eq 0 ] && [ $$s3 -eq 0 ]; }
 	cd $(BUILD)/demo && ../mesh-demo keygen alpha && ../mesh-demo keygen beta
 	cd $(BUILD)/demo && { ../mesh-demo relay $(DEMO_PORT_RELAY) 15 & pr=$$!; \
-		../mesh-demo run --relay 127.0.0.1:$(DEMO_PORT_RELAY) alpha $(DEMO_PORT_D) beta.pub & pa=$$!; \
-		../mesh-demo run --relay 127.0.0.1:$(DEMO_PORT_RELAY) beta $(DEMO_PORT_E) alpha.pub; sb=$$?; \
+		../mesh-demo run --relay 127.0.0.1:$(DEMO_PORT_RELAY) alpha $(DEMO_PORT_D) beta.contact & pa=$$!; \
+		../mesh-demo run --relay 127.0.0.1:$(DEMO_PORT_RELAY) beta $(DEMO_PORT_E) alpha.contact; sb=$$?; \
 		wait $$pa; sa=$$?; kill $$pr 2>/dev/null || true; wait $$pr 2>/dev/null || true; \
 		[ $$sa -eq 0 ] && [ $$sb -eq 0 ]; }
 
@@ -158,19 +158,40 @@ prove-trunk:
 # or left unfinished fails the build.
 TAMARIN ?= tamarin-prover
 TAMARIN_RTS ?= -N8 -M16G
-TAMARIN_DERIV_TIMEOUT ?= 30
+TAMARIN_DERIV_TIMEOUT ?= 90
+SYMBOLIC_MODELS ?= handshake path relay lifecycle enroll introduction stream observations federation trunk neighbor
 
 symbolic: | $(BUILD)/tmp
 	@: > $(BUILD)/symbolic.log
-	for m in handshake path relay lifecycle enroll stream observations federation trunk; do \
-		$(TAMARIN) --derivcheck-timeout=$(TAMARIN_DERIV_TIMEOUT) --prove proofs/$$m.spthy \
+	for m in $(SYMBOLIC_MODELS); do \
+		$(TAMARIN) --quit-on-warning --stop-on-trace=SEQDFS --derivcheck-timeout=$(TAMARIN_DERIV_TIMEOUT) --prove proofs/$$m.spthy \
 			--output=$(BUILD)/$$m.proof.spthy +RTS $(TAMARIN_RTS) -RTS \
 			> $(BUILD)/$$m.symbolic.log 2>&1 || { cat $(BUILD)/$$m.symbolic.log; exit 1; }; \
 		cat $(BUILD)/$$m.symbolic.log >> $(BUILD)/symbolic.log; \
 		sed -n '/summary of summaries/,$$p' $(BUILD)/$$m.symbolic.log; \
 		grep -q "verified" $(BUILD)/$$m.symbolic.log || exit 1; \
-		! grep -qE "falsified|analysis incomplete|wellformedness check failed" \
+		! grep -q "falsified" $(BUILD)/$$m.symbolic.log || { echo "SYMBOLIC PROPERTY FALSIFIED"; exit 1; }; \
+		! grep -qE "analysis incomplete|wellformedness check failed" \
 			$(BUILD)/$$m.symbolic.log || { echo "SYMBOLIC PROOF INCOMPLETE"; exit 1; }; \
+		required=""; witnesses=""; \
+		case "$$m" in \
+			neighbor) required="bound_listener_and_cookie single_context_per_attempt installation_requires_fresh_key_confirmation different_path_requires_expiry own_dial_yields_only_to_a_confirmed_lower_id simultaneous_dials_never_both_yield"; \
+				witnesses="distinct_relays_authenticate confirmation_can_coexist_with_a_different_live_path confirmed_failover_succeeds_after_expiry own_dial_can_yield_without_expiry" ;; \
+			enroll) required="public_probe_does_not_authorize_another_peer public_id_alone_cannot_enroll private_contact_key_requires_disclosure verified_push_requires_contact invite_enrollment_authenticates_authorized_caller stored_pin_matches_sealed_contact"; \
+				witnesses="honest_invite_enrollment_and_session invite_probe_is_public saved_two_key_contact_can_reconnect" ;; \
+			introduction) required="sealed_introduction_origin introduction_key_secrecy caller_key_confidential_in_introduction caller_encryption_key_confidential private_share_stays_private"; \
+				witnesses="private_introduction_completes public_keys_reconstruct_contact" ;; \
+			handshake) required="session_root_secrecy directional_traffic_key_secrecy verification_key_not_sent encapsulation_key_not_sent fresh_encapsulation_per_session"; \
+				witnesses="honest_run_exists control_late_decryption_key_loss" ;; \
+		esac; \
+		for lemma in $$required; do \
+			grep -Eq "^[[:space:]]*$$lemma \(all-traces\): verified" $(BUILD)/$$m.symbolic.log || \
+				{ echo "Missing verified property $$lemma"; exit 1; }; \
+		done; \
+		for lemma in $$witnesses; do \
+			grep -Eq "^[[:space:]]*$$lemma \(exists-trace\): verified" $(BUILD)/$$m.symbolic.log || \
+				{ echo "Missing verified witness $$lemma"; exit 1; }; \
+		done; \
 	done
 
 clean:

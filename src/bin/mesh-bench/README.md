@@ -1,7 +1,7 @@
 # mesh-bench
 
 Reproducible head-to-head benchmark binary comparing post-quantum,
-**`mesh` (R1)** and **`mesh-relay` (relay)** against
+**`mesh` (R2)** and **`mesh-relay` (relay)** against
 **WireGuard (`Noise_IK` + Type-4 `ChaCha20-Poly1305`)** and **Raw Plaintext UDP**
 on the same CPU and `aws-lc-sys 0.47` cryptographic backend.
 

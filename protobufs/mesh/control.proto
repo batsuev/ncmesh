@@ -40,7 +40,7 @@ message NeighborHello {
     bytes padding = 3; // 57 zero bytes cover the largest reply
 }
 
-// Listener -> dialing relay. Echo the ID and nonce with a path-bound MAC.
+// Listener -> dialing relay. Send the listener ID, echoed nonce and path-bound MAC.
 message NeighborCookie {
     bytes   node   = 1;
     bytes   nonce  = 2;
@@ -69,13 +69,13 @@ message AuthReply {
 }
 
 // Signed contents of the neighbor exchange. The dialer supplies an ephemeral
-// ML-KEM key. The listener binds its response to both IDs and nonces.
+// ML-KEM key. Both signatures cover both IDs and the dialer's nonce.
 message Auth {
     bytes domain          = 1; // mesh/auth/init or mesh/auth/resp
     bytes signer          = 2;
-    bytes peer            = 3; // dialer ID in the response
+    bytes peer            = 3; // recipient ID in both directions
     bytes nonce           = 4;
-    bytes responder_nonce = 5; // response only
+    bytes responder_nonce = 5; // 48-byte cookie in init, 16-byte nonce in response
     bytes kem             = 6; // encapsulation key in init, ciphertext in response
     bytes udp             = 7; // optional Endpoint
     bytes tcp             = 8; // optional Endpoint
@@ -190,4 +190,18 @@ message Query {
     bytes   requester   = 3; // 8-byte entry relay ID
     fixed64 id          = 4;
     bytes   target      = 5; // requested 48-byte client ID
+}
+
+// Out-of-band private share. Encode once with unpadded Base64url.
+// Version 1 content is the canonical serialization of ContactKeys.
+message PrivateAddress {
+    uint32 version = 1;
+    bytes  content = 2;
+}
+
+// Keep this pair confidential. The ML-KEM key is pinned for subsequent sessions.
+// Derive the NodeId from the signing key with mesh-user-id-v1.
+message ContactKeys {
+    bytes verification_key  = 1; // ML-DSA-65, 1952 bytes
+    bytes encapsulation_key = 2; // ML-KEM-768, 1184 bytes
 }

@@ -1,7 +1,7 @@
 # ncmesh for Go
 
 `github.com/norma-core/ncmesh/src/shared/meshgo` is a native Go peer.
-It uses Gremlin Go codecs generated from the [R1 schemas](../../../protobufs/mesh).
+It uses Gremlin Go codecs generated from the [wire schemas](../../../protobufs/mesh).
 The library builds with Go 1.26 and `CGO_ENABLED=0`. It uses Go's ML-KEM-768,
 CIRCL's ML-DSA-65 and ChaCha20-Poly1305 from x/crypto.
 
@@ -35,25 +35,27 @@ import ncmesh "github.com/norma-core/ncmesh/src/shared/meshgo"
   messages of 1–8,192 bytes each. A message that encodes a valid stream
   segment is reserved for the stream multiplexer.
 - Drain `Events()` for `PeerConnected`, `PeerMigrated`, `MessageReceived` and
-  `PeerClosed`. The 256-entry queue drops new events when full. Use
+  `PeerClosed`. When the 256-entry queue is full, messages are
+  dropped. Each peer's last close and the connection or migration after it
+  wait for room, with earlier changes merged into them. Use
   `PeerStatus(id)` or `AllStatuses()` to inspect current paths and RTTs.
   `RekeyPeer(id)` starts a replacement handshake. `ClosePeer(id, reason)`
   sends an authenticated one-byte reason and closes the peer's streams.
 
 ## Admission and persistence
 
-A fresh endpoint denies unsolicited peers. Set `Config.AllowPeers` for
-known IDs, `Peers` to pin signing keys or `AllowAll` for open enrollment.
-An explicit outbound connection also authorizes that peer. The default limit
-is 128 peers. One authenticated identity can have up to 32 simultaneous streams.
+For first pairing, have one endpoint call
+`CreateInvite(ttl, singleUse, includeEndpoints)`. Send the returned URI
+through a trusted private channel. The other endpoint passes it to
+`Dial` or `Connect`. The two keys are the only credential. Reactivating
+the same identity allows old copies to work again. Keep them out of logs.
 
-`CreateInvite(ttl, singleUse, includeEndpoints)` produces a secret URI.
-Only a completed handshake consumes a single-use token. Keep invites out
-of logs. `ShareableAddress(true)` adds optional bootstrap hints without a token.
-Dial accepts bare IDs, shareable addresses and invites. `ParseAddress` checks
-the strict, identity-only URI form.
+For preconfigured peers, use `ContactKeys()` as the private
+`PeerConfig.PublicKey` on each side. The default limit is 128 peers.
+One authenticated identity can have up to 32 simultaneous streams.
 
-Successful enrollment saves the verified peer key under `peers/`. Saved
+After authentication both keys are saved under `peers/`. Bare IDs and
+`ShareableAddress(true)` can then be used for reconnection. Saved
 peers are authorized on later starts. Set both `IgnoreSavedPeers` and
 `DisablePeerPersistence` for admission restricted to the current configuration.
 These switches leave the durable sequence and replay counters in place.

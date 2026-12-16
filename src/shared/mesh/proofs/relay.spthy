@@ -3,7 +3,7 @@ begin
 
 /*
   Symbolic model of Layer-2 untrusted UDP relay binding, reflexive endpoint
-  discovery, complete 4-flight R1 session establishment + READY activation, and
+  discovery, complete 4-flight pinned-key session establishment + READY activation, and
   relay-to-direct post-handshake path upgrade.
 
   Scope: endpoints with persistent long-term signing identities (pk(sk))
@@ -39,9 +39,16 @@ restriction Distinct:
 
 rule Register_Identity:
   let id = h(<'mesh_user_id_v1', pk(~sk)>) in
-  [ Fr(~sk) ]
+  [ Fr(~sk), Fr(~dk) ]
   -->
-  [ !Ltk(id, ~sk), !Pin(id, pk(~sk)), Out(<id, pk(~sk)>) ]
+  [ !Ltk(id, ~sk), !Pin(id, pk(~sk)), !Decrypt(id,~dk), !Encrypt(id,kem_pk(~dk)), Out(<id, pk(~sk)>) ]
+
+// A captured relay transcript contains no encryption key. The control
+// permits a separate disclosure of the privately supplied contact.
+rule Reveal_Contact:
+  [ !Encrypt(id,ek) ]
+  --[ RevealContact(id) ]->
+  [ Out(ek) ]
 
 rule Reveal_Identity:
   [ !Ltk(id, sk) ]
@@ -116,14 +123,13 @@ rule Relay_Reply_Candidate:
     , RelayDiscovered($p_r, $p_cli, idPeer, ~cidPeer, $p_peer) ]->
   [ Out(<$p_r, $p_cli, <'relay_peers_one', idPeer, ~cidPeer, $p_peer>>) ]
 
-// -------------------------- Full 4-flight R1 + READY session over a relay
+// -------------------------- Full 4-flight pinned-key + READY session over a relay
 
 // Flight 1: Initiator accepts an untrusted PEERS candidate (circuit cidB,
 // advertised direct route $p_adv) from any relay $p_r — honest or compromised —
-// and starts the 4-flight R1 signed-KEM handshake through the relay.
+// and starts the 4-flight pinned-key signed-KEM handshake through the relay.
 rule Initiator_M1_Over_Relay:
-  let ek     = kem_pk(~esk)
-      header = <'mesh_session_r1', idA, idB, ~na, ek>
+  let header = <'mesh_session_r2', idA, idB, ~na>
       sig0   = sign(<'initiation', h(header)>, skA)
       m1     = <header, sig0>
   in
@@ -131,15 +137,15 @@ rule Initiator_M1_Over_Relay:
   , !Pin(idB, vkB)
   , !At(idA, $p_a)
   , In(<$p_r, $p_a, <'relay_peers_one', idB, cidB, $p_adv>>)
-  , Fr(~na), Fr(~esk) ]
+  , Fr(~na), !Decrypt(idA,~dk) ]
   --[ Neq(idA, idB) ]->
-  [ InitWaitM2(idA, idB, skA, vkB, $p_a, $p_r, cidB, $p_adv, ~na, ~esk, m1)
+  [ InitWaitM2(idA, idB, skA, vkB, $p_a, $p_r, cidB, $p_adv, ~na, ~dk, m1)
   , Out(<$p_a, $p_r, <'relay_fwd', cidB, 'm1', m1>>) ]
 
 // Flight 2: Responder verifies M1 under A's persistent public key, encapsulates
 // ~ss, signs sid, and waits for M3 before installing any candidate session.
 rule Responder_M2_Over_Relay:
-  let header = <'mesh_session_r1', idA, idB, na, ek>
+  let header = <'mesh_session_r2', idA, idB, na>
       m1     = <header, sig0>
       ct     = kem_ct(ek, ~ss)
       t0     = <m1, ~nb, ct>
@@ -150,6 +156,7 @@ rule Responder_M2_Over_Relay:
   in
   [ !Ltk(idB, skB)
   , !Pin(idA, vkA)
+  , !Encrypt(idA,ek)
   , !At(idB, $p_b)
   , In(<$p_r, $p_b, <'relay_fwd', src_cid, 'm1', m1>>)
   , Fr(~nb), Fr(~ss) ]
@@ -164,13 +171,13 @@ rule Responder_M2_Over_Relay:
 rule Initiator_M3_Over_Relay:
   let t0   = <m1, nb, ct>
       sid  = h(t0)
-      ss   = kem_dec(ct, ~esk)
+      ss   = kem_dec(ct, ~dk)
       t1   = <t0, sigB, finB>
       sigA = sign(<'initiator', h(t1)>, skA)
       finA = mac(h(<t1, sigA>), kdf(ss, 'finished_A', sid))
       root = kdf(ss, 'session_root', h(<t1, sigA, finA>))
   in
-  [ InitWaitM2(idA, idB, skA, vkB, $p_a, $p_r, cidB, $p_adv, ~na, ~esk, m1)
+  [ InitWaitM2(idA, idB, skA, vkB, $p_a, $p_r, cidB, $p_adv, ~na, ~dk, m1)
   , In(<$p_r, $p_a, <'relay_fwd', rx_cid2, 'm2', ~na, nb, ct, sigB, finB>>) ]
   --[ Eq(verify(sigB, <'responder', sid>, vkB), true)
     , Eq(finB, mac(h(<t0, sigB>), kdf(ss, 'finished_B', sid)))
@@ -340,10 +347,11 @@ lemma control_spoofed_hello_stops_at_challenge:
     & not (Ex idPeer #b. PeerBound(idPeer, V) @b)
     & not (Ex #o. ObservePath(V) @o)"
 
-lemma control_ltk_reveal_impersonates_over_relay:
+lemma control_signing_key_and_contact_reveal_over_relay:
   exists-trace
-  "Ex idA idB na nb sid rk #i.
-      InitiatorConfirmed(idA, idB, na, nb, sid, rk) @i
+  "Ex idA idB na nb sid rk #i #s #e.
+      RevealLtk(idB) @s & RevealContact(idA) @e & s < i & e < i
+    & InitiatorConfirmed(idA, idB, na, nb, sid, rk) @i
     & not (Ex #j. ResponderResponded(idB, idA, na, nb, sid) @j)"
 
 end

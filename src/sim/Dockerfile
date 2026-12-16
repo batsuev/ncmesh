@@ -1,4 +1,4 @@
-FROM ubuntu:26.04
+FROM ubuntu:26.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     && rm -rf /var/lib/apt/lists/*
 
+FROM runtime AS simulator
 COPY python/ /usr/local/share/mesh-sim/
 ENV PYTHONPATH=/usr/local/share/mesh-sim
 

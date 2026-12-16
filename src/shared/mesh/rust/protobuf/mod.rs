@@ -11,7 +11,12 @@ struct Span {
 impl From<&[u8]> for Span {
     fn from(value: &[u8]) -> Self {
         Self {
-            data: value.as_ptr(),
+            // The C writer may call memcpy even for an empty repeated field.
+            data: if value.is_empty() {
+                c"".as_ptr().cast()
+            } else {
+                value.as_ptr()
+            },
             len: value.len(),
         }
     }
@@ -27,6 +32,17 @@ impl Span {
 }
 
 const MAX_SPANS: usize = 24;
+
+// Leave room for the packet envelope and every tag, length and scalar
+// in the largest repeated message, even on a 32-bit target.
+fn check_byte_lengths(mut sizes: impl Iterator<Item = usize>) -> Result<(), crate::MeshError> {
+    sizes
+        .try_fold(isize::MAX as usize - 4096, usize::checked_sub)
+        .map(|_| ())
+        .ok_or(crate::MeshError::InvalidArgument(
+            "encoded message too large",
+        ))
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -67,6 +83,19 @@ fn write_message<T>(
 }
 
 include!("generated.rs");
+
+impl Authenticated<'_> {
+    /// Size of the complete Packet, including both protobuf length prefixes.
+    pub fn encoded_len(&self) -> usize {
+        let mut raw = RawAuthenticated {
+            message: self.message.into(),
+            mac: self.mac.into(),
+        };
+        // SAFETY: the borrowed spans outlive the call. A null output with
+        // zero capacity selects the same sizing pass used by write_message.
+        unsafe { mesh_pb_write_Authenticated(&mut raw, std::ptr::null_mut(), 0) }
+    }
+}
 
 pub fn encode_endpoint(addr: Option<SocketAddr>) -> Vec<u8> {
     let Some(a) = addr else { return Vec::new() };
@@ -113,6 +142,19 @@ pub fn packet_kind(d: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use crate::{UDP_CAP, chunk, read_relay_tcp_frame, write_relay_tcp_frame};
+
+    #[test]
+    fn repeated_lengths_reject_overflow_and_accept_empty_entries() {
+        assert!(
+            check_byte_lengths([isize::MAX as usize / 2, isize::MAX as usize / 2].into_iter())
+                .is_err()
+        );
+        let msg = Gossip {
+            entries: vec![&[], b"x", &[]],
+        };
+        let encoded = msg.try_encode().unwrap();
+        assert_eq!(Gossip::read(&encoded).unwrap().entries, msg.entries);
+    }
 
     #[test]
     fn chunk_wire_vector_and_unknown_fields() {

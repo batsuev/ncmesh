@@ -3,11 +3,16 @@ package ncmesh
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -27,6 +32,15 @@ func testPeer(t *testing.T, c Config) *Endpoint {
 	return e
 }
 
+func testShare(t *testing.T, b *Endpoint) string {
+	t.Helper()
+	address, err := b.CreateInvite(time.Minute, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return address
+}
+
 func roundTrip(t *testing.T, a, b *Endpoint, port uint16, addrs ...string) {
 	t.Helper()
 	l, err := b.Listen(port)
@@ -36,7 +50,14 @@ func roundTrip(t *testing.T, a, b *Endpoint, port uint16, addrs ...string) {
 	defer l.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	left, err := a.Dial(ctx, b.Address(), port, addrs...)
+	addr := b.Address()
+	a.mu.Lock()
+	paired := a.peers[b.ID()] != nil && a.peers[b.ID()].pinned
+	a.mu.Unlock()
+	if !paired {
+		addr = testShare(t, b)
+	}
+	left, err := a.Dial(ctx, addr, port, addrs...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +103,7 @@ func roundTrip(t *testing.T, a, b *Endpoint, port uint16, addrs ...string) {
 
 func TestDirect(t *testing.T) {
 	a := testPeer(t, Config{})
-	b := testPeer(t, Config{AllowPeers: []ID{a.ID()}})
+	b := testPeer(t, Config{})
 	roundTrip(t, a, b, PortNormFS, b.LocalAddr().String())
 	roundTrip(t, b, a, PortWeb)
 }
@@ -117,18 +138,69 @@ func TestIdentityAndShutdown(t *testing.T) {
 	}
 }
 
+func TestRejectStandaloneSeed(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "identity.seed"), make([]byte, 32), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := Open(Config{StateDir: dir}); err == nil {
+		e.Close()
+		t.Fatal("accepted signing-only store")
+	}
+	for _, name := range []string{".crypto_seed", "identity.pub"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("changed the signing-only store")
+		}
+	}
+}
+
+func TestPrivateContactFormat(t *testing.T) {
+	issuer := testPeer(t, Config{})
+	uri, err := issuer.CreateInvite(time.Minute, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := strings.TrimPrefix(uri, "ncmesh://")
+	for _, old := range []string{"mesh://" + encoded, issuer.Address() + "?invite=unused", issuer.Address() + "?token=unused"} {
+		if _, err := parseDestination(old, nil); err == nil {
+			t.Fatal("accepted retired address format")
+		}
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
+	if err != nil || len(raw) != 3147 || len(encoded) != 4196 {
+		t.Fatal("wrong private address encoding")
+	}
+	defer clear(raw)
+	d, err := parseDestination(uri, nil)
+	if err != nil || d.id != issuer.ID() || d.contact == nil || !bytes.Equal(d.contact.verify.Bytes(), issuer.PublicKey()) {
+		t.Fatal("private address did not identify issuer")
+	}
+	if _, err := parsePin(issuer.PublicKey()); err == nil {
+		t.Fatal("accepted signing-only pin")
+	}
+	raw[1] = 2
+	if _, err := parseDestination(base64.RawURLEncoding.EncodeToString(raw), nil); err == nil {
+		t.Fatal("accepted an unknown contact version")
+	}
+	raw[1] = 1
+	clear(raw[len(raw)-len(d.contact.ek.Bytes()):])
+	if _, err := parseDestination(base64.RawURLEncoding.EncodeToString(raw), nil); err == nil {
+		t.Fatal("accepted empty encapsulation key")
+	}
+}
+
 func TestDenied(t *testing.T) {
 	a, b := testPeer(t, Config{}), testPeer(t, Config{})
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	if _, err := a.Dial(ctx, b.Address(), 1, b.LocalAddr().String()); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := a.Dial(ctx, b.Address(), 1, b.LocalAddr().String()); !errors.Is(err, errContactRequired) {
 		t.Fatal(err)
 	}
 }
 
 func TestHalfCloseAndBackpressure(t *testing.T) {
 	a := testPeer(t, Config{})
-	b := testPeer(t, Config{AllowPeers: []ID{a.ID()}})
+	b := testPeer(t, Config{})
 	l, err := b.Listen(11)
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +209,7 @@ func TestHalfCloseAndBackpressure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	context.AfterFunc(ctx, func() { l.Close() })
-	c, err := a.Dial(ctx, b.Address(), 11, b.LocalAddr().String())
+	c, err := a.Dial(ctx, testShare(t, b), 11, b.LocalAddr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,6 +258,37 @@ func TestIPv6(t *testing.T) {
 	}
 	probe.Close()
 	a := testPeer(t, Config{Listen: "[::1]:0"})
-	b := testPeer(t, Config{Listen: "[::1]:0", AllowPeers: []ID{a.ID()}})
+	b := testPeer(t, Config{Listen: "[::1]:0"})
 	roundTrip(t, a, b, 1, b.LocalAddr().String())
+}
+
+func TestUDPReadErrorBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		e := &Endpoint{ctx: ctx}
+		start := time.Now()
+		calls := 0
+		e.receiveUDP(func([]byte) (int, netip.AddrPort, error) {
+			if time.Since(start) != time.Duration(calls)*e.timers.udpRetryDelay() {
+				t.Fatal("immediate or delayed retry")
+			}
+			calls++
+			if calls == 3 {
+				cancel()
+			}
+			return 0, netip.AddrPort{}, errors.New("temporary read failure")
+		})
+		if calls != 3 || time.Since(start) != 2*e.timers.udpRetryDelay() {
+			t.Fatal("cancel did not interrupt retry")
+		}
+		e.ctx = context.Background()
+		e.receiveUDP(func([]byte) (int, netip.AddrPort, error) {
+			calls++
+			if calls > 4 {
+				t.Fatal("retried a closed socket")
+			}
+			return 0, netip.AddrPort{}, net.ErrClosed
+		})
+	})
 }

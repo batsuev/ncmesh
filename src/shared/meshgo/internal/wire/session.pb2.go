@@ -1022,41 +1022,37 @@ func (s *Fragment) XXX_PbContentSize() int {
 }
 
 const (
-	wireInitiation_Suite            gremlin.ProtoWireNumber = 1
-	wireInitiation_Association      gremlin.ProtoWireNumber = 2
-	wireInitiation_Initiator        gremlin.ProtoWireNumber = 3
-	wireInitiation_Responder        gremlin.ProtoWireNumber = 4
-	wireInitiation_Sequence         gremlin.ProtoWireNumber = 5
-	wireInitiation_Nonce            gremlin.ProtoWireNumber = 6
-	wireInitiation_EncapsulationKey gremlin.ProtoWireNumber = 7
+	wireInitiation_Suite       gremlin.ProtoWireNumber = 1
+	wireInitiation_Association gremlin.ProtoWireNumber = 2
+	wireInitiation_Initiator   gremlin.ProtoWireNumber = 3
+	wireInitiation_Responder   gremlin.ProtoWireNumber = 4
+	wireInitiation_Sequence    gremlin.ProtoWireNumber = 5
+	wireInitiation_Nonce       gremlin.ProtoWireNumber = 6
 )
 
 type InitiationReader struct {
 	buf *gremlin.Reader
 
-	dataSuite            []byte
-	dataAssociation      []byte
-	dataInitiator        []byte
-	dataResponder        []byte
-	dataSequence         uint64
-	dataNonce            []byte
-	dataEncapsulationKey []byte
+	dataSuite       []byte
+	dataAssociation []byte
+	dataInitiator   []byte
+	dataResponder   []byte
+	dataSequence    uint64
+	dataNonce       []byte
 
-	offsetSuite            int
-	offsetAssociation      int
-	offsetInitiator        int
-	offsetResponder        int
-	offsetSequence         int
-	offsetNonce            int
-	offsetEncapsulationKey int
+	offsetSuite       int
+	offsetAssociation int
+	offsetInitiator   int
+	offsetResponder   int
+	offsetSequence    int
+	offsetNonce       int
 
-	parsedSuite            bool
-	parsedAssociation      bool
-	parsedInitiator        bool
-	parsedResponder        bool
-	parsedSequence         bool
-	parsedNonce            bool
-	parsedEncapsulationKey bool
+	parsedSuite       bool
+	parsedAssociation bool
+	parsedInitiator   bool
+	parsedResponder   bool
+	parsedSequence    bool
+	parsedNonce       bool
 }
 
 func NewInitiationReader() *InitiationReader {
@@ -1201,29 +1197,6 @@ func (m *InitiationReader) readNonce() []byte {
 	return entry
 }
 
-func (m *InitiationReader) GetEncapsulationKey() []byte {
-	if m == nil {
-		return nil
-	}
-	return m.readEncapsulationKey()
-}
-
-func (m *InitiationReader) readEncapsulationKey() []byte {
-	if m.parsedEncapsulationKey {
-		return m.dataEncapsulationKey
-	}
-	wOffset := m.offsetEncapsulationKey
-
-	var entry []byte
-	if wOffset > 0 {
-		entry = m.buf.ReadBytes(wOffset)
-	}
-
-	m.dataEncapsulationKey = entry
-	m.parsedEncapsulationKey = true
-	return entry
-}
-
 func (m *InitiationReader) Unmarshal(data []byte) error {
 	m.buf = gremlin.NewReader(data)
 	offset := 0
@@ -1247,8 +1220,6 @@ func (m *InitiationReader) Unmarshal(data []byte) error {
 			m.offsetSequence = offset
 		case wireInitiation_Nonce:
 			m.offsetNonce = offset
-		case wireInitiation_EncapsulationKey:
-			m.offsetEncapsulationKey = offset
 		}
 
 		offset, err = m.buf.SkipData(offset, wire)
@@ -1270,7 +1241,6 @@ func (m *InitiationReader) ToStruct() *Initiation {
 	res.Responder = m.GetResponder()
 	res.Sequence = m.GetSequence()
 	res.Nonce = m.GetNonce()
-	res.EncapsulationKey = m.GetEncapsulationKey()
 
 	return res
 }
@@ -1283,13 +1253,12 @@ func (s *InitiationReader) SourceBytes() []byte {
 }
 
 type Initiation struct {
-	Suite            []byte `json:"suite,omitempty"`
-	Association      []byte `json:"association,omitempty"`
-	Initiator        []byte `json:"initiator,omitempty"`
-	Responder        []byte `json:"responder,omitempty"`
-	Sequence         uint64 `json:"sequence,omitempty"`
-	Nonce            []byte `json:"nonce,omitempty"`
-	EncapsulationKey []byte `json:"encapsulation_key,omitempty"`
+	Suite       []byte `json:"suite,omitempty"`
+	Association []byte `json:"association,omitempty"`
+	Initiator   []byte `json:"initiator,omitempty"`
+	Responder   []byte `json:"responder,omitempty"`
+	Sequence    uint64 `json:"sequence,omitempty"`
+	Nonce       []byte `json:"nonce,omitempty"`
 }
 
 func (s *Initiation) Marshal() []byte {
@@ -1328,9 +1297,6 @@ func (s *Initiation) MarshalTo(res *gremlin.Writer) {
 	if len(s.Nonce) != 0 {
 		res.AppendBytes(wireInitiation_Nonce, s.Nonce)
 	}
-	if len(s.EncapsulationKey) != 0 {
-		res.AppendBytes(wireInitiation_EncapsulationKey, s.EncapsulationKey)
-	}
 }
 
 func (s *Initiation) Copy() *Initiation {
@@ -1344,7 +1310,6 @@ func (s *Initiation) Copy() *Initiation {
 	res.Responder = s.Responder
 	res.Sequence = s.Sequence
 	res.Nonce = s.Nonce
-	res.EncapsulationKey = s.EncapsulationKey
 
 	return res
 }
@@ -1393,13 +1358,6 @@ func (s *Initiation) XXX_PbContentSize() int {
 		var entrySize = 0
 		entrySize = gremlin.SizeBytes(s.Nonce)
 		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireInitiation_Nonce)
-		size += entrySize
-	}
-
-	if len(s.EncapsulationKey) != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeBytes(s.EncapsulationKey)
-		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireInitiation_EncapsulationKey)
 		size += entrySize
 	}
 

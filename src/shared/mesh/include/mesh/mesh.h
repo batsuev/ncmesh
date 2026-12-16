@@ -1,5 +1,5 @@
 /*
- * mesh: byte codecs and finite record state for the R1 signed-KEM session
+ * mesh: byte codecs and finite record state for the R2 signed-KEM session
  * profile. This header is the whole public interface of the crypto-free core.
  *
  * ACSL contracts document the verification targets. A parsed message still requires
@@ -18,7 +18,7 @@ typedef enum { MESH_OK = 0, MESH_REJECT = 1 } mesh_status;
 
 #define MESH_UDP_CAP 1200u
 #define MESH_FLIGHT_CAP 8192u
-#define MESH_TRANSCRIPT_CAP 12619u
+#define MESH_TRANSCRIPT_CAP 11432u
 #define MESH_CHUNK 1024u
 #define MESH_MAX_FRAGMENTS 8u
 
@@ -57,7 +57,7 @@ typedef enum { MESH_OK = 0, MESH_REJECT = 1 } mesh_status;
 #define MESH_CHANNEL_PATH_PONG 4u
 #define MESH_PATH_SAMPLE_SIZE 20u
 
-/* Replay window width. The R1 profile value is 1,024; other values exist only
+/* Replay window width. The R2 profile value is 1,024; other values exist only
    so that tests can explore small windows exhaustively. */
 #ifndef MESH_REPLAY_WIDTH
 #define MESH_REPLAY_WIDTH 1024
@@ -218,7 +218,7 @@ mesh_status mesh_tuple_encode(uint8_t *out, uint32_t cap, const mesh_slice *fiel
 
 /*@
   logic integer mesh_flight_len(integer flight) =
-    flight == 1 ? 4749 : flight == 2 ? 4537 :
+    flight == 1 ? 3562 : flight == 2 ? 4537 :
     flight == 3 ? 3425 : flight == 4 ? 112 : 0;
 
   predicate mesh_geometry_ok(integer total, integer index, integer count,
@@ -388,17 +388,16 @@ mesh_status mesh_single_chunk(const uint8_t *pt, uint32_t len, mesh_data *out);
 #define MESH_KEM_CT_SIZE 1088u
 #define MESH_SIG_SIZE 3309u
 
-#define MESH_HEADER_SIZE 1424u
+#define MESH_HEADER_SIZE 237u
 #define MESH_HEADER_ASSOCIATION_OFFSET 46u
 #define MESH_HEADER_A_OFFSET 96u
 #define MESH_HEADER_B_OFFSET 146u
 #define MESH_HEADER_SEQ_OFFSET 195u
 #define MESH_HEADER_NA_OFFSET 205u
-#define MESH_HEADER_EK_OFFSET 240u
 
-#define MESH_M1_SIZE 4749u
+#define MESH_M1_SIZE 3562u
 #define MESH_M1_HEADER_OFFSET 13u
-#define MESH_M1_SIG_OFFSET 1440u
+#define MESH_M1_SIG_OFFSET 253u
 
 #define MESH_M2_SIZE 4537u
 #define MESH_M2_NA_OFFSET 18u
@@ -417,12 +416,12 @@ mesh_status mesh_single_chunk(const uint8_t *pt, uint32_t len, mesh_data *out);
 #define MESH_M4_ACK_OFFSET 64u
 
 /* Transcript values, each hashed or carried into the next one. */
-#define MESH_M1_INNER_SIZE 4743u  /* E(header,sig0) */
-#define MESH_T0_SIZE 5877u        /* E(m1_inner,nb,ct) */
-#define MESH_T0_SIGNED_SIZE 9196u /* E(t0,sigB) */
-#define MESH_T1_SIZE 9248u        /* E(t0,sigB,finB) */
-#define MESH_T1_SIGNED_SIZE 12567u /* E(t1,sigA) */
-#define MESH_T1_FINAL_SIZE 12619u /* E(t1,sigA,finA) */
+#define MESH_M1_INNER_SIZE 3556u  /* E(header,sig0) */
+#define MESH_T0_SIZE 4690u        /* E(m1_inner,nb,ct) */
+#define MESH_T0_SIGNED_SIZE 8009u /* E(t0,sigB) */
+#define MESH_T1_SIZE 8061u        /* E(t0,sigB,finB) */
+#define MESH_T1_SIGNED_SIZE 11380u /* E(t1,sigA) */
+#define MESH_T1_FINAL_SIZE 11432u /* E(t1,sigA,finA) */
 
 /*@
   predicate mesh_bytes_eq{L}(uint8_t *a, uint8_t *b, integer n) =
@@ -430,35 +429,32 @@ mesh_status mesh_single_chunk(const uint8_t *pt, uint32_t len, mesh_data *out);
 
 */
 /* A handshake sequence number is 1 .. UINT64_MAX - 1. */
-/*@ requires \valid(out + (0 .. 1423));
+/*@ requires \valid(out + (0 .. 236));
     requires \valid_read(association + (0 .. 47));
     requires \valid_read(a_id + (0 .. 47));
     requires \valid_read(b_id + (0 .. 47));
     requires \valid_read(na + (0 .. 31));
-    requires \valid_read(ek + (0 .. 1183));
-    requires \separated(out + (0 .. 1423), association + (0 .. 47));
-    requires \separated(out + (0 .. 1423), a_id + (0 .. 47));
-    requires \separated(out + (0 .. 1423), b_id + (0 .. 47));
-    requires \separated(out + (0 .. 1423), na + (0 .. 31));
-    requires \separated(out + (0 .. 1423), ek + (0 .. 1183));
-    assigns out[0 .. 1423];
+    requires \separated(out + (0 .. 236), association + (0 .. 47));
+    requires \separated(out + (0 .. 236), a_id + (0 .. 47));
+    requires \separated(out + (0 .. 236), b_id + (0 .. 47));
+    requires \separated(out + (0 .. 236), na + (0 .. 31));
+    assigns out[0 .. 236];
     ensures \result == MESH_OK || \result == MESH_REJECT; */
 mesh_status mesh_header_encode(uint8_t *out, const uint8_t *association,
                                const uint8_t *a_id, const uint8_t *b_id,
-                               uint64_t seq, const uint8_t *na,
-                               const uint8_t *ek);
+                               uint64_t seq, const uint8_t *na);
 
-/*@ requires \valid(out + (0 .. 4748));
-    requires \valid_read(header + (0 .. 1423));
+/*@ requires \valid(out + (0 .. 3561));
+    requires \valid_read(header + (0 .. 236));
     requires \valid_read(sig0 + (0 .. 3308));
-    requires \separated(out + (0 .. 4748), header + (0 .. 1423));
-    requires \separated(out + (0 .. 4748), sig0 + (0 .. 3308));
-    assigns out[0 .. 4748];
+    requires \separated(out + (0 .. 3561), header + (0 .. 236));
+    requires \separated(out + (0 .. 3561), sig0 + (0 .. 3308));
+    assigns out[0 .. 3561];
 */
 void mesh_m1_encode(uint8_t *out, const uint8_t *header, const uint8_t *sig0);
 
 /* Accepts M1 only with the exact layout, the expected association and
-   identities, and a sequence number in range. The nonce, KEM key and
+   identities, and a sequence number in range. The nonce and
    signature are at their fixed offsets and still unchecked. */
 /*@ requires \valid_read(d + (0 .. len - 1));
     requires \valid_read(association + (0 .. 47));
@@ -558,10 +554,10 @@ uint32_t mesh_transcript_encode(uint8_t *out, const uint8_t *a, uint32_t an,
                                 const uint8_t *c, uint32_t cn);
 
 /* Local transcript tuple E(Initiation, signature). */
-/*@ requires \valid(out + (0 .. 4742));
-    requires \valid_read(m1 + (0 .. 4748));
-    requires \separated(out + (0 .. 4742),m1 + (0 .. 4748));
-    assigns out[0 .. 4742]; */
+/*@ requires \valid(out + (0 .. 3555));
+    requires \valid_read(m1 + (0 .. 3561));
+    requires \separated(out + (0 .. 3555),m1 + (0 .. 3561));
+    assigns out[0 .. 3555]; */
 void mesh_m1_inner(uint8_t *out, const uint8_t *m1);
 
 /* The byte strings that are signed or MACed under a label:
@@ -715,13 +711,15 @@ mesh_status mesh_record_open(uint8_t *pt, uint32_t cap, mesh_record *rec,
    allowed to initiate. */
 #define MESH_PK_SIZE 1952u
 #define MESH_SEED_SIZE 32u
-#define MESH_TRANSCRIPT_SIZE 12619u
+#define MESH_TRANSCRIPT_SIZE 11432u
 
 typedef struct {
     uint8_t association[MESH_ID_SIZE];
     uint8_t a_id[MESH_ID_SIZE];
     uint8_t b_id[MESH_ID_SIZE];
     uint8_t local_is_a;
+    /* A holds its decryption key. B holds only A's pinned encryption key. */
+    uint8_t kem[2400];
 } mesh_pair;
 
 /* id = SHA-384(E("mesh-user-id-v1","ML-DSA-65",public_key)) */
@@ -737,11 +735,16 @@ void mesh_identity(uint8_t *out, const uint8_t *pk);
     requires \valid_read(peer_pk + (0 .. 1951));
     requires \separated(out, local_pk + (0 .. 1951));
     requires \separated(out, peer_pk + (0 .. 1951));
+    requires \valid_read(local_dk + (0 .. 2399));
+    requires \valid_read(peer_ek + (0 .. 1183));
+    requires \separated(out, local_dk + (0 .. 2399));
+    requires \separated(out, peer_ek + (0 .. 1183));
     assigns *out;
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==> out->local_is_a == 0 || out->local_is_a == 1; */
 mesh_status mesh_pair_init(mesh_pair *out, const uint8_t *local_pk,
-                           const uint8_t *peer_pk);
+                           const uint8_t *peer_pk, const uint8_t *local_dk,
+                           const uint8_t *peer_ek);
 
 #define MESH_HS_IDLE 0u
 #define MESH_HS_WAIT_M2 1u     /* initiator: M1 is ready to send */
@@ -1184,7 +1187,7 @@ typedef struct {
     uint8_t na[MESH_NONCE_SIZE];
     uint8_t commitment[MESH_HASH_SIZE];
     uint64_t deadline;
-    uint8_t data[MESH_M1_SIZE];
+    uint8_t data[MESH_M2_SIZE];
 } mesh_assembly;
 
 /*@ predicate mesh_assembly_valid{L}(mesh_assembly *a) =
@@ -1763,12 +1766,16 @@ typedef struct {
     requires \separated(l, seed + (0 .. 31));
     requires \separated(l, local_pk + (0 .. 1951));
     requires \separated(l, peer_pk + (0 .. 1951));
+    requires \valid_read(local_dk + (0 .. 2399));
+    requires \valid_read(peer_ek + (0 .. 1183));
+    requires \separated(l, local_dk + (0 .. 2399));
+    requires \separated(l, peer_ek + (0 .. 1183));
     assigns *l;
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==> mesh_link_valid(l) && l->phase == 0; */
 mesh_status mesh_link_init(mesh_link *l, const uint8_t *seed,
                            const uint8_t *local_pk, const uint8_t *peer_pk,
-                           uint64_t floor);
+                           const uint8_t *local_dk, const uint8_t *peer_ek, uint64_t floor);
 
 /* Overwrites the seed, the attempt and every session. */
 /*@ requires mesh_link_valid(l);
@@ -2622,7 +2629,7 @@ mesh_status mesh_relay_charge_path(mesh_relay *r, mesh_relay_slot *slots,
 
 /* ------------------------------------ decentralized peer key exchange */
 
-/* Cookie-gated, zero-amplification 2-part ML-DSA-65 public-key exchange
+/* Cookie-gated, one-way sealed contact delivery
    (enrollment), usable directly over UDP or inside relay FORWARD frames.
    Every accepted key is checked against its self-certifying 48-byte SHA-384
    NodeId (`mesh_identity(pk) == expected_id`). */
@@ -2630,19 +2637,89 @@ mesh_status mesh_relay_charge_path(mesh_relay *r, mesh_relay_slot *slots,
 #define MESH_ENROLL_KIND_PROBE 1u
 #define MESH_ENROLL_KIND_COOKIE 2u
 #define MESH_ENROLL_KIND_PUSH 3u
-#define MESH_ENROLL_KIND_REPLY 4u
 
 #define MESH_ENROLL_NONCE_SIZE 16u
 #define MESH_ENROLL_HELLO_SIZE 182u
-#define MESH_ENROLL_PART_SIZE 976u /* 2 * 976 == 1952 == MESH_PK_SIZE */
-#define MESH_ENROLL_PUSH_SIZE 1163u
-#define MESH_ENROLL_REPLY_SIZE 1103u
 #define MESH_INVITE_SECRET_SIZE 32u
 
-/* Returns 1..4 when `d[0..len)` is a syntactically sized enrollment packet, else 0. */
+/* A sealed introduction occupies five 1035-byte EnrollPush packets. */
+#define MESH_CONTACT_SIZE (MESH_PK_SIZE + MESH_KEM_PK_SIZE)
+#define MESH_INTRO_SIZE (MESH_KEM_CT_SIZE + MESH_CONTACT_SIZE + 16u)
+#define MESH_INTRO_PARTS 5u
+#define MESH_INTRO_PART_SIZE (MESH_INTRO_SIZE / MESH_INTRO_PARTS)
+#define MESH_INTRO_PUSH_SIZE (187u + MESH_INTRO_PART_SIZE)
+
+/* All buffers have their fixed protocol lengths and must be disjoint.
+   Seal writes MESH_INTRO_SIZE bytes. Open writes MESH_CONTACT_SIZE bytes.
+   Use only after cookie and fragment authentication. */
+/*@ requires \valid(out + (0 .. 4239));
+    requires \valid_read(ek + (0 .. 1183));
+    requires \valid_read(nonce + (0 .. 15));
+    requires \valid_read(sender + (0 .. 47));
+    requires \valid_read(target + (0 .. 47));
+    requires \valid_read(pk + (0 .. 3135));
+    requires \separated(out + (0 .. 4239), ek + (0 .. 1183));
+    requires \separated(out + (0 .. 4239), nonce + (0 .. 15));
+    requires \separated(out + (0 .. 4239), sender + (0 .. 47));
+    requires \separated(out + (0 .. 4239), target + (0 .. 47));
+    requires \separated(out + (0 .. 4239), pk + (0 .. 3135));
+    assigns out[0 .. 4239];
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
+mesh_status mesh_intro_seal(uint8_t *out, const uint8_t *ek, const uint8_t *nonce,
+                            const uint8_t *sender, const uint8_t *target, const uint8_t *pk);
+/*@ requires \valid(pk + (0 .. 3135));
+    requires \valid_read(dk + (0 .. 2399));
+    requires \valid_read(nonce + (0 .. 15));
+    requires \valid_read(sender + (0 .. 47));
+    requires \valid_read(target + (0 .. 47));
+    requires \valid_read(box + (0 .. 4239));
+    requires \separated(pk + (0 .. 3135), dk + (0 .. 2399));
+    requires \separated(pk + (0 .. 3135), nonce + (0 .. 15));
+    requires \separated(pk + (0 .. 3135), sender + (0 .. 47));
+    requires \separated(pk + (0 .. 3135), target + (0 .. 47));
+    requires \separated(pk + (0 .. 3135), box + (0 .. 4239));
+    assigns pk[0 .. 3135];
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
+mesh_status mesh_intro_open(uint8_t *pk, const uint8_t *dk, const uint8_t *nonce,
+                            const uint8_t *sender, const uint8_t *target, const uint8_t *box);
+/*@ requires \valid(tag + (0 .. 47));
+    requires \valid_read(secret + (0 .. 31));
+    requires \valid_read(nonce + (0 .. 15));
+    requires \valid_read(sender + (0 .. 47));
+    requires \valid_read(target + (0 .. 47));
+    requires \valid_read(chunk + (0 .. 847));
+    requires \separated(tag + (0 .. 47), secret + (0 .. 31));
+    requires \separated(tag + (0 .. 47), nonce + (0 .. 15));
+    requires \separated(tag + (0 .. 47), sender + (0 .. 47));
+    requires \separated(tag + (0 .. 47), target + (0 .. 47));
+    requires \separated(tag + (0 .. 47), chunk + (0 .. 847));
+    assigns tag[0 .. 47]; */
+void mesh_intro_tag(uint8_t *tag, const uint8_t *secret, const uint8_t *nonce,
+                    const uint8_t *sender, const uint8_t *target,
+                    uint8_t part, const uint8_t *chunk);
+/*@ requires \valid(out + (0 .. 1034));
+    requires \valid_read(cookie + (0 .. 181));
+    requires \valid_read(nonce + (0 .. 15));
+    requires \valid_read(sender + (0 .. 47));
+    requires \valid_read(target + (0 .. 47));
+    requires \valid_read(box + (0 .. 4239));
+    requires \valid_read(secret + (0 .. 31));
+    requires \separated(out + (0 .. 1034), cookie + (0 .. 181));
+    requires \separated(out + (0 .. 1034), nonce + (0 .. 15));
+    requires \separated(out + (0 .. 1034), sender + (0 .. 47));
+    requires \separated(out + (0 .. 1034), target + (0 .. 47));
+    requires \separated(out + (0 .. 1034), box + (0 .. 4239));
+    requires \separated(out + (0 .. 1034), secret + (0 .. 31));
+    assigns out[0 .. 1034];
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
+mesh_status mesh_intro_push(uint8_t *out, uint8_t part, const uint8_t *cookie,
+                            const uint8_t *sender, const uint8_t *target,
+                            const uint8_t *nonce, const uint8_t *box, const uint8_t *secret);
+
+/* Returns 1..3 when `d[0..len)` is a syntactically sized enrollment packet, else 0. */
 /*@ requires \valid_read(d + (0 .. len - 1));
     assigns \nothing;
-    ensures \result == 0 || (1 <= \result <= 4 && len <= MESH_RELAY_MAX_INNER); */
+    ensures \result == 0 || (1 <= \result <= 3 && len <= MESH_RELAY_MAX_INNER); */
 uint8_t mesh_enroll_datagram_kind(const uint8_t *d, uint32_t len);
 
 /* Encodes a 182-byte PROBE (same size as COOKIE: 1.00x zero amplification). */
@@ -2684,124 +2761,39 @@ mesh_status mesh_enroll_cookie_issue(const mesh_cookie_keys *k, uint8_t *out,
                                      const uint8_t *path, uint32_t path_len,
                                      uint64_t now);
 
-/* Encodes half `part` (0 or 1) of `sender_pk` into a 1,163-byte PUSH datagram
-   carrying the verified `cookie_pkt` and an optional HMAC invite proof. */
-/*@ requires \valid(out + (0 .. MESH_ENROLL_PUSH_SIZE - 1));
-    requires \valid_read(cookie_pkt + (0 .. cookie_len - 1));
-    requires \valid_read(sender_id + (0 .. MESH_ID_SIZE - 1));
-    requires \valid_read(target_id + (0 .. MESH_ID_SIZE - 1));
-    requires \valid_read(nonce + (0 .. MESH_ENROLL_NONCE_SIZE - 1));
-    requires \valid_read(sender_pk + (0 .. MESH_PK_SIZE - 1));
-    requires \valid_read(invite_secret + (0 .. MESH_INVITE_SECRET_SIZE - 1));
-    requires \separated(out + (0 .. MESH_ENROLL_PUSH_SIZE - 1),
-                        cookie_pkt + (0 .. cookie_len - 1),
-                        sender_id + (0 .. MESH_ID_SIZE - 1),
-                        target_id + (0 .. MESH_ID_SIZE - 1),
-                        nonce + (0 .. MESH_ENROLL_NONCE_SIZE - 1),
-                        sender_pk + (0 .. MESH_PK_SIZE - 1),
-                        invite_secret + (0 .. MESH_INVITE_SECRET_SIZE - 1));
-    assigns out[0 .. MESH_ENROLL_PUSH_SIZE - 1];
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==>
-      (part == 0 || part == 1) && (has_invite == 0 || has_invite == 1) &&
-      out[0] == 0xba && out[1] == 1; */
-mesh_status mesh_enroll_push_encode(uint8_t *out, uint8_t part,
-                                    const uint8_t *cookie_pkt,
-                                    uint32_t cookie_len,
-                                    const uint8_t *sender_id,
-                                    const uint8_t *target_id,
-                                    const uint8_t *nonce,
-                                    const uint8_t *sender_pk,
-                                    uint8_t has_invite,
-                                    const uint8_t *invite_secret);
-
-/* Statelessly verifies a 1,163-byte PUSH cookie for `path` and `local_id`
-   before extracting `part` (0 or 1), `has_invite`, `nonce`, `sender_id`,
-   `invite_tag` and the 976-byte public-key half. */
+/* Verify the cookie before returning the zero-based sealed fragment
+   index and ciphertext. Verify the fragment tag before buffering. */
 /*@ requires mesh_cookie_keys_valid(k);
     requires 1 <= path_len <= MESH_PATH_MAX_SIZE;
     requires \valid_read(d + (0 .. len - 1));
     requires \valid_read(local_id + (0 .. MESH_ID_SIZE - 1));
     requires \valid_read(boot_id + (0 .. MESH_BOOT_ID_SIZE - 1));
     requires \valid_read(path + (0 .. path_len - 1));
-    requires \valid(part_out) && \valid(has_invite_out);
+    requires \valid(part_out);
     requires \valid(nonce_out + (0 .. MESH_ENROLL_NONCE_SIZE - 1));
     requires \valid(sender_id_out + (0 .. MESH_ID_SIZE - 1));
     requires \valid(invite_tag_out + (0 .. MESH_HASH_SIZE - 1));
-    requires \valid(pk_part_out + (0 .. MESH_ENROLL_PART_SIZE - 1));
-    requires \separated(part_out, has_invite_out,
+    requires \valid(chunk_out + (0 .. MESH_INTRO_PART_SIZE - 1));
+    requires \separated(part_out,
                         nonce_out + (0 .. MESH_ENROLL_NONCE_SIZE - 1),
                         sender_id_out + (0 .. MESH_ID_SIZE - 1),
                         invite_tag_out + (0 .. MESH_HASH_SIZE - 1),
-                        pk_part_out + (0 .. MESH_ENROLL_PART_SIZE - 1),
+                        chunk_out + (0 .. MESH_INTRO_PART_SIZE - 1),
                         d + (0 .. len - 1));
-    assigns *part_out, *has_invite_out,
+    assigns *part_out,
             nonce_out[0 .. MESH_ENROLL_NONCE_SIZE - 1],
             sender_id_out[0 .. MESH_ID_SIZE - 1],
             invite_tag_out[0 .. MESH_HASH_SIZE - 1],
-            pk_part_out[0 .. MESH_ENROLL_PART_SIZE - 1];
+            chunk_out[0 .. MESH_INTRO_PART_SIZE - 1];
     ensures \result == MESH_OK || \result == MESH_REJECT;
     ensures \result == MESH_OK ==>
-      (*part_out == 0 || *part_out == 1) &&
-      (*has_invite_out == 0 || *has_invite_out == 1); */
+      *part_out < MESH_INTRO_PARTS; */
 mesh_status mesh_enroll_push_verify(
     const mesh_cookie_keys *k, const uint8_t *d, uint32_t len,
     const uint8_t *local_id, const uint8_t *boot_id, const uint8_t *path,
     uint32_t path_len, uint64_t now, uint8_t *part_out,
-    uint8_t *has_invite_out, uint8_t *nonce_out, uint8_t *sender_id_out,
-    uint8_t *invite_tag_out, uint8_t *pk_part_out);
-
-/* Constant-time check of an invite HMAC tag over `(nonce, sender_id, local_id)`. */
-/*@ requires \valid_read(invite_secret + (0 .. MESH_INVITE_SECRET_SIZE - 1));
-    requires \valid_read(nonce + (0 .. MESH_ENROLL_NONCE_SIZE - 1));
-    requires \valid_read(sender_id + (0 .. MESH_ID_SIZE - 1));
-    requires \valid_read(local_id + (0 .. MESH_ID_SIZE - 1));
-    requires \valid_read(invite_tag + (0 .. MESH_HASH_SIZE - 1));
-    assigns \nothing;
-    ensures \result == MESH_OK || \result == MESH_REJECT; */
-mesh_status mesh_enroll_invite_check(const uint8_t *invite_secret,
-                                     const uint8_t *nonce,
-                                     const uint8_t *sender_id,
-                                     const uint8_t *local_id,
-                                     const uint8_t *invite_tag);
-
-/* Encodes half `part` (0 or 1) of `local_pk` into a 1,103-byte REPLY. */
-/*@ requires \valid(out + (0 .. MESH_ENROLL_REPLY_SIZE - 1));
-    requires \valid_read(nonce + (0 .. MESH_ENROLL_NONCE_SIZE - 1));
-    requires \valid_read(local_id + (0 .. MESH_ID_SIZE - 1));
-    requires \valid_read(recipient_id + (0 .. MESH_ID_SIZE - 1));
-    requires \valid_read(local_pk + (0 .. MESH_PK_SIZE - 1));
-    requires \separated(out + (0 .. MESH_ENROLL_REPLY_SIZE - 1),
-                        nonce + (0 .. MESH_ENROLL_NONCE_SIZE - 1),
-                        local_id + (0 .. MESH_ID_SIZE - 1),
-                        recipient_id + (0 .. MESH_ID_SIZE - 1),
-                        local_pk + (0 .. MESH_PK_SIZE - 1));
-    assigns out[0 .. MESH_ENROLL_REPLY_SIZE - 1];
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK <==> (part == 0 || part == 1); */
-mesh_status mesh_enroll_reply_encode(uint8_t *out, uint8_t part,
-                                     const uint8_t *nonce,
-                                     const uint8_t *local_id,
-                                     const uint8_t *recipient_id,
-                                     const uint8_t *local_pk);
-
-/* Decodes a 1,103-byte REPLY matching `(expected_nonce, expected_sender_id, local_id)`. */
-/*@ requires \valid_read(d + (0 .. len - 1));
-    requires \valid_read(expected_nonce + (0 .. MESH_ENROLL_NONCE_SIZE - 1));
-    requires \valid_read(expected_sender_id + (0 .. MESH_ID_SIZE - 1));
-    requires \valid_read(local_id + (0 .. MESH_ID_SIZE - 1));
-    requires \valid(part_out);
-    requires \valid(pk_part_out + (0 .. MESH_ENROLL_PART_SIZE - 1));
-    requires \separated(part_out, pk_part_out + (0 .. MESH_ENROLL_PART_SIZE - 1),
-                        d + (0 .. len - 1));
-    assigns *part_out, pk_part_out[0 .. MESH_ENROLL_PART_SIZE - 1];
-    ensures \result == MESH_OK || \result == MESH_REJECT;
-    ensures \result == MESH_OK ==> (*part_out == 0 || *part_out == 1); */
-mesh_status mesh_enroll_reply_decode(const uint8_t *d, uint32_t len,
-                                     const uint8_t *expected_nonce,
-                                     const uint8_t *expected_sender_id,
-                                     const uint8_t *local_id,
-                                     uint8_t *part_out, uint8_t *pk_part_out);
+    uint8_t *nonce_out, uint8_t *sender_id_out,
+    uint8_t *invite_tag_out, uint8_t *chunk_out);
 
 /* Verifies that a reassembled 1,952-byte ML-DSA-65 public key hashes to
    `expected_id` (`SHA-384(E("mesh-user-id-v1", "ML-DSA-65", pk)) == expected_id`)
@@ -2818,7 +2810,7 @@ mesh_status mesh_enroll_key_check(const uint8_t *pk, const uint8_t *expected_id,
 
 /* Single-chunk protobuf multiplexed reliable stream header & window guards.
    Every segment is at most `40 + payload_len <= 1,024 == MESH_CHUNK` bytes so each
-   segment occupies at most one R1 AEAD record chunk. Sequence numbers are
+   segment occupies at most one R2 AEAD record chunk. Sequence numbers are
    strictly bounded below `MESH_STREAM_MAX_SEGS` (2^30, ~1 TiB per stream) so
    32-bit sequence and 64-bit SACK arithmetic never wraps or overflows. */
 
@@ -2922,7 +2914,7 @@ mesh_status mesh_relay_bind_nonce(const uint8_t *d, uint32_t len, uint8_t *nonce
 mesh_status mesh_relay_peers_nonce(const uint8_t *d, uint32_t len, uint8_t *nonce);
 
 /* Verifies that a remote-initiated `stream_id` has the parity assigned to
-   `peer_id` under canonical R1 role ordering (`local_id < peer_id` => local
+   `peer_id` under canonical R2 role ordering (`local_id < peer_id` => local
    owns odd IDs and remote must use even IDs; `local_id > peer_id` => remote
    must use odd IDs; `local_id == peer_id` or `stream_id == 0` => rejected). */
 /*@ requires \valid_read(local_id + (0 .. MESH_ID_SIZE - 1));

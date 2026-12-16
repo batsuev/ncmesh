@@ -110,6 +110,14 @@ mesh_status mesh_crypto_random(uint8_t *out, uint32_t n);
     ensures \result == MESH_OK || \result == MESH_REJECT; */
 mesh_status mesh_crypto_kem_keygen(uint8_t *ek, uint8_t *dk);
 
+/*@ requires \valid(ek + (0 .. 1183));
+    requires \valid(dk + (0 .. 2399));
+    requires \valid_read(root + (0 .. 31));
+    requires \separated(ek + (0 .. 1183), dk + (0 .. 2399), root + (0 .. 31));
+    assigns ek[0 .. 1183], dk[0 .. 2399];
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
+mesh_status mesh_crypto_kem_identity(uint8_t *ek, uint8_t *dk, const uint8_t *root);
+
 /*@ requires \valid(ct + (0 .. 1087));
     requires \valid(ss + (0 .. 31));
     requires \valid_read(ek + (0 .. 1183));

@@ -1,4 +1,5 @@
 pub mod federation;
+mod settings;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -14,12 +15,11 @@ use log::{debug, info, warn};
 use ncmesh::dns::{Dns, Hosts};
 use ncmesh::store::DurableStore;
 use ncmesh::{
-    EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT,
-    RELAY_TRUNK_HEADER_SIZE, RelayCandidate, RelayDatagramKind, RelayHop, RelayPeers,
-    RelayRateLimits, RelayState, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr,
-    random_bytes, read_relay_tcp_frame, relay_forward_unwrap_ttl, relay_forward_wrap_ttl,
-    relay_peers_decode, relay_peers_encode, relay_trunk_decode, relay_trunk_encode,
-    relay_trunk_step, write_relay_tcp_frame,
+    EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT, RelayCandidate,
+    RelayDatagramKind, RelayHop, RelayPeers, RelayRateLimits, RelayState, RelayTrunkHeader,
+    SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes, read_relay_tcp_frame,
+    relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode, relay_peers_encode,
+    relay_trunk_decode, relay_trunk_encode, relay_trunk_step, write_relay_tcp_frame,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
@@ -121,9 +121,11 @@ pub struct AtomicRelayStats {
     pub trunk_forwards_sent: AtomicU64,
     pub rejected: AtomicU64,
     pub send_errors: AtomicU64,
+    /// Sampled during maintenance, periodic reporting and shutdown.
     pub active_circuits: AtomicU64,
     pub active_tcp_conns: AtomicU64,
     pub active_peer_relays: AtomicU64,
+    /// Sampled during maintenance, periodic reporting and shutdown.
     pub active_bridges: AtomicU64,
 }
 
@@ -217,6 +219,19 @@ struct TcpClientHandle {
 struct OutboundTcpTrunk {
     tx: mpsc::Sender<Box<[u8]>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for OutboundTcpTrunk {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl OutboundTcpTrunk {
+    async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 struct OutboundTcpFrame {
@@ -390,7 +405,7 @@ async fn tcp_client_worker(
     let peer_canon = canonicalize_socket_addr(peer_addr);
     let _ = stream.set_nodelay(true);
     let (raw_reader, raw_writer) = stream.into_split();
-    let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
+
     let (out_tx, mut out_rx) = mpsc::channel::<Box<[u8]>>(TCP_CLIENT_TX_QUEUE);
 
     let _ip_permit = ip_permit;
@@ -409,6 +424,7 @@ async fn tcp_client_worker(
     }
 
     let read_packets = async {
+        let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
         let mut buf = [0u8; UDP_CAP];
         while let Ok(Ok(Some(len))) = tokio::time::timeout(
             RELAY_TCP_IDLE_TIMEOUT,
@@ -474,9 +490,9 @@ fn spawn_outbound_tcp_trunk(
             };
             let _ = stream.set_nodelay(true);
             let (raw_reader, raw_writer) = stream.into_split();
-            let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
 
             let read_packets = async {
+                let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
                 let mut rx_buf = [0u8; UDP_CAP];
                 while let Ok(Ok(Some(len))) = tokio::time::timeout(
                     RELAY_TCP_IDLE_TIMEOUT,
@@ -508,6 +524,13 @@ fn spawn_outbound_tcp_trunk(
             tokio::time::sleep(TCP_TRUNK_RECONNECT_DELAY).await;
         }
     })
+}
+
+fn reserve_trunk_frames(
+    tx: &mpsc::Sender<Box<[u8]>>,
+    count: usize,
+) -> Option<mpsc::PermitIterator<'_, Box<[u8]>>> {
+    tx.try_reserve_many(count).ok()
 }
 
 impl RelayServer {
@@ -714,10 +737,47 @@ impl RelayServer {
             .insert(canon, OutboundTcpTrunk { tx, task });
     }
 
-    async fn send_trunk_data(&mut self, dst: TrunkEndpoint, payload: &[u8]) -> bool {
-        let Some(frames) = self.federation.wrap_trunk(dst, payload) else {
+    async fn send_trunk_data(
+        &mut self,
+        dst: TrunkEndpoint,
+        payload: &[u8],
+        source: Option<(&ncmesh::RelaySlotSnapshot, u64)>,
+    ) -> bool {
+        let tx = if dst.is_tcp {
+            let Some(tx) = self.tcp_trunk_sender(dst.addr) else {
+                return false;
+            };
+            Some(tx.clone())
+        } else {
+            None
+        };
+        let mut slots = None;
+        let frames = self.federation.wrap_trunk(dst, payload, |count, bytes| {
+            if let Some(tx) = &tx {
+                slots = reserve_trunk_frames(tx, count);
+                if slots.is_none() {
+                    return false;
+                }
+            }
+            if let Some((source, now)) = source
+                && !self
+                    .state
+                    .charge_trunk_source(source, count as u32, bytes, now)
+            {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            true
+        });
+        let Some(frames) = frames else {
             return false;
         };
+        if let Some(slots) = slots {
+            for (slot, frame) in slots.zip(frames) {
+                slot.send(frame.payload.into_boxed_slice());
+            }
+            return true;
+        }
         for frame in frames {
             if !self.send_trunk_bytes(frame.dst, &frame.payload).await {
                 return false;
@@ -726,32 +786,30 @@ impl RelayServer {
         true
     }
 
+    fn tcp_trunk_sender(&mut self, addr: SocketAddr) -> Option<&mpsc::Sender<Box<[u8]>>> {
+        let addr = canonicalize_socket_addr(addr);
+        if !self.outbound_tcp_trunks.contains_key(&addr) {
+            if let Some(key) = self
+                .tcp_clients
+                .keys()
+                .find(|(_, peer)| *peer == addr)
+                .copied()
+            {
+                return Some(&self.tcp_clients[&key].tx);
+            }
+            if !self.federation.wants_tcp(addr) {
+                return None;
+            }
+            self.ensure_outbound_tcp_connector(addr);
+        }
+        self.outbound_tcp_trunks.get(&addr).map(|conn| &conn.tx)
+    }
+
     async fn send_trunk_bytes(&mut self, dst: TrunkEndpoint, payload: &[u8]) -> bool {
         let dst_canon = canonicalize_socket_addr(dst.addr);
         if dst.is_tcp {
-            if let Some(out_conn) = self.outbound_tcp_trunks.get(&dst_canon) {
-                let boxed: Box<[u8]> = payload.into();
-                return out_conn.tx.try_send(boxed).is_ok();
-            }
-            // Fallback: peer relay dialed inbound into one of our Tier-3 TCP listeners!
-            if let Some((_, client)) = self
-                .tcp_clients
-                .iter()
-                .find(|((_, addr), _)| *addr == dst_canon)
-            {
-                let boxed: Box<[u8]> = payload.into();
-                return client.tx.try_send(boxed).is_ok();
-            }
-            if !self.federation.wants_tcp(dst_canon) {
-                return false;
-            }
-            self.ensure_outbound_tcp_connector(dst_canon);
-            if let Some(out_conn) = self.outbound_tcp_trunks.get(&dst_canon) {
-                let boxed: Box<[u8]> = payload.into();
-                return out_conn.tx.try_send(boxed).is_ok();
-            }
-            self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
-            false
+            self.tcp_trunk_sender(dst_canon)
+                .is_some_and(|tx| tx.try_send(payload.into()).is_ok())
         } else {
             let sock_opt = self
                 .sockets
@@ -855,16 +913,13 @@ impl RelayServer {
             let _ = self.send_trunk_bytes(pkt.dst, &pkt.payload).await;
         }
         let resolved = self.federation.drain_resolved_clients();
-        if !resolved.is_empty() || !self.pending_bind_lookups.is_empty() {
+        if !resolved.is_empty() && !self.pending_bind_lookups.is_empty() {
             self.complete_ready_bind_lookups(&resolved, now_ms).await;
         }
         self.stats.active_peer_relays.store(
             self.federation.active_neighbor_count() as u64,
             Ordering::Relaxed,
         );
-        self.stats
-            .active_bridges
-            .store(self.bridges.active_count(now_ms) as u64, Ordering::Relaxed);
     }
 
     async fn complete_ready_bind_lookups(&mut self, newly_resolved: &[NodeId], now_ms: u64) {
@@ -926,10 +981,7 @@ impl RelayServer {
             is_tcp: true,
         };
         if is_federation_packet(datagram) {
-            if let Some(packet) =
-                self.federation
-                    .on_packet(trunk_ep, datagram, &self.live_clients, now)
-            {
+            if let Some(packet) = self.receive_federation_frame(trunk_ep, datagram, now) {
                 self.handle_trunk_forward(trunk_ep, &packet, tx_buf, now)
                     .await;
             }
@@ -937,6 +989,27 @@ impl RelayServer {
             return;
         }
         self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn receive_federation_frame(
+        &mut self,
+        ep: TrunkEndpoint,
+        datagram: &[u8],
+        now: u64,
+    ) -> Option<Vec<u8>> {
+        let bytes = ep.wire_bytes(datagram.len());
+        self.federation
+            .on_packet_with_budget(ep, datagram, &self.live_clients, now, |neighbor| {
+                let budget = self
+                    .trunk_budgets
+                    .entry(neighbor)
+                    .or_insert_with(|| self.state.trunk_budget(now));
+                let accepted = self.state.charge_trunk(budget, bytes, now);
+                if !accepted {
+                    self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                }
+                accepted
+            })
     }
 
     async fn handle_trunk_forward(
@@ -959,14 +1032,6 @@ impl RelayServer {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let budget = self
-            .trunk_budgets
-            .entry(neighbor)
-            .or_insert_with(|| self.state.trunk_budget(now));
-        if !self.state.charge_trunk(budget, datagram.len() as u32, now) {
-            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
         let dst_short = hdr.dst_relay;
         if dst_short != self.federation.local_short_id() {
             // Zero-per-flow-state intermediate transit relay step (`hop_ttl >= 2` proved in C11).
@@ -987,7 +1052,7 @@ impl RelayServer {
                 return;
             }
             if self
-                .send_trunk_data(route.neighbor_ep, &tx_buf[..wlen])
+                .send_trunk_data(route.neighbor_ep, &tx_buf[..wlen], None)
                 .await
             {
                 self.record_sent_stat(Some(RelayDatagramKind::TrunkForward));
@@ -996,6 +1061,10 @@ impl RelayServer {
         }
 
         // Egress home relay: unwrap TRUNK_FORWARD and deliver a FORWARD frame to local client.
+        if self.federation.next_hop(&hdr.src_relay).is_none() {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let Some(dst_slot) = self.state.live_slot(hdr.dst_slot, now) else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
@@ -1011,7 +1080,7 @@ impl RelayServer {
         let state_ref = &self.state;
         let Some(rev_bridge) =
             self.bridges
-                .get_or_insert(hdr.src_relay, hdr.src_slot, None, now, |cid| {
+                .reverse(neighbor, hdr.src_relay, hdr.src_slot, now, |cid| {
                     state_ref.has_circuit(cid, now)
                 })
         else {
@@ -1061,10 +1130,7 @@ impl RelayServer {
 
         // 1. Inter-relay federation control plane (neighbor auth, LSAs, HRW presence).
         if is_federation_packet(datagram) {
-            if let Some(packet) =
-                self.federation
-                    .on_packet(trunk_ep, datagram, &self.live_clients, now)
-            {
+            if let Some(packet) = self.receive_federation_frame(trunk_ep, datagram, now) {
                 self.handle_trunk_forward(trunk_ep, &packet, tx_buf, now)
                     .await;
             }
@@ -1098,14 +1164,7 @@ impl RelayServer {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            // Only activation and path checks can grow along the trunk.
-            let overhead = if ncmesh::RelayTrace::eligible(inner) {
-                ncmesh::RELAY_MAX_HOPS as usize * ncmesh::RELAY_SHORT_ID_SIZE + 4
-            } else {
-                0
-            };
-            let charge_bytes = (RELAY_TRUNK_HEADER_SIZE + inner.len() + overhead) as u32;
-            let Ok(src_slot_idx) = self.state.charge_path(&client_path, charge_bytes, now) else {
+            let Some(source) = self.state.find_slot_by_path(&client_path, now) else {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             };
@@ -1120,7 +1179,7 @@ impl RelayServer {
                 hop_ttl: in_ttl - 1,
                 src_relay: self.federation.local_short_id(),
                 dst_relay: bridge.remote_relay,
-                src_slot: src_slot_idx,
+                src_slot: source.slot_idx,
                 dst_slot: bridge.remote_slot,
             };
             let Ok(wlen) = relay_trunk_encode(&hdr, inner, tx_buf) else {
@@ -1133,7 +1192,7 @@ impl RelayServer {
             }
             .report(None, tx_buf, wlen);
             if self
-                .send_trunk_data(route.neighbor_ep, &tx_buf[..wlen])
+                .send_trunk_data(route.neighbor_ep, &tx_buf[..wlen], Some((&source, now)))
                 .await
             {
                 self.record_sent_stat(Some(RelayDatagramKind::TrunkForward));
@@ -1157,9 +1216,6 @@ impl RelayServer {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        self.stats
-            .active_circuits
-            .store(self.state.active_circuits(now) as u64, Ordering::Relaxed);
 
         let Ok(decoded_dst) = dst_path.decode() else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -1241,7 +1297,7 @@ impl RelayServer {
             .replace_seeds(&resolved.udp, &resolved.tcp, self.now_ms())
         {
             if let Some(conn) = self.outbound_tcp_trunks.remove(&addr) {
-                conn.task.abort();
+                conn.stop().await;
             }
         }
         self.on_federation_tick().await;
@@ -1250,24 +1306,43 @@ impl RelayServer {
     async fn on_federation_tick(&mut self) {
         let now = self.now_ms();
         self.bridges.prune(now);
-        self.live_clients = if self.federation.active_neighbor_count() == 0 {
-            Vec::new()
+        // Reuse the maintenance snapshots. Counting tables on each packet
+        // would make even a cached bridge hit linear in the relay size.
+        self.stats
+            .active_bridges
+            .store(self.bridges.retained_count() as u64, Ordering::Relaxed);
+        let circuits = if self.federation.active_neighbor_count() == 0 {
+            self.live_clients.clear();
+            self.state.active_circuits(now)
         } else {
-            self.collect_live_local_clients(now)
+            self.live_clients = self.collect_live_local_clients(now);
+            self.live_clients
+                .sort_unstable_by_key(|(id, slot, _)| (id.0, *slot));
+            self.live_clients.len()
         };
-        self.live_clients
-            .sort_unstable_by_key(|(id, slot, _)| (id.0, *slot));
-        self.federation.on_tick(&self.live_clients, now);
+        self.stats
+            .active_circuits
+            .store(circuits as u64, Ordering::Relaxed);
+        // A TCP socket can still accept writes long after its route is
+        // gone. Retire it before dispatching the next handshake.
+        for addr in self.federation.tick_and_retire_tcp(&self.live_clients, now) {
+            if let Some(conn) = self.outbound_tcp_trunks.remove(&addr) {
+                conn.stop().await;
+            }
+        }
+        if !self.pending_bind_lookups.is_empty() {
+            self.complete_ready_bind_lookups(&[], now).await;
+        }
         self.trunk_budgets
             .retain(|id, _| self.federation.has_neighbor(id));
         self.flush_federation_io(now).await;
-        self.outbound_tcp_trunks.retain(|addr, conn| {
-            if self.federation.wants_tcp(*addr) {
-                return true;
-            }
-            conn.task.abort();
-            false
-        });
+        let retired: Vec<_> = self
+            .outbound_tcp_trunks
+            .extract_if(|addr, _| !self.federation.wants_tcp(*addr))
+            .collect();
+        for (_, conn) in retired {
+            conn.stop().await;
+        }
     }
 
     fn log_periodic_stats(&self) {
@@ -1324,6 +1399,7 @@ impl RelayServer {
         }
 
         tokio::pin!(shutdown);
+        let mut listener_result = Ok(());
         let mut tx_buf = [0u8; UDP_CAP];
         let mut out_tcp_rx = self
             .out_tcp_in_rx
@@ -1353,12 +1429,14 @@ impl RelayServer {
         {
             let sock = Arc::clone(&self.sockets[0].socket);
             let mut rx_buf = [0u8; UDP_CAP + 1];
+            let mut udp_retry = None;
             loop {
                 tokio::select! {
                     _ = &mut shutdown => {
                         break;
                     }
-                    res = sock.recv_from(&mut rx_buf) => {
+                    _ = async { tokio::time::sleep_until(udp_retry.unwrap()).await }, if udp_retry.is_some() => udp_retry = None,
+                    res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
                         match res {
                             Ok((len, peer_addr)) => {
                                 self.handle_datagram(
@@ -1370,6 +1448,7 @@ impl RelayServer {
                             }
                             Err(err) => {
                                 warn!("UDP recv_from error: {err}");
+                                udp_retry=Some(tokio::time::Instant::now()+settings::socket_retry_delay());
                             }
                         }
                     }
@@ -1393,12 +1472,12 @@ impl RelayServer {
             }
         } else {
             let (ev_tx, mut ev_rx) = mpsc::channel::<InboundEvent>(2048);
-            let mut tasks = Vec::new();
+            let mut tasks = tokio::task::JoinSet::new();
 
             for (idx, bound) in self.sockets.iter().enumerate() {
                 let sock = Arc::clone(&bound.socket);
                 let sender = ev_tx.clone();
-                tasks.push(tokio::spawn(async move {
+                tasks.spawn(async move {
                     let mut buf = [0u8; UDP_CAP + 1];
                     loop {
                         match sock.recv_from(&mut buf).await {
@@ -1415,10 +1494,11 @@ impl RelayServer {
                             }
                             Err(err) => {
                                 warn!("UDP recv_from error on socket {idx}: {err}");
+                                tokio::time::sleep(settings::socket_retry_delay()).await;
                             }
                         }
                     }
-                }));
+                });
             }
 
             let mut acceptors = tokio::task::JoinSet::new();
@@ -1434,14 +1514,17 @@ impl RelayServer {
                     let stats_ref = Arc::clone(&self.stats);
                     acceptors.spawn(async move {
                         let mut workers = tokio::task::JoinSet::new();
+                        let mut delay = Duration::ZERO;
                         loop {
                             let accepted = tokio::select! {
+                                biased;
                                 _ = sender.closed() => break,
                                 Some(_) = workers.join_next(), if !workers.is_empty() => continue,
                                 result = listener.accept() => result,
                             };
                             match accepted {
                                 Ok((stream, peer_addr)) => {
+                                    delay = Duration::ZERO;
                                     let Some(ip_permit) = ip_lim.try_acquire(peer_addr) else {
                                         stats_ref.rejected.fetch_add(1, Ordering::Relaxed);
                                         debug!(
@@ -1472,14 +1555,16 @@ impl RelayServer {
                                 }
                                 Err(err) => {
                                     warn!("TCP accept error on listener {tcp_idx}: {err}");
+                                    delay = ncmesh::stream::accept_retry_delay(err,delay)?;
                                     tokio::select! {
                                         _ = sender.closed() => break,
-                                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                        _ = tokio::time::sleep(delay) => {}
                                     }
                                 }
                             }
                         }
                         workers.shutdown().await;
+                        Ok::<_, io::Error>(())
                     });
                 }
             }
@@ -1488,6 +1573,10 @@ impl RelayServer {
             loop {
                 tokio::select! {
                     _ = &mut shutdown => {
+                        break;
+                    }
+                    Some(stopped) = acceptors.join_next(), if !acceptors.is_empty() => {
+                        listener_result=stopped.context("TCP accept task failed").and_then(|r| r.context("TCP listener failed"));
                         break;
                     }
                     maybe_ev = ev_rx.recv() => {
@@ -1549,30 +1638,87 @@ impl RelayServer {
                 }
             }
             ev_rx.close();
-            for task in tasks {
-                task.abort();
-                let _ = task.await;
+            tasks.shutdown().await;
+            while let Some(stopped) = acceptors.join_next().await {
+                listener_result = listener_result.and(
+                    stopped
+                        .context("TCP accept task failed")
+                        .and_then(|r| r.context("TCP listener failed")),
+                );
             }
-            while acceptors.join_next().await.is_some() {}
             self.tcp_clients.clear();
             self.stats.active_tcp_conns.store(0, Ordering::Relaxed);
         }
 
         for (_, conn) in self.outbound_tcp_trunks.drain() {
-            conn.task.abort();
-            let _ = conn.task.await;
+            conn.stop().await;
         }
         self.log_periodic_stats();
+        listener_result?;
         info!("mesh-relay shutting down cleanly");
         Ok(self.stats.snapshot())
     }
 }
 
 #[cfg(test)]
-mod tcp_tests {
+mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn split_frames_need_two_queue_slots() {
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.try_send(vec![3].into_boxed_slice()).unwrap();
+        assert!(reserve_trunk_frames(&tx, 2).is_none());
+        assert_eq!(rx.len(), 1);
+        rx.try_recv().unwrap();
+        // Releasing an uncharged batch returns both slots.
+        drop(reserve_trunk_frames(&tx, 2).unwrap());
+        for slot in reserve_trunk_frames(&tx, 2).unwrap() {
+            slot.send(vec![1].into_boxed_slice());
+        }
+        assert_eq!(rx.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn table_counts_refresh_on_maintenance_even_with_logging_disabled() {
+        let mut server = RelayServer::bind(RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            stats_interval: Duration::ZERO,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let now = server.now_ms();
+        server
+            .bridges
+            .get_or_insert([1; 8], 1, None, now, |_| false)
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = client.local_addr().unwrap();
+        let path = server.sockets[0].encode_client_path(addr).unwrap();
+        let mut buf = [0; UDP_CAP];
+        let id = NodeId([1; 48]);
+        let nonce = [2; 16];
+        let mut hello = [0; ncmesh::RELAY_HELLO_SIZE];
+        ncmesh::relay_hello_encode(&id, &nonce, &mut hello);
+        let (n, _) = server.state.receive(&hello, &path, &mut buf, now).unwrap();
+        let mut bind = [0; ncmesh::RELAY_BIND_SIZE];
+        ncmesh::relay_bind_encode(&buf[..n], &id, &nonce, &NodeId::ZERO, &mut bind).unwrap();
+        server
+            .handle_datagram(ListenerRef::Udp(0), addr, &bind, &mut buf)
+            .await;
+
+        // BIND also flushes the federation outbox. Neither operation should
+        // recount an entire table just to refresh a gauge.
+        let stats = server.stats.snapshot();
+        assert_eq!(stats.peers_sent, 1);
+        assert_eq!((stats.active_circuits, stats.active_bridges), (0, 0));
+        server.on_federation_tick().await;
+        let stats = server.stats.snapshot();
+        assert_eq!((stats.active_circuits, stats.active_bridges), (1, 1));
+    }
 
     #[tokio::test]
     async fn writer_error_closes_reader_and_releases_permits() {
@@ -1638,6 +1784,63 @@ mod tcp_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn removing_a_tcp_seed_joins_its_connector_before_returning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut server = RelayServer::bind(RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_tcp_relays: vec![addr],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        server.on_federation_tick().await;
+        let (mut client, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let task = server.outbound_tcp_trunks[&addr].task.abort_handle();
+        assert!(!task.is_finished());
+        server.config.peer_tcp_relays.clear();
+        server.refresh_seeds().await;
+        assert!(!server.outbound_tcp_trunks.contains_key(&addr));
+        assert!(task.is_finished());
+        // A hello may already have reached the socket before removal.
+        timeout(Duration::from_secs(2), async {
+            let mut buf = [0; UDP_CAP];
+            while client.read(&mut buf).await.unwrap() != 0 {}
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_server_releases_its_listener_and_clients() {
+        let server = RelayServer::bind(RelayConfig {
+            listen_addrs: Vec::new(),
+            tcp_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addr = server.tcp_local_addrs()[0];
+        let stats = server.stats();
+        let task = tokio::spawn(server.run(std::future::pending()));
+        timeout(Duration::from_secs(2), async {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            while stats.active_tcp_conns.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+            let _reopened = TcpListener::bind(addr).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -9,20 +9,27 @@
 - In `openLimited` (`record.go`), `r.Number == 0` **is valid** (every session's first
   packet; `s.seen[n%1024] == n+1` accepts `0`). Do not reject zero record numbers (unlike
   16-byte enrollment nonces in C11 `enroll.c`; `enrollment.go` does not reject zero yet).
-- Keep the 256-entry event channel non-blocking and wipe derived keys via `clear(...)`.
+- Keep the 256-entry event channel non-blocking. Drop messages when it is full, but keep
+  each peer's last close and what followed it, at most `MaxPeers` peers. Wipe derived keys via `clear(...)`.
+- Bound TCP reads and writes. Reset registration on reconnect. Keep probes independent
+  of discovery queries and test timeouts with `testing/synctest`.
+- Publish only a synced, complete seed without replacement. Follow the seed directory
+  lock, staging names and cleanup rules in [`src/shared/mesh`](../mesh/AGENTS.md). Reject symlinked seed and
+  lock files. On Windows protect new state at creation and restore the private
+  DACL on the state root and `peers` through validated directory handles.
+  Preserve the ACL of any existing external seed directory.
 
 ## Known Gaps (Do Not Assume)
 
 - `flight.go`: M1 and M2–M4 share one `e.fragments` map (cap 128); `e.budget--` runs
   before `completeFlight` peer lookup.
 - `link.go`: `Hints` refresh overwrites `p.learned` without retaining active relays.
-- `relay.go`: TCP `pump` has no read-idle timeout; dynamic TCP dialers are uncapped.
-- `identity.go`: `.crypto_seed` uses direct `O_CREATE|O_EXCL` write and `os.Lstat` ->
-  `Open` (no atomic temp -> publish or `O_NOFOLLOW`).
+- `relay.go` still has no separate cap for dynamic TCP dialers.
 - `endpoint.go`/`stream.go`: concurrent `Endpoint.Close()` can return before `e.wg.Wait()`/
   `.store.lock` release; aborted streams stay in `l.pending` until `Accept()`.
 
 ## Local Verification
 
-- `cd src/shared/meshgo && CGO_ENABLED=0 GOWORK=off go test -race -count=1 ./...`
-  (`make protobuf-go` after `.proto` edits; see [CONTRIBUTING.md](../../../CONTRIBUTING.md)).
+- From `src/shared/meshgo`, run `CGO_ENABLED=0 GOWORK=off go test -count=1 ./...`
+  and `CGO_ENABLED=1 GOWORK=off go test -race -count=1 ./...`.
+- Run `make protobuf-go` from the root after schema edits.

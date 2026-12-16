@@ -331,9 +331,9 @@ static void mesh_link_wipe_response_token(mesh_link *l)
 
 mesh_status mesh_link_init(mesh_link *l, const uint8_t *seed,
                            const uint8_t *local_pk, const uint8_t *peer_pk,
-                           uint64_t floor)
+                           const uint8_t *local_dk, const uint8_t *peer_ek, uint64_t floor)
 {
-    if (mesh_pair_init(&l->pair, local_pk, peer_pk) != MESH_OK) {
+    if (mesh_pair_init(&l->pair, local_pk, peer_pk, local_dk, peer_ek) != MESH_OK) {
         return MESH_REJECT;
     }
     l->local_is_a = l->pair.local_is_a;

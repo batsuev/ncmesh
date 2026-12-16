@@ -9,11 +9,14 @@ typedef enum wire_RelayReports {
 	wire_RelayReports_RELAY_REPORTS_PATH = 1,
 } wire_RelayReports;
 
-typedef enum wire_KeyPart {
-	wire_KeyPart_KEY_PART_UNSPECIFIED = 0,
-	wire_KeyPart_KEY_PART_FIRST = 1,
-	wire_KeyPart_KEY_PART_SECOND = 2,
-} wire_KeyPart;
+typedef enum wire_SealedPart {
+	wire_SealedPart_SEALED_PART_UNSPECIFIED = 0,
+	wire_SealedPart_SEALED_PART_1 = 3,
+	wire_SealedPart_SEALED_PART_2 = 4,
+	wire_SealedPart_SEALED_PART_3 = 5,
+	wire_SealedPart_SEALED_PART_4 = 6,
+	wire_SealedPart_SEALED_PART_5 = 7,
+} wire_SealedPart;
 
 typedef struct wire_Hello {
 	struct gremlin_bytes	node;
@@ -4558,10 +4561,9 @@ typedef struct wire_EnrollPush {
 	struct gremlin_bytes	sender;
 	struct gremlin_bytes	generation;
 	struct gremlin_bytes	cookie;
-	struct gremlin_bytes	invite;
-	wire_KeyPart	part;
-	struct gremlin_bytes	key_chunk;
-	struct gremlin_bytes	padding;
+	struct gremlin_bytes	tag;
+	wire_SealedPart	part;
+	struct gremlin_bytes	chunk;
 	size_t	_size;
 } wire_EnrollPush;
 
@@ -4588,27 +4590,23 @@ wire_EnrollPush_cached_size(const wire_EnrollPush *m)
     logic integer wire_EnrollPush_cookie_size{L}(wire_EnrollPush *m) =
       m->cookie.len > 0 ? 1 + varint_size(m->cookie.len) + m->cookie.len : 0;
 
-    logic integer wire_EnrollPush_invite_size{L}(wire_EnrollPush *m) =
-      m->invite.len > 0 ? 1 + varint_size(m->invite.len) + m->invite.len : 0;
+    logic integer wire_EnrollPush_tag_size{L}(wire_EnrollPush *m) =
+      m->tag.len > 0 ? 1 + varint_size(m->tag.len) + m->tag.len : 0;
 
     logic integer wire_EnrollPush_part_size{L}(wire_EnrollPush *m) =
       m->part != 0 ? 1 + varint_size(enum_wire(m->part)) : 0;
 
-    logic integer wire_EnrollPush_key_chunk_size{L}(wire_EnrollPush *m) =
-      m->key_chunk.len > 0 ? 1 + varint_size(m->key_chunk.len) + m->key_chunk.len : 0;
-
-    logic integer wire_EnrollPush_padding_size{L}(wire_EnrollPush *m) =
-      m->padding.len > 0 ? 1 + varint_size(m->padding.len) + m->padding.len : 0;
+    logic integer wire_EnrollPush_chunk_size{L}(wire_EnrollPush *m) =
+      m->chunk.len > 0 ? 1 + varint_size(m->chunk.len) + m->chunk.len : 0;
 
     logic integer wire_EnrollPush_tsize{L}(wire_EnrollPush *m) =
       wire_EnrollPush_nonce_size(m) +
       wire_EnrollPush_sender_size(m) +
       wire_EnrollPush_generation_size(m) +
       wire_EnrollPush_cookie_size(m) +
-      wire_EnrollPush_invite_size(m) +
+      wire_EnrollPush_tag_size(m) +
       wire_EnrollPush_part_size(m) +
-      wire_EnrollPush_key_chunk_size(m) +
-      wire_EnrollPush_padding_size(m);
+      wire_EnrollPush_chunk_size(m);
 
     predicate wire_EnrollPush_own{L1,L2}(wire_EnrollPush *m) =
       \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
@@ -4619,13 +4617,11 @@ wire_EnrollPush_cached_size(const wire_EnrollPush *m)
       \at(m->generation.data, L1) == \at(m->generation.data, L2) &&
       \at(m->cookie.len, L1) == \at(m->cookie.len, L2) &&
       \at(m->cookie.data, L1) == \at(m->cookie.data, L2) &&
-      \at(m->invite.len, L1) == \at(m->invite.len, L2) &&
-      \at(m->invite.data, L1) == \at(m->invite.data, L2) &&
+      \at(m->tag.len, L1) == \at(m->tag.len, L2) &&
+      \at(m->tag.data, L1) == \at(m->tag.data, L2) &&
       \at(m->part, L1) == \at(m->part, L2) &&
-      \at(m->key_chunk.len, L1) == \at(m->key_chunk.len, L2) &&
-      \at(m->key_chunk.data, L1) == \at(m->key_chunk.data, L2) &&
-      \at(m->padding.len, L1) == \at(m->padding.len, L2) &&
-      \at(m->padding.data, L1) == \at(m->padding.data, L2);
+      \at(m->chunk.len, L1) == \at(m->chunk.len, L2) &&
+      \at(m->chunk.data, L1) == \at(m->chunk.data, L2);
 
     predicate wire_EnrollPush_nown{L1,L2}(wire_EnrollPush *m) =
       \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
@@ -4636,13 +4632,11 @@ wire_EnrollPush_cached_size(const wire_EnrollPush *m)
       \at(m->generation.data, L1) == \at(m->generation.data, L2) &&
       \at(m->cookie.len, L1) == \at(m->cookie.len, L2) &&
       \at(m->cookie.data, L1) == \at(m->cookie.data, L2) &&
-      \at(m->invite.len, L1) == \at(m->invite.len, L2) &&
-      \at(m->invite.data, L1) == \at(m->invite.data, L2) &&
+      \at(m->tag.len, L1) == \at(m->tag.len, L2) &&
+      \at(m->tag.data, L1) == \at(m->tag.data, L2) &&
       \at(m->part, L1) == \at(m->part, L2) &&
-      \at(m->key_chunk.len, L1) == \at(m->key_chunk.len, L2) &&
-      \at(m->key_chunk.data, L1) == \at(m->key_chunk.data, L2) &&
-      \at(m->padding.len, L1) == \at(m->padding.len, L2) &&
-      \at(m->padding.data, L1) == \at(m->padding.data, L2);
+      \at(m->chunk.len, L1) == \at(m->chunk.len, L2) &&
+      \at(m->chunk.data, L1) == \at(m->chunk.data, L2);
 
     predicate wire_EnrollPush_dsame{L1,L2}(wire_EnrollPush *m) =
       wire_EnrollPush_own{L1,L2}(m);
@@ -4659,9 +4653,8 @@ wire_EnrollPush_cached_size(const wire_EnrollPush *m)
       (m->sender.len == 0 || \valid_read(m->sender.data + (0 .. m->sender.len - 1))) &&
       (m->generation.len == 0 || \valid_read(m->generation.data + (0 .. m->generation.len - 1))) &&
       (m->cookie.len == 0 || \valid_read(m->cookie.data + (0 .. m->cookie.len - 1))) &&
-      (m->invite.len == 0 || \valid_read(m->invite.data + (0 .. m->invite.len - 1))) &&
-      (m->key_chunk.len == 0 || \valid_read(m->key_chunk.data + (0 .. m->key_chunk.len - 1))) &&
-      (m->padding.len == 0 || \valid_read(m->padding.data + (0 .. m->padding.len - 1)));
+      (m->tag.len == 0 || \valid_read(m->tag.data + (0 .. m->tag.len - 1))) &&
+      (m->chunk.len == 0 || \valid_read(m->chunk.data + (0 .. m->chunk.len - 1)));
 
     predicate wire_EnrollPush_bufsep{L}(wire_EnrollPush *m, uint8_t *b, integer lo, integer hi) =
       hi < lo || (\separated(b + (lo .. hi), m) &&
@@ -4669,9 +4662,8 @@ wire_EnrollPush_cached_size(const wire_EnrollPush *m)
       (m->sender.len == 0 || \separated(b + (lo .. hi), m->sender.data + (0 .. m->sender.len - 1))) &&
       (m->generation.len == 0 || \separated(b + (lo .. hi), m->generation.data + (0 .. m->generation.len - 1))) &&
       (m->cookie.len == 0 || \separated(b + (lo .. hi), m->cookie.data + (0 .. m->cookie.len - 1))) &&
-      (m->invite.len == 0 || \separated(b + (lo .. hi), m->invite.data + (0 .. m->invite.len - 1))) &&
-      (m->key_chunk.len == 0 || \separated(b + (lo .. hi), m->key_chunk.data + (0 .. m->key_chunk.len - 1))) &&
-      (m->padding.len == 0 || \separated(b + (lo .. hi), m->padding.data + (0 .. m->padding.len - 1))));
+      (m->tag.len == 0 || \separated(b + (lo .. hi), m->tag.data + (0 .. m->tag.len - 1))) &&
+      (m->chunk.len == 0 || \separated(b + (lo .. hi), m->chunk.data + (0 .. m->chunk.len - 1))));
 
     lemma wire_EnrollPush_nonce_size_frame{L1,L2}: \forall wire_EnrollPush *m;
       wire_EnrollPush_dsame{L1,L2}(m) ==> \at(wire_EnrollPush_nonce_size(m), L1) == \at(wire_EnrollPush_nonce_size(m), L2);
@@ -4685,17 +4677,14 @@ wire_EnrollPush_cached_size(const wire_EnrollPush *m)
     lemma wire_EnrollPush_cookie_size_frame{L1,L2}: \forall wire_EnrollPush *m;
       wire_EnrollPush_dsame{L1,L2}(m) ==> \at(wire_EnrollPush_cookie_size(m), L1) == \at(wire_EnrollPush_cookie_size(m), L2);
 
-    lemma wire_EnrollPush_invite_size_frame{L1,L2}: \forall wire_EnrollPush *m;
-      wire_EnrollPush_dsame{L1,L2}(m) ==> \at(wire_EnrollPush_invite_size(m), L1) == \at(wire_EnrollPush_invite_size(m), L2);
+    lemma wire_EnrollPush_tag_size_frame{L1,L2}: \forall wire_EnrollPush *m;
+      wire_EnrollPush_dsame{L1,L2}(m) ==> \at(wire_EnrollPush_tag_size(m), L1) == \at(wire_EnrollPush_tag_size(m), L2);
 
     lemma wire_EnrollPush_part_size_frame{L1,L2}: \forall wire_EnrollPush *m;
       wire_EnrollPush_dsame{L1,L2}(m) ==> \at(wire_EnrollPush_part_size(m), L1) == \at(wire_EnrollPush_part_size(m), L2);
 
-    lemma wire_EnrollPush_key_chunk_size_frame{L1,L2}: \forall wire_EnrollPush *m;
-      wire_EnrollPush_dsame{L1,L2}(m) ==> \at(wire_EnrollPush_key_chunk_size(m), L1) == \at(wire_EnrollPush_key_chunk_size(m), L2);
-
-    lemma wire_EnrollPush_padding_size_frame{L1,L2}: \forall wire_EnrollPush *m;
-      wire_EnrollPush_dsame{L1,L2}(m) ==> \at(wire_EnrollPush_padding_size(m), L1) == \at(wire_EnrollPush_padding_size(m), L2);
+    lemma wire_EnrollPush_chunk_size_frame{L1,L2}: \forall wire_EnrollPush *m;
+      wire_EnrollPush_dsame{L1,L2}(m) ==> \at(wire_EnrollPush_chunk_size(m), L1) == \at(wire_EnrollPush_chunk_size(m), L2);
 
     lemma wire_EnrollPush_tsize_frame{L1,L2}: \forall wire_EnrollPush *m;
       wire_EnrollPush_dsame{L1,L2}(m) ==> \at(wire_EnrollPush_tsize(m), L1) == \at(wire_EnrollPush_tsize(m), L2);
@@ -4718,10 +4707,9 @@ wire_EnrollPush_cached_size(const wire_EnrollPush *m)
      ensures wire_EnrollPush_sender_size(m) >= 0;
      ensures wire_EnrollPush_generation_size(m) >= 0;
      ensures wire_EnrollPush_cookie_size(m) >= 0;
-     ensures wire_EnrollPush_invite_size(m) >= 0;
+     ensures wire_EnrollPush_tag_size(m) >= 0;
      ensures wire_EnrollPush_part_size(m) >= 0;
-     ensures wire_EnrollPush_key_chunk_size(m) >= 0;
-     ensures wire_EnrollPush_padding_size(m) >= 0;
+     ensures wire_EnrollPush_chunk_size(m) >= 0;
      ensures wire_EnrollPush_tsize(m) >= 0;
   @/
   void wire_EnrollPush_tsize_nonneg(wire_EnrollPush *m)
@@ -4730,10 +4718,9 @@ wire_EnrollPush_cached_size(const wire_EnrollPush *m)
     /@ assert wire_EnrollPush_sender_size(m) >= 0; @/
     /@ assert wire_EnrollPush_generation_size(m) >= 0; @/
     /@ assert wire_EnrollPush_cookie_size(m) >= 0; @/
-    /@ assert wire_EnrollPush_invite_size(m) >= 0; @/
+    /@ assert wire_EnrollPush_tag_size(m) >= 0; @/
     /@ assert wire_EnrollPush_part_size(m) >= 0; @/
-    /@ assert wire_EnrollPush_key_chunk_size(m) >= 0; @/
-    /@ assert wire_EnrollPush_padding_size(m) >= 0; @/
+    /@ assert wire_EnrollPush_chunk_size(m) >= 0; @/
   }
 */
 
@@ -4782,13 +4769,13 @@ wire_EnrollPush_size(const wire_EnrollPush *m)
 	}
 	/*@ assert s == \at(s, _A3) + \at(wire_EnrollPush_cookie_size(m), Pre); */
 	/*@ ghost _A4: ; */
-	/*@ assert s + \at(wire_EnrollPush_invite_size(m), Pre) <= \at(wire_EnrollPush_tsize(m), Pre); */
-	if (m->invite.len > 0) {
+	/*@ assert s + \at(wire_EnrollPush_tag_size(m), Pre) <= \at(wire_EnrollPush_tsize(m), Pre); */
+	if (m->tag.len > 0) {
 		s += 1
-		   + gremlin_varint_size(m->invite.len)
-		   + m->invite.len;
+		   + gremlin_varint_size(m->tag.len)
+		   + m->tag.len;
 	}
-	/*@ assert s == \at(s, _A4) + \at(wire_EnrollPush_invite_size(m), Pre); */
+	/*@ assert s == \at(s, _A4) + \at(wire_EnrollPush_tag_size(m), Pre); */
 	/*@ ghost _A5: ; */
 	/*@ assert s + \at(wire_EnrollPush_part_size(m), Pre) <= \at(wire_EnrollPush_tsize(m), Pre); */
 	if (m->part != 0) {
@@ -4797,21 +4784,13 @@ wire_EnrollPush_size(const wire_EnrollPush *m)
 	}
 	/*@ assert s == \at(s, _A5) + \at(wire_EnrollPush_part_size(m), Pre); */
 	/*@ ghost _A6: ; */
-	/*@ assert s + \at(wire_EnrollPush_key_chunk_size(m), Pre) <= \at(wire_EnrollPush_tsize(m), Pre); */
-	if (m->key_chunk.len > 0) {
+	/*@ assert s + \at(wire_EnrollPush_chunk_size(m), Pre) <= \at(wire_EnrollPush_tsize(m), Pre); */
+	if (m->chunk.len > 0) {
 		s += 1
-		   + gremlin_varint_size(m->key_chunk.len)
-		   + m->key_chunk.len;
+		   + gremlin_varint_size(m->chunk.len)
+		   + m->chunk.len;
 	}
-	/*@ assert s == \at(s, _A6) + \at(wire_EnrollPush_key_chunk_size(m), Pre); */
-	/*@ ghost _A7: ; */
-	/*@ assert s + \at(wire_EnrollPush_padding_size(m), Pre) <= \at(wire_EnrollPush_tsize(m), Pre); */
-	if (m->padding.len > 0) {
-		s += 1
-		   + gremlin_varint_size(m->padding.len)
-		   + m->padding.len;
-	}
-	/*@ assert s == \at(s, _A7) + \at(wire_EnrollPush_padding_size(m), Pre); */
+	/*@ assert s == \at(s, _A6) + \at(wire_EnrollPush_chunk_size(m), Pre); */
 	/*@ assert s == \at(wire_EnrollPush_tsize(m), Pre); */
 	/*@ assert wire_EnrollPush_dsame{Pre,Here}(m); */
 	/*@ ghost _Aw: ; */
@@ -4820,9 +4799,8 @@ wire_EnrollPush_size(const wire_EnrollPush *m)
 	/*@ assert \at(m->sender.len, _Aw) == m->sender.len; */
 	/*@ assert \at(m->generation.len, _Aw) == m->generation.len; */
 	/*@ assert \at(m->cookie.len, _Aw) == m->cookie.len; */
-	/*@ assert \at(m->invite.len, _Aw) == m->invite.len; */
-	/*@ assert \at(m->key_chunk.len, _Aw) == m->key_chunk.len; */
-	/*@ assert \at(m->padding.len, _Aw) == m->padding.len; */
+	/*@ assert \at(m->tag.len, _Aw) == m->tag.len; */
+	/*@ assert \at(m->chunk.len, _Aw) == m->chunk.len; */
 	/*@ assert wire_EnrollPush_nown{_Aw,Here}((wire_EnrollPush *)m); */
 	/*@ assert wire_EnrollPush_own{_Aw,Here}((wire_EnrollPush *)m); */
 	/*@ assert wire_EnrollPush_dsame{_Aw,Here}(m); */
@@ -4912,21 +4890,21 @@ wire_EnrollPush_encode_cookie_at(const wire_EnrollPush *m, uint8_t * __restrict_
 }
 
 /*@ requires wire_EnrollPush_valid(m) && wire_EnrollPush_sized(m);
-    requires _off + wire_EnrollPush_invite_size(m) <= 0x7fffffffffffffff;
-    requires wire_EnrollPush_invite_size(m) == 0 || \valid(_buf + (_off .. _off + wire_EnrollPush_invite_size(m) - 1));
-    requires wire_EnrollPush_bufsep(m, _buf, _off, _off + wire_EnrollPush_invite_size(m) - 1);
-    assigns _buf[_off .. _off + wire_EnrollPush_invite_size(m) - 1];
-    ensures \result == \old(_off + wire_EnrollPush_invite_size(m));
+    requires _off + wire_EnrollPush_tag_size(m) <= 0x7fffffffffffffff;
+    requires wire_EnrollPush_tag_size(m) == 0 || \valid(_buf + (_off .. _off + wire_EnrollPush_tag_size(m) - 1));
+    requires wire_EnrollPush_bufsep(m, _buf, _off, _off + wire_EnrollPush_tag_size(m) - 1);
+    assigns _buf[_off .. _off + wire_EnrollPush_tag_size(m) - 1];
+    ensures \result == \old(_off + wire_EnrollPush_tag_size(m));
 */
 static inline __attribute__((always_inline)) size_t
-wire_EnrollPush_encode_invite_at(const wire_EnrollPush *m, uint8_t * __restrict__ _buf, size_t _off)
+wire_EnrollPush_encode_tag_at(const wire_EnrollPush *m, uint8_t * __restrict__ _buf, size_t _off)
 {
 	/*@ ghost wire_EnrollPush_tsize_nonneg((wire_EnrollPush *)m); */
 	/*@ ghost _A4: ; */
-	if (m->invite.len > 0) {
+	if (m->tag.len > 0) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 42u);
-		_off = gremlin_varint_encode_at(_buf, _off, m->invite.len);
-		_off = gremlin_write_bytes_at(_buf, _off, m->invite.data, m->invite.len);
+		_off = gremlin_varint_encode_at(_buf, _off, m->tag.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->tag.data, m->tag.len);
 	}
 	return _off;
 }
@@ -4951,41 +4929,21 @@ wire_EnrollPush_encode_part_at(const wire_EnrollPush *m, uint8_t * __restrict__ 
 }
 
 /*@ requires wire_EnrollPush_valid(m) && wire_EnrollPush_sized(m);
-    requires _off + wire_EnrollPush_key_chunk_size(m) <= 0x7fffffffffffffff;
-    requires wire_EnrollPush_key_chunk_size(m) == 0 || \valid(_buf + (_off .. _off + wire_EnrollPush_key_chunk_size(m) - 1));
-    requires wire_EnrollPush_bufsep(m, _buf, _off, _off + wire_EnrollPush_key_chunk_size(m) - 1);
-    assigns _buf[_off .. _off + wire_EnrollPush_key_chunk_size(m) - 1];
-    ensures \result == \old(_off + wire_EnrollPush_key_chunk_size(m));
+    requires _off + wire_EnrollPush_chunk_size(m) <= 0x7fffffffffffffff;
+    requires wire_EnrollPush_chunk_size(m) == 0 || \valid(_buf + (_off .. _off + wire_EnrollPush_chunk_size(m) - 1));
+    requires wire_EnrollPush_bufsep(m, _buf, _off, _off + wire_EnrollPush_chunk_size(m) - 1);
+    assigns _buf[_off .. _off + wire_EnrollPush_chunk_size(m) - 1];
+    ensures \result == \old(_off + wire_EnrollPush_chunk_size(m));
 */
 static inline __attribute__((always_inline)) size_t
-wire_EnrollPush_encode_key_chunk_at(const wire_EnrollPush *m, uint8_t * __restrict__ _buf, size_t _off)
+wire_EnrollPush_encode_chunk_at(const wire_EnrollPush *m, uint8_t * __restrict__ _buf, size_t _off)
 {
 	/*@ ghost wire_EnrollPush_tsize_nonneg((wire_EnrollPush *)m); */
 	/*@ ghost _A6: ; */
-	if (m->key_chunk.len > 0) {
+	if (m->chunk.len > 0) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 58u);
-		_off = gremlin_varint_encode_at(_buf, _off, m->key_chunk.len);
-		_off = gremlin_write_bytes_at(_buf, _off, m->key_chunk.data, m->key_chunk.len);
-	}
-	return _off;
-}
-
-/*@ requires wire_EnrollPush_valid(m) && wire_EnrollPush_sized(m);
-    requires _off + wire_EnrollPush_padding_size(m) <= 0x7fffffffffffffff;
-    requires wire_EnrollPush_padding_size(m) == 0 || \valid(_buf + (_off .. _off + wire_EnrollPush_padding_size(m) - 1));
-    requires wire_EnrollPush_bufsep(m, _buf, _off, _off + wire_EnrollPush_padding_size(m) - 1);
-    assigns _buf[_off .. _off + wire_EnrollPush_padding_size(m) - 1];
-    ensures \result == \old(_off + wire_EnrollPush_padding_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_EnrollPush_encode_padding_at(const wire_EnrollPush *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_EnrollPush_tsize_nonneg((wire_EnrollPush *)m); */
-	/*@ ghost _A7: ; */
-	if (m->padding.len > 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 66u);
-		_off = gremlin_varint_encode_at(_buf, _off, m->padding.len);
-		_off = gremlin_write_bytes_at(_buf, _off, m->padding.data, m->padding.len);
+		_off = gremlin_varint_encode_at(_buf, _off, m->chunk.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->chunk.data, m->chunk.len);
 	}
 	return _off;
 }
@@ -5022,9 +4980,9 @@ wire_EnrollPush_encode_at(const wire_EnrollPush *m, uint8_t * __restrict__ _buf,
 	/*@ assert _off == \at(_off, _A3) + \at(wire_EnrollPush_cookie_size(m), Pre); */
 	/*@ ghost _A4: ; */
 	/*@ assert wire_EnrollPush_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_EnrollPush_invite_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_EnrollPush_encode_invite_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A4) + \at(wire_EnrollPush_invite_size(m), Pre); */
+	/*@ assert _off + \at(wire_EnrollPush_tag_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_EnrollPush_encode_tag_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A4) + \at(wire_EnrollPush_tag_size(m), Pre); */
 	/*@ ghost _A5: ; */
 	/*@ assert wire_EnrollPush_own{Pre,Here}(m); */
 	/*@ assert _off + \at(wire_EnrollPush_part_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
@@ -5032,14 +4990,9 @@ wire_EnrollPush_encode_at(const wire_EnrollPush *m, uint8_t * __restrict__ _buf,
 	/*@ assert _off == \at(_off, _A5) + \at(wire_EnrollPush_part_size(m), Pre); */
 	/*@ ghost _A6: ; */
 	/*@ assert wire_EnrollPush_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_EnrollPush_key_chunk_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_EnrollPush_encode_key_chunk_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A6) + \at(wire_EnrollPush_key_chunk_size(m), Pre); */
-	/*@ ghost _A7: ; */
-	/*@ assert wire_EnrollPush_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_EnrollPush_padding_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_EnrollPush_encode_padding_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A7) + \at(wire_EnrollPush_padding_size(m), Pre); */
+	/*@ assert _off + \at(wire_EnrollPush_chunk_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_EnrollPush_encode_chunk_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A6) + \at(wire_EnrollPush_chunk_size(m), Pre); */
 	/*@ assert _off == \at(_off, Pre) + \at(wire_EnrollPush_tsize(m), Pre); */
 	return _off;
 }
@@ -5067,19 +5020,17 @@ typedef struct wire_EnrollPush_reader {
 		unsigned	sender : 1;
 		unsigned	generation : 1;
 		unsigned	cookie : 1;
-		unsigned	invite : 1;
+		unsigned	tag : 1;
 		unsigned	part : 1;
-		unsigned	key_chunk : 1;
-		unsigned	padding : 1;
+		unsigned	chunk : 1;
 	} _has;
 	struct gremlin_bytes	nonce;
 	struct gremlin_bytes	sender;
 	struct gremlin_bytes	generation;
 	struct gremlin_bytes	cookie;
-	struct gremlin_bytes	invite;
-	wire_KeyPart	part;
-	struct gremlin_bytes	key_chunk;
-	struct gremlin_bytes	padding;
+	struct gremlin_bytes	tag;
+	wire_SealedPart	part;
+	struct gremlin_bytes	chunk;
 } wire_EnrollPush_reader;
 
 /*@ predicate wire_EnrollPush_reader_spans{L}(wire_EnrollPush_reader *r, uint8_t *s, integer n) =
@@ -5087,9 +5038,8 @@ typedef struct wire_EnrollPush_reader {
       (r->_has.sender ==> gremlin_span_at((uint8_t *)r->sender.data, r->sender.len, s, n)) &&
       (r->_has.generation ==> gremlin_span_at((uint8_t *)r->generation.data, r->generation.len, s, n)) &&
       (r->_has.cookie ==> gremlin_span_at((uint8_t *)r->cookie.data, r->cookie.len, s, n)) &&
-      (r->_has.invite ==> gremlin_span_at((uint8_t *)r->invite.data, r->invite.len, s, n)) &&
-      (r->_has.key_chunk ==> gremlin_span_at((uint8_t *)r->key_chunk.data, r->key_chunk.len, s, n)) &&
-      (r->_has.padding ==> gremlin_span_at((uint8_t *)r->padding.data, r->padding.len, s, n));
+      (r->_has.tag ==> gremlin_span_at((uint8_t *)r->tag.data, r->tag.len, s, n)) &&
+      (r->_has.chunk ==> gremlin_span_at((uint8_t *)r->chunk.data, r->chunk.len, s, n));
 */
 
 /*@ predicate wire_EnrollPush_reader_ok{L}(wire_EnrollPush_reader *r, integer n) =
@@ -5173,10 +5123,10 @@ wire_EnrollPush_reader_init(wire_EnrollPush_reader *r, const uint8_t *src, size_
 				gremlin_bytes_decode_at(src, offset, len);
 			if (d.error != GREMLIN_OK) return d.error;
 			offset += d.consumed;
-			r->invite.data = d.bytes.data;
-			r->invite.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->invite.data, r->invite.len, (uint8_t *)src, len); */
-			r->_has.invite = 1;
+			r->tag.data = d.bytes.data;
+			r->tag.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->tag.data, r->tag.len, (uint8_t *)src, len); */
+			r->_has.tag = 1;
 			continue;
 		}
 		if (t.value == 48u /* field 6, GREMLIN_WIRE_VARINT */) {
@@ -5184,7 +5134,7 @@ wire_EnrollPush_reader_init(wire_EnrollPush_reader *r, const uint8_t *src, size_
 				gremlin_varint_decode(src + offset, len - offset);
 			if (d.error != GREMLIN_OK) return d.error;
 			offset += d.consumed;
-			r->part = (wire_KeyPart)(int32_t)(uint32_t)d.value;
+			r->part = (wire_SealedPart)(int32_t)(uint32_t)d.value;
 			r->_has.part = 1;
 			continue;
 		}
@@ -5193,21 +5143,10 @@ wire_EnrollPush_reader_init(wire_EnrollPush_reader *r, const uint8_t *src, size_
 				gremlin_bytes_decode_at(src, offset, len);
 			if (d.error != GREMLIN_OK) return d.error;
 			offset += d.consumed;
-			r->key_chunk.data = d.bytes.data;
-			r->key_chunk.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->key_chunk.data, r->key_chunk.len, (uint8_t *)src, len); */
-			r->_has.key_chunk = 1;
-			continue;
-		}
-		if (t.value == 66u /* field 8, GREMLIN_WIRE_LEN_PREFIX */) {
-			struct gremlin_bytes_decode_result d =
-				gremlin_bytes_decode_at(src, offset, len);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->padding.data = d.bytes.data;
-			r->padding.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->padding.data, r->padding.len, (uint8_t *)src, len); */
-			r->_has.padding = 1;
+			r->chunk.data = d.bytes.data;
+			r->chunk.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->chunk.data, r->chunk.len, (uint8_t *)src, len); */
+			r->_has.chunk = 1;
 			continue;
 		}
 		unsigned _wt = (unsigned)(t.value % 8u);
@@ -5272,14 +5211,14 @@ wire_EnrollPush_reader_get_cookie(const wire_EnrollPush_reader *r)
 
 /*@ requires r == \null || \valid_read(r);
     assigns \nothing;
-    ensures r != \null && r->_has.invite ==> \result == r->invite;
-    ensures !(r != \null && r->_has.invite) ==> \result.data == \null && \result.len == 0;
+    ensures r != \null && r->_has.tag ==> \result == r->tag;
+    ensures !(r != \null && r->_has.tag) ==> \result.data == \null && \result.len == 0;
 */
 static inline struct gremlin_bytes
-wire_EnrollPush_reader_get_invite(const wire_EnrollPush_reader *r)
+wire_EnrollPush_reader_get_tag(const wire_EnrollPush_reader *r)
 {
-	if (r == NULL || !r->_has.invite) return (struct gremlin_bytes){ NULL, 0 };
-	return r->invite;
+	if (r == NULL || !r->_has.tag) return (struct gremlin_bytes){ NULL, 0 };
+	return r->tag;
 }
 
 /*@ requires r == \null || \valid_read(r);
@@ -5287,7 +5226,7 @@ wire_EnrollPush_reader_get_invite(const wire_EnrollPush_reader *r)
     ensures r != \null && r->_has.part ==> \result == r->part;
     ensures !(r != \null && r->_has.part) ==> \result == 0;
 */
-static inline wire_KeyPart
+static inline wire_SealedPart
 wire_EnrollPush_reader_get_part(const wire_EnrollPush_reader *r)
 {
 	if (r == NULL || !r->_has.part) return 0;
@@ -5296,563 +5235,14 @@ wire_EnrollPush_reader_get_part(const wire_EnrollPush_reader *r)
 
 /*@ requires r == \null || \valid_read(r);
     assigns \nothing;
-    ensures r != \null && r->_has.key_chunk ==> \result == r->key_chunk;
-    ensures !(r != \null && r->_has.key_chunk) ==> \result.data == \null && \result.len == 0;
+    ensures r != \null && r->_has.chunk ==> \result == r->chunk;
+    ensures !(r != \null && r->_has.chunk) ==> \result.data == \null && \result.len == 0;
 */
 static inline struct gremlin_bytes
-wire_EnrollPush_reader_get_key_chunk(const wire_EnrollPush_reader *r)
+wire_EnrollPush_reader_get_chunk(const wire_EnrollPush_reader *r)
 {
-	if (r == NULL || !r->_has.key_chunk) return (struct gremlin_bytes){ NULL, 0 };
-	return r->key_chunk;
-}
-
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.padding ==> \result == r->padding;
-    ensures !(r != \null && r->_has.padding) ==> \result.data == \null && \result.len == 0;
-*/
-static inline struct gremlin_bytes
-wire_EnrollPush_reader_get_padding(const wire_EnrollPush_reader *r)
-{
-	if (r == NULL || !r->_has.padding) return (struct gremlin_bytes){ NULL, 0 };
-	return r->padding;
-}
-
-typedef struct wire_EnrollReply {
-	struct gremlin_bytes	nonce;
-	struct gremlin_bytes	sender;
-	struct gremlin_bytes	target;
-	wire_KeyPart	part;
-	struct gremlin_bytes	key_chunk;
-	size_t	_size;
-} wire_EnrollReply;
-
-/*@ requires \valid_read(m);
-    assigns \nothing;
-    ensures \result == m->_size;
-*/
-static inline size_t
-wire_EnrollReply_cached_size(const wire_EnrollReply *m)
-{
-	return m->_size;
-}
-
-/*@ axiomatic wire_EnrollReply_tsize_ax {
-    logic integer wire_EnrollReply_nonce_size{L}(wire_EnrollReply *m) =
-      m->nonce.len > 0 ? 1 + varint_size(m->nonce.len) + m->nonce.len : 0;
-
-    logic integer wire_EnrollReply_sender_size{L}(wire_EnrollReply *m) =
-      m->sender.len > 0 ? 1 + varint_size(m->sender.len) + m->sender.len : 0;
-
-    logic integer wire_EnrollReply_target_size{L}(wire_EnrollReply *m) =
-      m->target.len > 0 ? 1 + varint_size(m->target.len) + m->target.len : 0;
-
-    logic integer wire_EnrollReply_part_size{L}(wire_EnrollReply *m) =
-      m->part != 0 ? 1 + varint_size(enum_wire(m->part)) : 0;
-
-    logic integer wire_EnrollReply_key_chunk_size{L}(wire_EnrollReply *m) =
-      m->key_chunk.len > 0 ? 1 + varint_size(m->key_chunk.len) + m->key_chunk.len : 0;
-
-    logic integer wire_EnrollReply_tsize{L}(wire_EnrollReply *m) =
-      wire_EnrollReply_nonce_size(m) +
-      wire_EnrollReply_sender_size(m) +
-      wire_EnrollReply_target_size(m) +
-      wire_EnrollReply_part_size(m) +
-      wire_EnrollReply_key_chunk_size(m);
-
-    predicate wire_EnrollReply_own{L1,L2}(wire_EnrollReply *m) =
-      \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
-      \at(m->nonce.data, L1) == \at(m->nonce.data, L2) &&
-      \at(m->sender.len, L1) == \at(m->sender.len, L2) &&
-      \at(m->sender.data, L1) == \at(m->sender.data, L2) &&
-      \at(m->target.len, L1) == \at(m->target.len, L2) &&
-      \at(m->target.data, L1) == \at(m->target.data, L2) &&
-      \at(m->part, L1) == \at(m->part, L2) &&
-      \at(m->key_chunk.len, L1) == \at(m->key_chunk.len, L2) &&
-      \at(m->key_chunk.data, L1) == \at(m->key_chunk.data, L2);
-
-    predicate wire_EnrollReply_nown{L1,L2}(wire_EnrollReply *m) =
-      \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
-      \at(m->nonce.data, L1) == \at(m->nonce.data, L2) &&
-      \at(m->sender.len, L1) == \at(m->sender.len, L2) &&
-      \at(m->sender.data, L1) == \at(m->sender.data, L2) &&
-      \at(m->target.len, L1) == \at(m->target.len, L2) &&
-      \at(m->target.data, L1) == \at(m->target.data, L2) &&
-      \at(m->part, L1) == \at(m->part, L2) &&
-      \at(m->key_chunk.len, L1) == \at(m->key_chunk.len, L2) &&
-      \at(m->key_chunk.data, L1) == \at(m->key_chunk.data, L2);
-
-    predicate wire_EnrollReply_dsame{L1,L2}(wire_EnrollReply *m) =
-      wire_EnrollReply_own{L1,L2}(m);
-
-    predicate wire_EnrollReply_csame{L1,L2}(wire_EnrollReply *m) =
-      \at(m->_size, L1) == \at(m->_size, L2);
-
-    predicate wire_EnrollReply_sized{L}(wire_EnrollReply *m) =
-      m->_size == wire_EnrollReply_tsize(m);
-
-    predicate wire_EnrollReply_valid{L}(wire_EnrollReply *m) =
-      \valid(m) &&
-      (m->nonce.len == 0 || \valid_read(m->nonce.data + (0 .. m->nonce.len - 1))) &&
-      (m->sender.len == 0 || \valid_read(m->sender.data + (0 .. m->sender.len - 1))) &&
-      (m->target.len == 0 || \valid_read(m->target.data + (0 .. m->target.len - 1))) &&
-      (m->key_chunk.len == 0 || \valid_read(m->key_chunk.data + (0 .. m->key_chunk.len - 1)));
-
-    predicate wire_EnrollReply_bufsep{L}(wire_EnrollReply *m, uint8_t *b, integer lo, integer hi) =
-      hi < lo || (\separated(b + (lo .. hi), m) &&
-      (m->nonce.len == 0 || \separated(b + (lo .. hi), m->nonce.data + (0 .. m->nonce.len - 1))) &&
-      (m->sender.len == 0 || \separated(b + (lo .. hi), m->sender.data + (0 .. m->sender.len - 1))) &&
-      (m->target.len == 0 || \separated(b + (lo .. hi), m->target.data + (0 .. m->target.len - 1))) &&
-      (m->key_chunk.len == 0 || \separated(b + (lo .. hi), m->key_chunk.data + (0 .. m->key_chunk.len - 1))));
-
-    lemma wire_EnrollReply_nonce_size_frame{L1,L2}: \forall wire_EnrollReply *m;
-      wire_EnrollReply_dsame{L1,L2}(m) ==> \at(wire_EnrollReply_nonce_size(m), L1) == \at(wire_EnrollReply_nonce_size(m), L2);
-
-    lemma wire_EnrollReply_sender_size_frame{L1,L2}: \forall wire_EnrollReply *m;
-      wire_EnrollReply_dsame{L1,L2}(m) ==> \at(wire_EnrollReply_sender_size(m), L1) == \at(wire_EnrollReply_sender_size(m), L2);
-
-    lemma wire_EnrollReply_target_size_frame{L1,L2}: \forall wire_EnrollReply *m;
-      wire_EnrollReply_dsame{L1,L2}(m) ==> \at(wire_EnrollReply_target_size(m), L1) == \at(wire_EnrollReply_target_size(m), L2);
-
-    lemma wire_EnrollReply_part_size_frame{L1,L2}: \forall wire_EnrollReply *m;
-      wire_EnrollReply_dsame{L1,L2}(m) ==> \at(wire_EnrollReply_part_size(m), L1) == \at(wire_EnrollReply_part_size(m), L2);
-
-    lemma wire_EnrollReply_key_chunk_size_frame{L1,L2}: \forall wire_EnrollReply *m;
-      wire_EnrollReply_dsame{L1,L2}(m) ==> \at(wire_EnrollReply_key_chunk_size(m), L1) == \at(wire_EnrollReply_key_chunk_size(m), L2);
-
-    lemma wire_EnrollReply_tsize_frame{L1,L2}: \forall wire_EnrollReply *m;
-      wire_EnrollReply_dsame{L1,L2}(m) ==> \at(wire_EnrollReply_tsize(m), L1) == \at(wire_EnrollReply_tsize(m), L2);
-
-    lemma wire_EnrollReply_sized_frame{L1,L2}: \forall wire_EnrollReply *m;
-      wire_EnrollReply_dsame{L1,L2}(m) ==> wire_EnrollReply_csame{L1,L2}(m) ==> wire_EnrollReply_sized{L1}(m) ==> wire_EnrollReply_sized{L2}(m);
-
-    lemma wire_EnrollReply_dsame_trans{L1,L2,L3}: \forall wire_EnrollReply *m;
-      wire_EnrollReply_dsame{L1,L2}(m) ==> wire_EnrollReply_dsame{L2,L3}(m) ==> wire_EnrollReply_dsame{L1,L3}(m);
-
-    lemma wire_EnrollReply_bufsep_sub{L}: \forall wire_EnrollReply *m, uint8_t *b, integer lo, hi, lo2, hi2;
-      lo <= lo2 ==> hi2 <= hi ==> wire_EnrollReply_bufsep(m, b, lo, hi) ==> wire_EnrollReply_bufsep(m, b, lo2, hi2);
-  }
-*/
-
-/*@ ghost
-  /@ requires wire_EnrollReply_valid(m);
-     assigns \nothing;
-     ensures wire_EnrollReply_nonce_size(m) >= 0;
-     ensures wire_EnrollReply_sender_size(m) >= 0;
-     ensures wire_EnrollReply_target_size(m) >= 0;
-     ensures wire_EnrollReply_part_size(m) >= 0;
-     ensures wire_EnrollReply_key_chunk_size(m) >= 0;
-     ensures wire_EnrollReply_tsize(m) >= 0;
-  @/
-  void wire_EnrollReply_tsize_nonneg(wire_EnrollReply *m)
-  {
-    /@ assert wire_EnrollReply_nonce_size(m) >= 0; @/
-    /@ assert wire_EnrollReply_sender_size(m) >= 0; @/
-    /@ assert wire_EnrollReply_target_size(m) >= 0; @/
-    /@ assert wire_EnrollReply_part_size(m) >= 0; @/
-    /@ assert wire_EnrollReply_key_chunk_size(m) >= 0; @/
-  }
-*/
-
-/*@ requires wire_EnrollReply_valid(m);
-    requires wire_EnrollReply_tsize(m) <= 0x7fffffffffffffff;
-    assigns m->_size;
-    ensures \result == \old(wire_EnrollReply_tsize(m));
-    ensures wire_EnrollReply_sized(m);
-    ensures wire_EnrollReply_dsame{Pre,Post}(m);
-*/
-__attribute__((noinline, unused)) static size_t
-wire_EnrollReply_size(const wire_EnrollReply *m)
-{
-	size_t s = 0;
-	/*@ ghost wire_EnrollReply_tsize_nonneg((wire_EnrollReply *)m); */
-	/*@ ghost _A0: ; */
-	/*@ assert s + \at(wire_EnrollReply_nonce_size(m), Pre) <= \at(wire_EnrollReply_tsize(m), Pre); */
-	if (m->nonce.len > 0) {
-		s += 1
-		   + gremlin_varint_size(m->nonce.len)
-		   + m->nonce.len;
-	}
-	/*@ assert s == \at(s, _A0) + \at(wire_EnrollReply_nonce_size(m), Pre); */
-	/*@ ghost _A1: ; */
-	/*@ assert s + \at(wire_EnrollReply_sender_size(m), Pre) <= \at(wire_EnrollReply_tsize(m), Pre); */
-	if (m->sender.len > 0) {
-		s += 1
-		   + gremlin_varint_size(m->sender.len)
-		   + m->sender.len;
-	}
-	/*@ assert s == \at(s, _A1) + \at(wire_EnrollReply_sender_size(m), Pre); */
-	/*@ ghost _A2: ; */
-	/*@ assert s + \at(wire_EnrollReply_target_size(m), Pre) <= \at(wire_EnrollReply_tsize(m), Pre); */
-	if (m->target.len > 0) {
-		s += 1
-		   + gremlin_varint_size(m->target.len)
-		   + m->target.len;
-	}
-	/*@ assert s == \at(s, _A2) + \at(wire_EnrollReply_target_size(m), Pre); */
-	/*@ ghost _A3: ; */
-	/*@ assert s + \at(wire_EnrollReply_part_size(m), Pre) <= \at(wire_EnrollReply_tsize(m), Pre); */
-	if (m->part != 0) {
-		s += 1
-		   + gremlin_varint_size(gremlin_enum_wire(m->part));
-	}
-	/*@ assert s == \at(s, _A3) + \at(wire_EnrollReply_part_size(m), Pre); */
-	/*@ ghost _A4: ; */
-	/*@ assert s + \at(wire_EnrollReply_key_chunk_size(m), Pre) <= \at(wire_EnrollReply_tsize(m), Pre); */
-	if (m->key_chunk.len > 0) {
-		s += 1
-		   + gremlin_varint_size(m->key_chunk.len)
-		   + m->key_chunk.len;
-	}
-	/*@ assert s == \at(s, _A4) + \at(wire_EnrollReply_key_chunk_size(m), Pre); */
-	/*@ assert s == \at(wire_EnrollReply_tsize(m), Pre); */
-	/*@ assert wire_EnrollReply_dsame{Pre,Here}(m); */
-	/*@ ghost _Aw: ; */
-	((wire_EnrollReply *)m)->_size = s;
-	/*@ assert \at(m->nonce.len, _Aw) == m->nonce.len; */
-	/*@ assert \at(m->sender.len, _Aw) == m->sender.len; */
-	/*@ assert \at(m->target.len, _Aw) == m->target.len; */
-	/*@ assert \at(m->key_chunk.len, _Aw) == m->key_chunk.len; */
-	/*@ assert wire_EnrollReply_nown{_Aw,Here}((wire_EnrollReply *)m); */
-	/*@ assert wire_EnrollReply_own{_Aw,Here}((wire_EnrollReply *)m); */
-	/*@ assert wire_EnrollReply_dsame{_Aw,Here}(m); */
-	/*@ assert wire_EnrollReply_dsame{Pre,Here}(m); */
-	/*@ assert wire_EnrollReply_tsize(m) == \at(wire_EnrollReply_tsize(m), Pre); */
-	return s;
-}
-
-/*@ requires wire_EnrollReply_valid(m) && wire_EnrollReply_sized(m);
-    requires _off + wire_EnrollReply_nonce_size(m) <= 0x7fffffffffffffff;
-    requires wire_EnrollReply_nonce_size(m) == 0 || \valid(_buf + (_off .. _off + wire_EnrollReply_nonce_size(m) - 1));
-    requires wire_EnrollReply_bufsep(m, _buf, _off, _off + wire_EnrollReply_nonce_size(m) - 1);
-    assigns _buf[_off .. _off + wire_EnrollReply_nonce_size(m) - 1];
-    ensures \result == \old(_off + wire_EnrollReply_nonce_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_EnrollReply_encode_nonce_at(const wire_EnrollReply *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_EnrollReply_tsize_nonneg((wire_EnrollReply *)m); */
-	/*@ ghost _A0: ; */
-	if (m->nonce.len > 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 10u);
-		_off = gremlin_varint_encode_at(_buf, _off, m->nonce.len);
-		_off = gremlin_write_bytes_at(_buf, _off, m->nonce.data, m->nonce.len);
-	}
-	return _off;
-}
-
-/*@ requires wire_EnrollReply_valid(m) && wire_EnrollReply_sized(m);
-    requires _off + wire_EnrollReply_sender_size(m) <= 0x7fffffffffffffff;
-    requires wire_EnrollReply_sender_size(m) == 0 || \valid(_buf + (_off .. _off + wire_EnrollReply_sender_size(m) - 1));
-    requires wire_EnrollReply_bufsep(m, _buf, _off, _off + wire_EnrollReply_sender_size(m) - 1);
-    assigns _buf[_off .. _off + wire_EnrollReply_sender_size(m) - 1];
-    ensures \result == \old(_off + wire_EnrollReply_sender_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_EnrollReply_encode_sender_at(const wire_EnrollReply *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_EnrollReply_tsize_nonneg((wire_EnrollReply *)m); */
-	/*@ ghost _A1: ; */
-	if (m->sender.len > 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 18u);
-		_off = gremlin_varint_encode_at(_buf, _off, m->sender.len);
-		_off = gremlin_write_bytes_at(_buf, _off, m->sender.data, m->sender.len);
-	}
-	return _off;
-}
-
-/*@ requires wire_EnrollReply_valid(m) && wire_EnrollReply_sized(m);
-    requires _off + wire_EnrollReply_target_size(m) <= 0x7fffffffffffffff;
-    requires wire_EnrollReply_target_size(m) == 0 || \valid(_buf + (_off .. _off + wire_EnrollReply_target_size(m) - 1));
-    requires wire_EnrollReply_bufsep(m, _buf, _off, _off + wire_EnrollReply_target_size(m) - 1);
-    assigns _buf[_off .. _off + wire_EnrollReply_target_size(m) - 1];
-    ensures \result == \old(_off + wire_EnrollReply_target_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_EnrollReply_encode_target_at(const wire_EnrollReply *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_EnrollReply_tsize_nonneg((wire_EnrollReply *)m); */
-	/*@ ghost _A2: ; */
-	if (m->target.len > 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 26u);
-		_off = gremlin_varint_encode_at(_buf, _off, m->target.len);
-		_off = gremlin_write_bytes_at(_buf, _off, m->target.data, m->target.len);
-	}
-	return _off;
-}
-
-/*@ requires wire_EnrollReply_valid(m) && wire_EnrollReply_sized(m);
-    requires _off + wire_EnrollReply_part_size(m) <= 0x7fffffffffffffff;
-    requires wire_EnrollReply_part_size(m) == 0 || \valid(_buf + (_off .. _off + wire_EnrollReply_part_size(m) - 1));
-    requires wire_EnrollReply_bufsep(m, _buf, _off, _off + wire_EnrollReply_part_size(m) - 1);
-    assigns _buf[_off .. _off + wire_EnrollReply_part_size(m) - 1];
-    ensures \result == \old(_off + wire_EnrollReply_part_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_EnrollReply_encode_part_at(const wire_EnrollReply *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_EnrollReply_tsize_nonneg((wire_EnrollReply *)m); */
-	/*@ ghost _A3: ; */
-	if (m->part != 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 32u);
-		_off = gremlin_varint_encode_at(_buf, _off, gremlin_enum_wire(m->part));
-	}
-	return _off;
-}
-
-/*@ requires wire_EnrollReply_valid(m) && wire_EnrollReply_sized(m);
-    requires _off + wire_EnrollReply_key_chunk_size(m) <= 0x7fffffffffffffff;
-    requires wire_EnrollReply_key_chunk_size(m) == 0 || \valid(_buf + (_off .. _off + wire_EnrollReply_key_chunk_size(m) - 1));
-    requires wire_EnrollReply_bufsep(m, _buf, _off, _off + wire_EnrollReply_key_chunk_size(m) - 1);
-    assigns _buf[_off .. _off + wire_EnrollReply_key_chunk_size(m) - 1];
-    ensures \result == \old(_off + wire_EnrollReply_key_chunk_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_EnrollReply_encode_key_chunk_at(const wire_EnrollReply *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_EnrollReply_tsize_nonneg((wire_EnrollReply *)m); */
-	/*@ ghost _A4: ; */
-	if (m->key_chunk.len > 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 42u);
-		_off = gremlin_varint_encode_at(_buf, _off, m->key_chunk.len);
-		_off = gremlin_write_bytes_at(_buf, _off, m->key_chunk.data, m->key_chunk.len);
-	}
-	return _off;
-}
-
-/*@ requires wire_EnrollReply_valid(m) && wire_EnrollReply_sized(m);
-    requires _off + m->_size <= 0x7fffffffffffffff;
-    requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
-    requires wire_EnrollReply_bufsep(m, _buf, _off, _off + m->_size - 1);
-    assigns _buf[_off .. _off + m->_size - 1];
-    ensures \result == \old(_off + m->_size);
-*/
-__attribute__((unused)) static size_t
-wire_EnrollReply_encode_at(const wire_EnrollReply *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_EnrollReply_tsize_nonneg((wire_EnrollReply *)m); */
-	/*@ ghost _A0: ; */
-	/*@ assert _off + \at(wire_EnrollReply_nonce_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_EnrollReply_encode_nonce_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A0) + \at(wire_EnrollReply_nonce_size(m), Pre); */
-	/*@ ghost _A1: ; */
-	/*@ assert wire_EnrollReply_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_EnrollReply_sender_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_EnrollReply_encode_sender_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A1) + \at(wire_EnrollReply_sender_size(m), Pre); */
-	/*@ ghost _A2: ; */
-	/*@ assert wire_EnrollReply_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_EnrollReply_target_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_EnrollReply_encode_target_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A2) + \at(wire_EnrollReply_target_size(m), Pre); */
-	/*@ ghost _A3: ; */
-	/*@ assert wire_EnrollReply_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_EnrollReply_part_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_EnrollReply_encode_part_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A3) + \at(wire_EnrollReply_part_size(m), Pre); */
-	/*@ ghost _A4: ; */
-	/*@ assert wire_EnrollReply_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_EnrollReply_key_chunk_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_EnrollReply_encode_key_chunk_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A4) + \at(wire_EnrollReply_key_chunk_size(m), Pre); */
-	/*@ assert _off == \at(_off, Pre) + \at(wire_EnrollReply_tsize(m), Pre); */
-	return _off;
-}
-
-/*@ requires wire_EnrollReply_valid(m) && wire_EnrollReply_sized(m);
-    requires \valid(w);
-    requires w->offset + m->_size <= 0x7fffffffffffffff;
-    requires m->_size == 0 || \valid(w->buf + (w->offset .. w->offset + m->_size - 1));
-    requires wire_EnrollReply_bufsep(m, w->buf, w->offset, w->offset + m->_size - 1);
-    requires \separated(w, w->buf + (w->offset .. w->offset + m->_size - 1));
-    assigns w->offset, w->buf[w->offset .. w->offset + m->_size - 1];
-    ensures w->offset == \old(w->offset + m->_size);
-*/
-__attribute__((unused)) static void
-wire_EnrollReply_encode(const wire_EnrollReply *m, struct gremlin_writer *w)
-{
-	w->offset = wire_EnrollReply_encode_at(m, w->buf, w->offset);
-}
-
-typedef struct wire_EnrollReply_reader {
-	const uint8_t	*src;
-	size_t		 src_len;
-	struct {
-		unsigned	nonce : 1;
-		unsigned	sender : 1;
-		unsigned	target : 1;
-		unsigned	part : 1;
-		unsigned	key_chunk : 1;
-	} _has;
-	struct gremlin_bytes	nonce;
-	struct gremlin_bytes	sender;
-	struct gremlin_bytes	target;
-	wire_KeyPart	part;
-	struct gremlin_bytes	key_chunk;
-} wire_EnrollReply_reader;
-
-/*@ predicate wire_EnrollReply_reader_spans{L}(wire_EnrollReply_reader *r, uint8_t *s, integer n) =
-      (r->_has.nonce ==> gremlin_span_at((uint8_t *)r->nonce.data, r->nonce.len, s, n)) &&
-      (r->_has.sender ==> gremlin_span_at((uint8_t *)r->sender.data, r->sender.len, s, n)) &&
-      (r->_has.target ==> gremlin_span_at((uint8_t *)r->target.data, r->target.len, s, n)) &&
-      (r->_has.key_chunk ==> gremlin_span_at((uint8_t *)r->key_chunk.data, r->key_chunk.len, s, n));
-*/
-
-/*@ predicate wire_EnrollReply_reader_ok{L}(wire_EnrollReply_reader *r, integer n) =
-      r->src_len >= n &&
-      wire_EnrollReply_reader_spans(r, (uint8_t *)r->src, n);
-*/
-
-/*@ requires \valid(r);
-    requires len == 0 || \valid_read(src + (0 .. len - 1));
-    requires \separated(r, src + (0 .. len - 1));
-    assigns *r;
-    ensures r->src == src && r->src_len == len;
-    ensures \result == GREMLIN_OK ==> wire_EnrollReply_reader_ok(r, len);
-    ensures \result == GREMLIN_OK || \result == GREMLIN_ERROR_TRUNCATED ||
-            \result == GREMLIN_ERROR_OVERFLOW ||
-            \result == GREMLIN_ERROR_INVALID_WIRE_TYPE ||
-            \result == GREMLIN_ERROR_INVALID_FIELD_NUM;
-*/
-static inline enum gremlin_error
-wire_EnrollReply_reader_init(wire_EnrollReply_reader *r, const uint8_t *src, size_t len)
-{
-	*r = (wire_EnrollReply_reader){ .src = src, .src_len = len };
-	size_t offset = 0;
-	/*@ loop invariant offset_in: 0 <= offset <= len;
-	    loop invariant src_kept: r->src == src && r->src_len == len;
-	    loop invariant wire_EnrollReply_reader_spans: wire_EnrollReply_reader_spans(r, (uint8_t *)src, len);
-	    loop assigns offset, *r;
-	    loop variant len - offset;
-	*/
-	while (offset < len) {
-		struct gremlin_varint32_decode_result t =
-			gremlin_varint32_decode(src + offset, len - offset);
-		if (t.error != GREMLIN_OK) return t.error;
-		offset += t.consumed;
-		if (t.value == 10u /* field 1, GREMLIN_WIRE_LEN_PREFIX */) {
-			struct gremlin_bytes_decode_result d =
-				gremlin_bytes_decode_at(src, offset, len);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->nonce.data = d.bytes.data;
-			r->nonce.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->nonce.data, r->nonce.len, (uint8_t *)src, len); */
-			r->_has.nonce = 1;
-			continue;
-		}
-		if (t.value == 18u /* field 2, GREMLIN_WIRE_LEN_PREFIX */) {
-			struct gremlin_bytes_decode_result d =
-				gremlin_bytes_decode_at(src, offset, len);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->sender.data = d.bytes.data;
-			r->sender.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->sender.data, r->sender.len, (uint8_t *)src, len); */
-			r->_has.sender = 1;
-			continue;
-		}
-		if (t.value == 26u /* field 3, GREMLIN_WIRE_LEN_PREFIX */) {
-			struct gremlin_bytes_decode_result d =
-				gremlin_bytes_decode_at(src, offset, len);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->target.data = d.bytes.data;
-			r->target.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->target.data, r->target.len, (uint8_t *)src, len); */
-			r->_has.target = 1;
-			continue;
-		}
-		if (t.value == 32u /* field 4, GREMLIN_WIRE_VARINT */) {
-			struct gremlin_varint_decode_result d =
-				gremlin_varint_decode(src + offset, len - offset);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->part = (wire_KeyPart)(int32_t)(uint32_t)d.value;
-			r->_has.part = 1;
-			continue;
-		}
-		if (t.value == 42u /* field 5, GREMLIN_WIRE_LEN_PREFIX */) {
-			struct gremlin_bytes_decode_result d =
-				gremlin_bytes_decode_at(src, offset, len);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->key_chunk.data = d.bytes.data;
-			r->key_chunk.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->key_chunk.data, r->key_chunk.len, (uint8_t *)src, len); */
-			r->_has.key_chunk = 1;
-			continue;
-		}
-		unsigned _wt = (unsigned)(t.value % 8u);
-		if (_wt == 6u || _wt == 7u) return GREMLIN_ERROR_INVALID_WIRE_TYPE;
-		if (t.value / 8u == 0u) return GREMLIN_ERROR_INVALID_FIELD_NUM;
-		struct gremlin_skip_result sk =
-			gremlin_skip_data(src + offset, len - offset,
-			                  (enum gremlin_wire_type)_wt);
-		if (sk.error != GREMLIN_OK) return sk.error;
-		offset += sk.consumed;
-	}
-	return GREMLIN_OK;
-}
-
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.nonce ==> \result == r->nonce;
-    ensures !(r != \null && r->_has.nonce) ==> \result.data == \null && \result.len == 0;
-*/
-static inline struct gremlin_bytes
-wire_EnrollReply_reader_get_nonce(const wire_EnrollReply_reader *r)
-{
-	if (r == NULL || !r->_has.nonce) return (struct gremlin_bytes){ NULL, 0 };
-	return r->nonce;
-}
-
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.sender ==> \result == r->sender;
-    ensures !(r != \null && r->_has.sender) ==> \result.data == \null && \result.len == 0;
-*/
-static inline struct gremlin_bytes
-wire_EnrollReply_reader_get_sender(const wire_EnrollReply_reader *r)
-{
-	if (r == NULL || !r->_has.sender) return (struct gremlin_bytes){ NULL, 0 };
-	return r->sender;
-}
-
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.target ==> \result == r->target;
-    ensures !(r != \null && r->_has.target) ==> \result.data == \null && \result.len == 0;
-*/
-static inline struct gremlin_bytes
-wire_EnrollReply_reader_get_target(const wire_EnrollReply_reader *r)
-{
-	if (r == NULL || !r->_has.target) return (struct gremlin_bytes){ NULL, 0 };
-	return r->target;
-}
-
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.part ==> \result == r->part;
-    ensures !(r != \null && r->_has.part) ==> \result == 0;
-*/
-static inline wire_KeyPart
-wire_EnrollReply_reader_get_part(const wire_EnrollReply_reader *r)
-{
-	if (r == NULL || !r->_has.part) return 0;
-	return r->part;
-}
-
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.key_chunk ==> \result == r->key_chunk;
-    ensures !(r != \null && r->_has.key_chunk) ==> \result.data == \null && \result.len == 0;
-*/
-static inline struct gremlin_bytes
-wire_EnrollReply_reader_get_key_chunk(const wire_EnrollReply_reader *r)
-{
-	if (r == NULL || !r->_has.key_chunk) return (struct gremlin_bytes){ NULL, 0 };
-	return r->key_chunk;
+	if (r == NULL || !r->_has.chunk) return (struct gremlin_bytes){ NULL, 0 };
+	return r->chunk;
 }
 
 #endif

@@ -733,7 +733,7 @@ pub async fn bench_normfs_transports(quick: bool) -> Result<Vec<NormFsBenchRow>>
     // 2..6. Station NormFS over mesh (Direct UDP, 1/2/3-Relay Multi-Hop UDP, Tier-3 TCP Relay)
     for (label, mode) in [
         (
-            "Mesh direct UDP (PQ R1 + protobuf streams)",
+            "Mesh direct UDP (PQ R2 + protobuf streams)",
             TransportMode::DirectUdp,
         ),
         (

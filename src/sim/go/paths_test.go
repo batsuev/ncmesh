@@ -15,10 +15,10 @@ import (
 func TestLossyPath(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	open := func(allow ...ncmesh.ID) *ncmesh.Endpoint {
+	open := func() *ncmesh.Endpoint {
 		t.Helper()
 		peer, err := ncmesh.Open(ncmesh.Config{
-			StateDir: t.TempDir(), Listen: "127.0.0.1:0", AllowPeers: allow,
+			StateDir: t.TempDir(), Listen: "127.0.0.1:0",
 			// A dead-path timeout must never explain a switch in this test.
 			Timers: ncmesh.Timers{DirectDeadTimeout: time.Minute, DirectKeepaliveInterval: 500 * time.Millisecond},
 		})
@@ -29,7 +29,7 @@ func TestLossyPath(t *testing.T) {
 		return peer
 	}
 	a := open()
-	b := open(a.ID())
+	b := open()
 
 	// Bootstrap through a forwarding socket. Each peer also advertises its
 	// own loopback address, providing a second, clean path to the same peer.
@@ -68,7 +68,11 @@ func TestLossyPath(t *testing.T) {
 	}
 	defer listener.Close()
 	context.AfterFunc(ctx, func() { listener.Close() })
-	out, err := a.Dial(ctx, b.Address(), 17, proxy.LocalAddr().String())
+	share, err := b.CreateInvite(time.Minute, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := a.Dial(ctx, share, 17, proxy.LocalAddr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

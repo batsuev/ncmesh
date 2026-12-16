@@ -26,12 +26,15 @@ func TestRustPeer(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			var udp, tcp string
-			cfg := Config{AllowAll: true, Listen: "127.0.0.1:0"}
+			cfg := Config{Listen: "127.0.0.1:0"}
 			if mode != "direct" {
 				udp, tcp = rustRelay(t, ctx)
 				cfg.RelayOnly = mode != "upgrade"
 				if mode == "upgrade" {
+					// Both peers advertise their relay. Keep the unshaped
+					// upstream out of those hints so it cannot win the race.
 					cfg.Relays = []string{delayedUDP(t, udp)}
+					udp = delayedUDP(t, udp)
 				} else if mode == "udp" {
 					cfg.Relays = []string{udp}
 				} else {
@@ -154,7 +157,7 @@ func rustRelayWithTCP(t *testing.T, ctx context.Context, tcp string, args ...str
 }
 
 // Exercise both issuers with the actual mesh-node CLI and transfer eight
-// chunks in each direction. Keep the child output private (it includes a token).
+// chunks in each direction. Keep the child output private (it includes a private contact).
 func TestRustInvitesAndDatagrams(t *testing.T) {
 	node := os.Getenv("NCMESH_NODE")
 	if node == "" {
@@ -240,13 +243,20 @@ func handoff(t *testing.T, node string, goFirst bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	dirA, dirB := t.TempDir(), t.TempDir()
-	a := testPeer(t, Config{StateDir: dirA, AllowAll: true})
-	b := testPeer(t, Config{StateDir: dirB, AllowAll: true})
+	a := testPeer(t, Config{StateDir: dirA})
+	b := testPeer(t, Config{StateDir: dirB})
 	if initiator(a.ID(), b.ID()) != goFirst {
 		a, b = b, a
 		dirA, dirB = dirB, dirA
 	}
 	dir := dirB
+	invite, err := b.CreateInvite(time.Minute, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.Connect(ctx, invite); err != nil {
+		t.Fatal(err)
+	}
 	roundTrip(t, a, b, 1, b.LocalAddr().String())
 	if err := b.ClosePeer(a.ID(), 22); err != nil {
 		t.Fatal(err)
@@ -344,8 +354,8 @@ func checkFederatedStreams(t *testing.T, ctx context.Context, first, second stri
 		t.Fatal("expected distinct relay listeners")
 	}
 	a := testPeer(t, Config{RelayOnly: true, Relays: []string{first}})
-	b := testPeer(t, Config{RelayOnly: true, Relays: []string{second}, AllowPeers: []ID{a.ID()}})
-	if _, err := a.Connect(ctx, b.Address()); err != nil {
+	b := testPeer(t, Config{RelayOnly: true, Relays: []string{second}})
+	if _, err := a.Connect(ctx, testShare(t, b)); err != nil {
 		t.Fatal(err)
 	}
 	roundTrip(t, a, b, 15)

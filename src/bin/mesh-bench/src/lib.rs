@@ -212,7 +212,7 @@ fn bench_handshakes(iters: usize) -> Result<Vec<HandshakeRow>> {
         ops_per_sec: (wg_iters as f64) / wg_elapsed.as_secs_f64(),
     });
 
-    // 2. mesh R1 Direct (ML-KEM-768 + ML-DSA-65 + Cookie + READY/READY_ACK)
+    // 2. mesh R2 Direct (ML-KEM-768 + ML-DSA-65 + Cookie + READY/READY_ACK)
     let InMemoryHubPair {
         mut hub_a,
         idx_a,
@@ -234,7 +234,7 @@ fn bench_handshakes(iters: usize) -> Result<Vec<HandshakeRow>> {
     }
     let r1_elapsed = t1.elapsed();
     rows.push(HandshakeRow {
-        protocol: "mesh R1 Direct (ML-KEM-768 + ML-DSA-65)",
+        protocol: "mesh R2 Direct (ML-KEM-768 + ML-DSA-65)",
         pq_safe: "Yes (PQ L3)",
         datagrams: r1_dgrams,
         wire_bytes: r1_bytes,
@@ -242,7 +242,7 @@ fn bench_handshakes(iters: usize) -> Result<Vec<HandshakeRow>> {
         ops_per_sec: (iters as f64) / r1_elapsed.as_secs_f64(),
     });
 
-    // 3. mesh R1 via Relay + Discovery + PATH_CHALLENGE/PATH_RESPONSE Direct Upgrade
+    // 3. mesh R2 via Relay + Discovery + PATH_CHALLENGE/PATH_RESPONSE Direct Upgrade
     let mut relay = RelayState::new(64, 8, 100_000, 1, 1_000)?;
     let relay_addr: SocketAddr = "198.51.100.1:47620".parse()?;
     let a_addr: SocketAddr = "203.0.113.10:51001".parse()?;
@@ -519,7 +519,7 @@ fn bench_data_plane(packets: usize) -> Result<Vec<DataPlaneRow>> {
             }
         }
         rows.push(make_row(
-            "mesh R1 Session (seal+open)",
+            "mesh R2 Session (seal+open)",
             size,
             overhead,
             packets,
@@ -593,7 +593,7 @@ fn bench_data_plane(packets: usize) -> Result<Vec<DataPlaneRow>> {
             ensure!(got_complete);
         }
         rows.push(make_row(
-            "mesh R1 Multi-Chunk (8 KiB)",
+            "mesh R2 Multi-Chunk (8 KiB)",
             8192,
             overhead,
             chunk_msgs * 8,
@@ -881,7 +881,7 @@ async fn bench_mesh_udp_live(
         (pab, pba, None, None)
     };
 
-    // Complete R1 handshake quickly in-memory using the exact route encodings so the live
+    // Complete R2 handshake quickly in-memory using the exact route encodings so the live
     // UDP phase measures steady-state encrypted transport RTT & goodput cleanly.
     let _ = run_direct_handshake_on_hubs(
         &mut hub_a, idx_a, &path_ab, &mut hub_b, idx_b, &path_ba, 1, 1_000,
@@ -1021,9 +1021,9 @@ async fn bench_mesh_udp_live(
     let total_bytes = (stream_pkts * payload_len) as f64;
     Ok(LiveUdpRow {
         transport: if via_relay {
-            "mesh R1 via Live mesh-relay (2 UDP hops)"
+            "mesh R2 via Live mesh-relay (2 UDP hops)"
         } else {
-            "mesh R1 Direct UDP"
+            "mesh R2 Direct UDP"
         },
         payload_bytes: payload_len,
         rtt_p50_us: percentile_us(&rtts, 0.50),
@@ -1348,9 +1348,9 @@ async fn bench_mesh_tcp_relay_live(
     let total_bytes = (stream_pkts * payload_len) as f64;
     Ok(LiveUdpRow {
         transport: if both_tcp {
-            "mesh R1 via Live mesh-relay (Tier-3 TCP, 2 TCP hops)"
+            "mesh R2 via Live mesh-relay (Tier-3 TCP, 2 TCP hops)"
         } else {
-            "mesh R1 via Live mesh-relay (Tier-3 TCP <-> UDP)"
+            "mesh R2 via Live mesh-relay (Tier-3 TCP <-> UDP)"
         },
         payload_bytes: payload_len,
         rtt_p50_us: percentile_us(&rtts, 0.50),

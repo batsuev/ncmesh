@@ -25,7 +25,7 @@ func TestCHandshake(t *testing.T) {
 		t.Fatal("keys")
 	}
 	t.Run("GoInitiates", func(t *testing.T) {
-		c := cref.New(b, ca.public)
+		c := cref.New(b, ca.public, ca.dk.EncapsulationKey().Bytes())
 		if c.ID() != cb.id {
 			t.Fatal("wrong Mesh ID")
 		}
@@ -55,16 +55,16 @@ func TestCHandshake(t *testing.T) {
 		compareTraffic(t, c, h, false)
 	})
 	t.Run("CInitiates", func(t *testing.T) {
-		c := cref.New(a, cb.public)
+		c := cref.New(a, cb.public, cb.dk.EncapsulationKey().Bytes())
 		raw := c.M1()
-		if len(raw) != 4749 {
+		if len(raw) != 3562 {
 			t.Fatal("C initiation")
 		}
 		m, i, ok := readM1(cb.id, c.Nonce(), raw)
 		if !ok {
 			t.Fatal("Go rejected C M1")
 		}
-		h, err := respond(cb, pa, m, i)
+		h, err := respond(cb, pa, ca.dk.EncapsulationKey(), m, i)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -204,12 +204,16 @@ func TestCFragmentGrammar(t *testing.T) {
 
 func TestCInviteAndChunks(t *testing.T) {
 	secret, nonce, sender, target := random(32), random(16), random(48), random(48)
-	tag := inviteTag(secret, nonce, sender, target)
-	if !cref.ValidInvite(secret, nonce, sender, target, tag) {
-		t.Fatal("C rejected Go invite")
-	}
-	if cref.ValidInvite(secret, nonce, target, sender, tag) {
-		t.Fatal("C accepted reversed roles")
+	for i := range introParts {
+		chunk := random(introPartSize)
+		push := &w.EnrollPush{Sender: sender, Nonce: nonce, Part: firstSealed + w.SealedPart(i), Chunk: chunk}
+		tag := sealedTag(secret, push, ID(target))
+		if !bytes.Equal(tag, cref.IntroTag(secret, nonce, sender, target, byte(i), chunk)) {
+			t.Fatalf("C and Go disagree on sealed fragment %d", i)
+		}
+		if bytes.Equal(tag, cref.IntroTag(secret, nonce, target, sender, byte(i), chunk)) {
+			t.Fatal("C accepted reversed roles")
+		}
 	}
 	for _, size := range []int{1, 1024, 1025, 2049, 8191, 8192} {
 		msg := random(size)

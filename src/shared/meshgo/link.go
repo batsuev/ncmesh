@@ -15,7 +15,7 @@ type challenge struct {
 
 func (e *Endpoint) tick(p *peer, now time.Time) {
 	if !p.pinned && p.waiters == 0 && p.hs == nil && p.current == nil && now.Sub(p.lastHeard) > 15*time.Second {
-		delete(e.peers, p.id)
+		e.forgetPeer(p.id)
 		if len(p.targets) > 0 {
 			e.reconfigure()
 		}
@@ -331,7 +331,7 @@ func (e *Endpoint) receiveData(p *peer, s *session, r route, n uint64, data []by
 			return
 		}
 		if seg := readSegment(payload); seg != nil {
-			e.receiveSegment(p, seg)
+			e.receiveSegment(p, seg, s, n)
 		} else {
 			e.emit(p, MessageReceived, payload, 0)
 		}

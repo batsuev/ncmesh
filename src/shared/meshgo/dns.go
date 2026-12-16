@@ -308,9 +308,9 @@ func (e *Endpoint) updateRoutes() {
 		r := &relay{route: path, scope: scope, pending: make(map[[16]byte]lookup), cancel: cancel}
 		e.relays[path] = r
 		if path.tcp {
-			r.out = make(chan []byte, 64)
 			e.wg.Go(func() { e.trunk(ctx, r) })
+		} else {
+			e.refresh(r, time.Now())
 		}
-		e.refresh(r, time.Now())
 	}
 }

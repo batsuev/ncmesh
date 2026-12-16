@@ -13,3 +13,6 @@ env_logger.workspace = true
 log = { workspace = true }
 ncmesh.workspace = true
 tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile.workspace = true

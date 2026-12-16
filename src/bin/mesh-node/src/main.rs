@@ -521,6 +521,13 @@ async fn main() -> Result<()> {
                         info!("shutdown signal received; sending CLOSE to active peers");
                         break;
                     }
+                    // An absolute deadline must win even when the receive
+                    // queue is continuously ready and sending is disabled.
+                    _ = async {
+                        if let Some(deadline) = goal_met_at {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if goal_met_at.is_some() => break,
                     maybe_ev = events.recv() => {
                         let Some(ev) = maybe_ev else { break; };
                         match ev {
@@ -562,11 +569,6 @@ async fn main() -> Result<()> {
                         }
                     }
                     _ = send_ticker.tick(), if send_enabled => {
-                        if let Some(deadline) = goal_met_at
-                            && tokio::time::Instant::now() >= deadline
-                        {
-                            break;
-                        }
                         if let Some(msg) = &send_message {
                             for st in handle.all_statuses().await {
                                 if st.connected
@@ -577,16 +579,10 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(50)), if goal_met_at.is_some() => {
-                        if let Some(deadline) = goal_met_at
-                            && tokio::time::Instant::now() >= deadline
-                        {
-                            break;
-                        }
-                    }
                 }
             }
 
+            drop(events);
             handle.shutdown().await;
             let _ = join.await;
             Ok(())

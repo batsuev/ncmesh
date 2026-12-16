@@ -181,6 +181,7 @@ struct SharedStreamIo {
     reset_err: Option<io::ErrorKind>,
     rx_waker: Option<Waker>,
     tx_buf: VecDeque<u8>,
+    writes_acked: bool,
     local_fin_requested: bool,
     local_fin_acked: bool,
     dropped: bool,
@@ -196,6 +197,7 @@ impl SharedStreamIo {
             reset_err: None,
             rx_waker: None,
             tx_buf: VecDeque::new(),
+            writes_acked: true,
             local_fin_requested: false,
             local_fin_acked: false,
             dropped: false,
@@ -228,6 +230,8 @@ impl SharedStreamIo {
 }
 
 /// Multiplexed reliable byte stream implementing `tokio::io::AsyncRead` and `AsyncWrite`.
+/// Flush waits for acknowledgement of earlier writes. Shutdown also waits
+/// for the peer to acknowledge our FIN and leaves the read half open.
 pub struct MeshStream {
     peer_id: NodeId,
     stream_id: u64,
@@ -276,10 +280,11 @@ impl AsyncRead for MeshStream {
                     notify_mux = true;
                 }
                 Poll::Ready(Ok(()))
+            } else if guard.remote_eof {
+                // A later peer disconnect cannot invalidate an orderly FIN.
+                Poll::Ready(Ok(()))
             } else if let Some(kind) = guard.reset_err {
                 Poll::Ready(Err(io::Error::from(kind)))
-            } else if guard.remote_eof {
-                Poll::Ready(Ok(()))
             } else {
                 guard.rx_waker = Some(cx.waker().clone());
                 Poll::Pending
@@ -319,31 +324,39 @@ impl AsyncWrite for MeshStream {
             }
             let n = data.len().min(room);
             guard.tx_buf.extend(&data[..n]);
+            guard.writes_acked = false;
             n
         };
         self.mux_notify.notify_one();
         Poll::Ready(Ok(written))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let err = self.shared.lock().unwrap().reset_err;
-        if let Some(kind) = err {
-            return Poll::Ready(Err(io::Error::from(kind)));
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut io = self.shared.lock().unwrap();
+        if let Some(kind) = io.reset_err {
+            return Poll::Ready(Err(kind.into()));
         }
-        self.mux_notify.notify_one();
-        Poll::Ready(Ok(()))
+        if io.writes_acked {
+            return Poll::Ready(Ok(()));
+        }
+        io.tx_waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        {
-            let mut guard = self.shared.lock().unwrap();
-            if let Some(kind) = guard.reset_err {
-                return Poll::Ready(Err(io::Error::from(kind)));
-            }
-            guard.local_fin_requested = true;
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut io = self.shared.lock().unwrap();
+        if io.local_fin_acked {
+            return Poll::Ready(Ok(()));
         }
-        self.mux_notify.notify_one();
-        Poll::Ready(Ok(()))
+        if let Some(kind) = io.reset_err {
+            return Poll::Ready(Err(kind.into()));
+        }
+        if !io.local_fin_requested {
+            io.local_fin_requested = true;
+            self.mux_notify.notify_one();
+        }
+        io.tx_waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 }
 
@@ -1189,11 +1202,14 @@ impl MuxWorker {
                         }
                     }
 
-                    if st.local_fin_queued && st.tx_inflight.is_empty() {
+                    if st.tx_inflight.is_empty() {
                         let mut guard = st.shared.lock().unwrap();
-                        guard.local_fin_acked = true;
-                        if let Some(w) = guard.tx_waker.take() {
-                            w.wake();
+                        if guard.tx_buf.is_empty() {
+                            guard.writes_acked = true;
+                            guard.local_fin_acked = st.local_fin_queued;
+                            if let Some(w) = guard.tx_waker.take() {
+                                w.wake();
+                            }
                         }
                     }
                 }
@@ -1734,6 +1750,57 @@ mod tests {
         j_b.await.unwrap();
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_delivers_tail_before_mux_stops() {
+        let (dir_a, pk_a, dir_b, pk_b) = make_ordered_pair_dirs("drain");
+
+        let mut cfg_b = MeshServiceConfig::new(&dir_b, "127.0.0.1:0".parse().unwrap());
+        cfg_b.peers = vec![PeerConfig {
+            public_key: pk_a,
+            direct_addr: None,
+            name: Some("client-a".into()),
+        }];
+        let (h_b, ev_b, j_b) = MeshService::start(cfg_b).await.unwrap();
+        let addr_b = h_b.local_addr();
+        let id_b = h_b.local_node_id();
+
+        let mut cfg_a = MeshServiceConfig::new(&dir_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.peers = vec![PeerConfig {
+            public_key: pk_b,
+            direct_addr: Some(addr_b),
+            name: Some("server-b".into()),
+        }];
+        let (h_a, ev_a, j_a) = MeshService::start(cfg_a).await.unwrap();
+
+        let (mux_b, _pass_b) = MeshStreamMux::new(h_b.clone(), ev_b);
+        let (mux_a, _pass_a) = MeshStreamMux::new(h_a.clone(), ev_a);
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let mut listener = mux_b.listen(PORT_WEB).await.unwrap();
+            let mut client = mux_a.connect(id_b, PORT_WEB).await.unwrap();
+            let (_, mut server) = listener.accept().await.unwrap();
+            let data = vec![42; 65536];
+            client.write_all(&data).await.unwrap();
+            client.flush().await.unwrap();
+            assert!(client.shared.lock().unwrap().tx_buf.is_empty());
+            client.shutdown().await.unwrap();
+            assert!(client.shared.lock().unwrap().local_fin_acked);
+            mux_a.shutdown().await;
+            h_a.shutdown().await;
+            j_a.await.unwrap();
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, data);
+        })
+        .await
+        .unwrap();
+        mux_b.shutdown().await;
+        h_b.shutdown().await;
+        j_b.await.unwrap();
+        std::fs::remove_dir_all(dir_a).unwrap();
+        std::fs::remove_dir_all(dir_b).unwrap();
     }
 
     #[tokio::test]

@@ -165,7 +165,28 @@ fn verify_auth<const N: usize>(
     })
 }
 
+#[derive(Default)]
+struct WorkWindow(VecDeque<u64>);
+
+impl WorkWindow {
+    fn take(&mut self, now: u64, limit: usize) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now.saturating_sub(*t) >= 1_000)
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= limit {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
+
 struct OutboundHandshake {
+    answered_cookie: bool,
     init_nonce: [u8; 16],
     ek: [u8; KEM_EK_SIZE],
     dk: KemDecapsKey,
@@ -533,6 +554,9 @@ pub struct FederationEngine {
     targets: HashMap<SocketAddr, DiscoveredRelayTarget>,
     outbound_hs: HashMap<TrunkEndpoint, OutboundHandshake>,
     inbound_hs: Vec<InboundAuthAssembly>,
+    hello_work: WorkWindow,
+    auth_work: WorkWindow,
+    consumed: HashMap<(NodeId, [u8; 16]), u64>,
     neighbors: HashMap<NodeId, AuthenticatedNeighbor>,
     neighbor_by_ep: HashMap<TrunkEndpoint, NodeId>,
 
@@ -592,6 +616,9 @@ impl FederationEngine {
             targets: HashMap::new(),
             outbound_hs: HashMap::new(),
             inbound_hs: Vec::new(),
+            hello_work: WorkWindow::default(),
+            auth_work: WorkWindow::default(),
+            consumed: HashMap::new(),
             neighbors: HashMap::new(),
             neighbor_by_ep: HashMap::new(),
             pending_pks: HashMap::new(),
@@ -868,6 +895,7 @@ impl FederationEngine {
         self.outbound_hs.insert(
             ep,
             OutboundHandshake {
+                answered_cookie: false,
                 init_nonce,
                 ek,
                 dk,
@@ -897,6 +925,7 @@ impl FederationEngine {
     ) {
         self.outbound_hs
             .retain(|_, h| now_ms.saturating_sub(h.started_ms) <= HANDSHAKE_TTL_MS);
+        self.consumed.retain(|_, expiry| now_ms < *expiry);
         self.inbound_hs
             .retain(|h| now_ms.saturating_sub(h.created_ms) <= HANDSHAKE_TTL_MS);
         self.reassemblies
@@ -1183,6 +1212,9 @@ impl FederationEngine {
         let Ok(nonce) = <[u8; 16]>::try_from(hello.nonce) else {
             return;
         };
+        if !self.hello_work.take(now_ms, 128) {
+            return;
+        }
         let bucket = now_ms / COOKIE_BUCKET_MS;
         let tag = self.cookie_tag(bucket, ep, &sender_id, &nonce);
 
@@ -1206,15 +1238,17 @@ impl FederationEngine {
         let Some(cookie) = pb::NeighborCookie::read(d) else {
             return;
         };
-        let Some(hs) = self.outbound_hs.get(&ep) else {
+        let Some(hs) = self.outbound_hs.get_mut(&ep) else {
             return;
         };
-        if cookie.node != self.local_id.as_bytes()
+        if hs.answered_cookie
+            || cookie.node != self.local_id.as_bytes()
             || cookie.nonce != hs.init_nonce
             || cookie.cookie.len() != 48
         {
             return;
         }
+        hs.answered_cookie = true;
         let init_nonce = hs.init_nonce;
         let ek = hs.ek;
 
@@ -1285,7 +1319,9 @@ impl FederationEngine {
         let Ok(ctag) = <[u8; 48]>::try_from(frame.cookie) else {
             return;
         };
-        if !self.verify_cookie(bucket, &ctag, ep, &sender_id, &init_nonce, now_ms) {
+        if self.consumed.contains_key(&(sender_id, init_nonce))
+            || !self.verify_cookie(bucket, &ctag, ep, &sender_id, &init_nonce, now_ms)
+        {
             return;
         }
 
@@ -1296,8 +1332,21 @@ impl FederationEngine {
         let slot = match pos {
             Some(i) => i,
             None => {
-                if self.inbound_hs.len() >= MAX_PENDING_HANDSHAKES {
-                    self.inbound_hs.remove(0);
+                // Claimed IDs are unverified. Bound pending work by source
+                // even on allowlisted meshes, without evicting other peers.
+                if self.inbound_hs.len() >= MAX_PENDING_HANDSHAKES
+                    || self
+                        .inbound_hs
+                        .iter()
+                        .filter(|a| {
+                            a.ep.addr.ip() == ep.addr.ip()
+                                || SubnetBucket::from_addr(a.ep.addr)
+                                    == SubnetBucket::from_addr(ep.addr)
+                        })
+                        .count()
+                        >= 4
+                {
+                    return;
                 }
                 self.inbound_hs.push(InboundAuthAssembly {
                     ep,
@@ -1314,6 +1363,16 @@ impl FederationEngine {
             return;
         }
         let completed = self.inbound_hs.swap_remove(slot);
+        if !self.auth_work.take(now_ms, MAX_PENDING_HANDSHAKES) {
+            return;
+        }
+        // Consume before expensive verification, even if the signature is
+        // invalid. A fresh handshake uses a fresh nonce. The work window
+        // bounds consumption to 24 nonces per second for two cookie periods.
+        self.consumed.insert(
+            (sender_id, init_nonce),
+            now_ms.saturating_add(2 * COOKIE_BUCKET_MS),
+        );
         let mut blob = Vec::with_capacity(6500);
         for p in completed.parts.into_iter().flatten() {
             blob.extend_from_slice(&p);
@@ -2689,6 +2748,67 @@ mod routing_tests {
         assert_eq!(found[0].slot_idx, 17);
         assert!(relays[1].next_hop(&ids[0].short_relay_id()).is_some());
         assert!(relays[1].next_hop(&ids[5].short_relay_id()).is_none());
+    }
+
+    #[test]
+    fn handshake_limits_preserve_pending_work_and_consume_each_attempt_once() {
+        let mut engine = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let peer = SigningSeed::generate()
+            .unwrap()
+            .public_key()
+            .unwrap()
+            .node_id();
+        let ep = TrunkEndpoint {
+            addr: "127.0.0.1:42".parse().unwrap(),
+            is_tcp: false,
+        };
+        let hello = pb::NeighborHello {
+            node: peer.as_bytes(),
+            nonce: &[0; 16],
+            padding: &[0; 57],
+        }
+        .encode();
+        for _ in 0..150 {
+            engine.on_peer_hello(ep, &hello, 1);
+        }
+        assert_eq!(engine.drain_outbox().len(), 128);
+        engine.on_peer_hello(ep, &hello, 1001);
+        assert_eq!(engine.drain_outbox().len(), 1);
+        let chunk = |engine: &mut FederationEngine, nonce: u8, index: u32| {
+            let frame = pb::AuthInit {
+                node: peer.as_bytes(),
+                nonce: &[nonce; 16],
+                bucket: 0,
+                cookie: &engine.cookie_tag(0, ep, &peer, &[nonce; 16]),
+                index,
+                payload: &[0; AUTH_CHUNK_CAP],
+            }
+            .encode();
+            engine.on_auth_init_chunk(ep, &frame, &[], 1002);
+        };
+        for nonce in 0..10 {
+            chunk(&mut engine, nonce, 0);
+        }
+        assert_eq!(engine.inbound_hs.len(), 4);
+        assert_eq!(engine.inbound_hs[0].init_nonce, [0; 16]);
+        for _ in 0..2 {
+            for index in 0..AUTH_CHUNKS {
+                chunk(&mut engine, 0, index as u32);
+            }
+        }
+        assert_eq!(engine.auth_work.0.len(), 1);
+        assert_eq!(engine.inbound_hs.len(), 3);
+        engine.on_tick(&[], 1002 + 2 * COOKIE_BUCKET_MS);
+        assert!(engine.consumed.is_empty() && engine.inbound_hs.is_empty());
     }
 
     #[test]

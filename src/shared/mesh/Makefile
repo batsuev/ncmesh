@@ -13,7 +13,7 @@ BUILD := build
 # SRC is the WP verification scope. BACKEND is the trusted glue to libcrypto and is not.
 SRC := src/control.c src/bytes.c src/tuple.c src/wire.c src/flight.c src/keys.c src/handshake.c src/state.c src/session.c src/admission.c src/link.c src/hub.c src/relay.c src/enroll.c src/stream.c
 BACKEND := src/backend_awslc.c
-HDR := src/pb.h src/packets.h $(wildcard gremlin/*.h) include/mesh/mesh.h include/mesh/crypto.h src/internal.h
+HDR := src/control.h src/pb.h src/packets.h $(wildcard gremlin/*.h) include/mesh/mesh.h include/mesh/crypto.h src/internal.h
 
 # The backend needs AWS-LC. `make awslc` builds it
 # from the source that cargo already downloaded for aws-lc-sys; or point

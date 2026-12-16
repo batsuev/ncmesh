@@ -15,6 +15,20 @@
 
 #include "mesh/crypto.h"
 #include "mesh/mesh.h"
+#define MESH_FFI_LAYOUT
+#include "../src/control.h"
+
+/* Enum signedness is implementation-defined. Both valid statuses have
+   the same representation with either signedness. */
+_Static_assert(sizeof(mesh_status) == sizeof(int32_t) &&
+               _Alignof(mesh_status) == _Alignof(int32_t) &&
+               MESH_OK == 0 && MESH_REJECT == 1, "mesh_status ABI");
+
+size_t mesh_ffi_control_layout(size_t index)
+{
+    return index < sizeof mesh_control_layout / sizeof *mesh_control_layout
+        ? mesh_control_layout[index] : SIZE_MAX;
+}
 
 /* The scoring API consists only of fixed-width values. Check the exact
    signatures used by rust/sys.rs without adding layout-dependent state. */

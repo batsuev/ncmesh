@@ -25,6 +25,7 @@ const HEADERS: &[&str] = &[
     "include/mesh/crypto.h",
     "src/internal.h",
     "src/pb.h",
+    "src/control.h",
     "src/packets.h",
     "gremlin",
 ];
@@ -36,14 +37,29 @@ fn main() {
     for src in C_SOURCES {
         println!("cargo:rerun-if-changed={src}");
     }
-    println!("cargo:rerun-if-env-changed=DEP_AWS_LC_0_47_0_INCLUDE");
 
     let mut build = cc::Build::new();
     build.std("c11").include("include").warnings(true);
 
-    let awslc_inc = env::var_os("DEP_AWS_LC_0_47_0_INCLUDE").unwrap_or_else(|| {
-        panic!("DEP_AWS_LC_0_47_0_INCLUDE not set by aws-lc-sys 0.47.0 build script")
+    // Cargo exposes the links metadata under a versioned name. A path
+    // dependency can be built outside this workspace, without our lockfile.
+    let mut includes = env::vars_os().filter(|(name, _)| {
+        name.to_str()
+            .and_then(|s| s.strip_prefix("DEP_AWS_LC_"))
+            .and_then(|s| s.strip_suffix("_INCLUDE"))
+            .is_some_and(|version| {
+                version.split('_').count() == 3
+                    && version.split('_').all(|part| part.parse::<u32>().is_ok())
+            })
     });
+    let (name, awslc_inc) = includes
+        .next()
+        .expect("missing aws-lc-sys include metadata");
+    assert!(
+        includes.next().is_none(),
+        "ambiguous aws-lc-sys include metadata"
+    );
+    println!("cargo:rerun-if-env-changed={}", name.to_string_lossy());
     for dir in env::split_paths(&awslc_inc) {
         if !dir.as_os_str().is_empty() {
             build.include(dir);

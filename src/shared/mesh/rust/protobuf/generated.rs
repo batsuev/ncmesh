@@ -143,6 +143,15 @@ unsafe extern "C" {
 }
 impl<'a> Hints<'a> {
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().expect("too many repeated fields")
+    }
+    pub fn try_encode(&self) -> Result<Vec<u8>, crate::MeshError> {
+        if self.direct.len() > MAX_SPANS || self.udp.len() > MAX_SPANS || self.tcp.len() > MAX_SPANS
+        {
+            return Err(crate::MeshError::InvalidArgument(
+                "repeated field exceeds 24 entries",
+            ));
+        }
         let mut raw = RawHints {
             channel: self.channel,
             flags: self.flags,
@@ -150,7 +159,7 @@ impl<'a> Hints<'a> {
             udp: Spans::from_slices(&self.udp),
             tcp: Spans::from_slices(&self.tcp),
         };
-        write_message(&mut raw, mesh_pb_write_Hints)
+        Ok(write_message(&mut raw, mesh_pb_write_Hints))
     }
     pub fn read(input: &'a [u8]) -> Option<Self> {
         let mut raw = RawHints::default();
@@ -597,10 +606,18 @@ unsafe extern "C" {
 }
 impl<'a> Gossip<'a> {
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().expect("too many repeated fields")
+    }
+    pub fn try_encode(&self) -> Result<Vec<u8>, crate::MeshError> {
+        if self.entries.len() > MAX_SPANS {
+            return Err(crate::MeshError::InvalidArgument(
+                "repeated field exceeds 24 entries",
+            ));
+        }
         let mut raw = RawGossip {
             entries: Spans::from_slices(&self.entries),
         };
-        write_message(&mut raw, mesh_pb_write_Gossip)
+        Ok(write_message(&mut raw, mesh_pb_write_Gossip))
     }
     pub fn read(input: &'a [u8]) -> Option<Self> {
         let mut raw = RawGossip::default();
@@ -725,6 +742,14 @@ unsafe extern "C" {
 }
 impl<'a> LinkState<'a> {
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().expect("too many repeated fields")
+    }
+    pub fn try_encode(&self) -> Result<Vec<u8>, crate::MeshError> {
+        if self.neighbors.len() > MAX_SPANS {
+            return Err(crate::MeshError::InvalidArgument(
+                "repeated field exceeds 24 entries",
+            ));
+        }
         let mut raw = RawLinkState {
             domain: self.domain.into(),
             origin: self.origin.into(),
@@ -733,7 +758,7 @@ impl<'a> LinkState<'a> {
             tcp: self.tcp.into(),
             neighbors: Spans::from_slices(&self.neighbors),
         };
-        write_message(&mut raw, mesh_pb_write_LinkState)
+        Ok(write_message(&mut raw, mesh_pb_write_LinkState))
     }
     pub fn read(input: &'a [u8]) -> Option<Self> {
         let mut raw = RawLinkState::default();
@@ -1366,5 +1391,221 @@ impl<'a> EnrollProbe<'a> {
             target: raw.target.borrow(input)?,
             padding: raw.padding.borrow(input)?,
         })
+    }
+}
+#[cfg(test)]
+#[test]
+fn check_control_layouts() {
+    use std::mem::{align_of, offset_of, size_of};
+    let expected = [
+        size_of::<Span>(),
+        align_of::<Span>(),
+        offset_of!(Span, data),
+        offset_of!(Span, len),
+        size_of::<Spans>(),
+        align_of::<Spans>(),
+        offset_of!(Spans, items),
+        offset_of!(Spans, count),
+        size_of::<RawPathSample>(),
+        align_of::<RawPathSample>(),
+        offset_of!(RawPathSample, channel),
+        offset_of!(RawPathSample, nonce),
+        size_of::<RawEndpoint>(),
+        align_of::<RawEndpoint>(),
+        offset_of!(RawEndpoint, ip),
+        offset_of!(RawEndpoint, port),
+        size_of::<RawHints>(),
+        align_of::<RawHints>(),
+        offset_of!(RawHints, channel),
+        offset_of!(RawHints, flags),
+        offset_of!(RawHints, direct),
+        offset_of!(RawHints, udp),
+        offset_of!(RawHints, tcp),
+        size_of::<RawNeighborHello>(),
+        align_of::<RawNeighborHello>(),
+        offset_of!(RawNeighborHello, node),
+        offset_of!(RawNeighborHello, nonce),
+        offset_of!(RawNeighborHello, padding),
+        size_of::<RawNeighborCookie>(),
+        align_of::<RawNeighborCookie>(),
+        offset_of!(RawNeighborCookie, node),
+        offset_of!(RawNeighborCookie, nonce),
+        offset_of!(RawNeighborCookie, bucket),
+        offset_of!(RawNeighborCookie, cookie),
+        size_of::<RawAuthInit>(),
+        align_of::<RawAuthInit>(),
+        offset_of!(RawAuthInit, node),
+        offset_of!(RawAuthInit, nonce),
+        offset_of!(RawAuthInit, bucket),
+        offset_of!(RawAuthInit, cookie),
+        offset_of!(RawAuthInit, index),
+        offset_of!(RawAuthInit, payload),
+        size_of::<RawAuthReply>(),
+        align_of::<RawAuthReply>(),
+        offset_of!(RawAuthReply, node),
+        offset_of!(RawAuthReply, nonce),
+        offset_of!(RawAuthReply, responder_nonce),
+        offset_of!(RawAuthReply, index),
+        offset_of!(RawAuthReply, payload),
+        size_of::<RawAuth>(),
+        align_of::<RawAuth>(),
+        offset_of!(RawAuth, domain),
+        offset_of!(RawAuth, signer),
+        offset_of!(RawAuth, peer),
+        offset_of!(RawAuth, nonce),
+        offset_of!(RawAuth, responder_nonce),
+        offset_of!(RawAuth, kem),
+        offset_of!(RawAuth, udp),
+        offset_of!(RawAuth, tcp),
+        size_of::<RawSigned>(),
+        align_of::<RawSigned>(),
+        offset_of!(RawSigned, message),
+        offset_of!(RawSigned, signature),
+        offset_of!(RawSigned, public_key),
+        size_of::<RawAuthenticated>(),
+        align_of::<RawAuthenticated>(),
+        offset_of!(RawAuthenticated, message),
+        offset_of!(RawAuthenticated, mac),
+        size_of::<RawControl>(),
+        align_of::<RawControl>(),
+        offset_of!(RawControl, kind),
+        offset_of!(RawControl, source),
+        offset_of!(RawControl, sequence),
+        offset_of!(RawControl, body),
+        size_of::<RawPing>(),
+        align_of::<RawPing>(),
+        offset_of!(RawPing, sent_ms),
+        size_of::<RawAdvertisement>(),
+        align_of::<RawAdvertisement>(),
+        offset_of!(RawAdvertisement, relay),
+        offset_of!(RawAdvertisement, udp),
+        offset_of!(RawAdvertisement, tcp),
+        size_of::<RawGossip>(),
+        align_of::<RawGossip>(),
+        offset_of!(RawGossip, entries),
+        size_of::<RawPart>(),
+        align_of::<RawPart>(),
+        offset_of!(RawPart, id),
+        offset_of!(RawPart, index),
+        offset_of!(RawPart, total),
+        offset_of!(RawPart, owner),
+        offset_of!(RawPart, ttl),
+        offset_of!(RawPart, destination),
+        offset_of!(RawPart, payload),
+        size_of::<RawEdge>(),
+        align_of::<RawEdge>(),
+        offset_of!(RawEdge, relay),
+        offset_of!(RawEdge, cost),
+        size_of::<RawLinkState>(),
+        align_of::<RawLinkState>(),
+        offset_of!(RawLinkState, domain),
+        offset_of!(RawLinkState, origin),
+        offset_of!(RawLinkState, sequence),
+        offset_of!(RawLinkState, udp),
+        offset_of!(RawLinkState, tcp),
+        offset_of!(RawLinkState, neighbors),
+        size_of::<RawPresence>(),
+        align_of::<RawPresence>(),
+        offset_of!(RawPresence, domain),
+        offset_of!(RawPresence, client),
+        offset_of!(RawPresence, home),
+        offset_of!(RawPresence, slot),
+        offset_of!(RawPresence, direct),
+        offset_of!(RawPresence, sequence),
+        size_of::<RawQuery>(),
+        align_of::<RawQuery>(),
+        offset_of!(RawQuery, ttl),
+        offset_of!(RawQuery, destination),
+        offset_of!(RawQuery, requester),
+        offset_of!(RawQuery, id),
+        offset_of!(RawQuery, target),
+        size_of::<RawProbe>(),
+        align_of::<RawProbe>(),
+        offset_of!(RawProbe, nonce),
+        offset_of!(RawProbe, commitment),
+        offset_of!(RawProbe, padding),
+        size_of::<RawFragment>(),
+        align_of::<RawFragment>(),
+        offset_of!(RawFragment, flight),
+        offset_of!(RawFragment, index),
+        offset_of!(RawFragment, nonce),
+        offset_of!(RawFragment, commitment),
+        offset_of!(RawFragment, generation),
+        offset_of!(RawFragment, tag),
+        offset_of!(RawFragment, payload),
+        size_of::<RawRecord>(),
+        align_of::<RawRecord>(),
+        offset_of!(RawRecord, record_type),
+        offset_of!(RawRecord, sender),
+        offset_of!(RawRecord, session),
+        offset_of!(RawRecord, number),
+        offset_of!(RawRecord, sealed),
+        size_of::<RawChunk>(),
+        align_of::<RawChunk>(),
+        offset_of!(RawChunk, channel),
+        offset_of!(RawChunk, base),
+        offset_of!(RawChunk, total),
+        offset_of!(RawChunk, index),
+        offset_of!(RawChunk, payload),
+        size_of::<RawStream>(),
+        align_of::<RawStream>(),
+        offset_of!(RawStream, protocol),
+        offset_of!(RawStream, flags),
+        offset_of!(RawStream, port),
+        offset_of!(RawStream, stream_id),
+        offset_of!(RawStream, sequence),
+        offset_of!(RawStream, ack_next),
+        offset_of!(RawStream, sack),
+        offset_of!(RawStream, window),
+        offset_of!(RawStream, payload),
+        size_of::<RawHello>(),
+        align_of::<RawHello>(),
+        offset_of!(RawHello, node),
+        offset_of!(RawHello, nonce),
+        offset_of!(RawHello, padding),
+        size_of::<RawChallenge>(),
+        align_of::<RawChallenge>(),
+        offset_of!(RawChallenge, node),
+        offset_of!(RawChallenge, nonce),
+        offset_of!(RawChallenge, generation),
+        offset_of!(RawChallenge, tag),
+        size_of::<RawBind>(),
+        align_of::<RawBind>(),
+        offset_of!(RawBind, node),
+        offset_of!(RawBind, nonce),
+        offset_of!(RawBind, generation),
+        offset_of!(RawBind, tag),
+        offset_of!(RawBind, peer),
+        offset_of!(RawBind, reports),
+        size_of::<RawForward>(),
+        align_of::<RawForward>(),
+        offset_of!(RawForward, ttl),
+        offset_of!(RawForward, circuit),
+        offset_of!(RawForward, inner),
+        offset_of!(RawForward, via),
+        offset_of!(RawForward, tcp_mask),
+        size_of::<RawTrunk>(),
+        align_of::<RawTrunk>(),
+        offset_of!(RawTrunk, ttl),
+        offset_of!(RawTrunk, source),
+        offset_of!(RawTrunk, destination),
+        offset_of!(RawTrunk, source_slot),
+        offset_of!(RawTrunk, destination_slot),
+        offset_of!(RawTrunk, inner),
+        offset_of!(RawTrunk, via),
+        offset_of!(RawTrunk, tcp_mask),
+        size_of::<RawEnrollProbe>(),
+        align_of::<RawEnrollProbe>(),
+        offset_of!(RawEnrollProbe, nonce),
+        offset_of!(RawEnrollProbe, sender),
+        offset_of!(RawEnrollProbe, target),
+        offset_of!(RawEnrollProbe, padding),
+    ];
+    for (index, value) in expected.into_iter().enumerate() {
+        assert_eq!(
+            unsafe { crate::sys::mesh_ffi_control_layout(index) },
+            value,
+            "ABI index {index}"
+        );
     }
 }

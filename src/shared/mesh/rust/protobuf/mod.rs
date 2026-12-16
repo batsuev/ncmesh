@@ -26,10 +26,12 @@ impl Span {
     }
 }
 
+const MAX_SPANS: usize = 24;
+
 #[repr(C)]
 #[derive(Default)]
 struct Spans {
-    items: [Span; 24],
+    items: [Span; MAX_SPANS],
     count: usize,
 }
 impl Spans {
@@ -205,6 +207,17 @@ mod tests {
             assert!(Probe::read(bad).is_none());
             assert!(Forward::read(bad).is_none());
         }
+    }
+
+    #[test]
+    fn oversized_repeated_fields_fail_before_encoding() {
+        let mut hints = Hints {
+            direct: vec![b"a"; MAX_SPANS],
+            ..Default::default()
+        };
+        assert!(!hints.try_encode().unwrap().is_empty());
+        hints.direct.push(b"a");
+        assert!(hints.try_encode().is_err());
     }
 
     #[test]

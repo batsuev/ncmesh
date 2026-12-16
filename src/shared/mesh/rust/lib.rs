@@ -175,7 +175,7 @@ pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; sys::MESH_HASH_SIZE] {
     } else {
         data.as_ptr()
     };
-    let klen = u32::try_from(key.len()).expect("hmac key exceeds u32::MAX");
+    let klen = i32::try_from(key.len()).expect("hmac key exceeds INT_MAX") as u32;
     let dlen = u32::try_from(data.len()).expect("hmac data exceeds u32::MAX");
     unsafe {
         sys::mesh_crypto_hmac_sha384(out.as_mut_ptr(), kptr, klen, dptr, dlen);

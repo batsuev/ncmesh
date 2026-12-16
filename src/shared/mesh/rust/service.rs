@@ -1236,10 +1236,14 @@ pub struct MeshService {
     retry_registration: bool,
     cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<MeshEvent>,
+    pending_event: Option<MeshEvent>,
     peer_tx: Option<mpsc::Sender<PeerEvent>>,
 }
 
 impl MeshService {
+    /// Drain events continuously. When the queue is full, new datagrams are
+    /// discarded. A lifecycle change pauses packet intake until delivered,
+    /// while handle commands, shutdown and protocol timers remain live.
     pub async fn start(
         config: MeshServiceConfig,
     ) -> io::Result<(
@@ -1532,6 +1536,7 @@ impl MeshService {
             retry_registration: false,
             cmd_rx,
             event_tx,
+            pending_event: None,
             peer_tx: None,
         };
         let initial_peer_tcp: Vec<SocketAddr> = svc
@@ -2018,8 +2023,15 @@ impl MeshService {
         }
     }
 
-    async fn emit_event(&self, ev: MeshEvent) {
-        let _ = self.event_tx.send(ev).await;
+    fn emit_event(&mut self, ev: MeshEvent) {
+        if let Err(mpsc::error::TrySendError::Full(event)) = self.event_tx.try_send(ev)
+            && !matches!(event, MeshEvent::MessageReceived { .. })
+        {
+            // Packet handlers produce at most one lifecycle change. Pause reads
+            // until it is delivered so the mux never misses a session boundary.
+            debug_assert!(self.pending_event.is_none());
+            self.pending_event = Some(event);
+        }
     }
 
     fn has_any_relays(&self) -> bool {
@@ -3550,8 +3562,7 @@ impl MeshService {
                         self.emit_event(MeshEvent::PeerConnected {
                             peer_id: pid,
                             transport,
-                        })
-                        .await;
+                        });
                         // Flush queued READY / READY_ACK BEFORE sending Hints DATA so
                         // Side B's MESH_EVENT_ACTIVATED is normally consumed by READY. On Side B
                         // (`!is_initiator`), set `ping = true` so if WAN UDP reordering delivered
@@ -3578,8 +3589,7 @@ impl MeshService {
                         self.emit_event(MeshEvent::PeerMigrated {
                             peer_id: pid,
                             transport,
-                        })
-                        .await;
+                        });
                     }
                 }
                 LinkEvent::Data(plen) => {
@@ -3697,8 +3707,7 @@ impl MeshService {
                         self.emit_event(MeshEvent::MessageReceived {
                             peer_id: pid,
                             payload: msg,
-                        })
-                        .await;
+                        });
                     }
                 }
                 LinkEvent::Closed(reason) => {
@@ -3711,8 +3720,7 @@ impl MeshService {
                     self.emit_event(MeshEvent::PeerClosed {
                         peer_id: pid,
                         reason,
-                    })
-                    .await;
+                    });
                 }
             }
         }
@@ -3912,8 +3920,10 @@ impl MeshService {
         self.drive_connects_and_upgrades(now).await;
         self.poll_all_peers(now).await;
 
+        let events = self.event_tx.clone();
         loop {
             let sock = Arc::clone(&self.socket);
+            let reading = self.pending_event.is_none();
             tokio::select! {
                 biased;
                 maybe_cmd = self.cmd_rx.recv() => {
@@ -3929,13 +3939,19 @@ impl MeshService {
                         }
                     }
                 }
+                permit = events.reserve(), if !reading => {
+                    let event = self.pending_event.take().unwrap();
+                    if let Ok(permit) = permit {
+                        permit.send(event);
+                    }
+                }
                 changed = self.dns.refresh() => {
                     if changed {
                         self.apply_dns();
                         self.send_relay_hellos(self.now_ms()).await;
                     }
                 }
-                res = sock.recv_from(&mut rx_buf) => {
+                res = sock.recv_from(&mut rx_buf), if reading => {
                     if let Ok((len, from)) = res
                         && len <= UDP_CAP
                     {
@@ -3954,7 +3970,7 @@ impl MeshService {
                         }
                     }
                 }
-                maybe_tcp = self.tcp_in_rx.recv() => {
+                maybe_tcp = self.tcp_in_rx.recv(), if reading => {
                     if let Some(frame) = maybe_tcp
                         && self.tcp_connectors.contains_key(&frame.relay_addr)
                     {
@@ -3983,6 +3999,37 @@ impl MeshService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_events_preserve_lifecycle_and_command_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let (handle, mut events, mut service) = MeshService::prepare(cfg).await.unwrap();
+        let peer_id = handle.local_node_id();
+        let data = MeshEvent::MessageReceived {
+            peer_id,
+            payload: vec![1],
+        };
+        let close = MeshEvent::PeerClosed { peer_id, reason: 7 };
+        for _ in 0..=events.max_capacity() {
+            service.emit_event(data.clone());
+        }
+        assert!(service.pending_event.is_none());
+        service.emit_event(close.clone());
+        let task = tokio::spawn(service.run_loop());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(handle.peer_status(peer_id).await.is_none());
+            assert!(handle.send_message(peer_id, vec![1]).await.is_err());
+            for _ in 0..events.max_capacity() {
+                assert_eq!(events.recv().await, Some(data.clone()));
+            }
+            assert_eq!(events.recv().await, Some(close));
+            handle.shutdown().await;
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn idle_registration_retries_only_unanswered_relays_once() {

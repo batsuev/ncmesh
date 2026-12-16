@@ -23,8 +23,8 @@ use crate::{
     RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RELAY_TCP_IDLE_TIMEOUT, RelayDatagramKind,
     SigningSeed, UDP_CAP, canonicalize_socket_addr, enroll_invite_check, enroll_key_check,
     enroll_probe_encode, enroll_push_encode, enroll_reply_decode, enroll_reply_encode,
-    random_bytes, read_relay_tcp_frame, relay_bind_request_reports, relay_challenge_check,
-    relay_forward_unwrap, relay_forward_wrap, relay_hello_encode, relay_peers_decode, sys,
+    random_bytes, read_relay_tcp_frame, relay_bind_request_reports, relay_forward_unwrap,
+    relay_forward_wrap, relay_hello_encode, relay_peers_decode, relay_peers_nonce, sys,
     write_relay_tcp_frame,
 };
 
@@ -824,10 +824,10 @@ impl PeerRuntime {
     }
 }
 
+const MAX_PENDING_QUERIES: usize = 4096;
+const QUERY_TTL_MS: u64 = 5_000;
 struct PendingRelayQuery {
-    relay: RelayEndpointKey,
     target_peer_id: NodeId,
-    nonce: [u8; 16],
     sent_at_ms: u64,
 }
 
@@ -1231,7 +1231,9 @@ pub struct MeshService {
     inbound_enrolls: Vec<InboundEnrollPartial>,
     peers: Vec<PeerRuntime>,
     peer_by_id: HashMap<NodeId, usize>,
-    pending_queries: Vec<PendingRelayQuery>,
+    pending_queries: HashMap<(RelayEndpointKey, [u8; 16]), PendingRelayQuery>,
+    discovery_retries: HashMap<NodeId, (u64, u64)>,
+    next_retry_scan_ms: u64,
     last_discovery_ms: Option<u64>,
     retry_registration: bool,
     cmd_rx: mpsc::Receiver<Command>,
@@ -1531,7 +1533,9 @@ impl MeshService {
             inbound_enrolls: Vec::new(),
             peers,
             peer_by_id,
-            pending_queries: Vec::new(),
+            pending_queries: HashMap::new(),
+            discovery_retries: HashMap::new(),
+            next_retry_scan_ms: 0,
             last_discovery_ms: None,
             retry_registration: false,
             cmd_rx,
@@ -2055,33 +2059,70 @@ impl MeshService {
     /// while querying peer-scoped (`Hints` / `--connect`) relays strictly for their
     /// owning peer's `NodeId` so one peer's advertised relay never learns unrelated peer IDs.
     async fn send_relay_hellos(&mut self, now: u64) {
+        self.refresh_targets(now, true).await;
+    }
+
+    async fn refresh_targets(&mut self, now: u64, full: bool) {
         if !self.has_any_relays() {
             return;
         }
+        let fast = u64::try_from(self.config.discovery_fast_interval.as_millis())
+            .unwrap_or(400)
+            .max(1);
+        self.next_retry_scan_ms = now.saturating_add(fast);
         self.pending_queries
-            .retain(|q| now.saturating_sub(q.sent_at_ms) < 5_000);
-
-        let mut global_targets: Vec<NodeId> =
-            Vec::with_capacity(self.peers.len() + self.outbound_enrolls.len() + 1);
-        for p in &self.peers {
-            if !global_targets.contains(&p.peer_id) {
-                global_targets.push(p.peer_id);
+            .retain(|_, q| now.saturating_sub(q.sent_at_ms) < QUERY_TTL_MS);
+        let mut targets = std::collections::HashSet::new();
+        let mut retries = HashMap::new();
+        for (idx, p) in self.peers.iter().enumerate() {
+            let upgrading = self.config.auto_upgrade_direct
+                && p.static_direct.is_none()
+                && p.lan_candidates.is_empty()
+                && self
+                    .active_relay_endpoint(idx)
+                    .is_some_and(|(ep, cid)| !p.has_direct_for_circuit(ep, cid));
+            if upgrading || !self.hub.link_is_connected(idx).unwrap_or(false) {
+                retries.insert(p.peer_id, (0, fast));
+            }
+            if full {
+                targets.insert(p.peer_id);
             }
         }
-        for &tid in self.outbound_enrolls.keys() {
-            if !global_targets.contains(&tid) {
-                global_targets.push(tid);
+        for &id in self.outbound_enrolls.keys() {
+            retries.insert(id, (0, fast));
+        }
+        for (&id, schedule) in &mut retries {
+            let (due, delay) = self
+                .discovery_retries
+                .get(&id)
+                .copied()
+                .unwrap_or((0, fast));
+            if full || now >= due {
+                targets.insert(id);
+                *schedule = (
+                    now.saturating_add(delay),
+                    delay.saturating_mul(2).min(fast.saturating_mul(8)),
+                );
+            } else {
+                *schedule = (due, delay);
             }
         }
-        self.retry_registration = global_targets.is_empty();
-        if self.retry_registration {
-            global_targets.push(NodeId::ZERO);
+        self.discovery_retries = retries;
+        if full {
+            self.last_discovery_ms = Some(now);
+            self.retry_registration = targets.is_empty();
+            if self.retry_registration {
+                targets.insert(NodeId::ZERO);
+            }
+        }
+        if targets.is_empty() {
+            return;
         }
 
         let mut query_pairs = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut push_pair = |relay: RelayEndpointKey, target: NodeId| {
-            if seen.insert((relay, target)) {
+            if (full || targets.contains(&target)) && seen.insert((relay, target)) {
                 query_pairs.push((relay, target));
             }
         };
@@ -2091,7 +2132,7 @@ impl MeshService {
                 addr: canonicalize_socket_addr(r),
                 is_tcp: false,
             };
-            for &t in &global_targets {
+            for &t in &targets {
                 push_pair(ep, t);
             }
         }
@@ -2100,7 +2141,7 @@ impl MeshService {
                 addr: canonicalize_socket_addr(tr),
                 is_tcp: true,
             };
-            for &t in &global_targets {
+            for &t in &targets {
                 push_pair(ep, t);
             }
         }
@@ -2162,24 +2203,27 @@ impl MeshService {
         }
 
         self.send_relay_queries(query_pairs, now).await;
-        self.last_discovery_ms = Some(now);
     }
 
     async fn send_relay_queries(&mut self, query_pairs: Vec<(RelayEndpointKey, NodeId)>, now: u64) {
         let local_id = self.hub.local_node_id();
         let mut hello = [0u8; RELAY_HELLO_SIZE];
         for (relay, target_peer_id) in query_pairs {
+            if self.pending_queries.len() >= MAX_PENDING_QUERIES {
+                break;
+            }
             let mut nonce = [0u8; 16];
             if random_bytes(&mut nonce).is_err() {
                 continue;
             }
             relay_hello_encode(&local_id, &nonce, &mut hello);
-            self.pending_queries.push(PendingRelayQuery {
-                relay,
-                target_peer_id,
-                nonce,
-                sent_at_ms: now,
-            });
+            self.pending_queries.insert(
+                (relay, nonce),
+                PendingRelayQuery {
+                    target_peer_id,
+                    sent_at_ms: now,
+                },
+            );
             self.raw_send_relay(&hello, relay).await;
         }
     }
@@ -2202,44 +2246,28 @@ impl MeshService {
         if !self.has_any_relays() {
             return;
         }
-        let needs_fast = !self.outbound_enrolls.is_empty()
-            || self.peers.iter().enumerate().any(|(idx, p)| {
-                let connected = self.hub.link_is_connected(idx).unwrap_or(false);
-                if !connected {
-                    return true;
-                }
-                if self.config.auto_upgrade_direct
-                    && let Some((relay_ep, circuit_id)) = self.active_relay_endpoint(idx)
-                {
-                    return !p.has_direct_for_circuit(relay_ep, circuit_id)
-                        && p.static_direct.is_none()
-                        && p.lan_candidates.is_empty();
-                }
-                false
-            });
-        let fast = u64::try_from(self.config.discovery_fast_interval.as_millis()).unwrap_or(400);
-        let interval_ms = if needs_fast {
-            fast
-        } else {
-            u64::try_from(self.config.discovery_keepalive_interval.as_millis()).unwrap_or(10_000)
-        };
-        let Some(last) = self.last_discovery_ms else {
-            return self.send_relay_hellos(now).await;
-        };
-        let elapsed = now.saturating_sub(last);
-        if elapsed >= interval_ms {
+        let keepalive =
+            u64::try_from(self.config.discovery_keepalive_interval.as_millis()).unwrap_or(10_000);
+        if self
+            .last_discovery_ms
+            .is_none_or(|last| now.saturating_sub(last) >= keepalive)
+        {
             self.send_relay_hellos(now).await;
-        } else if self.retry_registration && elapsed >= fast {
-            // With no outbound lookup an idle listener otherwise stays invisible
-            // for a full keepalive interval after a lost registration.
-            self.retry_registration = false;
-            let missing = self
-                .pending_queries
-                .iter()
-                .filter(|q| q.sent_at_ms == last && q.target_peer_id == NodeId::ZERO)
-                .map(|q| (q.relay, NodeId::ZERO))
-                .collect();
-            self.send_relay_queries(missing, now).await;
+        } else if now >= self.next_retry_scan_ms {
+            self.refresh_targets(now, false).await;
+            if self.retry_registration {
+                self.retry_registration = false;
+                let missing = self
+                    .pending_queries
+                    .iter()
+                    .filter(|(_, q)| {
+                        Some(q.sent_at_ms) == self.last_discovery_ms
+                            && q.target_peer_id == NodeId::ZERO
+                    })
+                    .map(|(&(relay, _), _)| (relay, NodeId::ZERO))
+                    .collect();
+                self.send_relay_queries(missing, now).await;
+            }
         }
     }
 
@@ -3235,44 +3263,46 @@ impl MeshService {
         match kind {
             RelayDatagramKind::Challenge => {
                 let local_id = self.hub.local_node_id();
-                let pos = self.pending_queries.iter().position(|q| {
-                    q.relay == relay_ep && relay_challenge_check(raw, &local_id, &q.nonce).is_ok()
-                });
-                if let Some(i) = pos {
-                    let sample_rtt = now
-                        .saturating_sub(self.pending_queries[i].sent_at_ms)
-                        .max(1);
+                let Some(nonce) = crate::protobuf::Challenge::read(raw)
+                    .and_then(|c| <[u8; 16]>::try_from(c.nonce).ok())
+                else {
+                    return;
+                };
+                if let Some(q) = self.pending_queries.get(&(relay_ep, nonce))
+                    && now.saturating_sub(q.sent_at_ms) < QUERY_TTL_MS
+                {
+                    let mut buf = [0u8; RELAY_BIND_REPORT_SIZE];
+                    let Ok(bind) = relay_bind_request_reports(
+                        raw,
+                        &local_id,
+                        &nonce,
+                        &q.target_peer_id,
+                        &mut buf,
+                    ) else {
+                        return;
+                    };
+                    let sample_rtt = now.saturating_sub(q.sent_at_ms).max(1);
                     let ewma = match self.relay_rtt_ms.get(&relay_ep).copied() {
                         Some(old) => (old.saturating_mul(7).saturating_add(sample_rtt)) / 8,
                         None => sample_rtt,
                     };
                     self.relay_rtt_ms.insert(relay_ep, ewma.max(1));
 
-                    let q = &self.pending_queries[i];
-                    let mut buf = [0u8; RELAY_BIND_REPORT_SIZE];
-                    if let Ok(bind) = relay_bind_request_reports(
-                        raw,
-                        &local_id,
-                        &q.nonce,
-                        &q.target_peer_id,
-                        &mut buf,
-                    ) {
-                        self.raw_send_relay(bind, relay_ep).await;
-                    }
+                    self.raw_send_relay(bind, relay_ep).await;
                 }
             }
             RelayDatagramKind::Peers => {
-                let pos = self
-                    .pending_queries
-                    .iter()
-                    .position(|q| q.relay == relay_ep && relay_peers_decode(raw, &q.nonce).is_ok());
-                if let Some(i) = pos {
-                    let q = self.pending_queries.swap_remove(i);
-                    if let Ok(peers_msg) = relay_peers_decode(raw, &q.nonce)
-                        && q.target_peer_id != NodeId::ZERO
-                        && peers_msg.peer_id == q.target_peer_id
-                        && !peers_msg.candidates.is_empty()
-                    {
+                let Some(nonce) = relay_peers_nonce(raw) else {
+                    return;
+                };
+                let key = (relay_ep, nonce);
+                if let Some(q) = self.pending_queries.get(&key)
+                    && now.saturating_sub(q.sent_at_ms) < QUERY_TTL_MS
+                    && let Ok(peers_msg) = relay_peers_decode(raw, &nonce)
+                    && peers_msg.peer_id == q.target_peer_id
+                {
+                    self.pending_queries.remove(&key);
+                    if peers_msg.peer_id != NodeId::ZERO && !peers_msg.candidates.is_empty() {
                         if let Some(&peer_idx) = self.peer_by_id.get(&peers_msg.peer_id) {
                             let relay_only = self.config.relay_only;
                             let p = &mut self.peers[peer_idx];
@@ -4044,16 +4074,60 @@ mod tests {
         // A matching PEERS response removes the answered request.
         service
             .pending_queries
-            .retain(|q| q.relay.addr == lost.local_addr().unwrap());
+            .retain(|(ep, _), _| ep.addr == lost.local_addr().unwrap());
         service.maybe_refresh_discovery(399).await;
         assert_eq!(service.pending_queries.len(), 1);
         service.maybe_refresh_discovery(400).await;
         service.maybe_refresh_discovery(800).await;
         let pending = &service.pending_queries;
         assert_eq!(pending.len(), 2);
-        assert_eq!(pending[0].relay, pending[1].relay);
-        assert_ne!(pending[0].nonce, pending[1].nonce);
-        assert_eq!(pending[1].sent_at_ms, 400);
+        assert!(
+            pending
+                .keys()
+                .all(|(ep, _)| ep.addr == lost.local_addr().unwrap())
+        );
+        assert!(pending.values().any(|q| q.sent_at_ms == 400));
+    }
+
+    #[tokio::test]
+    async fn discovery_backoff_and_nonce_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap();
+        cfg.relays.push(addr);
+        let target = SigningSeed::generate()
+            .unwrap()
+            .public_key()
+            .unwrap()
+            .node_id();
+        cfg.peer_addresses.push(MeshAddress::new(target));
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        for now in [0, 400, 800] {
+            svc.maybe_refresh_discovery(now).await;
+        }
+        assert_eq!(svc.pending_queries.len(), 2);
+        let &(ep, nonce) = svc.pending_queries.keys().next().unwrap();
+        let mut msg = crate::RelayPeers {
+            nonce,
+            self_circuit: CircuitId([1; 16]),
+            self_addr: addr,
+            peer_id: NodeId::ZERO,
+            candidates: vec![],
+        };
+        for peer_id in [NodeId::ZERO, target] {
+            msg.peer_id = peer_id;
+            let mut out = [0; UDP_CAP];
+            let n = crate::relay_peers_encode(&msg, &mut out).unwrap();
+            assert_eq!(relay_peers_nonce(&out[..n]), Some(nonce));
+            assert_eq!(relay_peers_nonce(&out[..n - 1]), None);
+            svc.handle_relay_packet(addr, false, &out[..n], RelayDatagramKind::Peers)
+                .await;
+            assert_eq!(
+                svc.pending_queries.contains_key(&(ep, nonce)),
+                peer_id != target
+            );
+        }
     }
 
     #[tokio::test]

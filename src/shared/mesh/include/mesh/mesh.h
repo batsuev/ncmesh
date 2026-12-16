@@ -2913,6 +2913,14 @@ mesh_status mesh_enroll_peer(const uint8_t *d, uint32_t len, uint8_t *id);
     ensures \result == MESH_OK || \result == MESH_REJECT; */
 mesh_status mesh_relay_bind_nonce(const uint8_t *d, uint32_t len, uint8_t *nonce);
 
+/* Lookup only. Validate the complete reply with mesh_relay_peers_decode. */
+/*@ requires \valid_read(d + (0 .. len - 1));
+    requires \valid(nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
+    requires \separated(d + (0 .. len - 1), nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
+    assigns nonce[0 .. MESH_RELAY_NONCE_SIZE - 1];
+    ensures \result == MESH_OK || \result == MESH_REJECT; */
+mesh_status mesh_relay_peers_nonce(const uint8_t *d, uint32_t len, uint8_t *nonce);
+
 /* Verifies that a remote-initiated `stream_id` has the parity assigned to
    `peer_id` under canonical R1 role ordering (`local_id < peer_id` => local
    owns odd IDs and remote must use even IDs; `local_id > peer_id` => remote

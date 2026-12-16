@@ -465,6 +465,7 @@ unsafe extern "C" {
     pub fn mesh_ffi_data_payload_offset() -> usize;
     pub fn mesh_packet_kind(d: *const u8, len: u32) -> u32;
     pub fn mesh_relay_bind_nonce(d: *const u8, len: u32, nonce: *mut u8) -> mesh_status;
+    pub fn mesh_relay_peers_nonce(d: *const u8, len: u32, nonce: *mut u8) -> mesh_status;
     pub fn mesh_enroll_peer(d: *const u8, len: u32, id: *mut u8) -> mesh_status;
     pub fn mesh_datagram_kind(d: *const u8, len: u32) -> u8;
     pub fn mesh_identity(out: *mut u8, pk: *const u8);

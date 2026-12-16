@@ -25,6 +25,10 @@ _Static_assert(_Generic(&mesh_path_score_ms, uint32_t (*)(uint32_t, uint32_t): 1
 _Static_assert(_Generic(&mesh_path_wins, uint8_t (*)(uint32_t, uint32_t): 1, default: 0),
                "path comparison ABI");
 
+_Static_assert(_Generic(&mesh_relay_peers_nonce,
+                        mesh_status (*)(const uint8_t *, uint32_t, uint8_t *): 1, default: 0),
+               "Peers nonce ABI");
+
 size_t mesh_ffi_sizeof_path(void) { return sizeof(mesh_path); }
 size_t mesh_ffi_alignof_path(void) { return _Alignof(mesh_path); }
 

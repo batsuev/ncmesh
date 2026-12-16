@@ -184,6 +184,16 @@ mesh_status mesh_relay_bind_nonce(const uint8_t *d, uint32_t len, uint8_t *nonce
     return MESH_OK;
 }
 
+mesh_status mesh_relay_peers_nonce(const uint8_t *d, uint32_t len, uint8_t *nonce)
+{
+    wire_Peers_reader r;
+    if (len > MESH_RELAY_PEERS_MAX_SIZE || !packet_read_Peers(&r, d, len) ||
+        !r._has.nonce || r.nonce.len != MESH_RELAY_NONCE_SIZE)
+        return MESH_REJECT;
+    mesh_copy(nonce, r.nonce.data, MESH_RELAY_NONCE_SIZE);
+    return MESH_OK;
+}
+
 static int read_candidate(struct gremlin_bytes cid, struct gremlin_bytes ip, uint32_t port,
                           uint8_t *circuit, uint8_t *family, uint8_t *addr, uint16_t *p)
 {

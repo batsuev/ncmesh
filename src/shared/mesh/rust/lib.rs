@@ -640,6 +640,13 @@ pub fn relay_bind_nonce(d: &[u8]) -> Option<[u8; 16]> {
     (rc == sys::MESH_OK).then_some(nonce)
 }
 
+fn relay_peers_nonce(d: &[u8]) -> Option<[u8; 16]> {
+    let mut nonce = [0; 16];
+    let len = u32::try_from(d.len()).ok()?;
+    let rc = unsafe { sys::mesh_relay_peers_nonce(d.as_ptr(), len, nonce.as_mut_ptr()) };
+    (rc == sys::MESH_OK).then_some(nonce)
+}
+
 fn enrollment_peer(d: &[u8]) -> Option<NodeId> {
     let mut id = [0; 48];
     let len = u32::try_from(d.len()).ok()?;

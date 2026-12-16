@@ -1,0 +1,50 @@
+theory Mesh_Trunk
+begin
+
+/*
+  One hop, after authenticated key exchange. A slot models one sequence
+  number in the receive window of a generation. Reuse the same number
+  across two keys to check that consuming the old slot leaves the new one
+  usable. This abstracts the bitmap, expiry, encoding and packet sizes.
+  The network chooses bodies, can replay frames, and can obtain keys
+  through Reveal. An accepted frame covers kind, sequence and body.
+*/
+functions: mac/2
+
+rule Rekey:
+  [ Fr(~old), Fr(~new), Fr(~seq) ]
+  --[ Pair(~old,~new,~seq) ]->
+  [ !Key(~old), !Key(~new),
+    Send(~old,~seq), Send(~new,~seq),
+    Slot(~old,~seq), Slot(~new,~seq), Out(~seq) ]
+
+rule Transmit:
+  let message = <kind,s,b> in
+  [ Send(k,s), In(<kind,b>) ]
+  --[ Sent(k,s,kind,b) ]->
+  [ Out(<message,mac(k,message)>) ]
+
+rule Receive:
+  let message = <kind,s,b> in
+  [ Slot(k,s), In(<message,mac(k,message)>) ]
+  --[ Accepted(k,s,kind,b) ]->
+  []
+
+rule Reveal:
+  [ !Key(k) ] --[ Leaked(k) ]-> [ Out(k) ]
+
+lemma authenticated_hop:
+  "All k s kind b #i. Accepted(k,s,kind,b)@i ==>
+     (Ex #j. Sent(k,s,kind,b)@j & j < i) | (Ex #r. Leaked(k)@r & r < i)"
+
+lemma once_per_generation:
+  "All k s x y b c #i #j.
+     Accepted(k,s,x,b)@i & Accepted(k,s,y,c)@j ==> #i = #j"
+
+lemma independent_rekey:
+  exists-trace
+  "Ex k l s b c #p #i #j.
+     Pair(k,l,s)@p & Accepted(k,s,'trunk',b)@i &
+     Accepted(l,s,'trunk',c)@j & i < j & not (Ex u #r. Leaked(u)@r)"
+
+end

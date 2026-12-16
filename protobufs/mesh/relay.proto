@@ -81,7 +81,8 @@ message Forward {
     uint32 tcp_mask = 5;
 }
 
-// Relay -> next authenticated relay on a route to the exit. Source and
+// Relay -> next relay, inside Authenticated Control only. Reject bare
+// Trunk packets on UDP and TCP. Source and
 // destination are 8-byte relay IDs. Slot numbers identify the endpoint
 // bindings at the two edges. The exit emits Forward for its local client.
 // The entry starts via with its own ID. Transit and exit relays append their

@@ -52,6 +52,9 @@ pub const CONTROL_PUBLIC_KEY: u32 = 4;
 pub const CONTROL_LINK_STATE: u32 = 5;
 pub const CONTROL_PRESENCE: u32 = 6;
 pub const CONTROL_QUERY: u32 = 7;
+pub const CONTROL_TRUNK: u32 = 8;
+pub const CONTROL_TRUNK_HEAD: u32 = 9;
+pub const CONTROL_TRUNK_TAIL: u32 = 10;
 #[derive(Debug, Default)]
 pub struct PathSample<'a> {
     pub channel: u32,

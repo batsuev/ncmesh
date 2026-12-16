@@ -16,6 +16,9 @@ const (
 	ControlKind_CONTROL_LINK_STATE  ControlKind = 5
 	ControlKind_CONTROL_PRESENCE    ControlKind = 6
 	ControlKind_CONTROL_QUERY       ControlKind = 7
+	ControlKind_CONTROL_TRUNK       ControlKind = 8
+	ControlKind_CONTROL_TRUNK_HEAD  ControlKind = 9
+	ControlKind_CONTROL_TRUNK_TAIL  ControlKind = 10
 )
 
 func (e ControlKind) String() string {
@@ -36,6 +39,12 @@ func (e ControlKind) String() string {
 		return "CONTROL_PRESENCE"
 	case ControlKind_CONTROL_QUERY:
 		return "CONTROL_QUERY"
+	case ControlKind_CONTROL_TRUNK:
+		return "CONTROL_TRUNK"
+	case ControlKind_CONTROL_TRUNK_HEAD:
+		return "CONTROL_TRUNK_HEAD"
+	case ControlKind_CONTROL_TRUNK_TAIL:
+		return "CONTROL_TRUNK_TAIL"
 	default:
 		return ""
 	}

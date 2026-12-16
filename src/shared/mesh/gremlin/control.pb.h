@@ -14,6 +14,9 @@ typedef enum wire_ControlKind {
 	wire_ControlKind_CONTROL_LINK_STATE = 5,
 	wire_ControlKind_CONTROL_PRESENCE = 6,
 	wire_ControlKind_CONTROL_QUERY = 7,
+	wire_ControlKind_CONTROL_TRUNK = 8,
+	wire_ControlKind_CONTROL_TRUNK_HEAD = 9,
+	wire_ControlKind_CONTROL_TRUNK_TAIL = 10,
 } wire_ControlKind;
 
 typedef struct wire_PathSample {

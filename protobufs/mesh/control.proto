@@ -106,6 +106,12 @@ enum ControlKind {
     CONTROL_LINK_STATE  = 5; // Part of Signed(LinkState)
     CONTROL_PRESENCE    = 6; // Part of Signed(Presence)
     CONTROL_QUERY       = 7; // Query
+    // Each hop authenticates the exact serialized Packet containing Trunk.
+    // Split only when the 1120-byte body limit is exceeded. Both pieces
+    // must use the same receive key and consecutive sequence numbers.
+    CONTROL_TRUNK      = 8;  // complete Packet, 1..1120 bytes
+    CONTROL_TRUNK_HEAD = 9;  // first 1120 bytes at sequence S
+    CONTROL_TRUNK_TAIL = 10; // final 1..80 bytes at sequence S+1
 }
 
 // Reject a source ID that differs from the authenticated neighbor and

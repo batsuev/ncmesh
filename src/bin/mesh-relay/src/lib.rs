@@ -737,6 +737,18 @@ impl RelayServer {
             .insert(canon, OutboundTcpTrunk { tx, task });
     }
 
+    async fn send_trunk_data(&mut self, dst: TrunkEndpoint, payload: &[u8]) -> bool {
+        let Some(frames) = self.federation.wrap_trunk(dst, payload) else {
+            return false;
+        };
+        for frame in frames {
+            if !self.send_trunk_bytes(frame.dst, &frame.payload).await {
+                return false;
+            }
+        }
+        true
+    }
+
     async fn send_trunk_bytes(&mut self, dst: TrunkEndpoint, payload: &[u8]) -> bool {
         let dst_canon = canonicalize_socket_addr(dst.addr);
         if dst.is_tcp {
@@ -938,13 +950,11 @@ impl RelayServer {
         };
         if is_federation_packet(datagram) {
             let live = self.collect_live_local_clients(now);
-            self.federation.on_packet(trunk_ep, datagram, &live, now);
+            if let Some(packet) = self.federation.on_packet(trunk_ep, datagram, &live, now) {
+                self.handle_trunk_forward(trunk_ep, &packet, tx_buf, now)
+                    .await;
+            }
             self.flush_federation_io(now).await;
-            return;
-        }
-        if RelayDatagramKind::classify(datagram) == Some(RelayDatagramKind::TrunkForward) {
-            self.handle_trunk_forward(trunk_ep, datagram, tx_buf, now)
-                .await;
             return;
         }
         self.stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -998,7 +1008,7 @@ impl RelayServer {
                 return;
             }
             if self
-                .send_trunk_bytes(route.neighbor_ep, &tx_buf[..wlen])
+                .send_trunk_data(route.neighbor_ep, &tx_buf[..wlen])
                 .await
             {
                 self.record_sent_stat(Some(RelayDatagramKind::TrunkForward));
@@ -1073,17 +1083,19 @@ impl RelayServer {
         // 1. Inter-relay federation control plane (neighbor auth, LSAs, HRW presence).
         if is_federation_packet(datagram) {
             let live = self.collect_live_local_clients(now);
-            self.federation.on_packet(trunk_ep, datagram, &live, now);
+            if let Some(packet) = self.federation.on_packet(trunk_ep, datagram, &live, now) {
+                self.handle_trunk_forward(trunk_ep, &packet, tx_buf, now)
+                    .await;
+            }
             self.flush_federation_io(now).await;
             return;
         }
 
         let in_kind = RelayDatagramKind::classify(datagram);
 
-        // 2. Inter-relay TRUNK_FORWARD data plane (authenticated neighbors only).
+        // A Trunk is only valid inside an authenticated neighbor envelope.
         if in_kind == Some(RelayDatagramKind::TrunkForward) {
-            self.handle_trunk_forward(trunk_ep, datagram, tx_buf, now)
-                .await;
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         }
 
@@ -1140,7 +1152,7 @@ impl RelayServer {
             }
             .report(None, tx_buf, wlen);
             if self
-                .send_trunk_bytes(route.neighbor_ep, &tx_buf[..wlen])
+                .send_trunk_data(route.neighbor_ep, &tx_buf[..wlen])
                 .await
             {
                 self.record_sent_stat(Some(RelayDatagramKind::TrunkForward));

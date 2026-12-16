@@ -20,6 +20,9 @@ class ControlKind(enum.IntEnum):
     CONTROL_LINK_STATE = 5
     CONTROL_PRESENCE = 6
     CONTROL_QUERY = 7
+    CONTROL_TRUNK = 8
+    CONTROL_TRUNK_HEAD = 9
+    CONTROL_TRUNK_TAIL = 10
 
 
 # messages

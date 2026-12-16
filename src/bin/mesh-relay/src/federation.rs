@@ -223,24 +223,41 @@ impl TrunkQuality {
     }
 }
 
+struct Secret<const N: usize>([u8; N]);
+
+impl<const N: usize> Drop for Secret<N> {
+    fn drop(&mut self) {
+        // SAFETY: this array is exclusively borrowed for its entire length.
+        unsafe { ncmesh::sys::mesh_crypto_wipe(self.0.as_mut_ptr(), N as u32) };
+    }
+}
+
 struct AuthenticatedNeighbor {
     relay_id: NodeId,
     short_id: [u8; RELAY_SHORT_ID_SIZE],
     ep: TrunkEndpoint,
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
-    tx_key: [u8; 32],
-    rx_key: [u8; 32],
-    prev_rx_key: Option<([u8; 32], u64)>,
+    tx_key: Secret<32>,
+    rx: ReceiveKey,
+    previous: Option<(ReceiveKey, u64)>,
     tx_seq: u64,
-    highest_rx_seq: u64,
-    rx_window_mask: u64,
     quality: TrunkQuality,
     last_rx_ms: u64,
     last_ping_ms: u64,
 }
 
-impl AuthenticatedNeighbor {
+struct ReceiveKey {
+    key: Secret<32>,
+    highest_rx_seq: u64,
+    rx_window_mask: u64,
+}
+
+impl ReceiveKey {
+    fn authenticates(&self, message: &[u8], tag: &[u8]) -> bool {
+        constant_time_eq(&hmac_sha384(&self.key.0, message)[..32], tag)
+    }
+
     fn accept_seq(&mut self, seq: u64) -> bool {
         if seq == 0 {
             return false;
@@ -506,7 +523,7 @@ pub struct FederationEngine {
     local_pk: PublicKey,
     local_id: NodeId,
     local_short: [u8; RELAY_SHORT_ID_SIZE],
-    cookie_secret: [u8; 32],
+    cookie_secret: Secret<32>,
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
     allowed_relay_ids: HashSet<NodeId>,
@@ -551,8 +568,8 @@ impl FederationEngine {
         let local_pk = local_seed.public_key()?;
         let local_id = local_pk.node_id();
         let local_short = local_id.short_relay_id();
-        let mut cookie_secret = [0u8; 32];
-        random_bytes(&mut cookie_secret)?;
+        let mut cookie_secret = Secret([0u8; 32]);
+        random_bytes(&mut cookie_secret.0)?;
 
         let mut relay_pks = HashMap::new();
         relay_pks.insert(local_id, local_pk);
@@ -795,7 +812,7 @@ impl FederationEngine {
         msg.extend_from_slice(&encode_endpoint(Some(ep.addr)));
         msg.extend_from_slice(sender_id.as_bytes());
         msg.extend_from_slice(init_nonce);
-        hmac_sha384(&self.cookie_secret, &msg)
+        hmac_sha384(&self.cookie_secret.0, &msg)
     }
 
     fn verify_cookie(
@@ -875,6 +892,16 @@ impl FederationEngine {
             list.retain(|p| now_ms < p.expires_ms);
         }
         self.presence_by_client.retain(|_, l| !l.is_empty());
+
+        for neighbor in self.neighbors.values_mut() {
+            if neighbor
+                .previous
+                .as_ref()
+                .is_some_and(|(_, expiry)| now_ms >= *expiry)
+            {
+                neighbor.previous = None;
+            }
+        }
 
         // Expire dead neighbors and old LSAs.
         let mut topology_changed = false;
@@ -1425,8 +1452,8 @@ impl FederationEngine {
         ep: TrunkEndpoint,
         adv_udp: Option<SocketAddr>,
         adv_tcp: Option<SocketAddr>,
-        tx_key: [u8; 32],
-        rx_key: [u8; 32],
+        tx_key: Secret<32>,
+        rx_key: Secret<32>,
         init_rtt_ms: u32,
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
@@ -1447,7 +1474,7 @@ impl FederationEngine {
                 self.neighbors.insert(relay_id, old);
                 return;
             }
-            Some((old.rx_key, now_ms.saturating_add(10_000)))
+            Some((old.rx, now_ms.saturating_add(10_000)))
         } else {
             None
         };
@@ -1462,11 +1489,13 @@ impl FederationEngine {
                 adv_udp,
                 adv_tcp,
                 tx_key,
-                rx_key,
-                prev_rx_key: prev_rx,
+                rx: ReceiveKey {
+                    key: rx_key,
+                    highest_rx_seq: 0,
+                    rx_window_mask: 0,
+                },
+                previous: prev_rx,
                 tx_seq: 1,
-                highest_rx_seq: 0,
-                rx_window_mask: 0,
                 quality: TrunkQuality::new(init_rtt_ms),
                 last_rx_ms: now_ms,
                 last_ping_ms: now_ms,
@@ -1528,7 +1557,7 @@ impl FederationEngine {
             body,
         }
         .encode();
-        let mac = hmac_sha384(&n.tx_key, &message);
+        let mac = hmac_sha384(&n.tx_key.0, &message);
         let frame = pb::Authenticated {
             message: &message,
             mac: &mac[..32],
@@ -1569,27 +1598,29 @@ impl FederationEngine {
         let wire_tag = frame.mac;
         let body = message.body;
         let mac_in = frame.message;
-        let authed = {
+        {
             let Some(n) = self.neighbors.get_mut(&neighbor_id) else {
                 return;
             };
             if message.source != n.short_id {
                 return;
             }
-            let cur_mac = hmac_sha384(&n.rx_key, mac_in);
-            let ok_cur = constant_time_eq(&cur_mac[..32], wire_tag);
-            let ok_prev = !ok_cur
-                && n.prev_rx_key.is_some_and(|(pk, exp)| {
-                    now_ms < exp && constant_time_eq(&hmac_sha384(&pk, mac_in)[..32], wire_tag)
-                });
-            if !(ok_cur || ok_prev) || !n.accept_seq(seq) {
+            // Select the authenticating generation before changing any
+            // replay state. A duplicate never falls through to another key.
+            let rx = if n.rx.authenticates(mac_in, wire_tag) {
+                &mut n.rx
+            } else if let Some((old, expiry)) = &mut n.previous
+                && now_ms < *expiry
+                && old.authenticates(mac_in, wire_tag)
+            {
+                old
+            } else {
+                return;
+            };
+            if !rx.accept_seq(seq) {
                 return;
             }
             n.last_rx_ms = now_ms;
-            true
-        };
-        if !authed {
-            return;
         }
 
         match inner_kind {
@@ -2323,22 +2354,21 @@ fn derive_trunk_keys(
     resp_id: &NodeId,
     init_nonce: &[u8; 16],
     resp_nonce: &[u8; 16],
-) -> ([u8; 32], [u8; 32]) {
+) -> (Secret<32>, Secret<32>) {
     let mut ctx = Vec::with_capacity(TRUNK_KEYS.len() + 2 * 48 + 2 * 16);
     ctx.extend_from_slice(TRUNK_KEYS);
     ctx.extend_from_slice(init_id.as_bytes());
     ctx.extend_from_slice(resp_id.as_bytes());
     ctx.extend_from_slice(init_nonce);
     ctx.extend_from_slice(resp_nonce);
-    let prk = hmac_sha384(ss, &ctx);
-
-    let k_i2r_full = hmac_sha384(&prk, b"init-to-resp");
-    let k_r2i_full = hmac_sha384(&prk, b"resp-to-init");
-    let mut k_i2r = [0u8; 32];
-    let mut k_r2i = [0u8; 32];
-    k_i2r.copy_from_slice(&k_i2r_full[..32]);
-    k_r2i.copy_from_slice(&k_r2i_full[..32]);
-    (k_i2r, k_r2i)
+    let prk = Secret(hmac_sha384(ss, &ctx));
+    let expand = |label: &[u8]| {
+        let full = Secret(hmac_sha384(&prk.0, label));
+        let mut key = Secret([0; 32]);
+        key.0.copy_from_slice(&full.0[..32]);
+        key
+    };
+    (expand(b"init-to-resp"), expand(b"resp-to-init"))
 }
 
 #[cfg(test)]
@@ -2366,6 +2396,80 @@ mod routing_tests {
         assert_eq!(table.by_target[&(relay, 1)], replacement.vcid);
         table.prune(2 * BRIDGE_TTL_MS);
         assert!(table.by_vcid.is_empty() && table.by_target.is_empty());
+    }
+
+    #[test]
+    fn rekey_preserves_old_duplicates_and_independent_progress() {
+        let mut receiver = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let mut sender = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let ep = TrunkEndpoint {
+            addr: "127.0.0.1:42".parse().unwrap(),
+            is_tcp: false,
+        };
+        let install = |a: &mut FederationEngine, b: &FederationEngine, key, now| {
+            a.install_neighbor(
+                b.local_id,
+                b.local_pk,
+                ep,
+                None,
+                None,
+                Secret([key; 32]),
+                Secret([key; 32]),
+                1,
+                &[],
+                now,
+            );
+            a.drain_outbox();
+        };
+        let receiver_id = receiver.local_id;
+        let ping = |a: &mut FederationEngine, seq| {
+            a.neighbors.get_mut(&receiver_id).unwrap().tx_seq = seq;
+            a.send_mac_frame_to_neighbor(
+                receiver_id,
+                INNER_PING,
+                &pb::Ping { sent_ms: 1 }.encode(),
+            );
+            a.drain_outbox().pop().unwrap().payload
+        };
+        let receive = |b: &mut FederationEngine, frame: &[u8], now| {
+            b.on_mac_frame(ep, frame, &[], now);
+            b.drain_outbox().len()
+        };
+        install(&mut sender, &receiver, 1, 0);
+        install(&mut receiver, &sender, 1, 0);
+        let consumed = ping(&mut sender, 99);
+        let delayed = ping(&mut sender, 100);
+        let stale = ping(&mut sender, 101);
+        assert_eq!(receive(&mut receiver, &consumed, 1), 1);
+        install(&mut sender, &receiver, 2, 2);
+        install(&mut receiver, &sender, 2, 2);
+        assert_eq!(receive(&mut receiver, &consumed, 3), 0);
+        assert_eq!(receive(&mut receiver, &delayed, 4), 1);
+        assert_eq!(receive(&mut receiver, &delayed, 5), 0);
+        for seq in 1..=3 {
+            assert_eq!(receive(&mut receiver, &ping(&mut sender, seq), 6), 1);
+        }
+        assert_eq!(receive(&mut receiver, &stale, 10_002), 0);
+        receiver.on_tick(&[], 10_002);
+        assert!(receiver.neighbors[&sender.local_id].previous.is_none());
     }
 
     #[test]

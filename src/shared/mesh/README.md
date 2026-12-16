@@ -236,9 +236,15 @@ record number and applies the session's rules in one step.
 `make prove` for the core and `make prove-protobuf` at the workspace root
 for Gremlin’s reader obligations and available writer contracts. Gremlin
 omits writer contracts for some nested messages, including the general
-Packet writer. The C Bind and Forward encoders use the child writer and
+Packet writer. The C Bind, Forward and Trunk encoders use the child writer and
 Gremlin length prefixes to build a single-child Packet. Tests compare their
 bytes with the general writer.
+
+Run `make prove-trunk` to check Trunk encoding, decoding and the transit
+step, plus the C wrappers for Control and Authenticated. The wrapper
+contracts rely on Rust supplying live input slices and a separate output
+allocation. The relay authenticates each hop in Rust. Trunk packets over
+1,120 bytes travel in two authenticated pieces within the 1,200-byte MTU.
 
 Run `make prove-relay-reports` for a narrower check of the C code around
 relay reports. It covers the packet readers, Bind and Forward framing,
@@ -337,6 +343,11 @@ hijack negative-control witness when mutual two-way adjacency checks are
 omitted), signed client-presence home-relay authenticity, strict `hop_ttl`
 transit decrement and termination, and end-to-end R1 authentication and
 forward secrecy across compromised multi-hop relays.
+
+`proofs/trunk.spthy` models a receive slot in two key generations. It
+checks hop authentication under an explicit key reveal rule, acceptance
+at most once per slot, and a trace that uses the same sequence number
+under each key. The model abstracts the bitmap, expiry and reassembly.
 
 `proofs/observations.spthy` starts with established, independent inbound
 session keys. An attacker can read the connection diagnostics and compromise

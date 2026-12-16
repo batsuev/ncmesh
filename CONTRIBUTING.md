@@ -41,6 +41,8 @@ assumptions. To check just the three C path scoring functions, run
 `make -C src/shared/mesh smoke WP_FCT=mesh_path_loss_update,mesh_path_score_ms,mesh_path_wins`.
 Run `make -C src/shared/mesh prove-relay-reports` for the scoped C checks on
 relay reports, including the packet readers and Bind and Forward encoders.
+Run `make -C src/shared/mesh prove-trunk` for the hop envelopes, Trunk
+framing and transit step.
 For changes to the protocol models, run
 `make -C src/shared/mesh symbolic`. The [core guide](src/shared/mesh/README.md#running-the-checks)
 lists the proof tools and expected runtimes. These jobs run separately from

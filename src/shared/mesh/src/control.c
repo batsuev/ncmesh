@@ -276,6 +276,12 @@ bool mesh_pb_read_Authenticated(struct RawAuthenticated *dst,const uint8_t *src,
     return true;
 }
 /*@ requires \valid_read(src);
+    requires src->source.len == 0 || \valid_read(src->source.data + (0 .. src->source.len - 1));
+    requires dst == \null || cap == 0 || src->source.len == 0 ||
+             \separated(dst + (0 .. cap - 1), src->source.data + (0 .. src->source.len - 1));
+    requires src->body.len == 0 || \valid_read(src->body.data + (0 .. src->body.len - 1));
+    requires dst == \null || cap == 0 || src->body.len == 0 ||
+             \separated(dst + (0 .. cap - 1), src->body.data + (0 .. src->body.len - 1));
     requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
 size_t mesh_pb_write_Control(struct RawControl *src,uint8_t *dst,size_t cap) {
     wire_Control m={0};
@@ -283,6 +289,8 @@ size_t mesh_pb_write_Control(struct RawControl *src,uint8_t *dst,size_t cap) {
     m.source=src->source;
     m.sequence=src->sequence;
     m.body=src->body;
+    if (m.source.len > PTRDIFF_MAX - 64 ||
+        m.body.len > PTRDIFF_MAX - 64 - m.source.len) return 0;
     size_t n=wire_Control_size(&m);
     if(dst==NULL || n>cap) return n;
     return wire_Control_encode_at(&m,dst,0);

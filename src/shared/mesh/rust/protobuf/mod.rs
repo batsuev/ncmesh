@@ -165,6 +165,43 @@ mod tests {
     }
 
     #[test]
+    fn trunk_child_writer_matches_general_packet_and_borrows_the_payload() {
+        let probe = probe_packet();
+        for slot in [0, 127, 128, 16_383, 16_384, u16::MAX] {
+            let hdr = crate::RelayTrunkHeader {
+                hop_ttl: 3,
+                src_relay: [1; 8],
+                dst_relay: [2; 8],
+                src_slot: slot,
+                dst_slot: slot,
+            };
+            let mut out = [0; crate::UDP_CAP];
+            let n = crate::relay_trunk_encode(&hdr, &probe, &mut out).unwrap();
+            let mut generic = Trunk {
+                ttl: 3,
+                source: &hdr.src_relay,
+                destination: &hdr.dst_relay,
+                source_slot: slot.into(),
+                destination_slot: slot.into(),
+                inner: &probe,
+                ..Default::default()
+            };
+            assert_eq!(generic.encode(), &out[..n]);
+            let (decoded, inner) = crate::relay_trunk_decode(&out[..n]).unwrap();
+            assert_eq!(decoded, hdr);
+            assert_eq!(
+                inner.as_ptr(),
+                Trunk::read(&out[..n]).unwrap().inner.as_ptr()
+            );
+            generic.source = &[];
+            assert!(crate::relay_trunk_decode(&generic.encode()).is_err());
+            generic.source = &hdr.src_relay;
+            generic.inner = &[];
+            assert!(crate::relay_trunk_decode(&generic.encode()).is_err());
+        }
+    }
+
+    #[test]
     fn forward_borrows_inner_and_rejects_out_of_range_fields() {
         let probe = probe_packet();
         let mut f = Forward {

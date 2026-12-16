@@ -60,7 +60,7 @@ for typ, (field, tag) in packets.items():
     # These relay proofs need the bounds and frame of a single child.
     # Gremlin supplies them on the child writer, but the general Packet
     # writer can visit every payload. Derive the envelope from Packet here.
-    if typ in ("Bind", "Forward"):
+    if typ in ("Bind", "Forward", "Trunk"):
         h.append(rf"""/*@ requires wire_{typ}_valid(m);
     requires wire_{typ}_tsize(m) <= 0x7fffffffffffffff;
     requires \valid(out + (0 .. cap - 1));
@@ -145,8 +145,16 @@ for name, body in re.findall(r"message\s+(\w+)\s*\{([^{}]*)\}", schema):
         {encode}
             let mut raw={raw} {{""")
     # Rust supplies a live Raw value. The size query has no output buffer.
-    c.append(r"""/*@ requires \valid_read(src);
-    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */""")
+    c.append(r"/*@ requires \valid_read(src);")
+    if name == "Control":
+        # The hop writer borrows two Rust slices. They can alias each
+        # other, but the output Vec is a separate allocation.
+        for key in ("source", "body"):
+            span = f"src->{key}"
+            c.append(rf"""    requires {span}.len == 0 || \valid_read({span}.data + (0 .. {span}.len - 1));
+    requires dst == \null || cap == 0 || {span}.len == 0 ||
+             \separated(dst + (0 .. cap - 1), {span}.data + (0 .. {span}.len - 1));""")
+    c.append(r"    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */")
     c.append(f"size_t {enc}(struct {raw} *src,uint8_t *dst,size_t cap) {{\n    wire_{name} m={{0}};")
     for k, (_, rt, _) in fields.items():
         if rt == "Spans":
@@ -156,6 +164,11 @@ for name, body in re.findall(r"message\s+(\w+)\s*\{([^{}]*)\}", schema):
             c.append(f"    m.{k}=src->{k};")
             conv = ".into()" if rt == "Span" else ""
             rust.append(f"                {k}: self.{k}{conv},")
+    if name == "Control":
+        # Leave room for tags, enum, sequence and length varints before
+        # invoking Gremlin's size calculation.
+        c.append("""    if (m.source.len > PTRDIFF_MAX - 64 ||
+        m.body.len > PTRDIFF_MAX - 64 - m.source.len) return 0;""")
     if name in packets:
         field, _ = packets[name]
         c.append(f"    wire_Packet p={{.{field}=&m}};")

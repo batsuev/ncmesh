@@ -37,7 +37,7 @@ WP_PAR ?= 6
 WP_FCT ?=
 WP_EXTRA ?=
 
-.PHONY: all lib awslc test test-asan demo prove smoke prove-relay-reports symbolic clean
+.PHONY: all lib awslc test test-asan demo prove smoke prove-relay-reports prove-trunk symbolic clean
 
 all: lib
 
@@ -144,6 +144,15 @@ space := $(subst ,, )
 prove-relay-reports:
 	$(MAKE) prove WP_FCT="$(subst $(space),$(comma),$(strip $(report_functions)))" \
 	    WP_EXTRA="-wp-smoke-tests -wp-split-conj -wp-report-json $(BUILD)/relay-reports.json"
+
+# Prove the hop envelope and the exact single-child Trunk framing.
+trunk_functions = packet_read_Trunk packet_write_Trunk mesh_relay_trunk_encode \
+    mesh_relay_trunk_decode mesh_relay_trunk_step mesh_pb_read_Authenticated \
+    mesh_pb_write_Authenticated mesh_pb_read_Control mesh_pb_write_Control packet_read_Authenticated
+
+prove-trunk:
+	$(MAKE) prove WP_FCT="$(subst $(space),$(comma),$(strip $(trunk_functions)))" \
+	    WP_EXTRA="-wp-smoke-tests -wp-split-conj"
 
 # Needs tamarin-prover 1.12 and maude 3.5 on PATH. A lemma that is falsified
 # or left unfinished fails the build.

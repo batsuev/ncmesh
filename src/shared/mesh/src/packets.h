@@ -247,11 +247,27 @@ static inline bool packet_read_Trunk(wire_Trunk_reader *r, const uint8_t *d, siz
         p._has.trunk && packet_single(&p, p.trunk, PACKET_TRUNK) &&
         wire_Packet_reader_get_trunk(&p,r) == GREMLIN_OK;
 }
+/*@ requires wire_Trunk_valid(m);
+    requires wire_Trunk_tsize(m) <= 0x7fffffffffffffff;
+    requires \valid(out + (0 .. cap - 1));
+    requires wire_Trunk_bufsep(m, out, 0, cap - 1);
+    assigns m->_size, out[0 .. cap - 1];
+    ensures \result <= cap && \result <= MESH_UDP_CAP;
+    ensures \result > 0 ==> m->_size == \old(wire_Trunk_tsize(m)) &&
+            \result == m->_size + varint_size(PACKET_TRUNK * 8 + 2) + varint_size(m->_size);
+    ensures \result > 0 ==> \forall integer k; 0 <= k < varint_size(PACKET_TRUNK * 8 + 2) ==>
+            out[k] == (uint8_t)varint_byte(PACKET_TRUNK * 8 + 2, k);
+    ensures \result > 0 ==> \forall integer k; 0 <= k < varint_size(m->_size) ==>
+            out[varint_size(PACKET_TRUNK * 8 + 2) + k] == (uint8_t)varint_byte(m->_size, k); */
 static inline uint32_t packet_write_Trunk(wire_Trunk *m, uint8_t *out, size_t cap)
 {
-    wire_Packet p = {.trunk = m};
-    size_t n = wire_Packet_size(&p);
-    return n <= cap && n <= MESH_UDP_CAP ? (uint32_t)wire_Packet_encode_at(&p,out,0) : 0;
+    size_t len = wire_Trunk_size(m);
+    if (len > MESH_UDP_CAP) return 0;
+    size_t n = packet_size(len, PACKET_TRUNK);
+    if (n > cap || n > MESH_UDP_CAP) return 0;
+    size_t off = gremlin_varint32_encode_at(out, 0, PACKET_TRUNK * 8u + GREMLIN_WIRE_LEN_PREFIX);
+    off = gremlin_varint32_encode_at(out, off, (uint32_t)len);
+    return (uint32_t)wire_Trunk_encode_at(m, out, off);
 }
 #define PACKET_ENROLL_PROBE 21u
 /*@ requires \valid(r);

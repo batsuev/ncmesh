@@ -396,12 +396,15 @@ mesh_status mesh_relay_trunk_decode(const uint8_t *d, uint32_t len, mesh_relay_t
                                     uint32_t *inner_off)
 {
     wire_Trunk_reader r;
-    if (len > MESH_UDP_CAP || !packet_read_Trunk(&r, d, len) || !r.ttl ||
-        r.ttl > MESH_RELAY_MAX_HOPS || r.source.len != 8 || r.destination.len != 8 ||
+    if (len > MESH_UDP_CAP || !packet_read_Trunk(&r, d, len) ||
+        !r._has.source || !r._has.destination || !r._has.inner ||
+        !r.ttl || r.ttl > MESH_RELAY_MAX_HOPS ||
+        r.source.len != 8 || r.destination.len != 8 ||
         r.source_slot > UINT16_MAX || r.destination_slot > UINT16_MAX ||
-        mesh_is_zero(r.source.data, 8) || mesh_is_zero(r.destination.data, 8) ||
+        r.inner.len > MESH_RELAY_TRUNK_MAX_INNER)
+        return MESH_REJECT;
+    if (mesh_is_zero(r.source.data, 8) || mesh_is_zero(r.destination.data, 8) ||
         pb_equal(r.source, r.destination.data, 8) ||
-        r.inner.len > MESH_RELAY_TRUNK_MAX_INNER ||
         !valid_inner(r.inner.data, (uint32_t)r.inner.len))
         return MESH_REJECT;
     hdr->hop_ttl = (uint8_t)r.ttl;

@@ -354,7 +354,29 @@ impl TcpPerIpLimiter {
     }
 }
 
-fn spawn_tcp_client_worker(
+// Own both halves in the connection task. Selecting between whole loops
+// avoids cancelling a partial frame whenever the other side makes progress.
+async fn write_tcp_packets(
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    out_rx: &mut mpsc::Receiver<Box<[u8]>>,
+) -> io::Result<()> {
+    use tokio::io::{AsyncWriteExt, BufWriter};
+    let mut writer = BufWriter::with_capacity(32 * 1024, writer);
+    while let Some(first) = out_rx.recv().await {
+        tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
+            write_relay_tcp_frame(&mut writer, &first).await?;
+            for _ in 0..31 {
+                let Ok(more) = out_rx.try_recv() else { break };
+                write_relay_tcp_frame(&mut writer, &more).await?;
+            }
+            writer.flush().await
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+async fn tcp_client_worker(
     tcp_idx: usize,
     stream: TcpStream,
     peer_addr: SocketAddr,
@@ -363,50 +385,30 @@ fn spawn_tcp_client_worker(
     permit: tokio::sync::OwnedSemaphorePermit,
     ev_tx: mpsc::Sender<InboundEvent>,
 ) {
-    use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+    use tokio::io::BufReader;
 
     let peer_canon = canonicalize_socket_addr(peer_addr);
     let _ = stream.set_nodelay(true);
     let (raw_reader, raw_writer) = stream.into_split();
     let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
-    let mut writer = BufWriter::with_capacity(32 * 1024, raw_writer);
     let (out_tx, mut out_rx) = mpsc::channel::<Box<[u8]>>(TCP_CLIENT_TX_QUEUE);
 
-    tokio::spawn(async move {
-        let _ip_permit = ip_permit;
-        let _permit = permit;
-        if ev_tx
-            .send(InboundEvent::TcpConnected {
-                tcp_idx,
-                peer_addr: peer_canon,
-                conn_id,
-                tx: out_tx,
-            })
-            .await
-            .is_err()
-        {
-            return;
-        }
+    let _ip_permit = ip_permit;
+    let _permit = permit;
+    if ev_tx
+        .send(InboundEvent::TcpConnected {
+            tcp_idx,
+            peer_addr: peer_canon,
+            conn_id,
+            tx: out_tx,
+        })
+        .await
+        .is_err()
+    {
+        return;
+    }
 
-        let writer_task = tokio::spawn(async move {
-            while let Some(first) = out_rx.recv().await {
-                let batch_res = tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
-                    write_relay_tcp_frame(&mut writer, &first).await?;
-                    for _ in 0..31 {
-                        let Ok(more) = out_rx.try_recv() else {
-                            break;
-                        };
-                        write_relay_tcp_frame(&mut writer, &more).await?;
-                    }
-                    writer.flush().await
-                })
-                .await;
-                if !matches!(batch_res, Ok(Ok(()))) {
-                    break;
-                }
-            }
-        });
-
+    let read_packets = async {
         let mut buf = [0u8; UDP_CAP];
         while let Ok(Ok(Some(len))) = tokio::time::timeout(
             RELAY_TCP_IDLE_TIMEOUT,
@@ -427,16 +429,18 @@ fn spawn_tcp_client_worker(
                 break;
             }
         }
-
-        writer_task.abort();
-        let _ = ev_tx
-            .send(InboundEvent::TcpDisconnected {
-                tcp_idx,
-                peer_addr: peer_canon,
-                conn_id,
-            })
-            .await;
-    });
+    };
+    tokio::select! {
+        _ = read_packets => {},
+        _ = write_tcp_packets(raw_writer, &mut out_rx) => {},
+    }
+    let _ = ev_tx
+        .send(InboundEvent::TcpDisconnected {
+            tcp_idx,
+            peer_addr: peer_canon,
+            conn_id,
+        })
+        .await;
 }
 
 fn spawn_outbound_tcp_trunk(
@@ -444,7 +448,7 @@ fn spawn_outbound_tcp_trunk(
     mut out_rx: mpsc::Receiver<Box<[u8]>>,
     in_tx: mpsc::Sender<OutboundTcpFrame>,
 ) -> tokio::task::JoinHandle<()> {
-    use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+    use tokio::io::BufReader;
 
     let peer_canon = canonicalize_socket_addr(peer_addr);
     tokio::spawn(async move {
@@ -471,11 +475,8 @@ fn spawn_outbound_tcp_trunk(
             let _ = stream.set_nodelay(true);
             let (raw_reader, raw_writer) = stream.into_split();
             let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
-            let mut writer = BufWriter::with_capacity(32 * 1024, raw_writer);
 
-            let (dead_tx, mut dead_rx) = tokio::sync::oneshot::channel::<()>();
-            let in_tx_c = in_tx.clone();
-            let reader_task = tokio::spawn(async move {
+            let read_packets = async {
                 let mut rx_buf = [0u8; UDP_CAP];
                 while let Ok(Ok(Some(len))) = tokio::time::timeout(
                     RELAY_TCP_IDLE_TIMEOUT,
@@ -483,7 +484,7 @@ fn spawn_outbound_tcp_trunk(
                 )
                 .await
                 {
-                    if in_tx_c
+                    if in_tx
                         .send(OutboundTcpFrame {
                             peer_addr: peer_canon,
                             len,
@@ -495,38 +496,12 @@ fn spawn_outbound_tcp_trunk(
                         return true;
                     }
                 }
-                let _ = dead_tx.send(());
                 false
-            });
-
-            let mut shutdown_all = false;
-            loop {
-                tokio::select! {
-                    _ = &mut dead_rx => {
-                        break;
-                    }
-                    maybe_pkt = out_rx.recv() => {
-                        let Some(first) = maybe_pkt else {
-                            shutdown_all = true;
-                            break;
-                        };
-                        let write_ok = tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
-                            write_relay_tcp_frame(&mut writer, &first).await?;
-                            for _ in 0..31 {
-                                let Ok(more) = out_rx.try_recv() else {
-                                    break;
-                                };
-                                write_relay_tcp_frame(&mut writer, &more).await?;
-                            }
-                            writer.flush().await
-                        }).await;
-                        if !matches!(write_ok, Ok(Ok(()))) {
-                            break;
-                        }
-                    }
-                }
-            }
-            reader_task.abort();
+            };
+            let shutdown_all = tokio::select! {
+                closed = read_packets => closed,
+                result = write_tcp_packets(raw_writer, &mut out_rx) => result.is_ok(),
+            };
             if shutdown_all {
                 return;
             }
@@ -1446,6 +1421,7 @@ impl RelayServer {
                 }));
             }
 
+            let mut acceptors = tokio::task::JoinSet::new();
             let tcp_sem = Arc::new(Semaphore::new(MAX_TCP_RELAY_CONNECTIONS));
             let tcp_ip_limiter = TcpPerIpLimiter::new(self.config.per_ip);
             let next_conn_id = Arc::new(AtomicU64::new(1));
@@ -1456,9 +1432,15 @@ impl RelayServer {
                     let ip_lim = Arc::clone(&tcp_ip_limiter);
                     let id_gen = Arc::clone(&next_conn_id);
                     let stats_ref = Arc::clone(&self.stats);
-                    tasks.push(tokio::spawn(async move {
+                    acceptors.spawn(async move {
+                        let mut workers = tokio::task::JoinSet::new();
                         loop {
-                            match listener.accept().await {
+                            let accepted = tokio::select! {
+                                _ = sender.closed() => break,
+                                Some(_) = workers.join_next(), if !workers.is_empty() => continue,
+                                result = listener.accept() => result,
+                            };
+                            match accepted {
                                 Ok((stream, peer_addr)) => {
                                     let Some(ip_permit) = ip_lim.try_acquire(peer_addr) else {
                                         stats_ref.rejected.fetch_add(1, Ordering::Relaxed);
@@ -1470,7 +1452,7 @@ impl RelayServer {
                                     match Arc::clone(&sem).try_acquire_owned() {
                                         Ok(permit) => {
                                             let conn_id = id_gen.fetch_add(1, Ordering::Relaxed);
-                                            spawn_tcp_client_worker(
+                                            workers.spawn(tcp_client_worker(
                                                 tcp_idx,
                                                 stream,
                                                 peer_addr,
@@ -1478,7 +1460,7 @@ impl RelayServer {
                                                 ip_permit,
                                                 permit,
                                                 sender.clone(),
-                                            );
+                                            ));
                                         }
                                         Err(_) => {
                                             stats_ref.rejected.fetch_add(1, Ordering::Relaxed);
@@ -1490,10 +1472,15 @@ impl RelayServer {
                                 }
                                 Err(err) => {
                                     warn!("TCP accept error on listener {tcp_idx}: {err}");
+                                    tokio::select! {
+                                        _ = sender.closed() => break,
+                                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                    }
                                 }
                             }
                         }
-                    }));
+                        workers.shutdown().await;
+                    });
                 }
             }
             drop(ev_tx);
@@ -1561,16 +1548,134 @@ impl RelayServer {
                     }
                 }
             }
+            ev_rx.close();
             for task in tasks {
                 task.abort();
+                let _ = task.await;
             }
+            while acceptors.join_next().await.is_some() {}
+            self.tcp_clients.clear();
+            self.stats.active_tcp_conns.store(0, Ordering::Relaxed);
         }
 
         for (_, conn) in self.outbound_tcp_trunks.drain() {
             conn.task.abort();
+            let _ = conn.task.await;
         }
         self.log_periodic_stats();
         info!("mesh-relay shutting down cleanly");
         Ok(self.stats.snapshot())
+    }
+}
+
+#[cfg(test)]
+mod tcp_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn writer_error_closes_reader_and_releases_permits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (srv, addr) = listener.accept().await.unwrap();
+        let sem = Arc::new(Semaphore::new(1));
+        let lim = TcpPerIpLimiter::new(1);
+        let (tx, mut rx) = mpsc::channel(10);
+        let worker = tokio::spawn(tcp_client_worker(
+            0,
+            srv,
+            addr,
+            1,
+            lim.try_acquire(addr).unwrap(),
+            sem.clone().try_acquire_owned().unwrap(),
+            tx,
+        ));
+        let Some(InboundEvent::TcpConnected { tx: out, .. }) = rx.recv().await else {
+            panic!()
+        };
+        // Exercise the write-error path deterministically with a short frame.
+        out.send(vec![0; 1].into_boxed_slice()).await.unwrap();
+        timeout(Duration::from_millis(500), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(InboundEvent::TcpDisconnected { .. })
+        ));
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(sem.available_permits(), 1);
+        assert!(lim.try_acquire(addr).is_some());
+    }
+
+    #[tokio::test]
+    async fn connector_abort_drops_the_reader() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = mpsc::channel(10);
+        let (otx, mut orx) = mpsc::channel(10);
+        let task = spawn_outbound_tcp_trunk(l.local_addr().unwrap(), rx, otx);
+        let (mut client, _) = l.accept().await.unwrap();
+        tx.send(vec![1; 5].into_boxed_slice()).await.unwrap();
+        let mut buf = [0; UDP_CAP];
+        assert_eq!(
+            timeout(
+                Duration::from_secs(2),
+                read_relay_tcp_frame(&mut client, &mut buf)
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            Some(5)
+        );
+        task.abort();
+        let _ = task.await;
+        assert!(
+            timeout(Duration::from_millis(500), orx.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_shutdown_joins_idle_clients() {
+        let server = RelayServer::bind(RelayConfig {
+            listen_addrs: Vec::new(),
+            tcp_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addr = server.tcp_local_addrs()[0];
+        let stats = server.stats();
+        let (stop, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run(async {
+            let _ = rx.await;
+        }));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while stats.active_tcp_conns.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(()).unwrap();
+        let snapshot = timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.active_tcp_conns, 0);
+        assert_eq!(
+            timeout(Duration::from_millis(500), client.read(&mut [0; 1]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
     }
 }

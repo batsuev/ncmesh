@@ -1181,7 +1181,8 @@ fn is_valid_hint_addr(addr: SocketAddr, allow_loopback: bool) -> bool {
     true
 }
 
-fn is_valid_relay_hint_addr(addr: SocketAddr, route_ip: Option<IpAddr>) -> bool {
+/// Check a learned relay address against the network scope of its source.
+pub fn is_valid_relay_hint_addr(addr: SocketAddr, route_ip: Option<IpAddr>) -> bool {
     let allow_loopback = route_ip.is_some_and(|ip| ip.is_loopback());
     if !is_valid_hint_addr(addr, allow_loopback) {
         return false;

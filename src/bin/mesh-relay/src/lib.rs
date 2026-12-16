@@ -753,6 +753,9 @@ impl RelayServer {
                 let boxed: Box<[u8]> = payload.into();
                 return client.tx.try_send(boxed).is_ok();
             }
+            if !self.federation.wants_tcp(dst_canon) {
+                return false;
+            }
             self.ensure_outbound_tcp_connector(dst_canon);
             if let Some(out_conn) = self.outbound_tcp_trunks.get(&dst_canon) {
                 let boxed: Box<[u8]> = payload.into();
@@ -1254,11 +1257,22 @@ impl RelayServer {
     async fn on_federation_tick(&mut self) {
         let now = self.now_ms();
         self.bridges.prune(now);
-        let live = self.collect_live_local_clients(now);
+        let live = if self.federation.active_neighbor_count() == 0 {
+            Vec::new()
+        } else {
+            self.collect_live_local_clients(now)
+        };
         self.federation.on_tick(&live, now);
         self.trunk_budgets
             .retain(|id, _| self.federation.has_neighbor(id));
         self.flush_federation_io(now).await;
+        self.outbound_tcp_trunks.retain(|addr, conn| {
+            if self.federation.wants_tcp(*addr) {
+                return true;
+            }
+            conn.task.abort();
+            false
+        });
     }
 
     fn log_periodic_stats(&self) {
@@ -1345,13 +1359,7 @@ impl RelayServer {
             let sock = Arc::clone(&self.sockets[0].socket);
             let mut rx_buf = [0u8; UDP_CAP + 1];
             loop {
-                let has_fed_activity = !self.config.peer_hosts.is_empty()
-                    || !self.config.peer_relays.is_empty()
-                    || self.federation.active_neighbor_count() > 0
-                    || !self.pending_bind_lookups.is_empty()
-                    || !self.outbound_tcp_trunks.is_empty();
                 tokio::select! {
-                    biased;
                     _ = &mut shutdown => {
                         break;
                     }
@@ -1380,7 +1388,7 @@ impl RelayServer {
                     changed = self.dns.refresh() => {
                         if changed { self.refresh_seeds().await; }
                     }
-                    _ = fed_ticker.tick(), if has_fed_activity => {
+                    _ = fed_ticker.tick() => {
                         self.on_federation_tick().await;
                     }
                     _ = stats_ticker.tick(), if stats_enabled => {
@@ -1472,7 +1480,6 @@ impl RelayServer {
 
             loop {
                 tokio::select! {
-                    biased;
                     _ = &mut shutdown => {
                         break;
                     }

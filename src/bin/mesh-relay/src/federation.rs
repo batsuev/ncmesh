@@ -506,6 +506,7 @@ struct DiscoveredRelayTarget {
     is_static: bool,
     udp_failures: u32,
     last_dial_ms: u64,
+    failed_dials: u8,
 }
 
 pub struct PendingBindLookup {
@@ -632,6 +633,7 @@ impl FederationEngine {
                     is_static: true,
                     udp_failures: 0,
                     last_dial_ms: 0,
+                    failed_dials: 0,
                 });
                 if is_tcp {
                     t.tcp_addr = Some(addr);
@@ -744,6 +746,10 @@ impl FederationEngine {
 
     pub fn drain_outbox(&mut self) -> Vec<OutboundTrunkPacket> {
         std::mem::take(&mut self.outbox)
+    }
+
+    pub(crate) fn wants_tcp(&self, addr: SocketAddr) -> bool {
+        self.targets.values().any(|t| t.tcp_addr == Some(addr))
     }
 
     pub fn drain_needed_tcp_connectors(&mut self) -> Vec<SocketAddr> {
@@ -946,9 +952,21 @@ impl FederationEngine {
                     is_tcp: true,
                 })
             });
-            if connected
-                || (last_dial != 0 && now_ms.saturating_sub(last_dial) < DIAL_RETRY_INTERVAL_MS)
-            {
+            if connected {
+                self.targets.get_mut(&key).unwrap().failed_dials = 0;
+                continue;
+            }
+            if last_dial != 0 && now_ms.saturating_sub(last_dial) < DIAL_RETRY_INTERVAL_MS {
+                continue;
+            }
+            let target = &self.targets[&key];
+            if !target.is_static && target.failed_dials >= 8 {
+                self.targets.remove(&key);
+                for (is_tcp, addr) in [(false, udp_opt), (true, tcp_opt)] {
+                    if let Some(addr) = addr {
+                        self.outbound_hs.remove(&TrunkEndpoint { addr, is_tcp });
+                    }
+                }
                 continue;
             }
             let prefer_tcp = udp_opt.is_none() || (tcp_opt.is_some() && udp_fails >= 2);
@@ -966,6 +984,7 @@ impl FederationEngine {
             if let Some(ep) = chosen {
                 if let Some(t) = self.targets.get_mut(&key) {
                     t.last_dial_ms = now_ms;
+                    t.failed_dials = t.failed_dials.saturating_add(1);
                     if !ep.is_tcp {
                         t.udp_failures = t.udp_failures.saturating_add(1);
                     } else if !self.newly_needed_tcp_peers.contains(&ep.addr) {
@@ -1639,7 +1658,7 @@ impl FederationEngine {
                     n.quality.pong(sent_ms, now_ms);
                 }
             }
-            INNER_GOSSIP_RELAYS => self.on_gossip_relays(body),
+            INNER_GOSSIP_RELAYS => self.on_gossip_relays(ep, body),
             INNER_PK_CHUNK => self.on_pk_chunk(neighbor_id, body, now_ms),
             INNER_LSA_CHUNK => self.on_signed_blob_chunk(
                 neighbor_id,
@@ -1715,7 +1734,7 @@ impl FederationEngine {
         }
     }
 
-    fn on_gossip_relays(&mut self, body: &[u8]) {
+    fn on_gossip_relays(&mut self, source: TrunkEndpoint, body: &[u8]) {
         if !self.enable_gossip || body.is_empty() {
             return;
         }
@@ -1740,12 +1759,19 @@ impl FederationEngine {
             else {
                 continue;
             };
+            let source_ip = canonicalize_socket_addr(source.addr).ip();
+            let validate = |addr| {
+                let addr = canonicalize_socket_addr(addr);
+                (Some(addr) != self.adv_udp
+                    && Some(addr) != self.adv_tcp
+                    && ncmesh::service::is_valid_relay_hint_addr(addr, Some(source_ip)))
+                .then_some(addr)
+            };
+            let u_opt = u_opt.and_then(validate);
+            let t_opt = t_opt.and_then(validate);
             let Some(primary_key) = u_opt.or(t_opt) else {
                 continue;
             };
-            if Some(primary_key) == self.adv_udp || Some(primary_key) == self.adv_tcp {
-                continue;
-            }
             let bucket = SubnetBucket::from_addr(primary_key);
             let subnet_taken = self
                 .targets
@@ -1762,6 +1788,7 @@ impl FederationEngine {
                     is_static: false,
                     udp_failures: 0,
                     last_dial_ms: 0,
+                    failed_dials: 0,
                 },
             );
             if u_opt.is_none()
@@ -2724,5 +2751,66 @@ mod routing_tests {
             link.ping(sent + PING_INTERVAL_MS);
         }
         assert_eq!(choose(link.cost_ms()), 1);
+    }
+
+    #[test]
+    fn gossip_filters_each_transport_and_expires_unreachable_targets() {
+        let local = "127.0.0.1:8000".parse().unwrap();
+        let mut engine = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(local),
+            None,
+            &[],
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let id = SigningSeed::generate()
+            .unwrap()
+            .public_key()
+            .unwrap()
+            .node_id();
+        let gossip = |engine: &mut FederationEngine, source: &str, target: &str| {
+            let item = pb::Advertisement {
+                relay: id.as_bytes(),
+                udp: &[],
+                tcp: &encode_endpoint(Some(target.parse().unwrap())),
+            }
+            .encode();
+            engine.on_gossip_relays(
+                TrunkEndpoint {
+                    addr: source.parse().unwrap(),
+                    is_tcp: false,
+                },
+                &pb::Gossip {
+                    entries: vec![&item],
+                }
+                .encode(),
+            );
+        };
+        for dst in [
+            "[::ffff:127.0.0.1]:8001",
+            "169.254.1.1:80",
+            "[fe80::1]:80",
+            "10.0.0.1:80",
+            "[fd00::1]:80",
+            "0.0.0.0:80",
+            "224.0.0.1:80",
+        ] {
+            gossip(&mut engine, "192.0.2.1:80", dst);
+        }
+        gossip(&mut engine, "127.0.0.1:8002", "[::ffff:127.0.0.1]:8000");
+        assert!(engine.targets.is_empty());
+        gossip(&mut engine, "127.0.0.1:8002", "[::ffff:127.0.0.1]:8001");
+        let target = "127.0.0.1:8001".parse().unwrap();
+        assert_eq!(engine.drain_needed_tcp_connectors(), [target]);
+        for tick in 1..=9 {
+            engine.on_tick(&[], tick * DIAL_RETRY_INTERVAL_MS);
+            engine.drain_outbox();
+            engine.drain_needed_tcp_connectors();
+        }
+        assert!(!engine.wants_tcp(target));
+        assert!(engine.targets.is_empty() && engine.outbound_hs.is_empty());
     }
 }

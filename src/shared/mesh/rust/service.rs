@@ -2729,46 +2729,54 @@ impl MeshService {
                 out_e.have_part[p_idx] = true;
 
                 if out_e.have_part[0] && out_e.have_part[1] {
-                    let completed = self.outbound_enrolls.remove(&sender_id).unwrap();
-                    let Ok(peer_pk) = enroll_key_check(&completed.pk_buf, &sender_id, &local_id)
-                    else {
+                    // Only the assembly belongs to this attempt. Keep the dial intent,
+                    // invite and connector references until a peer can take them over.
+                    out_e.have_part = [false; 2];
+                    let Ok(peer_pk) = enroll_key_check(&out_e.pk_buf, &sender_id, &local_id) else {
                         return;
                     };
                     if let Some(&idx) = self.peer_by_id.get(&sender_id) {
                         if !self.hub.link_is_connected(idx).unwrap_or(false) {
                             self.peers[idx].enroll_bootstrap_path = Some((*in_path, now));
                         }
+                        self.outbound_enrolls.remove(&sender_id);
+                        self.gc_unused_dynamic_tcp_connectors();
                         return;
                     }
                     // P1-2: Outbound enrollment REPLY only proves public-key hash (`SHA-384`), not
                     // private-key possession. Keep the peer provisional (`durable_committed = false`)
                     // and `in_path` temporary until 4-flight R1 `LinkEvent::Connected` succeeds.
-                    let tcp_to_keep = completed.extra_tcp_relays.clone();
+                    let name = out_e.name.clone();
+                    let invite = out_e.invite.clone();
+                    let direct = out_e.direct_addrs.clone();
+                    let udp = out_e.extra_relays.clone();
+                    let tcp = out_e.extra_tcp_relays.clone();
+                    let candidates = out_e.candidates.clone();
                     if self
                         .install_dynamic_peer(
                             peer_pk,
-                            completed.name,
+                            name,
                             false,
                             None,
                             true,
-                            completed.invite,
+                            invite,
                             Some((*in_path, now)),
-                            completed.direct_addrs,
-                            completed.extra_relays,
-                            completed.extra_tcp_relays,
-                            completed.candidates,
+                            direct,
+                            udp,
+                            tcp,
+                            candidates,
                             now,
                         )
-                        .is_ok()
+                        .is_err()
                     {
-                        for tr in tcp_to_keep {
-                            self.ensure_peer_tcp_connector(tr);
-                        }
-                        self.drive_connects_and_upgrades(now).await;
-                        self.poll_all_peers(now).await;
-                    } else {
-                        self.gc_unused_dynamic_tcp_connectors();
+                        return;
                     }
+                    let completed = self.outbound_enrolls.remove(&sender_id).unwrap();
+                    for tr in completed.extra_tcp_relays {
+                        self.ensure_peer_tcp_connector(tr);
+                    }
+                    self.drive_connects_and_upgrades(now).await;
+                    self.poll_all_peers(now).await;
                 }
             }
         }
@@ -3396,7 +3404,13 @@ impl MeshService {
         }
 
         let auth_route = self.hub.route(idx).ok().flatten().unwrap_or(*in_path);
-        self.outbound_enrolls.remove(&self.peers[idx].peer_id);
+        if self
+            .outbound_enrolls
+            .remove(&self.peers[idx].peer_id)
+            .is_some()
+        {
+            self.gc_unused_dynamic_tcp_connectors();
+        }
         let refreshed = self.seed_peer_inbound_path(idx, &auth_route, now);
 
         if !self.peers[idx].durable_committed || refreshed {
@@ -4431,5 +4445,58 @@ mod tests {
             "203.0.113.55:47620".parse().unwrap(),
             None
         ));
+    }
+
+    #[tokio::test]
+    async fn enrollment_retries_after_invalid_assembly_and_full_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.max_peers = 1;
+        cfg.peers.push(PeerConfig {
+            public_key: SigningSeed::generate().unwrap().public_key().unwrap(),
+            name: None,
+            direct_addr: None,
+        });
+        let target = SigningSeed::generate().unwrap().public_key().unwrap();
+        let id = target.node_id();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = socket.local_addr().unwrap();
+        let addr = MeshAddress::new(id).with_direct_addrs([remote]);
+        cfg.peer_addresses = vec![addr];
+        let (_handle, _events, mut service) = MeshService::prepare(cfg).await.unwrap();
+        let path = service.encode_path(remote, &[]).unwrap();
+        let nonce = service.outbound_enrolls[&id].nonce;
+        let other = SigningSeed::generate().unwrap().public_key().unwrap();
+        // Model an assembly left over from a failed attempt.
+        let entry = service.outbound_enrolls.get_mut(&id).unwrap();
+        entry.have_part[0] = true;
+        entry.pk_buf[..ENROLL_PART_SIZE].copy_from_slice(&other.as_bytes()[..ENROLL_PART_SIZE]);
+        for (attempt, parts) in [&[1][..], &[0, 1], &[1, 0]].into_iter().enumerate() {
+            for &part in parts {
+                let mut datagram = [0; ENROLL_REPLY_SIZE];
+                enroll_reply_encode(
+                    part,
+                    &nonce,
+                    &id,
+                    &service.hub.local_node_id(),
+                    &target,
+                    &mut datagram,
+                )
+                .unwrap();
+                service
+                    .handle_enroll_packet(&datagram, &path, EnrollDatagramKind::Reply, 100)
+                    .await;
+            }
+            if attempt < 2 {
+                assert_eq!(service.outbound_enrolls[&id].have_part, [false; 2]);
+                assert!(!service.peer_by_id.contains_key(&id));
+            }
+            if attempt == 1 {
+                service.remove_peer_slot(0).unwrap();
+            }
+        }
+        assert!(service.peer_by_id.contains_key(&id));
+        assert!(service.outbound_enrolls.is_empty());
+        assert!(!service.peers[0].durable_committed);
     }
 }

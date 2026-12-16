@@ -536,6 +536,8 @@ pub struct FederationEngine {
     neighbors: HashMap<NodeId, AuthenticatedNeighbor>,
     neighbor_by_ep: HashMap<TrunkEndpoint, NodeId>,
 
+    // Matching the self-certifying ID does not prove possession.
+    pending_pks: HashMap<NodeId, (PublicKey, u64)>,
     relay_pks: HashMap<NodeId, PublicKey>,
     short_to_full: HashMap<[u8; RELAY_SHORT_ID_SIZE], NodeId>,
     lsas: HashMap<NodeId, VerifiedLsa>,
@@ -592,6 +594,7 @@ impl FederationEngine {
             inbound_hs: Vec::new(),
             neighbors: HashMap::new(),
             neighbor_by_ep: HashMap::new(),
+            pending_pks: HashMap::new(),
             relay_pks,
             short_to_full,
             lsas: HashMap::new(),
@@ -927,9 +930,16 @@ impl FederationEngine {
                 topology_changed = true;
             }
         }
+        self.pending_pks
+            .retain(|_, (_, since)| now_ms.saturating_sub(*since) <= REASSEMBLY_TTL_MS);
         let before_lsas = self.lsas.len();
         self.lsas
             .retain(|_, lsa| now_ms.saturating_sub(lsa.received_ms) <= LSA_TTL_MS);
+        self.relay_pks.retain(|id, _| {
+            *id == self.local_id || self.neighbors.contains_key(id) || self.lsas.contains_key(id)
+        });
+        self.short_to_full
+            .retain(|_, id| self.relay_pks.contains_key(id));
         if self.lsas.len() != before_lsas {
             topology_changed = true;
         }
@@ -1482,7 +1492,9 @@ impl FederationEngine {
         now_ms: u64,
     ) {
         let short_id = relay_id.short_relay_id();
-        self.register_relay_pk(relay_id, pk);
+        if !self.register_relay_pk(relay_id, pk) {
+            return;
+        }
         if let Some(t) = self.targets.get_mut(&ep.addr)
             && !ep.is_tcp
         {
@@ -1555,11 +1567,14 @@ impl FederationEngine {
 
     fn register_relay_pk(&mut self, relay_id: NodeId, pk: PublicKey) -> bool {
         if self.relay_pks.contains_key(&relay_id) {
+            return true;
+        }
+        if self.relay_pks.len() >= MAX_GRAPH_RELAYS
+            || self.short_to_full.contains_key(&relay_id.short_relay_id())
+        {
             return false;
         }
-        if self.relay_pks.len() >= MAX_GRAPH_RELAYS {
-            return false;
-        }
+        self.pending_pks.remove(&relay_id);
         self.relay_pks.insert(relay_id, pk);
         self.short_to_full
             .insert(relay_id.short_relay_id(), relay_id);
@@ -1859,17 +1874,17 @@ impl FederationEngine {
         let Ok(verified_pk) = enroll_key_check(&raw_pk, &owner_id, &self.local_id) else {
             return;
         };
-        if self.register_relay_pk(owner_id, verified_pk) {
-            let others: Vec<NodeId> = self
-                .neighbors
-                .keys()
-                .copied()
-                .filter(|&id| id != from_neighbor && id != owner_id)
-                .collect();
-            for nid in others {
-                self.send_pk_to_neighbor(nid, owner_id, &verified_pk);
-            }
+        // A signed LSA promotes this key. Never advertise a candidate.
+        if self.pending_pks.len() >= MAX_GRAPH_RELAYS
+            && let Some(oldest) = self
+                .pending_pks
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(&id, _)| id)
+        {
+            self.pending_pks.remove(&oldest);
         }
+        self.pending_pks.insert(owner_id, (verified_pk, now_ms));
     }
 
     fn send_signed_blob_to_neighbor(
@@ -2069,7 +2084,11 @@ impl FederationEngine {
         {
             return;
         }
-        let Some(&origin_pk) = self.relay_pks.get(&origin_id) else {
+        let Some(&origin_pk) = self
+            .relay_pks
+            .get(&origin_id)
+            .or_else(|| self.pending_pks.get(&origin_id).map(|(key, _)| key))
+        else {
             return;
         };
         if !verified(&origin_pk, &s) {
@@ -2088,6 +2107,9 @@ impl FederationEngine {
                 return;
             };
             neighbors.push((id, cost.max(1)));
+        }
+        if !self.register_relay_pk(origin_id, origin_pk) {
+            return;
         }
         let was_new_relay = !self.lsas.contains_key(&origin_id);
         self.lsas.insert(
@@ -2405,6 +2427,54 @@ fn derive_trunk_keys(
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn pending_keys_need_signed_state_and_both_indexes_expire() {
+        let mut engine = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        for round in 1..=MAX_GRAPH_RELAYS + 2 {
+            let seq = round as u64 * (LSA_TTL_MS + 2);
+            let seed = SigningSeed::generate().unwrap();
+            let pk = seed.public_key().unwrap();
+            let id = pk.node_id();
+            for (index, payload) in pk.as_bytes().chunks(PK_CHUNK_SIZE).enumerate() {
+                let body = pb::Part {
+                    owner: id.as_bytes(),
+                    id: seq,
+                    index: index as u32,
+                    total: PK_CHUNKS as u32,
+                    payload,
+                    ..Default::default()
+                }
+                .encode();
+                engine.on_pk_chunk(id, &body, seq);
+            }
+            assert!(engine.pending_pks.contains_key(&id));
+            assert_eq!(engine.relay_pks.len(), 1);
+            let payload = pb::LinkState {
+                domain: LSA,
+                origin: id.as_bytes(),
+                sequence: 1,
+                ..Default::default()
+            }
+            .encode();
+            let signed_lsa = signed(&seed, &payload, &[]).unwrap();
+            engine.handle_complete_lsa(id, signed_lsa, &[], seq);
+            assert!(engine.relay_pks.contains_key(&id));
+            assert!(!engine.pending_pks.contains_key(&id));
+            engine.on_tick(&[], seq + LSA_TTL_MS + 1);
+            assert_eq!(engine.relay_pks.len(), 1);
+            assert_eq!(engine.short_to_full.len(), 1);
+        }
+    }
 
     #[test]
     fn bridge_hit_only_refreshes_the_matching_target() {

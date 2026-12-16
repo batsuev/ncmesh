@@ -86,6 +86,12 @@ func compareTraffic(t *testing.T, c *cref.Side, h *handshake, fromA bool) {
 	t.Helper()
 	local := newSession(h.root, h.sid, fromA)
 	remote := newSession(h.root, h.sid, !fromA)
+	// Give each wrong key the target's public session ID, sender and
+	// sequence. Rejection must leave the genuine record usable.
+	other := newSession(random(len(h.root)), random(len(h.sid)), fromA)
+	other.sid = h.sid
+	reverse := newSession(h.root, h.sid, fromA)
+	reverse.tx = local.rx
 	for kind := range 9 {
 		for _, size := range []int{0, 1, 31, 32, 33, 1043, 1044} {
 			payload := random(size)
@@ -100,6 +106,13 @@ func compareTraffic(t *testing.T, c *cref.Side, h *handshake, fromA bool) {
 				continue
 			}
 			receiver := newSession(h.root, h.sid, !fromA)
+			for _, wrong := range []*session{other, reverse} {
+				wrong.sent = seq
+				foreign := wrong.seal(w.RecordType(kind), payload)
+				if _, ok := receiver.open(packet(foreign).Record, foreign); ok || c.Open(fromA, foreign) != nil {
+					t.Fatalf("accepted record type %d length %d with unrelated traffic key", kind, size)
+				}
+			}
 			plain, ok := receiver.open(packet(ref).Record, ref)
 			opened := c.Open(fromA, raw)
 			if !ok || opened == nil || !bytes.Equal(plain, payload) || !bytes.Equal(opened, payload) {

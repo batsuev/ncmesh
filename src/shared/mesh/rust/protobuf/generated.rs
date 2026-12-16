@@ -39,6 +39,8 @@ pub const CHANNEL_CHUNK: u32 = 1;
 pub const CHANNEL_HINTS: u32 = 2;
 pub const CHANNEL_PATH_PING: u32 = 3;
 pub const CHANNEL_PATH_PONG: u32 = 4;
+pub const RELAY_REPORTS_NONE: u32 = 0;
+pub const RELAY_REPORTS_PATH: u32 = 1;
 pub const KEY_PART_UNSPECIFIED: u32 = 0;
 pub const KEY_PART_FIRST: u32 = 1;
 pub const KEY_PART_SECOND: u32 = 2;
@@ -1177,6 +1179,7 @@ pub struct Bind<'a> {
     pub generation: &'a [u8],
     pub tag: &'a [u8],
     pub peer: &'a [u8],
+    pub reports: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1186,6 +1189,7 @@ struct RawBind {
     generation: Span,
     tag: Span,
     peer: Span,
+    reports: u32,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Bind(m: *mut RawBind, dst: *mut u8, cap: usize) -> usize;
@@ -1199,6 +1203,7 @@ impl<'a> Bind<'a> {
             generation: self.generation.into(),
             tag: self.tag.into(),
             peer: self.peer.into(),
+            reports: self.reports,
         };
         write_message(&mut raw, mesh_pb_write_Bind)
     }
@@ -1213,6 +1218,7 @@ impl<'a> Bind<'a> {
             generation: raw.generation.borrow(input)?,
             tag: raw.tag.borrow(input)?,
             peer: raw.peer.borrow(input)?,
+            reports: raw.reports,
         })
     }
 }
@@ -1221,6 +1227,8 @@ pub struct Forward<'a> {
     pub ttl: u32,
     pub circuit: &'a [u8],
     pub inner: &'a [u8],
+    pub via: &'a [u8],
+    pub tcp_mask: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1228,6 +1236,8 @@ struct RawForward {
     ttl: u32,
     circuit: Span,
     inner: Span,
+    via: Span,
+    tcp_mask: u32,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Forward(m: *mut RawForward, dst: *mut u8, cap: usize) -> usize;
@@ -1239,6 +1249,8 @@ impl<'a> Forward<'a> {
             ttl: self.ttl,
             circuit: self.circuit.into(),
             inner: self.inner.into(),
+            via: self.via.into(),
+            tcp_mask: self.tcp_mask,
         };
         write_message(&mut raw, mesh_pb_write_Forward)
     }
@@ -1251,6 +1263,8 @@ impl<'a> Forward<'a> {
             ttl: raw.ttl,
             circuit: raw.circuit.borrow(input)?,
             inner: raw.inner.borrow(input)?,
+            via: raw.via.borrow(input)?,
+            tcp_mask: raw.tcp_mask,
         })
     }
 }
@@ -1262,6 +1276,8 @@ pub struct Trunk<'a> {
     pub source_slot: u32,
     pub destination_slot: u32,
     pub inner: &'a [u8],
+    pub via: &'a [u8],
+    pub tcp_mask: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1272,6 +1288,8 @@ struct RawTrunk {
     source_slot: u32,
     destination_slot: u32,
     inner: Span,
+    via: Span,
+    tcp_mask: u32,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Trunk(m: *mut RawTrunk, dst: *mut u8, cap: usize) -> usize;
@@ -1286,6 +1304,8 @@ impl<'a> Trunk<'a> {
             source_slot: self.source_slot,
             destination_slot: self.destination_slot,
             inner: self.inner.into(),
+            via: self.via.into(),
+            tcp_mask: self.tcp_mask,
         };
         write_message(&mut raw, mesh_pb_write_Trunk)
     }
@@ -1301,6 +1321,8 @@ impl<'a> Trunk<'a> {
             source_slot: raw.source_slot,
             destination_slot: raw.destination_slot,
             inner: raw.inner.borrow(input)?,
+            via: raw.via.borrow(input)?,
+            tcp_mask: raw.tcp_mask,
         })
     }
 }

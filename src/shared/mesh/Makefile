@@ -37,7 +37,7 @@ WP_PAR ?= 6
 WP_FCT ?=
 WP_EXTRA ?=
 
-.PHONY: all lib awslc test test-asan demo prove smoke symbolic clean
+.PHONY: all lib awslc test test-asan demo prove smoke prove-relay-reports symbolic clean
 
 all: lib
 
@@ -125,6 +125,26 @@ prove: | $(BUILD)/tmp
 smoke:
 	$(MAKE) prove WP_EXTRA=-wp-smoke-tests
 
+# Check the single-child envelopes, relay report controls and C entry points.
+# The shared packet reader contract is generated for every Packet child.
+report_readers = $(shell sed -n 's/^static inline bool \(packet_read_[[:alnum:]_]*\).*/\1/p' src/packets.h)
+report_functions = $(report_readers) packet_size packet_single pb_equal \
+    read_bind read_challenge relay_write_bind packet_write_Bind packet_write_Forward \
+    mesh_relay_bind_request_reports mesh_relay_bind_encode mesh_relay_bind_nonce \
+    mesh_relay_slot_clear mesh_relay_slots_init mesh_relay_init \
+    mesh_relay_datagram_kind mesh_relay_receive mesh_relay_cookie_tag \
+    mesh_relay_cookie_verify mesh_relay_on_bind mesh_relay_write_peers \
+    mesh_relay_trace_type mesh_relay_trace_record mesh_relay_write_forward \
+    mesh_relay_forward_wrap_ttl mesh_relay_on_forward valid_inner \
+    mesh_control_overhead mesh_record_read mesh_pb_read_Bind mesh_pb_write_Bind \
+    mesh_pb_read_Forward mesh_pb_write_Forward mesh_pb_read_Trunk mesh_pb_write_Trunk
+comma := ,
+space := $(subst ,, )
+
+prove-relay-reports:
+	$(MAKE) prove WP_FCT="$(subst $(space),$(comma),$(strip $(report_functions)))" \
+	    WP_EXTRA="-wp-smoke-tests -wp-split-conj -wp-report-json $(BUILD)/relay-reports.json"
+
 # Needs tamarin-prover 1.12 and maude 3.5 on PATH. A lemma that is falsified
 # or left unfinished fails the build.
 TAMARIN ?= tamarin-prover
@@ -133,7 +153,7 @@ TAMARIN_DERIV_TIMEOUT ?= 30
 
 symbolic: | $(BUILD)/tmp
 	@: > $(BUILD)/symbolic.log
-	for m in handshake path relay lifecycle enroll stream federation; do \
+	for m in handshake path relay lifecycle enroll stream observations federation; do \
 		$(TAMARIN) --derivcheck-timeout=$(TAMARIN_DERIV_TIMEOUT) --prove proofs/$$m.spthy \
 			--output=$(BUILD)/$$m.proof.spthy +RTS $(TAMARIN_RTS) -RTS \
 			> $(BUILD)/$$m.symbolic.log 2>&1 || { cat $(BUILD)/$$m.symbolic.log; exit 1; }; \

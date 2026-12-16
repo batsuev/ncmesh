@@ -29,7 +29,8 @@ lint: check-protobuf
 test: build test-python test-go
 	cargo test --workspace --locked
 	cargo run --locked -p mesh-test -- --scenario subprocess-e2e
-	node --test src/bindings/node/test.mjs
+	# Use the addon built above even if an older release is installed locally.
+	MESH_NAPI_PATH="$(firstword $(wildcard target/debug/libmesh_napi.so target/debug/libmesh_napi.dylib target/debug/mesh_napi.dll))" node --test src/bindings/node/test.mjs
 
 test-python:
 	# Rebuild the test venv if the Rust target cache restored a partial copy.

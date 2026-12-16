@@ -2,7 +2,7 @@ use std::net::UdpSocket;
 use std::time::Duration;
 
 use ncmesh::MeshAddress;
-use ncmesh::service::{MeshService, MeshServiceConfig, TransportKind};
+use ncmesh::service::{MeshService, MeshServiceConfig, PeerEvent, TransportKind};
 use ncmesh::store::DurableStore;
 use ncmesh::stream::MeshStreamMux;
 use tempfile::tempdir;
@@ -64,4 +64,69 @@ async fn fresh_direct_hint_reconnects_saved_peers_in_either_handshake_role() {
             assert_eq!(saved[0].direct_addrs.first(), Some(&expected));
         }
     }
+}
+
+#[tokio::test]
+async fn closing_responder_can_restart_on_a_new_port_while_the_initiator_stays_up() {
+    // The lower ID initiates the handshake. Exercise the side which has
+    // no direct hint for the new port until the responder re-enrolls.
+    let mut peers = [tempdir().unwrap(), tempdir().unwrap()].map(|dir| {
+        let id = DurableStore::open(dir.path())
+            .unwrap()
+            .load_or_generate_identity()
+            .unwrap()
+            .1
+            .node_id();
+        (id, dir)
+    });
+    peers.sort_by_key(|(id, _)| *id.as_bytes());
+    let [(target, host_dir), (source, peer_dir)] = peers;
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let mut config = MeshServiceConfig::new(host_dir.path(), bind);
+    config.allowed_peer_ids.push(source);
+    let (host, rx, mut changes, worker) = MeshService::start_observed(config).await.unwrap();
+    let (mux, _) = MeshStreamMux::new(host.clone(), rx);
+    let destination = MeshAddress::new(target).with_direct_addrs([host.local_addr()]);
+
+    let mut retired = None;
+    for code in [0, 17] {
+        let config = MeshServiceConfig::new(peer_dir.path(), bind);
+        let (peer, rx, task) = MeshService::start(config).await.unwrap();
+        let addr = peer.local_addr();
+        let (client, _) = MeshStreamMux::new(peer.clone(), rx);
+        peer.connect_address(destination.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let Some(PeerEvent::Active(status)) = changes.recv().await else {
+                panic!("expected an authenticated connection");
+            };
+            assert_eq!(status.peer_id, source);
+            assert!(status.is_initiator);
+            assert_eq!(status.transport, Some(TransportKind::Direct(addr)));
+            client
+                .wait_peer_connected(target, Duration::from_secs(4))
+                .await
+                .unwrap();
+            peer.close_peer(target, code).await.unwrap();
+            assert_eq!(
+                changes.recv().await,
+                Some(PeerEvent::Closed {
+                    peer_id: source,
+                    peer_code: Some(code)
+                })
+            );
+        })
+        .await
+        .expect("a new enrollment must not wait for the retired socket's handshake timeout");
+        client.shutdown().await;
+        peer.shutdown().await;
+        task.await.unwrap();
+        if retired.is_none() {
+            // Reserve the first port to make reuse impossible on restart.
+            retired = Some(UdpSocket::bind(addr).unwrap());
+        }
+    }
+
+    mux.shutdown().await;
+    host.shutdown().await;
+    worker.await.unwrap();
 }

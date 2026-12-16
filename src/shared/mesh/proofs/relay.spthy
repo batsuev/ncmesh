@@ -18,6 +18,11 @@ begin
   Return-routability challenges (relay CHALLENGE and session PATH_CHALLENGE)
   record ObservePath($P) when intercepted at destination route $P,
   distinguishing off-path victim routes $V from attacker-observed routes.
+
+  One cookie generation per relay instance. The public generation includes
+  the relay's offer of path reports. The tag covers the generation, address,
+  relay boot, client ID and nonce. The choice of reports and the lookup
+  target arrive later in Bind. Both can be changed by the network.
 */
 
 builtins: signing, hashing
@@ -51,15 +56,15 @@ rule Bind_Socket:
 rule Setup_Honest_Relay:
   [ Fr(~ckey), Fr(~rboot) ]
   --[ RelayAt($p_r) ]->
-  [ !HonestRelay(~ckey, ~rboot, $p_r), Out(~rboot) ]
+  [ !HonestRelay(~ckey, ~rboot, $p_r, $generation), Out(~rboot) ]
 
 // Intercepting a return-routability challenge delivered to $P requires
 // observing route $P (distinguishing off-path victim routes $V).
 rule Observe_Relay_Challenge:
-  let tag = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $p_cli, idX, rn>) in
-  [ TapRChal($p_r, $p_cli, idX, rn, ~ckey, ~rboot) ]
+  let tag = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $generation, $p_cli, idX, rn>) in
+  [ TapRChal($p_r, $p_cli, idX, rn, ~ckey, ~rboot, $generation) ]
   --[ ObservePath($p_cli) ]->
-  [ Out(<$p_r, $p_cli, <'relay_challenge', idX, rn, tag>>) ]
+  [ Out(<$p_r, $p_cli, <'relay_challenge', idX, rn, $generation, tag>>) ]
 
 rule Observe_Path_Challenge:
   let kAB = kdf(root, 'mesh_key_a_to_b', sid)
@@ -79,26 +84,27 @@ rule Client_Send_Hello:
   , Out(<$p_x, $p_r, <'relay_hello', idX, ~rn>>) ]
 
 rule Relay_Answer_Hello:
-  [ !HonestRelay(~ckey, ~rboot, $p_r)
+  [ !HonestRelay(~ckey, ~rboot, $p_r, $generation)
   , In(<$p_cli, $p_r, <'relay_hello', idX, rn>>) ]
-  --[ RelayChallengeIssued($p_r, $p_cli, idX, rn) ]->
-  [ WireRChal($p_r, $p_cli, idX, rn, ~ckey, ~rboot)
-  , TapRChal($p_r, $p_cli, idX, rn, ~ckey, ~rboot) ]
+  --[ RelayChallengeIssued($p_r, $p_cli, idX, rn, $generation) ]->
+  [ WireRChal($p_r, $p_cli, idX, rn, ~ckey, ~rboot, $generation)
+  , TapRChal($p_r, $p_cli, idX, rn, ~ckey, ~rboot, $generation) ]
 
 rule Client_Send_Bind:
-  let tag = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $p_x, idX, ~rn>) in
+  let tag = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $generation, $p_x, idX, ~rn>) in
   [ PendingBind(idX, $p_x, $p_r, ~rn)
   , !Pin(idPeer, vkPeer)
-  , WireRChal($p_r, $p_x, idX, ~rn, ~ckey, ~rboot) ]
-  -->
-  [ Out(<$p_x, $p_r, <'relay_bind', idX, ~rn, tag, idPeer>>) ]
+  , WireRChal($p_r, $p_x, idX, ~rn, ~ckey, ~rboot, $generation) ]
+  --[ BindSent($p_r, $p_x, idX, ~rn, $generation, $reports) ]->
+  [ Out(<$p_x, $p_r, <'relay_bind', idX, ~rn, $generation, tag, idPeer, $reports>>) ]
 
 rule Relay_Accept_Bind:
-  let expected = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $p_cli, idX, rn>) in
-  [ !HonestRelay(~ckey, ~rboot, $p_r)
-  , In(<$p_cli, $p_r, <'relay_bind', idX, rn, expected, idPeer>>)
+  let expected = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $generation, $p_cli, idX, rn>) in
+  [ !HonestRelay(~ckey, ~rboot, $p_r, $generation)
+  , In(<$p_cli, $p_r, <'relay_bind', idX, rn, $generation, expected, idPeer, $reports>>)
   , Fr(~cid) ]
-  --[ RelayCircuitBound($p_r, $p_cli, idX, ~cid) ]->
+  --[ RelayCircuitBound($p_r, $p_cli, idX, ~cid)
+    , BindAccepted($p_r, $p_cli, idX, rn, $generation, $reports) ]->
   [ !RelaySlot($p_r, idX, $p_cli, ~cid)
   , RelayBindReply($p_r, $p_cli, rn, ~cid, idPeer)
   , Out(<$p_r, $p_cli, <'relay_peers_empty', rn, ~cid, $p_cli, idPeer>>) ]
@@ -279,6 +285,23 @@ lemma relay_bind_requires_return_routability:
       (Ex idPeer #j. PeerBound(idPeer, V) @j & j < i)
     | (Ex #r. ObservePath(V) @r & r < i)"
 
+lemma bind_uses_issued_cookie_generation:
+  "All R P id rn g reports #i.
+      BindAccepted(R, P, id, rn, g, reports) @i ==>
+      (Ex #j. RelayChallengeIssued(R, P, id, rn, g) @j & j < i)"
+
+// Reports remain advisory. Even with a valid cookie an observer can switch
+// this preference on a legitimate Bind without knowing a peer's signing key.
+lemma control_bind_report_preference_is_mutable:
+  exists-trace
+  "Ex R P id rn g #s #i.
+      BindSent(R, P, id, rn, g, 'none') @s
+    & BindAccepted(R, P, id, rn, g, 'path') @i
+    & s < i
+    & not (Ex #j. BindSent(R, P, id, rn, g, 'path') @j)
+    & not (Ex #c. ObservePath(P) @c)
+    & not (Ex #r. RevealLtk(id) @r)"
+
 lemma relay_squatting_cannot_break_initiator_auth:
   "All idA idB na nb sid rk #i.
       InitiatorConfirmed(idA, idB, na, nb, sid, rk) @i ==>
@@ -312,8 +335,8 @@ lemma poisoned_discovery_never_activates_off_path_victim:
 
 lemma control_spoofed_hello_stops_at_challenge:
   exists-trace
-  "Ex P_R V idX rn #i.
-      RelayChallengeIssued(P_R, V, idX, rn) @i
+  "Ex P_R V idX rn g #i.
+      RelayChallengeIssued(P_R, V, idX, rn, g) @i
     & not (Ex idPeer #b. PeerBound(idPeer, V) @b)
     & not (Ex #o. ObservePath(V) @o)"
 

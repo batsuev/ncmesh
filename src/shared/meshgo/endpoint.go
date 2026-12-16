@@ -99,6 +99,7 @@ type peer struct {
 	resolved                          map[route]bool
 	routes                            map[route]time.Time
 	primary                           route
+	trace                             []RelayHop
 	samples                           measurements
 	challenges                        map[route]challenge
 	rtt                               map[route]time.Duration
@@ -386,12 +387,14 @@ func (e *Endpoint) ingest(path route, raw []byte) {
 	if e.closed {
 		return
 	}
+	var report *w.Forward
 	if relay := e.relays[path]; relay != nil {
 		if pkt.Forward == nil {
 			e.relayPacket(relay, pkt)
 			return
 		}
 		f := pkt.Forward
+		report = f
 		if len(f.Circuit) != 16 || f.Ttl > 4 {
 			return
 		}
@@ -409,7 +412,7 @@ func (e *Endpoint) ingest(path route, raw []byte) {
 	}
 	switch {
 	case pkt.Record != nil:
-		e.receiveRecord(path, pkt.Record, raw)
+		e.receiveRecord(path, pkt.Record, raw, report)
 	case pkt.Probe != nil || pkt.Cookie != nil || pkt.Fragment != nil:
 		e.handshakePacket(path, pkt)
 	default:

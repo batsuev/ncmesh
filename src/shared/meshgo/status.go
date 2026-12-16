@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 
 	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
@@ -19,6 +20,13 @@ const (
 	RelayedTCP Transport = "tcp-relay"
 )
 
+// RelayHop is reported by the relay. TCP describes the incoming link.
+// Hop IDs are diagnostics, never authenticated peer identities.
+type RelayHop struct {
+	ID  [8]byte
+	TCP bool
+}
+
 type PeerStatus struct {
 	ID                   ID
 	Name                 string
@@ -28,6 +36,11 @@ type PeerStatus struct {
 	Endpoint             netip.AddrPort
 	Circuit              [16]byte
 	RTT                  time.Duration
+	// RelayHops runs from the remote peer towards this endpoint. It is
+	// empty on a direct path or when any relay omitted its report.
+	RelayHops         []RelayHop
+	ProbeLossBP       uint32
+	ProbeLossMeasured bool
 }
 
 type EventKind uint8
@@ -72,6 +85,12 @@ func (e *Endpoint) status(p *peer) PeerStatus {
 		s.Endpoint = p.primary.addr
 		s.Circuit = p.primary.circuit
 		s.RTT = p.rtt[p.primary]
+		if p.primary.relayed() {
+			s.RelayHops = slices.Clone(p.trace)
+		}
+		if loss, ok := p.samples.loss[p.primary]; ok {
+			s.ProbeLossBP, s.ProbeLossMeasured = uint32(loss), true
+		}
 	}
 	return s
 }
@@ -133,6 +152,7 @@ func (e *Endpoint) disconnect(p *peer, reason byte) {
 	// A responder may send its key just once, then wait for our M1.
 	p.lastTry = time.Time{}
 	p.primary = route{}
+	p.trace = nil
 	p.rekey = false
 	p.auto = false
 	p.failStreams(ErrDisconnected)

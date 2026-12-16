@@ -15,11 +15,11 @@ use ncmesh::dns::{Dns, Hosts};
 use ncmesh::store::DurableStore;
 use ncmesh::{
     EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT,
-    RELAY_TRUNK_HEADER_SIZE, RelayCandidate, RelayDatagramKind, RelayPeers, RelayRateLimits,
-    RelayState, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes,
-    read_relay_tcp_frame, relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode,
-    relay_peers_encode, relay_trunk_decode, relay_trunk_encode, relay_trunk_step,
-    write_relay_tcp_frame,
+    RELAY_TRUNK_HEADER_SIZE, RelayCandidate, RelayDatagramKind, RelayHop, RelayPeers,
+    RelayRateLimits, RelayState, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr,
+    random_bytes, read_relay_tcp_frame, relay_forward_unwrap_ttl, relay_forward_wrap_ttl,
+    relay_peers_decode, relay_peers_encode, relay_trunk_decode, relay_trunk_encode,
+    relay_trunk_step, write_relay_tcp_frame,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
@@ -952,10 +952,15 @@ impl RelayServer {
         tx_buf: &mut [u8; UDP_CAP],
         now: u64,
     ) {
-        if !self.federation.is_authenticated_neighbor(src_trunk) {
+        let Some(neighbor) = self.federation.neighbor_id(src_trunk) else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
-        }
+        };
+        let hop = RelayHop {
+            id: self.federation.local_short_id(),
+            tcp: src_trunk.is_tcp,
+        };
+        let previous = Some((datagram, neighbor.short_relay_id()));
         let Ok((hdr, inner)) = relay_trunk_decode(datagram) else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
@@ -974,6 +979,7 @@ impl RelayServer {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             };
+            let wlen = hop.report(previous, tx_buf, wlen);
             if route.neighbor_ep == src_trunk {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -1014,6 +1020,13 @@ impl RelayServer {
         else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
+        };
+        // The exit knows the recipient's Bind preference. Trunks retain the
+        // prefix even when the sender did not request reports for itself.
+        let wlen = if dst_slot.report_path {
+            hop.report(previous, tx_buf, wlen)
+        } else {
+            wlen
         };
         self.send_to_listener_client(
             target_listener,
@@ -1079,7 +1092,13 @@ impl RelayServer {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let charge_bytes = (RELAY_TRUNK_HEADER_SIZE + inner.len()) as u32;
+            // Only activation and path checks can grow along the trunk.
+            let overhead = if ncmesh::RelayTrace::eligible(inner) {
+                ncmesh::RELAY_MAX_HOPS as usize * ncmesh::RELAY_SHORT_ID_SIZE + 4
+            } else {
+                0
+            };
+            let charge_bytes = (RELAY_TRUNK_HEADER_SIZE + inner.len() + overhead) as u32;
             let Ok(src_slot_idx) = self.state.charge_path(&client_path, charge_bytes, now) else {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -1102,6 +1121,11 @@ impl RelayServer {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             };
+            let wlen = RelayHop {
+                id: hdr.src_relay,
+                tcp: is_tcp,
+            }
+            .report(None, tx_buf, wlen);
             if self
                 .send_trunk_bytes(route.neighbor_ep, &tx_buf[..wlen])
                 .await
@@ -1118,6 +1142,10 @@ impl RelayServer {
             None
         };
 
+        self.state.set_trace_hop(RelayHop {
+            id: self.federation.local_short_id(),
+            tcp: is_tcp,
+        });
         let Ok((mut out_len, dst_path)) = self.state.receive(datagram, &client_path, tx_buf, now)
         else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);

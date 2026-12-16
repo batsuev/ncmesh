@@ -17,7 +17,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.5"
+ncmesh = "0.0.6"
 ```
 
 ```rust
@@ -109,6 +109,48 @@ calculations. The [Go tests](../meshgo/parity_test.go) compare the independent
 Go calculations against C. These checks do not prove network convergence
 or the behavior of the complete route search.
 
+### Observing the selected route
+
+`MeshHandle::peer_status` and `all_statuses` report the selected transport,
+the latest measured RTT in milliseconds and smoothed probe loss in basis
+points when measured. Loss counts missed round trips, including timeouts.
+An unsampled path has no loss estimate.
+
+For a relayed path, `relay_trace.hops()` lists the short relay IDs in order
+from the peer towards this endpoint. Each hop records its incoming UDP or
+TCP link. The local transport supplies the last link and nearest relay
+address. The return route can differ. The Go, Python and Node bindings
+expose this list as `RelayHops`, `relay_hops` and `relayHops`.
+
+A relay advertises support in the high bit of the cookie generation. The
+client echoes the generation and requests reports in its own Bind. That
+preference applies to deliveries to this circuit until the next Bind or
+expiry. Clients can connect through relays without this capability, and
+receivers that omit the request get the original Forward fields only.
+
+Relays attach reports only to READY, READY_ACK, PATH_CHALLENGE and
+PATH_RESPONSE. Application data and stream ACKs carry zero trace bytes.
+A busy circuit can change routes without changing its endpoints. The Rust
+peer sends a path check after 10 seconds without a report, or 15 seconds
+on the other side. Go already checks the active path. The receiver uses
+a report only on the active circuit after authenticating the inner record.
+A missing, incomplete or malformed report leaves the path unknown.
+Relays can misreport their own path. These IDs are for diagnostics and
+carry no authority. The additional fields leave the four handshake flights and
+the 1,200-byte limit unchanged.
+
+Hosts that log connections can call `MeshService::start_observed`. It
+returns the handle, ordinary events, peer events and worker. Give the
+ordinary events to the stream mux. Drain peer events independently, even
+while waiting on handle commands. The service waits when the bounded peer
+queue fills. Drop the receiver to stop observing.
+
+`PeerEvent::Active` captures the selected path at connection, migration
+and any change to the reported hops. A received close preserves the
+peer's code, including zero. A local close has no peer code. Raw messages
+cannot displace these events. Use the status snapshot for measurements
+and for silent peers that expire without sending a close.
+
 ## Using it
 
 A `mesh_link` is one peer. It does no I/O and has no clock: the caller owns
@@ -177,7 +219,7 @@ The signing key is a 32-byte ML-DSA-65 seed. A link keeps its own copy until
 | Sealed records | Seal and open with ChaCha20-Poly1305 over the record header |
 | Link | One peer end to end: the pending attempt, one reassembly, the timers, active/probed routes (`PATH_CHALLENGE` / `PATH_RESPONSE`), side-B `REKEY_REQUEST` signalling, authenticated `CLOSE` teardown (`mesh_link_close` / `MESH_LINK_CLOSED`), and the sessions, driven by `mesh_link_receive` and `mesh_link_poll` / `mesh_link_poll_to` |
 | Hub | Several peers on one socket: dispatch by session id, route and association, and a per-route pool of M1 reassemblies (`mesh_hub_receive`) |
-| Relay & multi-hop trunks | Cookie-gated bindings, rate limits, 26-byte maximum Forward overhead and 37-byte maximum Trunk overhead. The hop budget is four relays. |
+| Relay & multi-hop trunks | Cookie-gated bindings, rate limits and up to four relays. Base headers use at most 26 bytes for Forward and 37 for Trunk. Optional hop fields use at most 36 bytes on activation and path checks. DATA keeps the full payload budget. |
 | Decentralized enrollment | 182-byte Probe and Cookie, two 1,163-byte Push packets and two 1,103-byte Reply packets. Each carries half of the 1,952-byte public key where applicable. |
 | Stream multiplex | Variable overhead up to 40 bytes, at most 984 payload bytes per segment and a 64-slot SACK window. |
 | Session | Current, candidate and previous sessions; READY activation; rekey with a grace period; deadlines and budgets |
@@ -193,10 +235,17 @@ record number and applies the session's rules in one step.
 **Proof scope.** The C core has ACSL contracts for Frama-C/WP. Run
 `make prove` for the core and `make prove-protobuf` at the workspace root
 for Gremlin’s reader obligations and available writer contracts. Gremlin
-omits writer contracts for some nested messages, including Packet. Generated-code proofs do not cover
-Rust FFI, field validation at call sites, or the end-to-end cryptographic
-protocol. The full core proof is incomplete. Some memory safety and buffer size
-obligations in packet handling remain open.
+omits writer contracts for some nested messages, including the general
+Packet writer. The C Bind and Forward encoders use the child writer and
+Gremlin length prefixes to build a single-child Packet. Tests compare their
+bytes with the general writer.
+
+Run `make prove-relay-reports` for a narrower check of the C code around
+relay reports. It covers the packet readers, Bind and Forward framing,
+report selection, cookie checks, slot initialization and the C wrappers for
+Bind, Forward and Trunk. The proofs rely on the contracts of called functions.
+They do not establish Rust memory safety or the end-to-end protocol.
+The full C proof remains incomplete.
 
 `make smoke` adds WP's smoke tests, which look for
 contradictory preconditions and unreachable code, so that a contract cannot be
@@ -251,9 +300,13 @@ against AWS-LC 0.47.
 **Symbolic models (`make symbolic`).** `proofs/handshake.spthy` models the
 four-flight handshake in Tamarin for any number of endpoints and concurrent
 runs, against a network attacker who can also reveal signing keys, ephemeral
-secrets and session roots. Proved: each side authenticates the other, the
-initiator gets key confirmation, a responder completes a session once, and the
-session root stays secret even if both signing keys leak later.
+secrets, session roots and individual traffic keys. The model checks mutual
+authentication, key confirmation, unique completion by the responder and
+secrecy of the session root even if both signing keys leak later. It also
+checks the two traffic keys derived by `mesh_traffic_derive`. Given the
+handshake secrecy assumptions, revealing traffic keys from other sessions
+or the reverse direction of this session does not reveal the selected key.
+A control trace demonstrates a leak confined to one direction.
 `proofs/path.spthy` models post-handshake path validation over explicit routes
 against source spoofing, route eavesdropping, wormhole relays and session-key
 compromise, proving challenge-token secrecy, peer challenge-response
@@ -262,7 +315,12 @@ activated even if session keys leak. `proofs/relay.spthy` models relay
 cookie-gated relay binding, `node_id` squatting, poisoned discovery responses
 and relay-to-direct path upgrades, proving relay return-routability, session
 authentication and secrecy over an untrusted relay, and off-path victim safety
-under poisoned discovery. `proofs/lifecycle.spthy` models sequence-floor
+under poisoned discovery. It checks that an accepted Bind uses an issued
+cookie generation. The network can change the reporting preference on a
+valid Bind because the relay issued its cookie before the client chose
+that preference. This can suppress reports or disrupt delivery to a client
+that expects fixed fields. Neither choice authenticates the peer.
+`proofs/lifecycle.spthy` models sequence-floor
 anti-rollback, node-wide multi-key AEAD verification horizons, and suspend-aware
 session expiry. `proofs/enroll.spthy` models `.crypto_seed` subkey isolation
 against compromise of another signing subkey, enrollment cookie
@@ -278,8 +336,18 @@ proving OSPF Two-Way signed LSA route-hijack prevention (plus the one-way LSA
 hijack negative-control witness when mutual two-way adjacency checks are
 omitted), signed client-presence home-relay authenticity, strict `hop_ttl`
 transit decrement and termination, and end-to-end R1 authentication and
-forward secrecy across compromised multi-hop relays (`55 / 55` lemmas verified
-across all 7 theories).
+forward secrecy across compromised multi-hop relays.
+
+`proofs/observations.spthy` starts with established, independent inbound
+session keys. An attacker can read the connection diagnostics and compromise
+other peers on the same server. Authenticated data, path checks and closes
+must originate on the target channel unless that channel's key was disclosed.
+The data stays secret from an observer with another peer's key and a previous
+key for the same peer. This checks record authentication independently of
+replay protection and delivery. A close uses the last observation on its own
+connection. A relay can replace the hop list on a genuine check.
+Use the authenticated peer ID for access decisions. The hop list, socket
+addresses and close codes are public diagnostics in this model.
 
 ## Running the checks
 
@@ -314,8 +382,9 @@ PATH=$PWD/build/tools/tamarin:$PWD/build/tools/maude:$PATH make symbolic
 | `make demo` | Runs the 3-peer roaming UDP mesh and the 3-process relay-to-direct UDP demo | 2 seconds |
 | `make prove` | Proves every contract and the absence of runtime errors | about 40 minutes |
 | `make smoke` | The same plus the vacuity checks; this is the one to run before a push | 40 to 60 minutes |
+| `make prove-relay-reports` | Checks the C contracts and runtime guards for relay reports with smoke tests | about 20 minutes |
 | `make prove WP_FCT=mesh_slot_open,mesh_session_open` | Proves only the named functions, for work in progress | a minute or two |
-| `make symbolic` | Checks all 7 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `stream`, `federation`); needs about 16 GB of memory | about 9 minutes |
+| `make symbolic` | Checks all 8 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `stream`, `observations`, `federation`). Needs about 16 GB of memory | about 9 minutes |
 
 The run succeeds only if it ends with `Proved goals: N / N` and exit status
 0. Settings, all overridable on the command line:

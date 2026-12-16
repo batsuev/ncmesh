@@ -1212,8 +1212,7 @@ async fn scenario_security_regressions() -> Result<()> {
                     _ = &mut spy_stop_rx => break,
                     res = spy_sock.recv_from(&mut buf) => {
                         let Ok((n, from)) = res else { break; };
-                        if n==RELAY_BIND_SIZE
-                           && let Some(bind)=ncmesh::protobuf::Bind::read(&buf[..n])
+                        if let Some(bind)=ncmesh::protobuf::Bind::read(&buf[..n])
                            && let Ok(peer)=bind.peer.try_into() {
                             queried_clone.lock().unwrap().push(NodeId(peer));
                         }

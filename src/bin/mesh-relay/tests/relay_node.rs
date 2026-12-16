@@ -667,6 +667,30 @@ async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() 
 
     echo_server.await.unwrap();
 
+    // Only the middle-to-exit link is TCP in the forward direction.
+    // The TCP bit follows the incoming edge, so it moves on the way back.
+    let path = |s: ncmesh::service::PeerStatus| {
+        s.relay_trace
+            .expect("missing relay report")
+            .hops()
+            .map(|hop| (hop.id, hop.tcp))
+            .collect::<Vec<_>>()
+    };
+    let [one, two, three] = [r1.id, r2.id, r3.id].map(|id| id.short_relay_id());
+    assert_eq!(
+        path(
+            handle_b
+                .peer_status(handle_a.local_node_id())
+                .await
+                .unwrap()
+        ),
+        [(one, false), (two, false), (three, true)]
+    );
+    assert_eq!(
+        path(handle_a.peer_status(id_b).await.unwrap()),
+        [(three, false), (two, true), (one, false)]
+    );
+
     // Bridge counts refresh on the federation tick. The echo can finish first.
     let deadline = Instant::now() + Duration::from_secs(2);
     let (s1, s3) = loop {
@@ -816,7 +840,7 @@ async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
         direct_addr: None,
         name: Some("a".into()),
     }];
-    let (handle_b, ev_b, join_b) = MeshService::start(cfg_b).await.unwrap();
+    let (handle_b, ev_b, mut paths_b, join_b) = MeshService::start_observed(cfg_b).await.unwrap();
     let id_b = handle_b.local_node_id();
     let (mux_b, mut pass_b) = MeshStreamMux::new(handle_b.clone(), ev_b);
     let drain_b = tokio::spawn(async move { while pass_b.recv().await.is_some() {} });
@@ -916,6 +940,35 @@ async fn diamond_transit_relay_failover_and_entry_warm_standby_failover() {
         .expect("existing stream must survive entry-relay failover from R1 to R3")
         .unwrap();
     assert_eq!(&reply3, b"phase-3-after-r1-entry-failover");
+
+    // B's local relay stayed the same. A trace keyed only by the last
+    // socket could still show R1 or R2 even though both have stopped.
+    let [entry, exit] = [r3.id, r4.id].map(|id| id.short_relay_id());
+    for (peer, remote, expected) in [
+        (&handle_b, handle_a.local_node_id(), [entry, exit]),
+        (&handle_a, id_b, [exit, entry]),
+    ] {
+        let path = peer.peer_status(remote).await.unwrap().relay_trace.unwrap();
+        assert_eq!(path.hops().map(|h| h.id).collect::<Vec<_>>(), expected);
+    }
+    // B never changed its adjacent relay. The observer still needs to
+    // learn the last inbound path before the next status poll.
+    let mut observed = None;
+    while let Ok(event) = paths_b.try_recv() {
+        let ncmesh::service::PeerEvent::Active(status) = event else {
+            panic!("failover must preserve the session");
+        };
+        assert_eq!(status.peer_id, handle_a.local_node_id());
+        observed = status.relay_trace;
+    }
+    assert_eq!(
+        observed
+            .unwrap()
+            .hops()
+            .map(|hop| hop.id)
+            .collect::<Vec<_>>(),
+        [entry, exit]
+    );
     let _ = stream.shutdown().await;
 
     echo_srv.abort();
@@ -1171,6 +1224,14 @@ async fn double_blind_relay_only_mode_blocks_direct_upgrade_and_direct_packets()
         matches!(st_b.transport, Some(TransportKind::Relayed { relay, .. }) if relay == r2_udp)
     );
 
+    assert_eq!(
+        st_b.relay_trace
+            .unwrap()
+            .hops()
+            .map(|h| h.id)
+            .collect::<Vec<_>>(),
+        [r1.id.short_relay_id(), r2.id.short_relay_id()]
+    );
     // Drain events and ensure neither node ever emitted a Direct transport event.
     while let Ok(ev) = ev_a.try_recv() {
         if let ncmesh::service::MeshEvent::PeerConnected { transport, .. }

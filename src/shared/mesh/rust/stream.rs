@@ -413,7 +413,9 @@ pub struct MeshStreamMux {
 
 impl MeshStreamMux {
     /// Wraps `(handle, event_rx)` with a reliable stream multiplexer and returns
-    /// `(mux, passthrough_event_rx)` carrying all lifecycle events and non-stream messages.
+    /// `(mux, passthrough_event_rx)`. The pass-through queue is best effort.
+    /// To journal peer changes even if raw messages fill this queue, start
+    /// the service with [`crate::service::MeshService::start_observed`].
     pub fn new(
         handle: MeshHandle,
         event_rx: mpsc::Receiver<MeshEvent>,
@@ -1665,6 +1667,73 @@ mod tests {
         } else {
             (dir_2, pk_2, dir_1, pk_1)
         }
+    }
+
+    #[tokio::test]
+    async fn peer_events_survive_a_full_raw_message_queue() {
+        use crate::service::PeerEvent;
+
+        let (dir_a, pk_a, dir_b, pk_b) = make_ordered_pair_dirs("observed");
+        let mut b = MeshServiceConfig::new(&dir_b, "127.0.0.1:0".parse().unwrap());
+        b.peers.push(PeerConfig {
+            public_key: pk_a,
+            direct_addr: None,
+            name: None,
+        });
+        let (h_b, ev_b, mut changes_b, j_b) = MeshService::start_observed(b).await.unwrap();
+        let id_b = h_b.local_node_id();
+        let (mux_b, raw) = MeshStreamMux::new(h_b.clone(), ev_b);
+        let mut a = MeshServiceConfig::new(&dir_a, "127.0.0.1:0".parse().unwrap());
+        a.peers.push(PeerConfig {
+            public_key: pk_b,
+            direct_addr: Some(h_b.local_addr()),
+            name: None,
+        });
+        let (h_a, ev_a, mut changes_a, j_a) = MeshService::start_observed(a).await.unwrap();
+        let id_a = h_a.local_node_id();
+        let (mux_a, _pass_a) = MeshStreamMux::new(h_a.clone(), ev_a);
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            mux_a
+                .wait_peer_connected(id_b, Duration::from_secs(4))
+                .await
+                .unwrap();
+            // The application deliberately does not drain raw datagrams.
+            // Delay reading both observations until the peer has closed.
+            while raw.capacity() != 0 {
+                h_a.send_message(id_b, vec![7]).await.unwrap();
+            }
+            h_a.close_peer(id_b, 0).await.unwrap();
+            for (changes, source, code) in [
+                (&mut changes_b, id_a, Some(0)),
+                (&mut changes_a, id_b, None),
+            ] {
+                let Some(PeerEvent::Active(status)) = changes.recv().await else {
+                    panic!("expected the original connection");
+                };
+                assert_eq!(status.peer_id, source);
+                assert!(status.connected && status.transport.is_some());
+                assert_eq!(
+                    changes.recv().await,
+                    Some(PeerEvent::Closed {
+                        peer_id: source,
+                        peer_code: code,
+                    })
+                );
+            }
+            assert_eq!(raw.capacity(), 0);
+        })
+        .await
+        .unwrap();
+
+        mux_a.shutdown().await;
+        mux_b.shutdown().await;
+        h_a.shutdown().await;
+        h_b.shutdown().await;
+        j_a.await.unwrap();
+        j_b.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 
     #[tokio::test]

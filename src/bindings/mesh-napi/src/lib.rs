@@ -268,6 +268,15 @@ struct PeerStatusOut {
     is_initiator: bool,
     floor: u64,
     transport: String,
+    relay_hops: Vec<RelayHopOut>,
+    rtt_ms: Option<u64>,
+    loss_bp: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct RelayHopOut {
+    id: String,
+    incoming: &'static str,
 }
 
 fn format_transport(t: Option<TransportKind>) -> String {
@@ -791,6 +800,17 @@ unsafe extern "C" fn napi_peer_statuses_json(
                 is_initiator: s.is_initiator,
                 floor: s.floor,
                 transport: format_transport(s.transport),
+                relay_hops: s
+                    .relay_trace
+                    .iter()
+                    .flat_map(|t| t.hops())
+                    .map(|h| RelayHopOut {
+                        id: h.id_hex(),
+                        incoming: if h.tcp { "tcp" } else { "udp" },
+                    })
+                    .collect(),
+                rtt_ms: s.rtt_ms,
+                loss_bp: s.loss_bp,
             })
             .collect();
         let _ = tx.send(serde_json::to_string(&list).map_err(|e| e.to_string()));
@@ -937,6 +957,7 @@ unsafe extern "C" fn napi_start_local_relay_json(
                 let clock = MonotonicClock::new();
                 let mut relay =
                     RelayState::new(512, 64, 4096, 1, clock.now_ms()).map_err(|e| e.to_string())?;
+                relay.set_trace_hop(ncmesh::RelayHop::ephemeral_udp().map_err(|e| e.to_string())?);
                 let sock_id = [7u8; 16];
                 let t = tokio::spawn(async move {
                     let mut in_buf = [0u8; UDP_CAP];

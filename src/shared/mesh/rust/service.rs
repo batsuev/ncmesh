@@ -37,6 +37,10 @@ const MAX_DYNAMIC_TCP_CONNECTORS: usize = 16;
 const CANDIDATE_STALE_MS: u64 = 35_000;
 const PROBING_FAILOVER_MS: u64 = 1_200;
 const ENROLL_RETRY_MS: u64 = 600;
+// Let the closing peer retire its socket before starting another flight.
+// Otherwise it can answer the cookie and exit, pinning us to the retired
+// port for the remainder of the 10-second handshake attempt.
+const CLOSE_REDIAL_MS: u64 = 600;
 const ENROLL_ENTRY_TTL_MS: u64 = 10_000;
 const PROVISIONAL_PEER_TTL_MS: u64 = 15_000;
 const HINTS_REFRESH_MS: u64 = 30_000;
@@ -694,10 +698,20 @@ struct PeerRuntime {
     keepalive_unanswered: u32,
     last_hints_sent_ms: u64,
     last_hints_update_ms: u64,
+    redial_after_ms: u64,
     last_hints_pong_ms: u64,
 }
 
 impl PeerRuntime {
+    fn session_closed(&mut self, now: u64) {
+        self.reassembler.clear();
+        self.pending_attempt_relay = None;
+        self.last_hints_update_ms = 0;
+        self.trace = None;
+        self.enroll_bootstrap_path = None;
+        self.redial_after_ms = now.saturating_add(CLOSE_REDIAL_MS);
+    }
+
     fn prune_stale_candidates(&mut self, now: u64) {
         self.candidates
             .retain(|c| now.saturating_sub(c.last_seen_ms) <= CANDIDATE_STALE_MS);
@@ -1383,6 +1397,7 @@ impl MeshService {
                 keepalive_unanswered: 0,
                 last_hints_sent_ms: 0,
                 last_hints_update_ms: 0,
+                redial_after_ms: 0,
                 last_hints_pong_ms: 0,
             });
             peer_by_id.insert(pid, idx);
@@ -1459,6 +1474,7 @@ impl MeshService {
                     keepalive_unanswered: 0,
                     last_hints_sent_ms: 0,
                     last_hints_update_ms: 0,
+                    redial_after_ms: 0,
                     last_hints_pong_ms: 0,
                 });
                 peer_by_id.insert(pid, idx);
@@ -1739,6 +1755,8 @@ impl MeshService {
                         .iter()
                         .any(|&d| is_valid_hint_addr(d, true)));
             let p = &mut self.peers[idx];
+            // An explicit dial does not wait for the automatic redial timer.
+            p.redial_after_ms = 0;
             if p.raw_name.is_none() && addr.name.is_some() {
                 p.raw_name = addr.name.clone();
                 if let Some(n) = &addr.name {
@@ -2382,6 +2400,7 @@ impl MeshService {
             keepalive_unanswered: 0,
             last_hints_sent_ms: 0,
             last_hints_update_ms: 0,
+            redial_after_ms: 0,
             last_hints_pong_ms: 0,
         });
         self.peer_by_id.insert(pid, idx);
@@ -2765,6 +2784,16 @@ impl MeshService {
                 p.enroll_bootstrap_path = None;
             }
             let boot_opt = p.enroll_bootstrap_path.map(|(bp, _)| bp);
+            // After CLOSE, try a newly enrolled return path once before
+            // retrying the old address. Enrollment alone never replaces
+            // saved endpoints. Only a completed handshake can do that.
+            if p.redial_after_ms != 0 {
+                p.redial_after_ms = 0;
+                if let Some(path) = boot_opt {
+                    p.pending_attempt_relay = None;
+                    return Some(path);
+                }
+            }
 
             type RankedRelay = ((u32, bool, u64, u64), RelayEndpointKey, CircuitId);
             let mut ranked_relays: Vec<RankedRelay> = p
@@ -2999,6 +3028,12 @@ impl MeshService {
         for idx in 0..peer_count {
             let connected = self.hub.link_is_connected(idx).unwrap_or(false);
 
+            if !connected
+                && now < self.peers[idx].redial_after_ms
+                && self.peers[idx].enroll_bootstrap_path.is_none()
+            {
+                continue;
+            }
             let mut should_connect =
                 self.config.auto_connect && self.hub.connect_due(idx, now).unwrap_or(false);
 
@@ -3662,9 +3697,7 @@ impl MeshService {
                     }
                 }
                 LinkEvent::Closed(reason) => {
-                    self.peers[idx].reassembler.clear();
-                    self.peers[idx].pending_attempt_relay = None;
-                    self.peers[idx].last_hints_update_ms = 0;
+                    self.peers[idx].session_closed(now);
                     info!(
                         "mesh peer {} closed session (reason={reason})",
                         self.peers[idx].name
@@ -3765,7 +3798,7 @@ impl MeshService {
                     let route = self.hub.route(idx)?.ok_or(MeshError::Rejected)?;
                     let mut out = [0u8; UDP_CAP];
                     let n = self.hub.close(idx, reason, &mut out, now)?;
-                    self.peers[idx].reassembler.clear();
+                    self.peers[idx].session_closed(now);
                     self.send_on_path(&out[..n], &route).await;
                     self.observe_close(peer_id, None).await;
                     Ok(())

@@ -18,8 +18,8 @@ the files in `target/browser` together, or install them as an npm package. The
 WebAssembly file is about 270 KB compressed.
 
 ```sh
-npm pack ./target/browser   # normacore-mesh-browser-0.1.5.tgz
-npm install ./normacore-mesh-browser-0.1.5.tgz
+npm pack ./target/browser   # normacore-mesh-browser-0.1.6.tgz
+npm install ./normacore-mesh-browser-0.1.6.tgz
 ```
 
 The package is not on the npm registry. It has types and no dependencies.

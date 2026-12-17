@@ -46,6 +46,15 @@
   restore the private DACL on the state root and `peers` through validated directory
   handles. Preserve the ACL of any existing external seed directory.
 
+## WebAssembly (`rust/browser.rs`, `rust/browser/`, `rust/service/browser.rs`)
+
+- A page runs the same `MeshService` and `MeshStreamMux`. Use `crate::rt` for tasks, timers
+  and sockets there, never `tokio::spawn` or `tokio::time`. Tokio has no runtime in a page.
+- `src/backend_wasm.c` and `src/backend_awslc.c` implement `crypto.h` on the same AWS-LC
+  release. Change them together, with the source list in `build.rs` and `Makefile`.
+- A browser peer is always `relay_only`. A WebRTC relay uses the TCP relay paths, so
+  `RelayedTcp` means WebRTC there. Put a counter in storage before using it.
+
 ## Known Gaps (Do Not Assume)
 
 - `src/session.c` (`mesh_slot_open`): checks deadline, `mesh_record_decode`, and `cap`
@@ -56,5 +65,6 @@
 
 ## Local Verification
 
+- `make test-wasm` after changes to the service, streams, crypto or FFI.
 - `cargo test --locked -p ncmesh` and `make test-c` (Frama-C/Tamarin in
   [CONTRIBUTING.md](../../../CONTRIBUTING.md)).

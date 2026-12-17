@@ -20,6 +20,10 @@ struct Cli {
     #[arg(short = 't', long = "tcp-listen")]
     tcp_listen: Vec<SocketAddr>,
 
+    /// UDP address(es) accepting WebRTC data channels from browsers (repeatable). Without a value: 0.0.0.0:47621.
+    #[arg(short = 'w', long = "webrtc-listen", num_args = 0..=1, default_missing_value = "0.0.0.0:47621")]
+    webrtc_listen: Vec<SocketAddr>,
+
     /// Optional directory storing this relay's persistent ML-DSA-65 federation identity.
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -53,7 +57,7 @@ struct Cli {
     slots: u32,
 
     /// Maximum concurrent live circuits and Tier-3 TCP connections permitted per client IPv4 /32 or IPv6 /64.
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 64)]
     per_ip: u32,
 
     /// Token-bucket burst capacity for HELLO/CHALLENGE cookie issuance.
@@ -125,6 +129,7 @@ async fn main() -> Result<()> {
     let config = RelayConfig {
         listen_addrs: cli.listen,
         tcp_listen_addrs: cli.tcp_listen,
+        webrtc_listen_addrs: cli.webrtc_listen,
         slots: cli.slots,
         per_ip: cli.per_ip,
         work_capacity: cli.work_capacity,

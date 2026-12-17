@@ -4,7 +4,7 @@ GO_LIVE = NCMESH_PYTHON="$(CURDIR)/target/python-test/bin/python" \
           NCMESH_RELAY="$(CURDIR)/target/debug/mesh-relay" \
           NCMESH_NODE="$(CURDIR)/target/debug/mesh-node"
 
-.PHONY: build release fmt lint test test-python test-c test-go test-go-parity protobuf-go check
+.PHONY: build release fmt lint test test-browser test-python test-c test-go test-go-parity test-wasm browser protobuf-go check
 
 build:
 	cargo build --workspace --locked
@@ -31,6 +31,34 @@ test: build test-python test-go
 	cargo run --locked -p mesh-test -- --scenario subprocess-e2e
 	# Use the addon built above even if an older release is installed locally.
 	MESH_NAPI_PATH="$(firstword $(wildcard target/debug/libmesh_napi.so target/debug/libmesh_napi.dylib target/debug/mesh_napi.dll))" node --test src/bindings/node/test.mjs
+	$(MAKE) test-browser
+
+# Skips the browser part if neither Chrome nor Firefox is installed.
+test-browser:
+	cargo build --locked -p mesh-relay
+	node --test src/bindings/browser/test.mjs
+
+# The npm package of the browser peer, in target/browser. Needs clang with the
+# wasm32 target, which Apple's clang lacks, and the Rust wasm32 target.
+BINDGEN = $(shell awk '/^name = "wasm-bindgen"$$/ { getline; gsub(/"/, "", $$3); print $$3 }' Cargo.lock)
+WASM_RUSTFLAGS = --remap-path-prefix=$(or $(CARGO_HOME),$(HOME)/.cargo)/registry/src=/deps \
+	--remap-path-prefix=$(or $(RUSTUP_HOME),$(HOME)/.rustup)=/rustup --remap-path-prefix=$(CURDIR)=/ncmesh
+browser:
+	RUSTFLAGS="$(WASM_RUSTFLAGS)" cargo build --locked --profile wasm --target wasm32-unknown-unknown -p mesh-wasm
+	@target/tools/bin/wasm-bindgen --version 2>/dev/null | grep -qxF "wasm-bindgen $(BINDGEN)" || \
+		cargo install --locked --root target/tools --version $(BINDGEN) wasm-bindgen-cli
+	rm -rf target/browser
+	target/tools/bin/wasm-bindgen --target web --no-typescript --out-name ncmesh --out-dir target/browser \
+		target/wasm32-unknown-unknown/wasm/mesh_wasm.wasm
+	cp LICENSE $(addprefix src/bindings/browser/,package.json README.md peer.mjs peer.d.mts webrtc-relay.mjs webrtc-relay.d.mts) target/browser/
+
+# The C suite on the WebAssembly crypto backend, then the browser peer against
+# native peers.
+test-wasm: browser
+	$(MAKE) -C $(CORE) test-wasm
+	cargo clippy --locked --target wasm32-unknown-unknown -p ncmesh -p mesh-wasm -- -D warnings
+	cargo build --locked -p mesh-relay -p mesh-napi
+	node --test src/bindings/browser/peer.test.mjs
 
 test-python:
 	# Rebuild the test venv if the Rust target cache restored a partial copy.
@@ -54,7 +82,7 @@ test-go-parity:
 protobuf-go: check-protobuf
 	CGO_ENABLED=0 $(GO_MODULES) go generate ./...
 
-check: lint test test-c test-go-parity
+check: lint test test-c test-go-parity test-wasm
 
 GREMLIN_DIR ?= ../gremlin.c
 GREMLIN_REV := e24fa7e098a76e75f40418eea040a7284cfdb7d7

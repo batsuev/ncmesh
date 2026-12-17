@@ -457,7 +457,7 @@ unsafe extern "C" fn napi_start_client_json(env: napi_env, info: napi_callback_i
         let res = (|| -> Result<String, String> {
             let cfg: StartClientConfig =
                 serde_json::from_str(&raw).map_err(|e| format!("invalid config JSON: {e}"))?;
-            let listen_str = cfg.listen.as_deref().unwrap_or("0.0.0.0:0");
+            let listen_str = cfg.listen.as_deref().unwrap_or("[::]:0");
             let listen_addr: SocketAddr = listen_str
                 .parse()
                 .map_err(|e| format!("invalid listen SocketAddr {listen_str:?}: {e}"))?;

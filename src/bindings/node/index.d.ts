@@ -37,6 +37,7 @@ export interface MeshClientConfig {
   stateDir: string;
   seedDir?: string;
   name?: string;
+  /** Local UDP `IP:port`. Defaults to `[::]:0`, for IPv4 and IPv6. */
   listen?: string;
   relays?: string[];
   tcpRelays?: string[];

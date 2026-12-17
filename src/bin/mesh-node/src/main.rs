@@ -85,7 +85,7 @@ enum Commands {
         name: Option<String>,
 
         /// Local UDP socket address to bind.
-        #[arg(short = 'l', long, default_value = "0.0.0.0:0")]
+        #[arg(short = 'l', long, default_value = "[::]:0")]
         listen: SocketAddr,
 
         /// Tier-2 open `mesh-relay` UDP server address(es) for ID broadcast & NAT traversal.
@@ -96,7 +96,7 @@ enum Commands {
         #[arg(short = 't', long = "tcp-relay")]
         tcp_relays: Vec<String>,
 
-        /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`relay*.mesh.normacore.dev`) once provisioned.
+        /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`mesh.normacore.dev`).
         #[arg(long)]
         use_default_relays: bool,
 
@@ -173,7 +173,7 @@ enum Commands {
         name: Option<String>,
 
         /// Local UDP socket address to bind for mesh transport.
-        #[arg(short = 'l', long, default_value = "0.0.0.0:0")]
+        #[arg(short = 'l', long, default_value = "[::]:0")]
         listen: SocketAddr,
 
         /// Tier-2 open `mesh-relay` UDP server address(es).
@@ -184,7 +184,7 @@ enum Commands {
         #[arg(short = 't', long = "tcp-relay")]
         tcp_relays: Vec<String>,
 
-        /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`relay*.mesh.normacore.dev`).
+        /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`mesh.normacore.dev`).
         #[arg(long)]
         use_default_relays: bool,
 

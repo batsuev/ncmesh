@@ -434,7 +434,7 @@ pub struct mesh_relay {
 }
 
 unsafe extern "C" {
-    #[cfg(test)]
+    #[cfg(any(test, target_family = "wasm"))]
     pub fn mesh_ffi_state_layout(index: usize) -> usize;
     pub fn mesh_ffi_control_layout(index: usize) -> usize;
     pub fn mesh_crypto_wipe(p: *mut u8, n: u32);
@@ -934,8 +934,8 @@ unsafe extern "C" {
     pub fn mesh_ffi_continuous_ms(out_ms: *mut u64) -> i32;
     #[cfg(windows)]
     pub fn mesh_ffi_try_lock_handle(handle: *mut core::ffi::c_void) -> i32;
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     pub fn mesh_ffi_try_lock_fd(fd: i32) -> i32;
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     pub fn mesh_ffi_o_nofollow() -> i32;
 }

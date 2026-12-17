@@ -790,8 +790,7 @@ struct DiscoveredRelayTarget {
 }
 
 pub struct PendingBindLookup {
-    pub client_listener_is_tcp: bool,
-    pub client_listener_idx: usize,
+    pub(crate) client_listener: crate::ListenerRef,
     pub client_addr: SocketAddr,
     pub self_circuit: CircuitId,
     pub bind_nonce: [u8; 16],

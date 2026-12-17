@@ -84,7 +84,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang clang-format cmake nasm ninja-build
+          sudo apt-get install -y --no-install-recommends clang clang-format cmake lld llvm nasm ninja-build
 
       - name: Install macOS build tools
         if: runner.os == 'macOS'
@@ -113,6 +113,9 @@ jobs:
         run: make lint
 
       - name: Rust and pure Go peers, Python and Node bindings
+        env:
+          # These runners ship Chrome. Elsewhere the browser test may skip.
+          MESH_BROWSER_REQUIRED: ${{ matrix.runner == 'ubuntu-24.04' && '1' || '' }}
         run: make test
 
       - name: Go race detector and C interoperability
@@ -122,6 +125,14 @@ jobs:
       - name: C address and undefined behavior sanitizers
         if: matrix.runner == 'ubuntu-24.04'
         run: make test-c
+
+      - name: Browser peer (WebAssembly)
+        if: matrix.runner == 'ubuntu-24.04'
+        env:
+          MESH_BROWSER_REQUIRED: "1"
+        run: |
+          rustup target add wasm32-unknown-unknown
+          make test-wasm
 
       - name: Validate the simulator configuration
         if: matrix.runner == 'ubuntu-24.04'

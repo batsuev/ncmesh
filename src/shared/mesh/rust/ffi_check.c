@@ -7,7 +7,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
-#else
+#elif !defined(__wasm__)
 #include <fcntl.h>
 #include <sys/file.h>
 #include <time.h>
@@ -218,6 +218,9 @@ int mesh_ffi_continuous_ms(uint64_t *out_ms)
 #if defined(_WIN32)
     *out_ms = (uint64_t)GetTickCount64();
     return 0;
+#elif defined(__wasm__)
+    /* rust/browser.rs reads the clocks of the page. */
+    return -1;
 #else
     struct timespec ts;
 #if defined(CLOCK_BOOTTIME)
@@ -254,7 +257,7 @@ int mesh_ffi_try_lock_handle(void *handle)
                ? 0
                : -1;
 }
-#else
+#elif !defined(__wasm__)
 int mesh_ffi_try_lock_fd(int fd)
 {
     if (fd < 0) {

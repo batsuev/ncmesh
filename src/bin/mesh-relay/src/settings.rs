@@ -72,3 +72,48 @@ impl Federation {
         }
     }
 }
+
+pub(crate) struct WebRtc;
+
+impl WebRtc {
+    /// New handshakes per second, also the burst size. Their source may be
+    /// forged, so this is the only limit applied before a client is verified.
+    pub(crate) const fn handshakes_per_second() -> u32 {
+        64
+    }
+    /// With the admission rate, this bounds unfinished handshakes at 576.
+    pub(crate) const fn handshake_timeout() -> Duration {
+        Duration::from_secs(8)
+    }
+    pub(crate) const fn max_connections() -> usize {
+        1024
+    }
+    /// Bytes a client may draw per byte received before its address is proven.
+    pub(crate) const fn unverified_send_factor() -> usize {
+        3
+    }
+    /// Datagrams waiting for that allowance.
+    pub(crate) const fn max_held() -> usize {
+        16
+    }
+    /// Source addresses one client may probe from during the handshake.
+    pub(crate) const fn max_paths() -> usize {
+        8
+    }
+    pub(crate) const fn outbound_queue() -> usize {
+        2048
+    }
+    pub(crate) const fn send_buffer() -> usize {
+        64 * 1024
+    }
+    pub(crate) const fn receive_buffer() -> usize {
+        2048
+    }
+    /// Datagrams handled from one source of work before polling the others.
+    pub(crate) const fn batch() -> usize {
+        32
+    }
+    pub(crate) const fn shutdown_timeout() -> Duration {
+        Duration::from_secs(1)
+    }
+}

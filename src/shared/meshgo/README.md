@@ -79,8 +79,9 @@ TCPRelays: []string{"mesh.normacore.dev:443"},
 `SetRelays(udp, tcp)` replaces the configured lists while running.
 `AddRelay(hostPort, tcp)` extends them. Peer-specific hints are scoped to
 their target. Relay and direct hostnames share DNS lookups every minute.
-The resolver retains all A and AAAA answers in memory, filters UDP by the
-listening socket family and uses either family for TCP. Empty or failed
+The resolver retains all A and AAAA answers in memory, uses those the
+UDP socket can reach and either family for TCP. The default `[::]:0` listener
+reaches both. Empty or failed
 answers preserve the last usable set. Successful changes retire removed IPs.
 
 `RelayOnly` disables direct peer traffic and endpoint advertisements. The

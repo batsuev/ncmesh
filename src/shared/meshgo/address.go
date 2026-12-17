@@ -144,7 +144,7 @@ func (e *Endpoint) localHints() []netip.AddrPort {
 	for _, a := range addrs {
 		prefix, err := netip.ParsePrefix(a.String())
 		ip := prefix.Addr().Unmap()
-		if err == nil && ip.Is4() == addr.Addr().Is4() && ip.IsGlobalUnicast() {
+		if err == nil && reaches(addr, ip) && ip.IsGlobalUnicast() {
 			out = append(out, netip.AddrPortFrom(ip, addr.Port()))
 			if len(out) == 8 {
 				break

@@ -9,7 +9,7 @@ readme = "README.md"
 include = [
     "Cargo.toml", "README.md", "LICENSE", "build.rs", "Makefile",
     "gremlin/*.h", "include/mesh/*.h", "rust/**/*.rs", "rust/ffi_check.c",
-    "src/*.c", "src/*.h", "proofs/*.spthy", "tests/*.c", "tools/*.c",
+    "src/*.c", "src/*.h", "wasm/include/**/*.h", "proofs/*.spthy", "tests/*.c", "tests/*.mjs", "tools/*.c",
 ]
 keywords = ["p2p", "mesh", "udp", "relay", "networking"]
 categories = ["network-programming", "asynchronous"]
@@ -20,9 +20,19 @@ name = "ncmesh"
 path = "rust/lib.rs"
 
 [dependencies]
-aws-lc-sys.workspace = true
 log = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+aws-lc-sys.workspace = true
+socket2 = "0.6.5"
 tokio = { workspace = true }
+
+# A browser peer. Tokio supplies channels and I/O traits there, not a runtime.
+[target.'cfg(target_family = "wasm")'.dependencies]
+js-sys = "0.3.107"
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "rt", "sync"] }
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

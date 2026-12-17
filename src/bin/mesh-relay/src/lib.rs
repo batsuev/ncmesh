@@ -1,5 +1,6 @@
 pub mod federation;
 mod settings;
+mod webrtc;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -28,6 +29,8 @@ use crate::federation::{
     BridgeTable, FederationEngine, OutboundTrunkPacket, PendingBindLookup, TrunkEndpoint,
     is_federation_packet,
 };
+use crate::webrtc::BoundWebRtcListener;
+pub use crate::webrtc::WEBRTC_CERT_SHA256;
 
 const MAX_TCP_RELAY_CONNECTIONS: usize = 1024;
 const TCP_CLIENT_TX_QUEUE: usize = 128;
@@ -44,6 +47,8 @@ pub struct RelayConfig {
     pub listen_addrs: Vec<SocketAddr>,
     /// Tier-3 TCP listener addresses for UDP-blocked firewall fallback (e.g. `0.0.0.0:443`).
     pub tcp_listen_addrs: Vec<SocketAddr>,
+    /// UDP addresses accepting WebRTC data channels from browser clients.
+    pub webrtc_listen_addrs: Vec<SocketAddr>,
     pub slots: u32,
     pub per_ip: u32,
     pub work_capacity: u32,
@@ -73,8 +78,10 @@ impl Default for RelayConfig {
         Self {
             listen_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 47620)],
             tcp_listen_addrs: Vec::new(),
+            webrtc_listen_addrs: Vec::new(),
             slots: 4096,
-            per_ip: 8,
+            // A peer takes one per transport, and an office shares one address.
+            per_ip: 64,
             work_capacity: 1024,
             work_interval_ms: 1,
             rate_limits: RelayRateLimits::default(),
@@ -93,8 +100,11 @@ impl Default for RelayConfig {
 
 impl RelayConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.listen_addrs.is_empty() && self.tcp_listen_addrs.is_empty() {
-            bail!("at least one --listen (UDP) or --tcp-listen (TCP) address is required");
+        if self.listen_addrs.is_empty()
+            && self.tcp_listen_addrs.is_empty()
+            && self.webrtc_listen_addrs.is_empty()
+        {
+            bail!("at least one --listen, --tcp-listen or --webrtc-listen address is required");
         }
         if self.slots == 0 || self.slots > RELAY_MAX_SLOTS {
             bail!("--slots must be between 1 and {RELAY_MAX_SLOTS}");
@@ -124,6 +134,7 @@ pub struct AtomicRelayStats {
     /// Sampled during maintenance, periodic reporting and shutdown.
     pub active_circuits: AtomicU64,
     pub active_tcp_conns: AtomicU64,
+    pub active_webrtc_conns: AtomicU64,
     pub active_peer_relays: AtomicU64,
     /// Sampled during maintenance, periodic reporting and shutdown.
     pub active_bridges: AtomicU64,
@@ -140,6 +151,7 @@ pub struct RelayStatsSnapshot {
     pub send_errors: u64,
     pub active_circuits: u64,
     pub active_tcp_conns: u64,
+    pub active_webrtc_conns: u64,
     pub active_peer_relays: u64,
     pub active_bridges: u64,
 }
@@ -156,6 +168,7 @@ impl AtomicRelayStats {
             send_errors: self.send_errors.load(Ordering::Relaxed),
             active_circuits: self.active_circuits.load(Ordering::Relaxed),
             active_tcp_conns: self.active_tcp_conns.load(Ordering::Relaxed),
+            active_webrtc_conns: self.active_webrtc_conns.load(Ordering::Relaxed),
             active_peer_relays: self.active_peer_relays.load(Ordering::Relaxed),
             active_bridges: self.active_bridges.load(Ordering::Relaxed),
         }
@@ -177,6 +190,7 @@ fn encode_listener_client_path(
     EncodedPath::from_sockets(socket_id, 1, local, remote, &[])
 }
 
+#[derive(Clone)]
 struct BoundUdpSocket {
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
@@ -264,12 +278,29 @@ enum InboundEvent {
         peer_addr: SocketAddr,
         conn_id: u64,
     },
+    WebRtcConnected {
+        idx: usize,
+        peer_addr: SocketAddr,
+        conn_id: u64,
+    },
+    WebRtcPacket {
+        idx: usize,
+        peer_addr: SocketAddr,
+        len: usize,
+        buf: [u8; UDP_CAP],
+    },
+    WebRtcDisconnected {
+        idx: usize,
+        peer_addr: SocketAddr,
+        conn_id: u64,
+    },
 }
 
 #[derive(Clone, Copy)]
-enum ListenerRef {
+pub(crate) enum ListenerRef {
     Udp(usize),
     Tcp(usize),
+    WebRtc(usize),
 }
 
 pub struct RelayServer {
@@ -279,6 +310,9 @@ pub struct RelayServer {
     sockets: Vec<BoundUdpSocket>,
     tcp_listeners: Vec<BoundTcpListener>,
     tcp_clients: HashMap<(usize, SocketAddr), TcpClientHandle>,
+    webrtc_listeners: Vec<BoundWebRtcListener>,
+    /// Connection ID of each open data channel.
+    webrtc_clients: HashMap<(usize, SocketAddr), u64>,
     outbound_tcp_trunks: HashMap<SocketAddr, OutboundTcpTrunk>,
     out_tcp_in_tx: mpsc::Sender<OutboundTcpFrame>,
     out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
@@ -601,6 +635,13 @@ impl RelayServer {
             });
         }
 
+        let mut webrtc_listeners = Vec::with_capacity(config.webrtc_listen_addrs.len());
+        for addr in &config.webrtc_listen_addrs {
+            let socket_id = generate_unique_socket_id(&used_ids)?;
+            used_ids.push(socket_id);
+            webrtc_listeners.push(BoundWebRtcListener::bind(*addr, socket_id).await?);
+        }
+
         let adv_udp = config.advertise_udp_addrs.first().copied().or_else(|| {
             sockets
                 .iter()
@@ -636,6 +677,8 @@ impl RelayServer {
             sockets,
             tcp_listeners,
             tcp_clients: HashMap::new(),
+            webrtc_listeners,
+            webrtc_clients: HashMap::new(),
             outbound_tcp_trunks: HashMap::new(),
             out_tcp_in_tx,
             out_tcp_in_rx: Some(out_tcp_in_rx),
@@ -665,6 +708,22 @@ impl RelayServer {
         self.tcp_listeners.iter().map(|l| l.local_addr).collect()
     }
 
+    /// Bound WebRTC listener addresses.
+    pub fn webrtc_local_addrs(&self) -> Vec<SocketAddr> {
+        self.webrtc_listeners
+            .iter()
+            .map(|l| l.udp.local_addr)
+            .collect()
+    }
+
+    /// `webrtc://ip:port` for each WebRTC listener.
+    pub fn webrtc_urls(&self) -> Vec<String> {
+        self.webrtc_local_addrs()
+            .iter()
+            .map(|addr| format!("webrtc://{addr}"))
+            .collect()
+    }
+
     pub fn stats(&self) -> Arc<AtomicRelayStats> {
         Arc::clone(&self.stats)
     }
@@ -688,7 +747,10 @@ impl RelayServer {
         {
             return Some(ListenerRef::Tcp(i));
         }
-        None
+        self.webrtc_listeners
+            .iter()
+            .position(|l| &l.udp.socket_id == socket_id)
+            .map(ListenerRef::WebRtc)
     }
 
     fn record_sent_stat(&self, kind: Option<RelayDatagramKind>) {
@@ -866,7 +928,26 @@ impl RelayServer {
                     debug!("no live Tier-3 TCP session for {remote_canon} on listener {tcp_idx}");
                 }
             }
+            ListenerRef::WebRtc(idx) => {
+                if self.send_to_webrtc_client(idx, remote, payload) {
+                    self.record_sent_stat(kind);
+                } else {
+                    self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                    debug!("WebRTC client {remote} on listener {idx} is gone or too slow");
+                }
+            }
         }
+    }
+
+    fn send_to_webrtc_client(&self, idx: usize, remote: SocketAddr, payload: &[u8]) -> bool {
+        self.webrtc_clients
+            .get(&(idx, canonicalize_socket_addr(remote)))
+            .is_some_and(|id| {
+                self.webrtc_listeners[idx]
+                    .tx
+                    .try_send((*id, payload.into()))
+                    .is_ok()
+            })
     }
 
     fn build_remote_candidates(
@@ -951,13 +1032,8 @@ impl RelayServer {
                 candidates: cands,
             };
             if let Ok(wlen) = relay_peers_encode(&msg, &mut pkt_buf) {
-                let listener = if pending.client_listener_is_tcp {
-                    ListenerRef::Tcp(pending.client_listener_idx)
-                } else {
-                    ListenerRef::Udp(pending.client_listener_idx)
-                };
                 self.send_to_listener_client(
-                    listener,
+                    pending.client_listener,
                     pending.client_addr,
                     &pkt_buf[..wlen],
                     Some(RelayDatagramKind::Peers),
@@ -1130,6 +1206,12 @@ impl RelayServer {
 
         // 1. Inter-relay federation control plane (neighbor auth, LSAs, HRW presence).
         if is_federation_packet(datagram) {
+            // Relays use UDP or TCP. A data channel only carries client traffic,
+            // and its address would alias a UDP trunk endpoint.
+            if matches!(src_listener, ListenerRef::WebRtc(_)) {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             if let Some(packet) = self.receive_federation_frame(trunk_ep, datagram, now) {
                 self.handle_trunk_forward(trunk_ep, &packet, tx_buf, now)
                     .await;
@@ -1149,6 +1231,7 @@ impl RelayServer {
         let client_path_res = match src_listener {
             ListenerRef::Udp(i) => self.sockets[i].encode_client_path(peer_addr),
             ListenerRef::Tcp(i) => self.tcp_listeners[i].encode_client_path(peer_addr),
+            ListenerRef::WebRtc(i) => self.webrtc_listeners[i].udp.encode_client_path(peer_addr),
         };
         let Ok(client_path) = client_path_res else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -1230,7 +1313,9 @@ impl RelayServer {
         //    PEERS with remote multi-hop Virtual Bridge Circuits (or initiate an async HRW query).
         if let Some(bind_nonce) = bind_nonce_opt {
             if let Some(slot_snap) = self.state.find_slot_by_path(&client_path, now) {
-                let direct_opt = (!is_tcp).then_some(slot_snap.direct_addr);
+                // Only a UDP client's observed address can accept direct packets.
+                let direct_opt =
+                    matches!(src_listener, ListenerRef::Udp(_)).then_some(slot_snap.direct_addr);
                 self.federation.publish_local_client_presence(
                     slot_snap.node_id,
                     slot_snap.slot_idx,
@@ -1254,13 +1339,8 @@ impl RelayServer {
                     && self.pending_bind_lookups.len() < MAX_PENDING_BIND_LOOKUPS
                     && self.federation.initiate_route_query(peers_msg.peer_id)
                 {
-                    let (l_is_tcp, l_idx) = match target_listener {
-                        ListenerRef::Udp(i) => (false, i),
-                        ListenerRef::Tcp(i) => (true, i),
-                    };
                     self.pending_bind_lookups.push(PendingBindLookup {
-                        client_listener_is_tcp: l_is_tcp,
-                        client_listener_idx: l_idx,
+                        client_listener: target_listener,
                         client_addr: decoded_dst.remote,
                         self_circuit: peers_msg.self_circuit,
                         bind_nonce,
@@ -1361,7 +1441,7 @@ impl RelayServer {
             .store(self.bridges.active_count(now) as u64, Ordering::Relaxed);
         let snap = self.stats.snapshot();
         info!(
-            "mesh-relay stats: id={} active_circuits={}/{} peer_relays={} graph_relays={} bridges={} tcp_conns={} packets_in={} challenges={} binds={} forwards={} trunk_forwards={} rejected={} send_errors={}",
+            "mesh-relay stats: id={} active_circuits={}/{} peer_relays={} graph_relays={} bridges={} tcp_conns={} webrtc_conns={} packets_in={} challenges={} binds={} forwards={} trunk_forwards={} rejected={} send_errors={}",
             &self.local_relay_id().to_string()[..12],
             snap.active_circuits,
             self.config.slots,
@@ -1369,6 +1449,7 @@ impl RelayServer {
             self.federation.known_graph_relays(),
             snap.active_bridges,
             snap.active_tcp_conns,
+            snap.active_webrtc_conns,
             snap.packets_in,
             snap.challenges_sent,
             snap.peers_sent,
@@ -1397,6 +1478,9 @@ impl RelayServer {
                 &self.local_relay_id().to_string()[..12],
             );
         }
+        for url in self.webrtc_urls() {
+            info!("mesh-relay listening for WebRTC data channels at {url}");
+        }
 
         tokio::pin!(shutdown);
         let mut listener_result = Ok(());
@@ -1422,9 +1506,10 @@ impl RelayServer {
             self.on_federation_tick().await;
         }
 
-        // Fast path: single UDP listener and zero TCP listeners / outbound TCP seeds (zero channel hop).
+        // Fast path: one UDP listener, no TCP or WebRTC listeners, no outbound TCP seeds (zero channel hop).
         if self.sockets.len() == 1
             && self.tcp_listeners.is_empty()
+            && self.webrtc_listeners.is_empty()
             && self.config.peer_tcp_relays.is_empty()
         {
             let sock = Arc::clone(&self.sockets[0].socket);
@@ -1568,6 +1653,17 @@ impl RelayServer {
                     });
                 }
             }
+            let mut webrtc_workers = tokio::task::JoinSet::new();
+            for (idx, listener) in self.webrtc_listeners.iter_mut().enumerate() {
+                if let Some(worker) = listener.worker(
+                    idx,
+                    ev_tx.clone(),
+                    Arc::clone(&tcp_ip_limiter),
+                    Arc::clone(&self.stats),
+                ) {
+                    webrtc_workers.spawn(worker);
+                }
+            }
             drop(ev_tx);
 
             loop {
@@ -1577,6 +1673,12 @@ impl RelayServer {
                     }
                     Some(stopped) = acceptors.join_next(), if !acceptors.is_empty() => {
                         listener_result=stopped.context("TCP accept task failed").and_then(|r| r.context("TCP listener failed"));
+                        break;
+                    }
+                    Some(stopped) = webrtc_workers.join_next(), if !webrtc_workers.is_empty() => {
+                        listener_result = stopped
+                            .context("WebRTC listener task failed")
+                            .and_then(|()| Err(anyhow::anyhow!("WebRTC listener stopped")));
                         break;
                     }
                     maybe_ev = ev_rx.recv() => {
@@ -1616,6 +1718,28 @@ impl RelayServer {
                                         .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
                                 }
                             }
+                            Some(InboundEvent::WebRtcConnected { idx, peer_addr, conn_id }) => {
+                                self.webrtc_clients.insert((idx, peer_addr), conn_id);
+                                self.stats
+                                    .active_webrtc_conns
+                                    .store(self.webrtc_clients.len() as u64, Ordering::Relaxed);
+                            }
+                            Some(InboundEvent::WebRtcPacket { idx, peer_addr, len, buf }) => {
+                                self.handle_datagram(
+                                    ListenerRef::WebRtc(idx),
+                                    peer_addr,
+                                    &buf[..len],
+                                    &mut tx_buf,
+                                ).await;
+                            }
+                            Some(InboundEvent::WebRtcDisconnected { idx, peer_addr, conn_id }) => {
+                                if self.webrtc_clients.get(&(idx, peer_addr)) == Some(&conn_id) {
+                                    self.webrtc_clients.remove(&(idx, peer_addr));
+                                    self.stats
+                                        .active_webrtc_conns
+                                        .store(self.webrtc_clients.len() as u64, Ordering::Relaxed);
+                                }
+                            }
                             None => break,
                         }
                     }
@@ -1639,6 +1763,14 @@ impl RelayServer {
             }
             ev_rx.close();
             tasks.shutdown().await;
+            // Let each worker tell its clients, within a fixed time.
+            let _ = tokio::time::timeout(settings::WebRtc::shutdown_timeout(), async {
+                while webrtc_workers.join_next().await.is_some() {}
+            })
+            .await;
+            webrtc_workers.shutdown().await;
+            self.webrtc_clients.clear();
+            self.stats.active_webrtc_conns.store(0, Ordering::Relaxed);
             while let Some(stopped) = acceptors.join_next().await {
                 listener_result = listener_result.and(
                     stopped

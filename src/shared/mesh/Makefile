@@ -3,6 +3,7 @@
 #   make lib     static and shared libraries
 #   make awslc   build AWS-LC, needed by lib and test
 #   make test    executable tests against known answers
+#   make test-wasm  the same tests as WebAssembly under Node
 #   make prove   Frama-C/WP proofs of every contract plus runtime-error guards
 #   make smoke   the same, plus checks that no contract is proved vacuously
 #   make symbolic  Tamarin proofs of the protocol models in proofs/
@@ -37,7 +38,7 @@ WP_PAR ?= 6
 WP_FCT ?=
 WP_EXTRA ?=
 
-.PHONY: all lib awslc test test-asan demo prove smoke prove-relay-reports prove-trunk symbolic clean
+.PHONY: all lib awslc test test-asan test-wasm demo prove smoke prove-relay-reports prove-trunk symbolic clean
 
 all: lib
 
@@ -79,6 +80,32 @@ test-asan: $(SRC) $(BACKEND) $(HDR) tests/test_mesh.c $(if $(findstring $(AWSLC)
 		-o $(BUILD)/test_mesh_asan \
 		tests/test_mesh.c $(SRC) $(BACKEND) $(CRYPTO_LIBS)
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD)/test_mesh_asan
+
+# The same suite on src/backend_wasm.c, which browsers use. Keep WASM_AWSLC in
+# sync with build.rs.
+WASM_CC ?= clang
+WASM_LD ?= wasm-ld
+WASM_AWSLC := fipsmodule/ml_kem/ml_kem fipsmodule/ml_dsa/ml_dsa fipsmodule/sha/keccak1600 \
+	fipsmodule/sha/sha3 fipsmodule/sha/sha512 chacha/chacha poly1305/poly1305
+WASM_CFLAGS := --target=wasm32-unknown-unknown -std=c11 -O2 -isystem wasm/include -Iinclude \
+	-isystem $(AWSLC_SRC)/include -isystem $(AWSLC_SRC) -DOPENSSL_NO_ASM \
+	-DOPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED
+WASM_OUT := $(BUILD)/wasm
+
+test-wasm: | $(BUILD)/tmp
+	rm -rf $(WASM_OUT) && mkdir -p $(WASM_OUT)
+	set -e; for f in $(SRC) src/backend_wasm.c; do \
+		$(WASM_CC) $(WASM_CFLAGS) -Wall -Wextra -Wconversion -Werror -c $$f -o $(WASM_OUT)/$$(basename $$f .c).o; \
+	done
+	set -e; for f in $(WASM_AWSLC); do \
+		$(WASM_CC) $(WASM_CFLAGS) -include $(AWSLC_SRC)/crypto/fipsmodule/service_indicator/internal.h \
+			-c $(AWSLC_SRC)/crypto/$$f.c -o $(WASM_OUT)/awslc_$$(basename $$f).o; \
+	done
+	$(WASM_CC) $(WASM_CFLAGS) -c tests/test_mesh.c -o $(WASM_OUT)/test_mesh.o
+	$(WASM_CC) $(WASM_CFLAGS) -fno-builtin -c tests/wasm_host.c -o $(WASM_OUT)/wasm_host.o
+	$(WASM_LD) --no-entry --export=main --allow-undefined -z stack-size=1048576 \
+		-o $(WASM_OUT)/test_mesh.wasm $(WASM_OUT)/*.o
+	node tests/wasm_run.mjs $(WASM_OUT)/test_mesh.wasm
 
 # First: three processes on loopback connect all three pairs on one socket
 # each, migrate one peer's UDP port mid-session, and exchange messages.

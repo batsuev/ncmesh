@@ -1,6 +1,7 @@
 # mesh-relay
 
 Mesh peers use `mesh-relay` for UDP/TCP forwarding and endpoint discovery.
+Browsers can reach it over [WebRTC data channels](#webrtc-for-browsers).
 Each relay has its own federation signing key. Pass `--state-dir` to keep its
 relay ID across restarts. Endpoint session keys stay with the two peers.
 
@@ -27,10 +28,11 @@ the table is full, the neighbor using the most gives way until others hold an
 equal share. Direct neighbors always come first.
 
 A relay verifies client return-routability with `HELLO` / `CHALLENGE` cookies,
-maintains 30-second circuit bindings capped per client IP (`--per-ip`), and
-returns peer circuits and observed UDP addresses in `PEERS`. Federated relays
-use signed link-state advertisements and rendezvous lookups to route opaque
-datagrams across up to three inter-relay trunks within the 1,200-byte cap.
+maintains 30-second circuit bindings capped per client IP (`--per-ip`, 64 by
+default), and returns peer circuits and observed UDP addresses in `PEERS`.
+Federated relays use signed link-state advertisements and rendezvous lookups to
+route opaque datagrams across up to three inter-relay trunks within the
+1,200-byte cap.
 
 Each relay authenticates incoming Trunk packets over UDP and TCP.
 Trunk packets above 1,120 bytes travel in two authenticated frames. Both
@@ -80,17 +82,54 @@ This produces a single self-contained binary at `target/release/mesh-relay`.
   --tcp-listen 203.0.113.10:443 \
   --tcp-listen [2001:db8::10]:443 \
   --slots 16384 \
-  --per-ip 8 \
+  --per-ip 64 \
   --work-capacity 512 \
   --work-interval-ms 2 \
   --stats-interval-secs 60
 ```
+
+On Linux a `[::]` listener serves IPv4 and IPv6. Do not add `0.0.0.0` on the same
+port, because the second bind fails.
 
 Open UDP (and optional Tier-3 `--tcp-listen` TCP) port `47620` or `443`
 inbound/outbound in your server firewall. `mesh-relay` bridges asymmetrically
 across UDP and TCP (`TCP <-> mesh-relay <-> UDP`), so a peer on a UDP-blocked
 firewall can communicate directly with a peer on UDP/LTE. Every relay
 control and forwarded session datagram fits in `<= 1,200` bytes.
+
+## WebRTC for browsers
+
+`--webrtc-listen` accepts data channels on a UDP port of its own. Each message
+is one mesh datagram, and the relay forwards between data channel, UDP and TCP
+clients, including clients of federated relays.
+
+```bash
+./target/release/mesh-relay --webrtc-listen
+```
+
+Give [the browser client](../../bindings/browser/README.md) the address as
+`webrtc://203.0.113.10`, with the relay's public IP. Both sides use port 47621
+unless you give another, as in `--webrtc-listen 0.0.0.0:443`. There
+is no signaling or HTTPS server to run, and pages served over HTTPS can connect.
+
+Browsers require a DTLS certificate and its hash. All relays use
+[one certificate](src/webrtc.rs) whose private key is public, so the hash is a
+constant in the client. It does not identify a relay. As over UDP, someone on
+the network can pose as one, see which peers connect and drop traffic. Mesh
+sessions between the peers protect the content.
+
+The client picks the ICE password, so a STUN request does not prove where it
+came from. The relay starts at most 64 handshakes per second and sends at most
+three bytes per byte received. Once the client echoes an SCTP cookie sent to
+its address, that limit is lifted and the channel counts against `--per-ip`.
+Forged traffic can still use up the handshake rate and delay new browsers.
+Open channels are not affected.
+
+A channel belongs to one client address. After a network change the browser
+connects and binds again. The relay accepts up to 1,024 open channels per
+listener. It never offers their addresses to federated relays as direct UDP
+endpoints, and it rejects relay-to-relay traffic on them. A full-size datagram
+takes two UDP packets because of the DTLS and SCTP headers.
 
 ## Federation seed names
 
@@ -125,7 +164,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 DynamicUser=yes
-ExecStart=/usr/local/bin/mesh-relay --listen 0.0.0.0:47620 --slots 16384 --per-ip 8
+ExecStart=/usr/local/bin/mesh-relay --listen 0.0.0.0:47620 --slots 16384 --per-ip 64
 Restart=always
 RestartSec=2
 NoNewPrivileges=yes

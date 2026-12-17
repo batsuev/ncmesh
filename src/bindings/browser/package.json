@@ -1,0 +1,29 @@
+{
+  "name": "@normacore/mesh-browser",
+  "version": "0.1.4",
+  "description": "Post-quantum NormaCore Mesh peer for browsers, over WebRTC relays",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "./peer.mjs",
+  "types": "./peer.d.mts",
+  "exports": {
+    ".": {
+      "types": "./peer.d.mts",
+      "default": "./peer.mjs"
+    },
+    "./relay": {
+      "types": "./webrtc-relay.d.mts",
+      "default": "./webrtc-relay.mjs"
+    },
+    "./ncmesh_bg.wasm": "./ncmesh_bg.wasm"
+  },
+  "files": [
+    "peer.mjs",
+    "peer.d.mts",
+    "webrtc-relay.mjs",
+    "webrtc-relay.d.mts",
+    "ncmesh.js",
+    "ncmesh_bg.wasm"
+  ]
+}

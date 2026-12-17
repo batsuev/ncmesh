@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use crate::dns::{Dns, Endpoints, Hosts};
 use crate::quality::ProbeLoss;
+use crate::rt::{self, UdpSocket};
 use log::{debug, info, warn};
-use tokio::net::{TcpStream, UdpSocket};
+#[cfg(not(target_family = "wasm"))]
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::address::{DEFAULT_RELAY_HOSTS, DEFAULT_TCP_RELAY_HOSTS, InviteSecret, MeshAddress};
@@ -24,9 +26,14 @@ use crate::{
     EnrollDatagramKind, Hub, LinkEvent, MIN_VERIFY_HORIZON, MeshError, MonotonicClock, NodeId,
     PublicKey, RECORD_MAX_PLAINTEXT, RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RelayDatagramKind,
     SigningSeed, UDP_CAP, canonicalize_socket_addr, enroll_probe_encode, random_bytes,
-    read_relay_tcp_frame, relay_bind_request_reports, relay_forward_unwrap, relay_forward_wrap,
-    relay_hello_encode, relay_peers_decode, relay_peers_nonce, sys, write_relay_tcp_frame,
+    relay_bind_request_reports, relay_forward_unwrap, relay_forward_wrap, relay_hello_encode,
+    relay_peers_decode, relay_peers_nonce, sys,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::{read_relay_tcp_frame, write_relay_tcp_frame};
+
+#[cfg(target_family = "wasm")]
+mod browser;
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16;
 const MAX_PENDING_INBOUND_ENROLLS: usize = 16;
@@ -65,6 +72,7 @@ pub enum TransportKind {
     },
     /// Tier 3: Relayed TCP (`[varint len][relay]` over `TCP_NODELAY` stream)
     /// used automatically when outbound UDP is blocked by a restrictive firewall.
+    /// In a browser this is a WebRTC data channel to the relay.
     RelayedTcp {
         relay: SocketAddr,
         circuit_id: CircuitId,
@@ -192,6 +200,9 @@ pub struct PeerConfig {
 
 #[derive(Clone)]
 pub struct MeshServiceConfig {
+    /// Storage and relay connections. `state_dir` and `root_seed_dir` are unused.
+    #[cfg(target_family = "wasm")]
+    pub host: crate::browser::Host,
     pub state_dir: PathBuf,
     /// Optional external directory containing `.crypto_seed` (e.g. Station's `station_data/`).
     /// Defaults to `state_dir` when `None`.
@@ -255,7 +266,7 @@ impl MeshServiceConfig {
         if ips
             .udp
             .iter()
-            .any(|a| a.is_ipv4() != self.listen_addr.is_ipv4())
+            .any(|a| !crate::socket_reaches(self.listen_addr, *a))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -268,8 +279,26 @@ impl MeshServiceConfig {
         Ok(())
     }
 
-    pub fn new(state_dir: impl Into<PathBuf>, listen_addr: SocketAddr) -> Self {
+    /// A browser peer. It reaches others only through relays. Put the WebRTC
+    /// addresses of those relays in `tcp_relays` and names in `relay_hosts.tcp`.
+    #[cfg(target_family = "wasm")]
+    pub fn browser(host: crate::browser::Host) -> Self {
         Self {
+            relay_only: true,
+            auto_upgrade_direct: false,
+            // An encoded path needs a local port. A page has none to report.
+            ..Self::new(host, "", SocketAddr::from(([0, 0, 0, 0], 1)))
+        }
+    }
+
+    pub fn new(
+        #[cfg(target_family = "wasm")] host: crate::browser::Host,
+        state_dir: impl Into<PathBuf>,
+        listen_addr: SocketAddr,
+    ) -> Self {
+        Self {
+            #[cfg(target_family = "wasm")]
+            host,
             state_dir: state_dir.into(),
             root_seed_dir: None,
             node_name: None,
@@ -968,8 +997,38 @@ impl TcpHealth {
 struct TcpRelayConnector {
     generation: u64,
     tx: mpsc::Sender<Box<[u8]>>,
-    task: tokio::task::JoinHandle<()>,
+    task: rt::JoinHandle<()>,
     is_global: bool,
+}
+
+impl TcpRelayConnector {
+    fn open(
+        config: &MeshServiceConfig,
+        relay: SocketAddr,
+        inbound: mpsc::Sender<InboundTcpRelayFrame>,
+        local_id: NodeId,
+        is_global: bool,
+    ) -> Self {
+        let (tx, outbound) = mpsc::channel(TcpRelay::queue_capacity());
+        let keepalive = config.discovery_keepalive_interval;
+        #[cfg(not(target_family = "wasm"))]
+        let task = spawn_tcp_relay_connector(relay, outbound, inbound, keepalive, local_id);
+        #[cfg(target_family = "wasm")]
+        let task = browser::spawn_relay_connector(
+            config.host.clone(),
+            relay,
+            outbound,
+            inbound,
+            keepalive,
+            local_id,
+        );
+        Self {
+            generation: 0,
+            tx,
+            task,
+            is_global,
+        }
+    }
 }
 
 impl Drop for TcpRelayConnector {
@@ -978,13 +1037,14 @@ impl Drop for TcpRelayConnector {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn spawn_tcp_relay_connector(
     relay_addr: SocketAddr,
     mut out_rx: mpsc::Receiver<Box<[u8]>>,
     in_tx: mpsc::Sender<InboundTcpRelayFrame>,
     keepalive: Duration,
     local_id: NodeId,
-) -> tokio::task::JoinHandle<()> {
+) -> rt::JoinHandle<()> {
     use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 
     let relay_canon = canonicalize_socket_addr(relay_addr);
@@ -992,19 +1052,18 @@ fn spawn_tcp_relay_connector(
     // disconnected socket can keep accepting writes for minutes. Allow a
     // keepalive interval and a response grace period before redialing.
     let read_timeout = TcpRelay::read_timeout(keepalive);
-    tokio::spawn(async move {
+    rt::spawn(async move {
         let mut reconnecting = false;
         loop {
             if out_rx.is_closed() {
                 return;
             }
             let connect_res =
-                tokio::time::timeout(TcpRelay::connect_timeout(), TcpStream::connect(relay_addr))
-                    .await;
+                rt::timeout(TcpRelay::connect_timeout(), TcpStream::connect(relay_addr)).await;
             let stream = match connect_res {
                 Ok(Ok(s)) => s,
                 _ => {
-                    tokio::time::sleep(TcpRelay::reconnect_delay()).await;
+                    rt::sleep(TcpRelay::reconnect_delay()).await;
                     if out_rx.is_closed() {
                         return;
                     }
@@ -1039,8 +1098,7 @@ fn spawn_tcp_relay_connector(
                 let mut reader = BufReader::with_capacity(TcpRelay::buffer_size(), raw_reader);
                 let mut buf = [0; UDP_CAP];
                 while let Ok(Ok(Some(len))) =
-                    tokio::time::timeout(read_timeout, read_relay_tcp_frame(&mut reader, &mut buf))
-                        .await
+                    rt::timeout(read_timeout, read_relay_tcp_frame(&mut reader, &mut buf)).await
                 {
                     health.received(&buf[..len]);
                     if in_tx
@@ -1059,8 +1117,8 @@ fn spawn_tcp_relay_connector(
             };
             let write = async {
                 let mut writer = BufWriter::with_capacity(TcpRelay::buffer_size(), raw_writer);
-                let mut timer = tokio::time::interval(TcpRelay::health_interval());
-                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut timer = rt::interval(TcpRelay::health_interval());
+                timer.set_missed_tick_behavior(rt::MissedTickBehavior::Delay);
                 loop {
                     let first = tokio::select! {
                         _ = timer.tick() => {
@@ -1098,7 +1156,7 @@ fn spawn_tcp_relay_connector(
                         writer.flush().await
                     };
                     if !matches!(
-                        tokio::time::timeout(TcpRelay::write_timeout(), batch).await,
+                        rt::timeout(TcpRelay::write_timeout(), batch).await,
                         Ok(Ok(()))
                     ) {
                         return false;
@@ -1108,7 +1166,7 @@ fn spawn_tcp_relay_connector(
             if tokio::select! { done = read => done, done = write => done } {
                 return;
             }
-            tokio::time::sleep(TcpRelay::reconnect_delay()).await;
+            rt::sleep(TcpRelay::reconnect_delay()).await;
         }
     })
 }
@@ -1254,6 +1312,35 @@ fn detect_local_lan_addrs(bound_addr: SocketAddr, route_hints: &[SocketAddr]) ->
         }
     }
     out
+}
+
+/// Bind `[::]` for both families, or for IPv4 alone where IPv6 is disabled.
+#[cfg(not(target_family = "wasm"))]
+fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let bind = |addr: SocketAddr| {
+        let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+        if addr.is_ipv6() {
+            socket.set_only_v6(!addr.ip().is_unspecified())?;
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        UdpSocket::from_std(socket.into())
+    };
+    match bind(addr) {
+        Err(err)
+            if addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                && err.kind() != io::ErrorKind::AddrInUse
+                && err.kind() != io::ErrorKind::PermissionDenied =>
+        {
+            debug!("IPv6 is unavailable, listening on IPv4 only: {err}");
+            bind(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                addr.port(),
+            ))
+        }
+        bound => bound,
+    }
 }
 
 fn push_unique_sock(list: &mut Vec<SocketAddr>, addr: SocketAddr) -> bool {
@@ -1410,13 +1497,9 @@ impl MeshService {
     /// while handle commands and shutdown remain live. Path probes pause too.
     pub async fn start(
         config: MeshServiceConfig,
-    ) -> io::Result<(
-        MeshHandle,
-        mpsc::Receiver<MeshEvent>,
-        tokio::task::JoinHandle<()>,
-    )> {
+    ) -> io::Result<(MeshHandle, mpsc::Receiver<MeshEvent>, rt::JoinHandle<()>)> {
         let (handle, events, service) = Self::prepare(config).await?;
-        Ok((handle, events, tokio::spawn(service.run_loop())))
+        Ok((handle, events, rt::spawn(service.run_loop())))
     }
 
     /// Like [Self::start], with a separate ordered feed for a host that
@@ -1433,28 +1516,38 @@ impl MeshService {
         MeshHandle,
         mpsc::Receiver<MeshEvent>,
         mpsc::Receiver<PeerEvent>,
-        tokio::task::JoinHandle<()>,
+        rt::JoinHandle<()>,
     )> {
         let (handle, events, mut service) = Self::prepare(config).await?;
         let (tx, rx) = mpsc::channel(settings::peer_event_capacity());
         service.peer_tx = Some(tx);
-        Ok((handle, events, rx, tokio::spawn(service.run_loop())))
+        Ok((handle, events, rx, rt::spawn(service.run_loop())))
     }
 
     async fn prepare(
         mut config: MeshServiceConfig,
     ) -> io::Result<(MeshHandle, mpsc::Receiver<MeshEvent>, Self)> {
-        let store = match &config.root_seed_dir {
-            Some(seed_dir) => Arc::new(DurableStore::open_with_seed_dir(
-                &config.state_dir,
-                seed_dir,
-            )?),
-            None => Arc::new(DurableStore::open(&config.state_dir)?),
+        #[cfg(not(target_family = "wasm"))]
+        let (store, seed, local_pk) = {
+            let store = match &config.root_seed_dir {
+                Some(seed_dir) => DurableStore::open_with_seed_dir(&config.state_dir, seed_dir)?,
+                None => DurableStore::open(&config.state_dir)?,
+            };
+            let (seed, local_pk) = store.load_or_generate_identity()?;
+            (Arc::new(store), seed, local_pk)
         };
-        let (seed, local_pk) = store.load_or_generate_identity()?;
+        #[cfg(target_family = "wasm")]
+        let (store, seed, local_pk) = {
+            browser::check_config(&config)?;
+            let (store, seed, local_pk) = DurableStore::open(config.host.clone()).await?;
+            (Arc::new(store), seed, local_pk)
+        };
         let local_id = local_pk.node_id();
         let saved_peers = store.load_saved_peers()?;
 
+        #[cfg(not(target_family = "wasm"))]
+        let socket = bind_udp(config.listen_addr)?;
+        #[cfg(target_family = "wasm")]
         let socket = UdpSocket::bind(config.listen_addr).await?;
         let local_addr = socket.local_addr()?;
         let mut socket_id = [0u8; 16];
@@ -1483,7 +1576,10 @@ impl MeshService {
                 .tcp
                 .extend(DEFAULT_TCP_RELAY_HOSTS.iter().map(|h| h.to_string()));
         }
+        #[cfg(not(target_family = "wasm"))]
         let mut dns = Dns::default();
+        #[cfg(target_family = "wasm")]
+        let mut dns = Dns::new(config.host.clone());
         dns.track([&config.relay_hosts]);
 
         let (tcp_in_tx, tcp_in_rx) = mpsc::channel::<InboundTcpRelayFrame>(512);
@@ -1491,20 +1587,13 @@ impl MeshService {
         for &tcp_relay_raw in &known_tcp_relays {
             let tcp_canon = canonicalize_socket_addr(tcp_relay_raw);
             if let std::collections::hash_map::Entry::Vacant(v) = tcp_connectors.entry(tcp_canon) {
-                let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TcpRelay::queue_capacity());
-                let task = spawn_tcp_relay_connector(
+                v.insert(TcpRelayConnector::open(
+                    &config,
                     tcp_canon,
-                    out_rx,
                     tcp_in_tx.clone(),
-                    config.discovery_keepalive_interval,
                     local_id,
-                );
-                v.insert(TcpRelayConnector {
-                    generation: 0,
-                    tx: out_tx,
-                    task,
-                    is_global: true,
-                });
+                    true,
+                ));
             }
         }
 
@@ -1752,20 +1841,13 @@ impl MeshService {
                 o.get_mut().is_global = true;
             }
             std::collections::hash_map::Entry::Vacant(v) => {
-                let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TcpRelay::queue_capacity());
-                let task = spawn_tcp_relay_connector(
+                v.insert(TcpRelayConnector::open(
+                    &self.config,
                     canon,
-                    out_rx,
                     self.tcp_in_tx.clone(),
-                    self.config.discovery_keepalive_interval,
                     self.hub.local_node_id(),
-                );
-                v.insert(TcpRelayConnector {
-                    generation: 0,
-                    tx: out_tx,
-                    task,
-                    is_global: true,
-                });
+                    true,
+                ));
             }
         }
     }
@@ -1883,23 +1965,14 @@ impl MeshService {
         if dyn_count >= MAX_DYNAMIC_TCP_CONNECTORS {
             return false;
         }
-        let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TcpRelay::queue_capacity());
-        let task = spawn_tcp_relay_connector(
+        let connector = TcpRelayConnector::open(
+            &self.config,
             canon,
-            out_rx,
             self.tcp_in_tx.clone(),
-            self.config.discovery_keepalive_interval,
             self.hub.local_node_id(),
+            false,
         );
-        self.tcp_connectors.insert(
-            canon,
-            TcpRelayConnector {
-                generation: 0,
-                tx: out_tx,
-                task,
-                is_global: false,
-            },
-        );
+        self.tcp_connectors.insert(canon, connector);
         true
     }
 
@@ -1908,7 +1981,8 @@ impl MeshService {
         if let Some(name) = &self.config.node_name {
             addr = addr.with_name(name.clone());
         }
-        if include_relays {
+        // A page knows only WebRTC relay addresses, which an address cannot carry.
+        if include_relays && cfg!(not(target_family = "wasm")) {
             addr.hosts = self.config.relay_hosts.clone();
             addr = addr
                 .with_relays(self.config.relays.iter().copied())
@@ -4101,7 +4175,7 @@ impl MeshService {
                     }
                 }
                 if !self.tcp_connectors.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    rt::sleep(Duration::from_millis(15)).await;
                 }
                 let _ = self.store.flush_leases_async().await;
                 let _ = resp.send(());
@@ -4113,14 +4187,14 @@ impl MeshService {
     async fn run_loop(mut self) {
         let _ = &self.seed;
         let mut rx_buf = [0u8; UDP_CAP + 1];
-        let mut ticker = tokio::time::interval(self.config.tick_interval);
+        let mut ticker = rt::interval(self.config.tick_interval);
 
         let now = self.now_ms();
         self.maybe_refresh_discovery(now).await;
         self.drive_connects_and_upgrades(now).await;
         self.poll_all_peers(now).await;
 
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.set_missed_tick_behavior(rt::MissedTickBehavior::Skip);
         let events = self.event_tx.clone();
         let mut observer = self.peer_tx.clone();
         let mut udp_retry = None;
@@ -4165,11 +4239,11 @@ impl MeshService {
                         self.send_relay_hellos(self.now_ms()).await;
                     }
                 }
-                _ = async { tokio::time::sleep_until(udp_retry.unwrap()).await }, if udp_retry.is_some() => udp_retry = None,
+                _ = async { rt::sleep_until(udp_retry.unwrap()).await }, if udp_retry.is_some() => udp_retry = None,
                 res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
                     if let Err(err) = &res {
                         warn!("UDP receive failed: {err}");
-                        udp_retry = Some(tokio::time::Instant::now() + settings::udp_retry_delay());
+                        udp_retry = Some(rt::TimerInstant::now() + settings::udp_retry_delay());
                     }
                     if let Ok((len, from)) = res
                         && len <= UDP_CAP
@@ -4229,6 +4303,37 @@ impl MeshService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unspecified_ipv6_listener_serves_both_families() {
+        let listener = bind_udp("[::]:0".parse().unwrap()).unwrap();
+        let local = listener.local_addr().unwrap();
+        for ip in ["127.0.0.1", "::1"] {
+            let Ok(client) = UdpSocket::bind(SocketAddr::new(ip.parse().unwrap(), 0)).await else {
+                continue; // This machine has no IPv6.
+            };
+            let to = SocketAddr::new(ip.parse().unwrap(), local.port());
+            assert!(crate::socket_reaches(local, to));
+            client.send_to(b"hi", to).await.unwrap();
+            let mut buf = [0; 8];
+            let (len, from) = listener.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], b"hi");
+            assert_eq!(canonicalize_socket_addr(from), client.local_addr().unwrap());
+        }
+    }
+
+    #[test]
+    fn relays_must_be_reachable_from_the_listener() {
+        let (v4, v6) = ("192.0.2.1:1".to_string(), "[2001:db8::1]:1".to_string());
+        let accepts = |listen: &str, relay: &String| {
+            MeshServiceConfig::new("", listen.parse().unwrap())
+                .set_relays(std::slice::from_ref(relay), &[])
+                .is_ok()
+        };
+        assert!(accepts("[::]:0", &v4) && accepts("[::]:0", &v6));
+        assert!(accepts("0.0.0.0:0", &v4) && !accepts("0.0.0.0:0", &v6));
+        assert!(!accepts("[::1]:0", &v4) && accepts("[::1]:0", &v6));
+    }
 
     #[tokio::test]
     async fn unknown_id_does_not_create_enrollment_or_peer_state() {

@@ -1,6 +1,6 @@
 # `src/bin/mesh-relay` Guidelines (Relay & Federation)
 
-## Enforced Invariants (`src/lib.rs`, `src/federation.rs`)
+## Enforced Invariants (`src/lib.rs`, `src/federation.rs`, `src/webrtc.rs`)
 
 - Avoid new scans on ingress. Authenticate every `TRUNK_FORWARD` hop envelope (never
   source-IP-only UDP), and block unauthenticated eviction of live bridges/return paths.
@@ -24,6 +24,12 @@
   the neighbor with the largest share. Remove stale endpoint mappings and retire silent TCP sockets before redial.
 - Refresh table counts on the maintenance tick even with statistics logging disabled.
   Back off transient socket errors and propagate fatal listener errors.
+- Run DTLS and SCTP only in the `src/webrtc.rs` worker. WebRTC clients choose the ICE
+  password, so STUN proves nothing about the source. Keep the admission rate and the
+  send allowance until SCTP opens, pin one address before SCTP sends its cookie, and never
+  reassign an address while its connection lives. Reject federation packets on data channels.
+  The shared certificate's private key is public on purpose. Never treat it as identity, and
+  change it only together with the hash in `src/bindings/browser/webrtc-relay.mjs`.
 
 ## Known Gaps (Do Not Assume)
 
@@ -33,3 +39,4 @@
 ## Local Verification
 
 - `cargo test --locked -p mesh-relay` and `cargo test --locked -p mesh-relay --test relay_node`.
+- WebRTC: `cargo test --locked -p mesh-relay --test webrtc`, then `make test-browser`.

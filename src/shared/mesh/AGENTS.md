@@ -34,8 +34,9 @@
   tombstones. After a session replacement keep `confirm_peer` probes running until a record
   on the new session answers. Keep stream ID starts random per run.
 - End a silent session only after enough unanswered pings, measured from the first one, so
-  a clock jump cannot close it. The core runs one path probe at a time. When a silent
-  peer is heard again, probe the path it used instead of the failover guess.
+  a clock jump cannot close it. The core runs one path probe at a time, and backups
+  can be dead too. So ping every known path at once, then probe the first that answers.
+  When a silent peer is heard again, probe the path it used instead.
 - Record a zero window only on a sent ACK. Back off probes and bound stalled writes
   even if the peer keeps replying with a zero window.
 - Lock `.store.lock` and sync the complete seed before publishing without replacement.

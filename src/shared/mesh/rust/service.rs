@@ -778,6 +778,10 @@ struct PeerRuntime {
     /// First ping since the peer was last heard.
     unanswered_since_ms: Option<u64>,
     last_failover_ms: u64,
+    /// Failed failovers since the peer was last heard. Picks the next backup.
+    failover_attempts: usize,
+    /// Sent on every known path in the latest failover. The first answer wins.
+    failover_nonce: Option<[u8; 16]>,
     last_hints_sent_ms: u64,
     last_hints_update_ms: u64,
     redial_after_ms: u64,
@@ -790,6 +794,8 @@ impl PeerRuntime {
         self.keepalive_unanswered = 0;
         self.unanswered_since_ms = None;
         self.last_failover_ms = 0;
+        self.failover_attempts = 0;
+        self.failover_nonce = None;
     }
 
     fn pinged(&mut self, now: u64) {
@@ -1663,6 +1669,8 @@ impl MeshService {
                 keepalive_unanswered: 0,
                 unanswered_since_ms: None,
                 last_failover_ms: 0,
+                failover_attempts: 0,
+                failover_nonce: None,
                 last_hints_sent_ms: 0,
                 last_hints_update_ms: 0,
                 redial_after_ms: 0,
@@ -1742,6 +1750,8 @@ impl MeshService {
                     keepalive_unanswered: 0,
                     unanswered_since_ms: None,
                     last_failover_ms: 0,
+                    failover_attempts: 0,
+                    failover_nonce: None,
                     last_hints_sent_ms: 0,
                     last_hints_update_ms: 0,
                     redial_after_ms: 0,
@@ -2767,6 +2777,8 @@ impl MeshService {
             keepalive_unanswered: 0,
             unanswered_since_ms: None,
             last_failover_ms: 0,
+            failover_attempts: 0,
+            failover_nonce: None,
             last_hints_sent_ms: 0,
             last_hints_update_ms: 0,
             redial_after_ms: 0,
@@ -3153,40 +3165,76 @@ impl MeshService {
         }
     }
 
-    fn best_live_relay_candidate(
+    /// The relay path to probe next for a silent peer, best first. A backup can
+    /// be dead too, so each further failover takes the next one.
+    fn failover_candidate(
         &mut self,
         peer_idx: usize,
+        active: Option<(RelayEndpointKey, CircuitId)>,
         now: u64,
-    ) -> Option<(RelayEndpointKey, CircuitId, u64)> {
-        self.best_live_relay_candidate_excluding(peer_idx, None, now)
-    }
-
-    fn best_live_relay_candidate_excluding(
-        &mut self,
-        peer_idx: usize,
-        exclude: Option<(RelayEndpointKey, CircuitId)>,
-        now: u64,
-    ) -> Option<(RelayEndpointKey, CircuitId, u64)> {
+    ) -> Option<(RelayEndpointKey, CircuitId)> {
         let local_id = self.hub.local_node_id();
         self.peers[peer_idx].prune_stale_candidates(now);
-        let peer_id = self.peers[peer_idx].peer_id;
-        self.peers[peer_idx]
+        let peer = &self.peers[peer_idx];
+        let mut ranked: Vec<_> = peer
             .candidates
             .iter()
-            .filter(|c| exclude != Some((c.relay, c.circuit_id)))
+            .filter(|c| active != Some((c.relay, c.circuit_id)))
             .map(|c| {
-                let same_relay_penalty = exclude.is_some_and(|(ex_rel, _)| ex_rel == c.relay);
+                let same_relay = active.is_some_and(|(relay, _)| relay == c.relay);
                 let rtt = self.relay_rtt_ms.get(&c.relay).copied().unwrap_or(500);
-                let tie = deterministic_relay_tie_break(&local_id, &peer_id, c.relay);
+                let tie = deterministic_relay_tie_break(&local_id, &peer.peer_id, c.relay);
                 (
-                    (same_relay_penalty, c.failures, c.relay.is_tcp, rtt, tie),
+                    (same_relay, c.failures, c.relay.is_tcp, rtt, tie),
                     c.relay,
                     c.circuit_id,
-                    rtt,
                 )
             })
-            .min_by_key(|(score, _, _, _)| *score)
-            .map(|(_, r_ep, cid, rtt)| (r_ep, cid, rtt))
+            .collect();
+        ranked.sort_by_key(|(score, _, _)| *score);
+        let (_, relay, cid) = ranked.get(peer.failover_attempts % ranked.len().max(1))?;
+        Some((*relay, *cid))
+    }
+
+    /// Look for a working path to a silent peer. Ping every known path at once
+    /// and let `handle_session_packet` probe the first one that answers. Also
+    /// probe one backup directly, for a peer that does not answer path pings.
+    async fn fail_over(
+        &mut self,
+        idx: usize,
+        active_relay: Option<(RelayEndpointKey, CircuitId)>,
+        now: u64,
+    ) -> bool {
+        let mut started = false;
+        if let Some((relay, cid)) = self.failover_candidate(idx, active_relay, now)
+            && let Ok(path) =
+                self.encode_path_with_transport(relay.addr, cid.as_bytes(), relay.is_tcp)
+        {
+            started = self.hub.probe_path(idx, &path, now).is_ok();
+        }
+        if self.peers[idx].measurements.supported == Some(true)
+            && let Some(active) = self.hub.route(idx).ok().flatten()
+        {
+            let (mut paths, direct) = self.alternative_paths(idx, &active, active_relay);
+            // Relays first, in case there are more paths than the limit.
+            paths.rotate_left(direct);
+            paths.truncate(Liveness::failover_paths());
+            let mut nonce = [0; 16];
+            if !paths.is_empty() && random_bytes(&mut nonce).is_ok() {
+                self.peers[idx].failover_nonce = Some(nonce);
+                for path in &paths {
+                    self.send_path_sample(idx, path, CHANNEL_PATH_PING, &nonce)
+                        .await;
+                }
+                started = true;
+            }
+        }
+        if started {
+            let peer = &mut self.peers[idx];
+            peer.last_failover_ms = now;
+            peer.failover_attempts = peer.failover_attempts.wrapping_add(1);
+        }
+        started
     }
 
     async fn send_path_sample(
@@ -3224,20 +3272,19 @@ impl MeshService {
         targets
     }
 
-    async fn measure_paths(&mut self, idx: usize, now: u64) {
-        if now < self.peers[idx].measurements.next_ms {
-            return;
-        }
-        let Some(active) = self.hub.route(idx).ok().flatten() else {
-            return;
-        };
-        let active_relay = self.active_relay_endpoint(idx);
-        self.peers[idx].prune_stale_candidates(now);
+    /// Every known path to the peer except `active`, and how many of them are
+    /// direct. Those come first.
+    fn alternative_paths(
+        &self,
+        idx: usize,
+        active: &EncodedPath,
+        active_relay: Option<(RelayEndpointKey, CircuitId)>,
+    ) -> (Vec<EncodedPath>, usize) {
         let mut alternatives = Vec::new();
         if self.config.auto_upgrade_direct && !self.config.relay_only {
             for addr in self.upgrade_targets(idx, active_relay) {
                 if let Ok(path) = self.encode_path(addr, &[])
-                    && path != active
+                    && path != *active
                 {
                     alternatives.push(path);
                 }
@@ -3249,11 +3296,24 @@ impl MeshService {
                 c.relay.addr,
                 c.circuit_id.as_bytes(),
                 c.relay.is_tcp,
-            ) && path != active
+            ) && path != *active
             {
                 alternatives.push(path);
             }
         }
+        (alternatives, direct_count)
+    }
+
+    async fn measure_paths(&mut self, idx: usize, now: u64) {
+        if now < self.peers[idx].measurements.next_ms {
+            return;
+        }
+        let Some(active) = self.hub.route(idx).ok().flatten() else {
+            return;
+        };
+        let active_relay = self.active_relay_endpoint(idx);
+        self.peers[idx].prune_stale_candidates(now);
+        let (alternatives, direct_count) = self.alternative_paths(idx, &active, active_relay);
         let tracker = &mut self.peers[idx].measurements;
         tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
         tracker.expire_round(now);
@@ -3394,16 +3454,9 @@ impl MeshService {
                     if failover_ready
                         && idle_ms >= keepalive_ms.saturating_add(dead_ms)
                         && self.peers[idx].keepalive_unanswered >= 2
-                        && let Some((best_r, best_cid, _)) =
-                            self.best_live_relay_candidate(idx, now)
-                        && let Ok(relay_path) = self.encode_path_with_transport(
-                            best_r.addr,
-                            best_cid.as_bytes(),
-                            best_r.is_tcp,
-                        )
-                        && self.hub.probe_path(idx, &relay_path, now).is_ok()
+                        && self.fail_over(idx, None, now).await
                     {
-                        self.peers[idx].last_failover_ms = now;
+                        continue;
                     } else if probe_ready
                         && idle_ms >= keepalive_ms
                         && self.send_endpoint_hints_with_ping(idx, true, now).await
@@ -3443,14 +3496,7 @@ impl MeshService {
                     if failover_ready
                         && idle_ms >= keepalive_ms.saturating_add(dead_ms)
                         && self.peers[idx].keepalive_unanswered >= 2
-                        && let Some((standby_r, standby_cid, _)) =
-                            self.best_live_relay_candidate_excluding(idx, active_rel, now)
-                        && let Ok(standby_path) = self.encode_path_with_transport(
-                            standby_r.addr,
-                            standby_cid.as_bytes(),
-                            standby_r.is_tcp,
-                        )
-                        && self.hub.probe_path(idx, &standby_path, now).is_ok()
+                        && self.fail_over(idx, active_rel, now).await
                     {
                         if let Some((cur_r, cur_c)) = active_rel
                             && let Some(dead_cand) = self.peers[idx]
@@ -3460,7 +3506,6 @@ impl MeshService {
                         {
                             dead_cand.failures = dead_cand.failures.saturating_add(1);
                         }
-                        self.peers[idx].last_failover_ms = now;
                         continue;
                     } else if probe_ready
                         && idle_ms >= keepalive_ms
@@ -3773,6 +3818,16 @@ impl MeshService {
                         }
                         self.send_path_sample(idx, in_path, CHANNEL_PATH_PONG, sample.nonce)
                             .await;
+                    } else if self.peers[idx]
+                        .failover_nonce
+                        .is_some_and(|nonce| nonce == sample.nonce)
+                    {
+                        self.peers[idx].failover_nonce = None;
+                        if self.hub.probe_path(idx, in_path, now).is_ok() {
+                            // Let this probe finish before the next failover.
+                            self.peers[idx].last_failover_ms = now;
+                            self.poll_all_peers(now).await;
+                        }
                     } else if let Some(active) = self.hub.route(idx).ok().flatten()
                         && self.peers[idx]
                             .measurements

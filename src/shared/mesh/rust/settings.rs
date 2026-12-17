@@ -57,6 +57,11 @@ impl Liveness {
         1_000
     }
 
+    /// Paths pinged at once when the active one goes silent.
+    pub(crate) const fn failover_paths() -> usize {
+        24
+    }
+
     pub(crate) const fn min_pings() -> u32 {
         3
     }

@@ -4,7 +4,7 @@ GO_LIVE = NCMESH_PYTHON="$(CURDIR)/target/python-test/bin/python" \
           NCMESH_RELAY="$(CURDIR)/target/debug/mesh-relay" \
           NCMESH_NODE="$(CURDIR)/target/debug/mesh-node"
 
-.PHONY: build release fmt lint test test-python test-c test-go test-go-parity protobuf-go check
+.PHONY: build release fmt lint test test-browser test-python test-c test-go test-go-parity protobuf-go check
 
 build:
 	cargo build --workspace --locked
@@ -31,6 +31,12 @@ test: build test-python test-go
 	cargo run --locked -p mesh-test -- --scenario subprocess-e2e
 	# Use the addon built above even if an older release is installed locally.
 	MESH_NAPI_PATH="$(firstword $(wildcard target/debug/libmesh_napi.so target/debug/libmesh_napi.dylib target/debug/mesh_napi.dll))" node --test src/bindings/node/test.mjs
+	$(MAKE) test-browser
+
+# Skips the browser part if neither Chrome nor Firefox is installed.
+test-browser:
+	cargo build --locked -p mesh-relay
+	node --test src/bindings/browser/test.mjs
 
 test-python:
 	# Rebuild the test venv if the Rust target cache restored a partial copy.

@@ -13,6 +13,9 @@
 - Discard finished tunnel workers before reuse. Retry UDP receive errors with backoff.
   Resolve local relay stop only after the socket has been released.
 
+- `browser/webrtc-relay.mjs` writes the relay's SDP answer. Keep the channel options, the
+  shared ICE secret and the size limits in step with `src/bin/mesh-relay/src/webrtc.rs`.
+
 ## Known Gaps (Do Not Assume)
 
 - `mesh-napi/src/napi_sys.rs`: `promise_from_oneshot` blocks libuv threads via

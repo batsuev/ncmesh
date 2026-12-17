@@ -20,7 +20,11 @@ struct Cli {
     #[arg(short = 't', long = "tcp-listen")]
     tcp_listen: Vec<SocketAddr>,
 
-    /// Optional directory storing this relay's persistent ML-DSA-65 federation identity.
+    /// UDP address(es) accepting WebRTC data channels from browsers (repeatable, e.g. -w 0.0.0.0:47621).
+    #[arg(short = 'w', long = "webrtc-listen")]
+    webrtc_listen: Vec<SocketAddr>,
+
+    /// Optional directory storing this relay's persistent identity and WebRTC certificate.
     #[arg(long)]
     state_dir: Option<PathBuf>,
 
@@ -125,6 +129,7 @@ async fn main() -> Result<()> {
     let config = RelayConfig {
         listen_addrs: cli.listen,
         tcp_listen_addrs: cli.tcp_listen,
+        webrtc_listen_addrs: cli.webrtc_listen,
         slots: cli.slots,
         per_ip: cli.per_ip,
         work_capacity: cli.work_capacity,

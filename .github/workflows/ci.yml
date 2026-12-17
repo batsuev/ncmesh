@@ -113,6 +113,9 @@ jobs:
         run: make lint
 
       - name: Rust and pure Go peers, Python and Node bindings
+        env:
+          # These runners ship Chrome. Elsewhere the browser test may skip.
+          MESH_BROWSER_REQUIRED: ${{ matrix.runner == 'ubuntu-24.04' && '1' || '' }}
         run: make test
 
       - name: Go race detector and C interoperability

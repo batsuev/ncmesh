@@ -13,3 +13,7 @@ env_logger.workspace = true
 log = { workspace = true }
 ncmesh.workspace = true
 tokio = { workspace = true }
+str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"] }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -204,9 +204,9 @@ fn status(s: &PeerStatus) -> JsValue {
     let hops: Array = s
         .relay_trace
         .iter()
-        .flat_map(|trace| trace.hops())
+        .flat_map(|trace| trace.links())
         .map(|hop| {
-            let incoming = if hop.tcp { "tcp" } else { "udp" };
+            let incoming = hop.incoming.as_str();
             object([("id", hop.id_hex().into()), ("incoming", incoming.into())])
         })
         .collect();

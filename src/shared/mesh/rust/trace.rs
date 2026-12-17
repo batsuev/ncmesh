@@ -8,7 +8,56 @@ use std::fmt;
 
 const LIMIT: usize = RELAY_MAX_HOPS as usize;
 
-/// The relay's routing ID and transport into that relay.
+/// Incoming link reported by a relay. Only the first hop can be WebRTC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RelayTransport {
+    /// A missing first-hop report can mean either UDP or WebRTC.
+    #[default]
+    Unknown = crate::protobuf::CLIENT_TRANSPORT_UNSPECIFIED as u8,
+    Udp = crate::protobuf::CLIENT_TRANSPORT_UDP as u8,
+    Tcp = crate::protobuf::CLIENT_TRANSPORT_TCP as u8,
+    WebRtc = crate::protobuf::CLIENT_TRANSPORT_WEBRTC as u8,
+}
+
+impl RelayTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+            Self::WebRtc => "webrtc",
+        }
+    }
+
+    fn from_report(raw: u32, tcp: bool) -> Option<Self> {
+        use crate::protobuf::*;
+        let transport = match raw {
+            CLIENT_TRANSPORT_UDP => Self::Udp,
+            CLIENT_TRANSPORT_TCP => Self::Tcp,
+            CLIENT_TRANSPORT_WEBRTC => Self::WebRtc,
+            CLIENT_TRANSPORT_UNSPECIFIED if tcp => Self::Tcp,
+            _ => Self::Unknown,
+        };
+        (tcp == (transport == Self::Tcp)).then_some(transport)
+    }
+}
+
+/// A relay's routing ID and the link observed at its listener.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelayLink {
+    pub id: [u8; RELAY_SHORT_ID_SIZE],
+    pub incoming: RelayTransport,
+}
+
+impl RelayLink {
+    pub fn id_hex(&self) -> String {
+        format!("{:016x}", u64::from_be_bytes(self.id))
+    }
+}
+
+/// A TCP flag alone cannot distinguish UDP from WebRTC. Use
+/// [RelayTrace::links] to inspect the incoming transport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RelayHop {
     pub id: [u8; RELAY_SHORT_ID_SIZE],
@@ -25,7 +74,29 @@ impl RelayHop {
     }
 
     pub fn id_hex(&self) -> String {
-        format!("{:016x}", u64::from_be_bytes(self.id))
+        RelayLink::from(*self).id_hex()
+    }
+
+    pub fn report(
+        self,
+        previous: Option<(&[u8], [u8; RELAY_SHORT_ID_SIZE])>,
+        packet: &mut [u8; UDP_CAP],
+        len: usize,
+    ) -> usize {
+        RelayLink::from(self).report(previous, packet, len)
+    }
+}
+
+impl From<RelayHop> for RelayLink {
+    fn from(hop: RelayHop) -> Self {
+        Self {
+            id: hop.id,
+            incoming: if hop.tcp {
+                RelayTransport::Tcp
+            } else {
+                RelayTransport::Udp
+            },
+        }
     }
 }
 
@@ -35,12 +106,13 @@ impl RelayHop {
 pub struct RelayTrace {
     ids: [[u8; RELAY_SHORT_ID_SIZE]; LIMIT],
     mask: u32,
+    client_transport: RelayTransport,
     count: usize,
 }
 
 impl fmt::Debug for RelayTrace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.hops()).finish()
+        f.debug_list().entries(self.links()).finish()
     }
 }
 
@@ -52,6 +124,25 @@ impl RelayTrace {
             && unsafe {
                 crate::sys::mesh_relay_trace_record(inner.as_ptr(), inner.len() as u32) != 0
             }
+    }
+
+    /// Links from the remote peer to each relay. The last relay's link to
+    /// this peer is available separately in PeerStatus.transport.
+    pub fn links(&self) -> impl ExactSizeIterator<Item = RelayLink> + '_ {
+        self.hops().enumerate().map(|(i, hop)| {
+            if i == 0 {
+                RelayLink {
+                    id: hop.id,
+                    incoming: self.client_transport,
+                }
+            } else {
+                hop.into()
+            }
+        })
+    }
+
+    pub fn client_transport(&self) -> RelayTransport {
+        self.client_transport
     }
 
     pub fn hops(&self) -> impl ExactSizeIterator<Item = RelayHop> + '_ {
@@ -68,31 +159,42 @@ impl RelayTrace {
         Self {
             ids: [[0; RELAY_SHORT_ID_SIZE]; LIMIT],
             mask: 0,
+            client_transport: RelayTransport::Unknown,
             count: 0,
         }
     }
 
-    fn push(&mut self, hop: RelayHop) -> Option<()> {
+    fn push(&mut self, hop: RelayLink) -> Option<()> {
         if hop.id == [0; RELAY_SHORT_ID_SIZE] || self.ids[..self.count].contains(&hop.id) {
             return None;
         }
         *self.ids.get_mut(self.count)? = hop.id;
-        self.mask |= u32::from(hop.tcp) << self.count;
+        if self.count == 0 {
+            self.client_transport = hop.incoming;
+        } else if !matches!(hop.incoming, RelayTransport::Tcp | RelayTransport::Udp) {
+            return None;
+        }
+        self.mask |= u32::from(hop.incoming == RelayTransport::Tcp) << self.count;
         self.count += 1;
         Some(())
     }
 
-    fn read(ttl: u32, via: &[u8], mask: u32) -> Option<Self> {
+    fn read(ttl: u32, via: &[u8], mask: u32, client_transport: u32) -> Option<Self> {
         let n = LIMIT.checked_sub(ttl as usize)?;
         if n == 0 || via.len() != n * RELAY_SHORT_ID_SIZE || mask >> n != 0 {
             return None;
         }
         let mut path = Self::empty();
         for (i, id) in via.as_chunks::<RELAY_SHORT_ID_SIZE>().0.iter().enumerate() {
-            path.push(RelayHop {
-                id: *id,
-                tcp: mask & (1 << i) != 0,
-            })?;
+            let tcp = mask & (1 << i) != 0;
+            let incoming = if i == 0 {
+                RelayTransport::from_report(client_transport, tcp)?
+            } else if tcp {
+                RelayTransport::Tcp
+            } else {
+                RelayTransport::Udp
+            };
+            path.push(RelayLink { id: *id, incoming })?;
         }
         Some(path)
     }
@@ -104,11 +206,11 @@ impl RelayTrace {
         if !Self::eligible(f.inner) {
             return None;
         }
-        Self::read(f.ttl, f.via, f.tcp_mask)
+        Self::read(f.ttl, f.via, f.tcp_mask, f.client_transport)
     }
 }
 
-impl RelayHop {
+impl RelayLink {
     /// Add this relay to the control record emitted by the C forwarding
     /// engine. Only a trunk from the authenticated previous relay can
     /// contribute a prefix. A client starts with an empty prefix.
@@ -143,7 +245,7 @@ impl RelayHop {
             None => RelayTrace::empty(),
             Some((raw, neighbor)) => {
                 let t = Trunk::read(raw)?;
-                let p = RelayTrace::read(t.ttl, t.via, t.tcp_mask)?;
+                let p = RelayTrace::read(t.ttl, t.via, t.tcp_mask, t.client_transport)?;
                 if p.ids[0] != t.source || p.ids[p.count - 1] != neighbor {
                     return None;
                 }
@@ -161,6 +263,7 @@ impl RelayHop {
                 Trunk {
                     via,
                     tcp_mask: path.mask,
+                    client_transport: path.client_transport as u32,
                     ..t
                 }
                 .encode(),
@@ -174,6 +277,7 @@ impl RelayHop {
             Forward {
                 via,
                 tcp_mask: path.mask,
+                client_transport: path.client_transport as u32,
                 ..f
             }
             .encode(),
@@ -346,6 +450,7 @@ mod tests {
                 inner: &inner,
                 via: &[9; 8],
                 tcp_mask: 0,
+                client_transport: protobuf::CLIENT_TRANSPORT_WEBRTC,
             }
             .encode();
             let mut reply = [0; UDP_CAP];
@@ -359,6 +464,7 @@ mod tests {
             if want {
                 expected.via = &hop.id;
                 expected.tcp_mask = 1;
+                expected.client_transport = protobuf::CLIENT_TRANSPORT_TCP;
             }
             assert_eq!(&reply[..n], expected.encode());
         };
@@ -426,6 +532,42 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_client_transport_does_not_turn_webrtc_into_udp() {
+        let inner = Record {
+            record_type: protobuf::RECORD_READY_ACK,
+            sender: 1,
+            session: &[7; 48],
+            number: 1,
+            sealed: &[42; 16],
+        }
+        .encode();
+        for (raw, mask, expected) in [
+            (0, 0, Some(RelayTransport::Unknown)),
+            (0, 1, Some(RelayTransport::Tcp)),
+            (1234, 0, Some(RelayTransport::Unknown)),
+            (protobuf::CLIENT_TRANSPORT_TCP, 1, Some(RelayTransport::Tcp)),
+            (protobuf::CLIENT_TRANSPORT_UDP, 1, None),
+            (protobuf::CLIENT_TRANSPORT_TCP, 0, None),
+            (protobuf::CLIENT_TRANSPORT_WEBRTC, 1, None),
+        ] {
+            let frame = Forward {
+                ttl: 3,
+                circuit: &[8; 16],
+                inner: &inner,
+                via: &[9; 8],
+                tcp_mask: mask,
+                client_transport: raw,
+            }
+            .encode();
+            assert_eq!(
+                RelayTrace::from_forward(&frame).map(|p| p.client_transport()),
+                expected
+            );
+            assert_eq!(relay_forward_unwrap_ttl(&frame).unwrap().2, inner);
+        }
+    }
+
+    #[test]
     fn only_a_complete_report_is_visible_and_a_bad_report_cannot_break_delivery() {
         let inner = Record {
             record_type: protobuf::RECORD_PATH_RESPONSE,
@@ -442,6 +584,7 @@ mod tests {
             inner: &inner,
             via: &via,
             tcp_mask: 10,
+            client_transport: protobuf::CLIENT_TRANSPORT_UDP,
         };
         let report = RelayTrace::from_forward(&f.encode()).unwrap();
         assert_eq!(
@@ -493,9 +636,9 @@ mod tests {
             ..Default::default()
         }
         .encode();
-        let hop = RelayHop {
+        let hop = RelayLink {
             id: [2; 8],
-            tcp: false,
+            incoming: RelayTransport::Udp,
         };
         assert!(hop.stamp(Some((&t.encode(), [1; 8])), &f).is_none());
         t.via = &[1; 8];

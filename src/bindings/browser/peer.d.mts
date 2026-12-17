@@ -28,10 +28,10 @@ export interface PeerStatus {
   relay: string | null;
   /**
    * The relays that packets from this peer crossed, nearest to it first, and
-   * how each was reached. WebRTC counts as UDP. Empty until reported. Relays
-   * write this themselves, so use it only for display.
+   * how each was reached. Earlier relays may leave the client link unknown.
+   * Empty until reported. Relays write this themselves, so use it only for display.
    */
-  relayHops: { id: string; incoming: 'udp' | 'tcp' }[];
+  relayHops: { id: string; incoming: 'udp' | 'tcp' | 'webrtc' | 'unknown' }[];
   rttMs: number | null;
   /** Share of lost path probes, 0 to 1. */
   loss: number | null;

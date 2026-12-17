@@ -9,9 +9,9 @@ use mesh_relay::{
     AtomicRelayStats, RelayConfig, RelayServer, RelayStatsSnapshot, WEBRTC_CERT_SHA256,
 };
 use ncmesh::{
-    CircuitId, NodeId, RELAY_BIND_SIZE, RELAY_HELLO_SIZE, RelayPeers, UDP_CAP, random_bytes,
-    relay_bind_encode, relay_challenge_check, relay_forward_unwrap, relay_forward_wrap,
-    relay_hello_encode, relay_peers_decode,
+    CircuitId, NodeId, RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RelayPeers, RelayTrace,
+    RelayTransport, UDP_CAP, random_bytes, relay_bind_request_reports, relay_challenge_check,
+    relay_forward_unwrap, relay_forward_wrap, relay_hello_encode, relay_peers_decode,
 };
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::Fingerprint;
@@ -191,9 +191,9 @@ impl Client {
         self.send(&hello);
         let challenge = self.receive().await;
         relay_challenge_check(&challenge, me, &nonce).unwrap();
-        let mut bind = [0u8; RELAY_BIND_SIZE];
-        relay_bind_encode(&challenge, me, &nonce, peer, &mut bind).unwrap();
-        self.send(&bind);
+        let mut buf = [0u8; RELAY_BIND_REPORT_SIZE];
+        let bind = relay_bind_request_reports(&challenge, me, &nonce, peer, &mut buf).unwrap();
+        self.send(bind);
         relay_peers_decode(&self.receive().await, &nonce).unwrap()
     }
 }
@@ -219,9 +219,9 @@ async fn udp_bind(socket: &UdpSocket, relay: SocketAddr, me: &NodeId, peer: &Nod
     relay_hello_encode(me, &nonce, &mut hello);
     socket.send_to(&hello, relay).await.unwrap();
     let challenge = udp_receive(socket).await;
-    let mut bind = [0u8; RELAY_BIND_SIZE];
-    relay_bind_encode(&challenge, me, &nonce, peer, &mut bind).unwrap();
-    socket.send_to(&bind, relay).await.unwrap();
+    let mut buf = [0u8; RELAY_BIND_REPORT_SIZE];
+    let bind = relay_bind_request_reports(&challenge, me, &nonce, peer, &mut buf).unwrap();
+    socket.send_to(bind, relay).await.unwrap();
     relay_peers_decode(&udp_receive(socket).await, &nonce).unwrap()
 }
 
@@ -247,7 +247,7 @@ fn largest_record(max: usize, number: u64) -> Vec<u8> {
         .expect("some record size must fit")
 }
 
-/// Send the largest record each way and check the circuits it arrives from.
+/// Check the return circuit and inner bytes independently of path reporting.
 async fn exchange(
     browser: &mut Client,
     native: &UdpSocket,
@@ -255,7 +255,7 @@ async fn exchange(
     to_native: CircuitId,
     to_browser: CircuitId,
     record: &[u8],
-) {
+) -> [Vec<u8>; 2] {
     let mut wrapped = [0u8; UDP_CAP];
     let len = relay_forward_wrap(&to_native, record, &mut wrapped).unwrap();
     browser.send(&wrapped[..len]);
@@ -265,12 +265,55 @@ async fn exchange(
     };
     let (source, inner) = relay_forward_unwrap(&received).unwrap();
     assert_eq!((source, inner), (to_browser, record));
+    let at_native = received;
 
     let len = relay_forward_wrap(&to_browser, record, &mut wrapped).unwrap();
     native.send_to(&wrapped[..len], native_relay).await.unwrap();
     let received = browser.receive().await;
     let (source, inner) = relay_forward_unwrap(&received).unwrap();
     assert_eq!((source, inner), (to_native, record));
+    [at_native, received]
+}
+
+async fn check_client_transports(
+    browser: &mut Client,
+    native: &UdpSocket,
+    native_relay: SocketAddr,
+    to_native: CircuitId,
+    to_browser: CircuitId,
+    hops: usize,
+) {
+    use ncmesh::protobuf::{RECORD_READY, Record};
+    let ready = Record {
+        record_type: RECORD_READY,
+        sender: 1,
+        session: &[8; 48],
+        number: 0,
+        sealed: &[7; 16],
+    }
+    .encode();
+    let [at_native, at_browser] =
+        exchange(browser, native, native_relay, to_native, to_browser, &ready).await;
+    for (packet, expected) in [
+        (at_native, RelayTransport::WebRtc),
+        (at_browser, RelayTransport::Udp),
+    ] {
+        let path = RelayTrace::from_forward(&packet).unwrap();
+        assert_eq!(path.client_transport(), expected);
+        let mut links = path.links();
+        assert_eq!(links.len(), hops);
+        assert_eq!(links.next().unwrap().incoming, expected);
+        assert!(links.all(|link| link.incoming == RelayTransport::Udp));
+    }
+}
+
+fn assert_no_report(packets: [Vec<u8>; 2]) {
+    for packet in packets {
+        let f = ncmesh::protobuf::Forward::read(&packet).unwrap();
+        assert!(f.via.is_empty());
+        assert_eq!(f.tcp_mask, 0);
+        assert_eq!(f.client_transport, 0);
+    }
 }
 
 #[tokio::test]
@@ -288,20 +331,23 @@ async fn data_channel_and_udp_clients_exchange_full_size_packets() {
     let found = browser.bind(&browser_id, &native_id).await;
     let to_native = found.candidates[0].circuit_id;
 
+    check_client_transports(&mut browser, &native, relay.udp, to_native, to_browser, 1).await;
     for number in 1..=20 {
-        exchange(
-            &mut browser,
-            &native,
-            relay.udp,
-            to_native,
-            to_browser,
-            &largest_record(FORWARD_MAX_INNER, number),
-        )
-        .await;
+        assert_no_report(
+            exchange(
+                &mut browser,
+                &native,
+                relay.udp,
+                to_native,
+                to_browser,
+                &largest_record(FORWARD_MAX_INNER, number),
+            )
+            .await,
+        );
     }
     assert_eq!(relay.stats.active_webrtc_conns.load(Ordering::Relaxed), 1);
     let stats = relay.stop().await;
-    assert_eq!(stats.forwards_sent, 40);
+    assert_eq!(stats.forwards_sent, 42);
     assert_eq!(stats.active_webrtc_conns, 0);
     // A stopping relay says so. Clients need not wait for an ICE timeout.
     assert!(matches!(browser.next().await, Happened::Closed));
@@ -334,15 +380,18 @@ async fn data_channel_clients_reach_peers_on_a_federated_relay() {
     })
     .await
     .expect("the relays never found both clients");
-    exchange(
-        &mut browser,
-        &native,
-        exit.udp,
-        to_native,
-        to_browser,
-        &largest_record(TRUNK_MAX_INNER, 1),
-    )
-    .await;
+    check_client_transports(&mut browser, &native, exit.udp, to_native, to_browser, 2).await;
+    assert_no_report(
+        exchange(
+            &mut browser,
+            &native,
+            exit.udp,
+            to_native,
+            to_browser,
+            &largest_record(TRUNK_MAX_INNER, 1),
+        )
+        .await,
+    );
     entry.stop().await;
     exit.stop().await;
 }

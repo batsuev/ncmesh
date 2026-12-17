@@ -61,24 +61,35 @@ message Peers {
     repeated Candidate candidates = 6;
 }
 
+// Only the first relay observes how the sender reached the mesh. An older
+// trace with bit 0 of tcp_mask clear cannot distinguish UDP from WebRTC.
+enum ClientTransport {
+    CLIENT_TRANSPORT_UNSPECIFIED = 0;
+    CLIENT_TRANSPORT_UDP         = 1;
+    CLIENT_TRANSPORT_TCP         = 2;
+    CLIENT_TRANSPORT_WEBRTC      = 3;
+}
+
 // Client -> relay -> client. Start with a budget of four relays. Each relay
 // consumes one hop. The recipient sees the return circuit of the sender.
 // Carry only a session or enrollment Packet, never another forwarding layer.
 // If the recipient requested path reports in Bind, READY, READY_ACK,
 // PATH_CHALLENGE and PATH_RESPONSE can carry relay IDs. Every DATA record
-// keeps both fields empty, including stream ACKs.
+// omits the entire report, including stream ACKs.
 // via lists one 8-byte relay ID per hop, in sending order. Bit i of tcp_mask
 // marks TCP into relay i, counting from bit 0. The final link is observed
 // locally. A complete report contains 4 - ttl IDs. Ignore incomplete reports.
-// Clients leave both fields empty. The ingress discards client-supplied hops.
+// The ingress starts a fresh report with client_transport from its listener.
+// A sender cannot supply its own path. TCP also sets bit 0 of tcp_mask.
 // Reports are diagnostics outside the peer's authentication tag. Never use
 // them for identity, access decisions, route selection or loop prevention.
 message Forward {
-    uint32 ttl      = 1;
-    bytes  circuit  = 2;
-    bytes  inner    = 3; // exact serialized Packet
-    bytes  via      = 4;
-    uint32 tcp_mask = 5;
+    uint32          ttl              = 1;
+    bytes           circuit          = 2;
+    bytes           inner            = 3; // exact serialized Packet
+    bytes           via              = 4;
+    uint32          tcp_mask         = 5;
+    ClientTransport client_transport = 6;
 }
 
 // Relay -> next relay, inside Authenticated Control only. Reject bare
@@ -87,16 +98,18 @@ message Forward {
 // bindings at the two edges. The exit emits Forward for its local client.
 // The entry starts via with its own ID. Transit and exit relays append their
 // ID and update tcp_mask as in Forward only if the prefix is complete.
-// The same four control records as in Forward may carry this report.
+// Preserve client_transport across trunks. Never replace it with a trunk's
+// transport. Only the same four control records as in Forward carry reports.
 message Trunk {
-    uint32 ttl              = 1; // remaining relay budget, positive in transit
-    bytes  source           = 2;
-    bytes  destination      = 3;
-    uint32 source_slot      = 4;
-    uint32 destination_slot = 5;
-    bytes  inner            = 6; // unchanged Packet from Forward.inner
-    bytes  via              = 7;
-    uint32 tcp_mask         = 8;
+    uint32          ttl              = 1; // remaining relay budget, positive in transit
+    bytes           source           = 2;
+    bytes           destination      = 3;
+    uint32          source_slot      = 4;
+    uint32          destination_slot = 5;
+    bytes           inner            = 6; // unchanged Packet from Forward.inner
+    bytes           via              = 7;
+    uint32          tcp_mask         = 8;
+    ClientTransport client_transport = 9;
 }
 
 // EnrollProbe -> EnrollCookie -> five sealed EnrollPush fragments.

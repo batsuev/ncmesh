@@ -12,6 +12,36 @@ import (
 	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
 )
 
+func TestReportedClientTransport(t *testing.T) {
+	for _, test := range []struct {
+		wire w.ClientTransport
+		mask uint32
+		want RelayTransport
+	}{
+		{w.ClientTransport_CLIENT_TRANSPORT_WEBRTC, 2, RelayWebRTC},
+		{w.ClientTransport_CLIENT_TRANSPORT_UDP, 2, RelayUDP},
+		{w.ClientTransport_CLIENT_TRANSPORT_TCP, 3, RelayTCP},
+		{0, 3, RelayTCP},
+		{0, 2, RelayUnknown},
+		{99, 2, RelayUnknown},
+		{w.ClientTransport_CLIENT_TRANSPORT_WEBRTC, 3, ""},
+		{w.ClientTransport_CLIENT_TRANSPORT_TCP, 2, ""},
+		{w.ClientTransport_CLIENT_TRANSPORT_UDP, 3, ""},
+	} {
+		f := w.Forward{Ttl: 2, Via: []byte("aaaaaaaa" + "bbbbbbbb"), ClientTransport: test.wire, TcpMask: test.mask}
+		got := reportedHops(&f)
+		if test.want == "" {
+			if got != nil {
+				t.Fatalf("accepted conflicting report %+v", test)
+			}
+			continue
+		}
+		if len(got) != 2 || got[0].Incoming != test.want || got[1].Incoming != RelayTCP {
+			t.Fatalf("report %+v: got %+v", test, got)
+		}
+	}
+}
+
 // The far end accepts every TCP write but sends nothing. Use virtual
 // time and require a fresh registration when the socket is replaced.
 func TestSilentTCPRelay(t *testing.T) {

@@ -20,11 +20,21 @@ const (
 	RelayedTCP Transport = "tcp-relay"
 )
 
-// RelayHop is reported by the relay. TCP describes the incoming link.
-// Hop IDs are diagnostics, never authenticated peer identities.
+// RelayTransport is the link into a relay. Only the first can be WebRTC.
+type RelayTransport string
+
+const (
+	RelayUnknown RelayTransport = "unknown"
+	RelayUDP     RelayTransport = "udp"
+	RelayTCP     RelayTransport = "tcp"
+	RelayWebRTC  RelayTransport = "webrtc"
+)
+
+// RelayHop is diagnostic. The relay ID is not a peer identity.
 type RelayHop struct {
-	ID  [8]byte
-	TCP bool
+	ID       [8]byte
+	TCP      bool // Use Incoming to distinguish WebRTC from UDP.
+	Incoming RelayTransport
 }
 
 type PeerStatus struct {

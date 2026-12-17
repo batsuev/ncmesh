@@ -40,6 +40,10 @@ pub const CHANNEL_PATH_PING: u32 = 3;
 pub const CHANNEL_PATH_PONG: u32 = 4;
 pub const RELAY_REPORTS_NONE: u32 = 0;
 pub const RELAY_REPORTS_PATH: u32 = 1;
+pub const CLIENT_TRANSPORT_UNSPECIFIED: u32 = 0;
+pub const CLIENT_TRANSPORT_UDP: u32 = 1;
+pub const CLIENT_TRANSPORT_TCP: u32 = 2;
+pub const CLIENT_TRANSPORT_WEBRTC: u32 = 3;
 pub const SEALED_PART_UNSPECIFIED: u32 = 0;
 pub const SEALED_PART_1: u32 = 3;
 pub const SEALED_PART_2: u32 = 4;
@@ -1342,6 +1346,7 @@ pub struct Forward<'a> {
     pub inner: &'a [u8],
     pub via: &'a [u8],
     pub tcp_mask: u32,
+    pub client_transport: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1351,6 +1356,7 @@ struct RawForward {
     inner: Span,
     via: Span,
     tcp_mask: u32,
+    client_transport: u32,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Forward(m: *mut RawForward, dst: *mut u8, cap: usize) -> usize;
@@ -1364,6 +1370,7 @@ impl<'a> Forward<'a> {
             inner: self.inner.into(),
             via: self.via.into(),
             tcp_mask: self.tcp_mask,
+            client_transport: self.client_transport,
         };
         write_message(&mut raw, mesh_pb_write_Forward)
     }
@@ -1378,6 +1385,7 @@ impl<'a> Forward<'a> {
             inner: raw.inner.borrow(input)?,
             via: raw.via.borrow(input)?,
             tcp_mask: raw.tcp_mask,
+            client_transport: raw.client_transport,
         })
     }
 }
@@ -1391,6 +1399,7 @@ pub struct Trunk<'a> {
     pub inner: &'a [u8],
     pub via: &'a [u8],
     pub tcp_mask: u32,
+    pub client_transport: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1403,6 +1412,7 @@ struct RawTrunk {
     inner: Span,
     via: Span,
     tcp_mask: u32,
+    client_transport: u32,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Trunk(m: *mut RawTrunk, dst: *mut u8, cap: usize) -> usize;
@@ -1419,6 +1429,7 @@ impl<'a> Trunk<'a> {
             inner: self.inner.into(),
             via: self.via.into(),
             tcp_mask: self.tcp_mask,
+            client_transport: self.client_transport,
         };
         write_message(&mut raw, mesh_pb_write_Trunk)
     }
@@ -1436,6 +1447,7 @@ impl<'a> Trunk<'a> {
             inner: raw.inner.borrow(input)?,
             via: raw.via.borrow(input)?,
             tcp_mask: raw.tcp_mask,
+            client_transport: raw.client_transport,
         })
     }
 }
@@ -1680,6 +1692,7 @@ fn check_control_layouts() {
         offset_of!(RawForward, inner),
         offset_of!(RawForward, via),
         offset_of!(RawForward, tcp_mask),
+        offset_of!(RawForward, client_transport),
         size_of::<RawTrunk>(),
         align_of::<RawTrunk>(),
         offset_of!(RawTrunk, ttl),
@@ -1690,6 +1703,7 @@ fn check_control_layouts() {
         offset_of!(RawTrunk, inner),
         offset_of!(RawTrunk, via),
         offset_of!(RawTrunk, tcp_mask),
+        offset_of!(RawTrunk, client_transport),
         size_of::<RawEnrollProbe>(),
         align_of::<RawEnrollProbe>(),
         offset_of!(RawEnrollProbe, nonce),

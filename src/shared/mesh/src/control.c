@@ -785,6 +785,7 @@ size_t mesh_pb_write_Forward(struct RawForward *src,uint8_t *dst,size_t cap) {
     m.inner=src->inner;
     m.via=src->via;
     m.tcp_mask=src->tcp_mask;
+    m.client_transport=src->client_transport;
     wire_Packet p={.forward=&m};
     size_t n=wire_Packet_size(&p);
     if(dst==NULL || n>cap) return n;
@@ -800,6 +801,7 @@ bool mesh_pb_read_Forward(struct RawForward *dst,const uint8_t *src,size_t len) 
     dst->inner=r.inner;
     dst->via=r.via;
     dst->tcp_mask=r.tcp_mask;
+    dst->client_transport=r.client_transport;
     return true;
 }
 /*@ requires \valid_read(src);
@@ -814,6 +816,7 @@ size_t mesh_pb_write_Trunk(struct RawTrunk *src,uint8_t *dst,size_t cap) {
     m.inner=src->inner;
     m.via=src->via;
     m.tcp_mask=src->tcp_mask;
+    m.client_transport=src->client_transport;
     wire_Packet p={.trunk=&m};
     size_t n=wire_Packet_size(&p);
     if(dst==NULL || n>cap) return n;
@@ -832,6 +835,7 @@ bool mesh_pb_read_Trunk(struct RawTrunk *dst,const uint8_t *src,size_t len) {
     dst->inner=r.inner;
     dst->via=r.via;
     dst->tcp_mask=r.tcp_mask;
+    dst->client_transport=r.client_transport;
     return true;
 }
 /*@ requires \valid_read(src);

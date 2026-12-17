@@ -59,6 +59,18 @@ probes lower the penalty as the link recovers. Directory lookups and
 presence announcements still use minimum-hop routes. Peers separately
 [compare end-to-end paths](../../shared/mesh/README.md#path-selection).
 
+## Reading a path report
+
+The first relay records which listener received the sender's packet. A
+browser can reach that relay over WebRTC while the receiver uses UDP or
+TCP. Later relays forward the client transport and record their own trunk
+links. A client cannot supply the first relay's observation.
+
+Reports ride on session readiness and path probes when requested. A relay
+running an earlier version can omit the client transport. Treat an unknown
+link as missing information. Reports can be inaccurate and grant no access.
+See [observing the selected route](../../shared/mesh/README.md#observing-the-selected-route).
+
 ## Building
 
 From the repository root:

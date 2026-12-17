@@ -145,7 +145,7 @@ void mesh_ffi_relay_offsets(size_t out[8])
     out[4] = offsetof(mesh_relay, total_bytes);
     out[5] = offsetof(mesh_relay, slot_pkt_cap);
     out[6] = offsetof(mesh_relay, trace_id);
-    out[7] = offsetof(mesh_relay, trace_tcp);
+    out[7] = offsetof(mesh_relay, trace_transport);
 }
 
 void mesh_ffi_relay_slot_offsets(size_t out[8])

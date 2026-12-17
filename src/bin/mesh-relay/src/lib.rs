@@ -17,10 +17,11 @@ use ncmesh::dns::{Dns, Hosts};
 use ncmesh::store::DurableStore;
 use ncmesh::{
     EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT, RelayCandidate,
-    RelayDatagramKind, RelayHop, RelayPeers, RelayRateLimits, RelayState, RelayTrunkHeader,
-    SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes, read_relay_tcp_frame,
-    relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode, relay_peers_encode,
-    relay_trunk_decode, relay_trunk_encode, relay_trunk_step, write_relay_tcp_frame,
+    RelayDatagramKind, RelayHop, RelayLink, RelayPeers, RelayRateLimits, RelayState,
+    RelayTransport, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes,
+    read_relay_tcp_frame, relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode,
+    relay_peers_encode, relay_trunk_decode, relay_trunk_encode, relay_trunk_step,
+    write_relay_tcp_frame,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
@@ -1238,6 +1239,15 @@ impl RelayServer {
             return;
         };
 
+        let ingress = RelayLink {
+            id: self.federation.local_short_id(),
+            incoming: match src_listener {
+                ListenerRef::Udp(_) => RelayTransport::Udp,
+                ListenerRef::Tcp(_) => RelayTransport::Tcp,
+                ListenerRef::WebRtc(_) => RelayTransport::WebRtc,
+            },
+        };
+
         // 3. Ingress client FORWARD targeting a multi-hop Virtual Bridge Circuit (`vcid`).
         if in_kind == Some(RelayDatagramKind::Forward)
             && let Ok((dst_cid, in_ttl, inner)) = relay_forward_unwrap_ttl(datagram)
@@ -1269,11 +1279,7 @@ impl RelayServer {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            let wlen = RelayHop {
-                id: hdr.src_relay,
-                tcp: is_tcp,
-            }
-            .report(None, tx_buf, wlen);
+            let wlen = ingress.report(None, tx_buf, wlen);
             if self
                 .send_trunk_data(route.neighbor_ep, &tx_buf[..wlen], Some((&source, now)))
                 .await
@@ -1290,10 +1296,7 @@ impl RelayServer {
             None
         };
 
-        self.state.set_trace_hop(RelayHop {
-            id: self.federation.local_short_id(),
-            tcp: is_tcp,
-        });
+        self.state.set_trace_hop(ingress);
         let Ok((mut out_len, dst_path)) = self.state.receive(datagram, &client_path, tx_buf, now)
         else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);

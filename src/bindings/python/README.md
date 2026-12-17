@@ -38,6 +38,9 @@ Configure UDP and TCP relays separately. Use `relay_only=True` to suppress direc
 Inspect the active path with `status = await client.peer_status(stream.peer_id)`.
 For a connected peer, `status.transport` is `direct`, `relay-udp` or `relay-tcp`.
 `status.endpoint` names the next hop, which is the relay on a relayed path.
+When relays report the path, `status.relay_hops[0][1]` is the remote
+client's link into the first relay. It can be `webrtc`, `udp`, `tcp` or
+`unknown`. Check for an empty tuple before indexing.
 The method returns `None` for an unknown peer. Query again after a path change.
 
 For incoming connections, set `allowed_peers=[peer_mesh_id]` at startup,

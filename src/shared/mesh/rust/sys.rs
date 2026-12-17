@@ -430,7 +430,7 @@ pub struct mesh_relay {
     pub slot_byte_cap: u32,
     pub slot_byte_per_ms: u32,
     pub trace_id: [u8; MESH_RELAY_SHORT_ID_SIZE],
-    pub trace_tcp: u8,
+    pub trace_transport: u8,
 }
 
 unsafe extern "C" {

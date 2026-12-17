@@ -160,7 +160,31 @@ func reportedHops(f *w.Forward) []RelayHop {
 				return nil
 			}
 		}
-		hops[i] = RelayHop{id, f.TcpMask&(1<<i) != 0}
+		tcp := f.TcpMask&(1<<i) != 0
+		incoming := RelayUDP
+		if tcp {
+			incoming = RelayTCP
+		}
+		if i == 0 {
+			switch f.ClientTransport {
+			case w.ClientTransport_CLIENT_TRANSPORT_UDP:
+				incoming = RelayUDP
+			case w.ClientTransport_CLIENT_TRANSPORT_TCP:
+				incoming = RelayTCP
+			case w.ClientTransport_CLIENT_TRANSPORT_WEBRTC:
+				incoming = RelayWebRTC
+			case w.ClientTransport_CLIENT_TRANSPORT_UNSPECIFIED:
+				if !tcp {
+					incoming = RelayUnknown
+				}
+			default:
+				incoming = RelayUnknown
+			}
+			if tcp != (incoming == RelayTCP) {
+				return nil
+			}
+		}
+		hops[i] = RelayHop{ID: id, TCP: tcp, Incoming: incoming}
 	}
 	return hops
 }

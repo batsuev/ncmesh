@@ -1498,6 +1498,18 @@ async fn check_provisional_capacity() -> Result<()> {
     Ok(())
 }
 
+async fn wait_for_activation(
+    events: &mut mpsc::Receiver<MeshEvent>,
+    expected: NodeId,
+) -> Result<()> {
+    while let Some(event) = events.recv().await {
+        if matches!(event, MeshEvent::PeerConnected { peer_id, .. } if peer_id == expected) {
+            return Ok(());
+        }
+    }
+    bail!("event channel closed before session activation")
+}
+
 async fn check_responder_and_relay_limits() -> Result<()> {
     // --- Review #1 + #11c: Live spoofed PROBE + forged-M1 flood cannot starve responder rekey,
     //     and misconfigured low `verify_horizon = 1` is clamped to `MIN_VERIFY_HORIZON` ---
@@ -1538,6 +1550,13 @@ async fn check_responder_and_relay_limits() -> Result<()> {
         let (h_a, _ev_a, j_a) = MeshService::start(cfg_a).await?;
 
         let _ = wait_for_connected(&h_a, pk_b.node_id(), Duration::from_secs(5)).await?;
+        // Consume the initial activation so the next one belongs to the rekey.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_activation(&mut ev_b, pk_a.node_id()),
+        )
+        .await
+        .context("responder did not activate the initial session")??;
         let floor_before = h_b
             .peer_status(pk_a.node_id())
             .await
@@ -1579,32 +1598,27 @@ async fn check_responder_and_relay_limits() -> Result<()> {
         h_a.clock().advance_by_ms(125_000);
         h_b.clock().advance_by_ms(125_000);
 
-        // Wait for live rekey to complete RIGHT THROUGH the continuous spoofed flood!
-        let rekey_deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            let cur_floor = h_b
-                .peer_status(pk_a.node_id())
+        // B advances its floor on M1, before the remaining flights. Only its
+        // next PeerConnected means A has received M4 and B activated the new keys.
+        let rekey = tokio::time::timeout(
+            Duration::from_secs(4),
+            wait_for_activation(&mut ev_b, pk_a.node_id()),
+        )
+        .await;
+        flood_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = flood_task.await;
+        rekey.context("responder did not finish rekey under load")??;
+        ensure!(
+            h_b.peer_status(pk_a.node_id())
                 .await
-                .map(|s| s.floor)
-                .unwrap_or(0);
-            if cur_floor > floor_before {
-                break;
-            }
-            if Instant::now() >= rekey_deadline {
-                flood_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                bail!(
-                    "Review #1: responder rekey starved under spoofed PROBE/M1 flood (floor stuck at {cur_floor})"
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+                .is_some_and(|s| s.floor > floor_before),
+            "rekey did not advance the responder floor"
+        );
 
         // Advance past the 180s hard deadline of the original session: because rekey succeeded,
         // the session MUST remain live and carry messages!
         h_a.clock().advance_by_ms(65_000);
         h_b.clock().advance_by_ms(65_000);
-        flood_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = flood_task.await;
 
         for seq_i in 0..8u8 {
             let msg = vec![b'A' + seq_i; 32];

@@ -141,7 +141,7 @@ pub(crate) fn check() {
                 std::mem::offset_of!(sys::mesh_relay, total_bytes),
                 std::mem::offset_of!(sys::mesh_relay, slot_pkt_cap),
                 std::mem::offset_of!(sys::mesh_relay, trace_id),
-                std::mem::offset_of!(sys::mesh_relay, trace_tcp),
+                std::mem::offset_of!(sys::mesh_relay, trace_transport),
             ]
         );
 

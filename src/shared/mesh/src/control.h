@@ -187,6 +187,7 @@ struct RawForward {
     struct gremlin_bytes inner;
     struct gremlin_bytes via;
     uint32_t tcp_mask;
+    uint32_t client_transport;
 };
 struct RawTrunk {
     uint32_t ttl;
@@ -197,6 +198,7 @@ struct RawTrunk {
     struct gremlin_bytes inner;
     struct gremlin_bytes via;
     uint32_t tcp_mask;
+    uint32_t client_transport;
 };
 struct RawEnrollProbe {
     struct gremlin_bytes nonce;
@@ -368,6 +370,7 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawForward, inner),
     offsetof(struct RawForward, via),
     offsetof(struct RawForward, tcp_mask),
+    offsetof(struct RawForward, client_transport),
     sizeof(struct RawTrunk), _Alignof(struct RawTrunk),
     offsetof(struct RawTrunk, ttl),
     offsetof(struct RawTrunk, source),
@@ -377,6 +380,7 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawTrunk, inner),
     offsetof(struct RawTrunk, via),
     offsetof(struct RawTrunk, tcp_mask),
+    offsetof(struct RawTrunk, client_transport),
     sizeof(struct RawEnrollProbe), _Alignof(struct RawEnrollProbe),
     offsetof(struct RawEnrollProbe, nonce),
     offsetof(struct RawEnrollProbe, sender),

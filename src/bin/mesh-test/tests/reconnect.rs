@@ -484,3 +484,155 @@ async fn silent_peer(relayed: bool) -> anyhow::Result<()> {
     relay_task.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn blocked_udp_relays_fail_over_to_tcp_within_the_session() -> anyhow::Result<()> {
+    blocked_udp(false).await
+}
+
+#[tokio::test]
+async fn blocked_direct_path_fails_over_to_tcp_within_the_session() -> anyhow::Result<()> {
+    blocked_udp(true).await
+}
+
+/// All UDP stops, so most known relay paths are dead and only one still works:
+/// TCP at both ends. A stream must move there before the session times out.
+async fn blocked_udp(direct: bool) -> anyhow::Result<()> {
+    use mesh_relay::{RelayConfig, RelayServer};
+    use ncmesh::service::PeerConfig;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::UdpSocket;
+    use tokio::sync::oneshot;
+
+    /// Carries datagrams between `near` and `far` until blocked.
+    async fn udp_proxy(
+        near: SocketAddr,
+        far: SocketAddr,
+        blocked: &Arc<AtomicBool>,
+    ) -> anyhow::Result<SocketAddr> {
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        let addr = front.local_addr()?;
+        for (from, to, dst) in [(&front, &back, far), (&back, &front, near)] {
+            let (from, to, blocked) = (Arc::clone(from), Arc::clone(to), Arc::clone(blocked));
+            tokio::spawn(async move {
+                let mut buf = [0; 2048];
+                while let Ok((n, _)) = from.recv_from(&mut buf).await {
+                    if !blocked.load(Ordering::Relaxed) {
+                        let _ = to.send_to(&buf[..n], dst).await;
+                    }
+                }
+            });
+        }
+        Ok(addr)
+    }
+
+    let bind: SocketAddr = "127.0.0.1:0".parse()?;
+    // Two relays with UDP. The first also has TCP.
+    let (mut udp, mut tcp, mut relays) = (Vec::new(), Vec::new(), Vec::new());
+    for tcp_listen_addrs in [vec![bind], vec![]] {
+        let relay = RelayServer::bind(RelayConfig {
+            listen_addrs: vec![bind],
+            tcp_listen_addrs,
+            stats_interval: Duration::ZERO,
+            ..RelayConfig::default()
+        })
+        .await?;
+        udp.extend(relay.local_addrs());
+        tcp.extend(relay.tcp_local_addrs());
+        let (stop, done) = oneshot::channel();
+        let task = tokio::spawn(relay.run(async move {
+            let _ = done.await;
+        }));
+        relays.push((stop, task));
+    }
+    let tcp = tcp[0];
+
+    let blocked = Arc::new(AtomicBool::new(false));
+    let (a, b) = (tempdir()?, tempdir()?);
+    let pa = DurableStore::open(a.path())?.load_or_generate_identity()?.1;
+    let pb = DurableStore::open(b.path())?.load_or_generate_identity()?.1;
+    let free = || std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr();
+    let (addr_a, addr_b) = (free()?, free()?);
+    let mut ca = MeshServiceConfig::new(a.path(), addr_a);
+    let mut cb = MeshServiceConfig::new(b.path(), addr_b);
+    for (cfg, public_key, own, peer) in
+        [(&mut ca, pb, addr_a, addr_b), (&mut cb, pa, addr_b, addr_a)]
+    {
+        for relay in &udp {
+            cfg.relays.push(udp_proxy(own, *relay, &blocked).await?);
+        }
+        cfg.discovery_keepalive_interval = Duration::from_millis(500);
+        cfg.auto_upgrade_direct = false;
+        cfg.relay_only = !direct;
+        cfg.peers.push(PeerConfig {
+            public_key,
+            direct_addr: if direct {
+                Some(udp_proxy(own, peer, &blocked).await?)
+            } else {
+                None
+            },
+            name: None,
+        });
+    }
+    let (client, rx, mut client_events, client_task) = MeshService::start_observed(ca).await?;
+    let (dialer, _raw_a) = MeshStreamMux::new(client.clone(), rx);
+    let (host, rx, mut host_events, host_task) = MeshService::start_observed(cb).await?;
+    let (server, _raw_b) = MeshStreamMux::new(host.clone(), rx);
+    let mut listener = server.listen(7).await?;
+    let target = host.local_node_id();
+    let mut tx = tokio::time::timeout(Duration::from_secs(8), dialer.connect(target, 7)).await??;
+    let (id, mut rx) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await?
+        .unwrap();
+
+    // Add TCP late so that the peers start on UDP. Then let them discover it.
+    host.add_relay(tcp, true).await?;
+    client.add_relay(tcp, true).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    blocked.store(true, Ordering::Relaxed);
+    let start = std::time::Instant::now();
+    tx.write_u8(1).await?;
+    let got = tokio::time::timeout(Duration::from_secs(6), rx.read_u8()).await??;
+    assert_eq!(got, 1);
+    rx.write_u8(2).await?;
+    let got = tokio::time::timeout(Duration::from_secs(6), tx.read_u8()).await??;
+    assert_eq!(got, 2);
+    eprintln!("direct={direct}: moved to TCP in {:?}", start.elapsed());
+
+    for (handle, peer, events) in [
+        (&client, target, &mut client_events),
+        (&host, id, &mut host_events),
+    ] {
+        let status = handle.peer_status(peer).await.unwrap();
+        assert!(matches!(
+            status.transport,
+            Some(TransportKind::RelayedTcp { .. })
+        ));
+        let mut first = None;
+        while let Ok(event) = events.try_recv() {
+            let PeerEvent::Active(status) = event else {
+                panic!("failover must keep the same session");
+            };
+            first = first.or(status.transport);
+        }
+        match first {
+            Some(TransportKind::Direct(_)) => assert!(direct),
+            Some(TransportKind::Relayed { .. }) => assert!(!direct),
+            _ => panic!("started on {first:?}"),
+        }
+    }
+    dialer.shutdown().await;
+    server.shutdown().await;
+    client.shutdown().await;
+    host.shutdown().await;
+    client_task.await?;
+    host_task.await?;
+    for (stop, task) in relays {
+        let _ = stop.send(());
+        task.await??;
+    }
+    Ok(())
+}

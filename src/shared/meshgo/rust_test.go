@@ -358,7 +358,7 @@ func checkFederatedStreams(t *testing.T, ctx context.Context, first, second stri
 			t.Fatalf("expected a relayed session through %s", want)
 		}
 		hops := status[0].RelayHops
-		if len(hops) != 2 || hops[0].ID == hops[1].ID || hops[0].TCP {
+		if len(hops) != 2 || hops[0].ID == hops[1].ID || hops[0].TCP || hops[0].Incoming != RelayUDP {
 			t.Fatalf("missing or incorrect two-hop report: %+v", hops)
 		}
 		hops[0].ID = [8]byte{}

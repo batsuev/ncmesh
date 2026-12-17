@@ -27,7 +27,7 @@ class PeerStatus:
     transport: Literal["direct", "relay-udp", "relay-tcp"] | None
     endpoint: str | None
     # (short relay ID, incoming transport) in peer-to-local order.
-    relay_hops: tuple[tuple[str, str], ...] = ()
+    relay_hops: tuple[tuple[str, Literal["udp", "tcp", "webrtc", "unknown"]], ...] = ()
     rtt_ms: int | None = None
     loss_bp: int | None = None
 

@@ -28,10 +28,11 @@ the table is full, the neighbor using the most gives way until others hold an
 equal share. Direct neighbors always come first.
 
 A relay verifies client return-routability with `HELLO` / `CHALLENGE` cookies,
-maintains 30-second circuit bindings capped per client IP (`--per-ip`), and
-returns peer circuits and observed UDP addresses in `PEERS`. Federated relays
-use signed link-state advertisements and rendezvous lookups to route opaque
-datagrams across up to three inter-relay trunks within the 1,200-byte cap.
+maintains 30-second circuit bindings capped per client IP (`--per-ip`, 64 by
+default), and returns peer circuits and observed UDP addresses in `PEERS`.
+Federated relays use signed link-state advertisements and rendezvous lookups to
+route opaque datagrams across up to three inter-relay trunks within the
+1,200-byte cap.
 
 Each relay authenticates incoming Trunk packets over UDP and TCP.
 Trunk packets above 1,120 bytes travel in two authenticated frames. Both
@@ -81,7 +82,7 @@ This produces a single self-contained binary at `target/release/mesh-relay`.
   --tcp-listen 203.0.113.10:443 \
   --tcp-listen [2001:db8::10]:443 \
   --slots 16384 \
-  --per-ip 8 \
+  --per-ip 64 \
   --work-capacity 512 \
   --work-interval-ms 2 \
   --stats-interval-secs 60
@@ -100,11 +101,12 @@ is one mesh datagram, and the relay forwards between data channel, UDP and TCP
 clients, including clients of federated relays.
 
 ```bash
-./target/release/mesh-relay --webrtc-listen 203.0.113.10:47621
+./target/release/mesh-relay --webrtc-listen
 ```
 
 Give [the browser client](../../bindings/browser/README.md) the address as
-`webrtc://203.0.113.10:47621`. With a wildcard listener, use the public IP. There
+`webrtc://203.0.113.10`, with the relay's public IP. Both sides use port 47621
+unless you give another, as in `--webrtc-listen 0.0.0.0:443`. There
 is no signaling or HTTPS server to run, and pages served over HTTPS can connect.
 
 Browsers require a DTLS certificate and its hash. All relays use
@@ -159,7 +161,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 DynamicUser=yes
-ExecStart=/usr/local/bin/mesh-relay --listen 0.0.0.0:47620 --slots 16384 --per-ip 8
+ExecStart=/usr/local/bin/mesh-relay --listen 0.0.0.0:47620 --slots 16384 --per-ip 64
 Restart=always
 RestartSec=2
 NoNewPrivileges=yes

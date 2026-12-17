@@ -80,7 +80,8 @@ impl Default for RelayConfig {
             tcp_listen_addrs: Vec::new(),
             webrtc_listen_addrs: Vec::new(),
             slots: 4096,
-            per_ip: 8,
+            // A peer takes one per transport, and an office shares one address.
+            per_ip: 64,
             work_capacity: 1024,
             work_interval_ms: 1,
             rate_limits: RelayRateLimits::default(),

@@ -477,8 +477,8 @@ including the AWS-LC build.
 
 ## Limits of that evidence
 
-- CI runs the introduction, enrollment and handshake models. The other
-  symbolic models and Frama-C proofs run separately.
+- CI runs the introduction, enrollment, handshake, neighbor and trunk models.
+  The other symbolic models and Frama-C proofs run separately.
 - The two kinds of proof are not connected. WP covers the C code against its
   contracts, which for the handshake are memory safety and the state it ends
   in; Tamarin covers an idealised protocol. That the C handshake follows the

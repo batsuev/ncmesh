@@ -6,6 +6,7 @@ members = [
   "src/bin/mesh-relay",
   "src/bin/mesh-test",
   "src/bindings/mesh-napi",
+  "src/bindings/mesh-wasm",
   "src/bindings/python",
   "src/shared/mesh",
 ]
@@ -28,3 +29,11 @@ log = "0.4.35"
 normfs = "0.6.0"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
+
+# The download size of a page matters more than speed.
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "debuginfo"

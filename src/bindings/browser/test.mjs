@@ -1,40 +1,19 @@
 // Two tabs' worth of relay clients in a real browser, against a real relay.
-// Set MESH_BROWSER to pick a Firefox or Chrome binary. Without a browser only
-// the parsing tests run, unless MESH_BROWSER_REQUIRED is set.
+// See testing.mjs for the environment variables.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { accessSync, constants, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { networkInterfaces, tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
-import { createInterface } from 'node:readline';
 import test from 'node:test';
 
+import { runPage, skip, startRelay } from './testing.mjs';
 import { parseRelayUrl, relayAnswer } from './webrtc-relay.mjs';
-
-const ROOT = new URL('../../../', import.meta.url).pathname;
-const RELAY = process.env.NCMESH_RELAY ?? join(ROOT, 'target/debug/mesh-relay');
-
-function findBrowser() {
-  if (process.env.MESH_BROWSER) return process.env.MESH_BROWSER;
-  for (const name of ['google-chrome', 'chromium', 'chromium-browser', 'firefox']) {
-    for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-      try {
-        accessSync(join(dir, name), constants.X_OK);
-        return join(dir, name);
-      } catch {}
-    }
-  }
-  return null;
-}
 
 test('relay URLs carry an address', () => {
   const v4 = parseRelayUrl('webrtc://192.0.2.1:47621');
   assert.deepEqual([v4.ip, v4.family, v4.port], ['192.0.2.1', 4, 47621]);
   assert.equal(parseRelayUrl('webrtc://[2001:db8::1]:443').family, 6);
+  assert.equal(parseRelayUrl('webrtc://192.0.2.1').port, 47621);
+  assert.equal(parseRelayUrl('webrtc://[2001:db8::1]').port, 47621);
   for (const bad of [
-    'webrtc://192.0.2.1',
+    'webrtc://192.0.2.1:',
     'webrtc://192.0.2.1:0',
     'webrtc://192.0.2.1:65536',
     'webrtc://192.0.2.1:1/path',
@@ -121,7 +100,7 @@ async function run() {
     }
   }
   const closed = new Promise((resolve) => { a.channel.onclose = resolve; });
-  await fetch('/stop', { method: 'POST' });
+  await fetch('/act', { method: 'POST' });
   await closed;
   return { count };
 }
@@ -129,67 +108,13 @@ run().then((r) => r, (e) => ({ error: String(e) }))
   .then((r) => fetch('/result', { method: 'POST', body: JSON.stringify(r) }));
 </script>`;
 
-const browser = findBrowser();
-const skip = browser || process.env.MESH_BROWSER_REQUIRED ? false : 'no browser found';
-
 test('browser clients exchange datagrams through a relay', { skip, timeout: 90_000 }, async (t) => {
-  assert.ok(browser, 'no browser found');
-  const firefox = /firefox/i.test(browser);
-  // Firefox will not pair its network address with a loopback relay.
-  const host = (firefox && Object.values(networkInterfaces()).flat()
-    .find((a) => a.family === 'IPv4' && !a.internal)?.address) || '127.0.0.1';
-  const relay = spawn(RELAY, [
-    '--listen', '127.0.0.1:0', '--webrtc-listen', `${host}:0`, '--stats-interval-secs', '0',
-  ], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RUST_LOG: 'info' } });
-  t.after(() => relay.kill('SIGKILL'));
-  let url;
-  for await (const line of createInterface({ input: relay.stderr })) {
-    url = /webrtc:\/\/\S+/.exec(line)?.[0];
-    if (url) break;
-  }
-  assert.ok(url, 'the relay printed no WebRTC URL');
-  relay.stderr.resume();
-
-  let finish;
-  const result = new Promise((resolve) => { finish = resolve; });
-  const module = readFileSync(new URL('./webrtc-relay.mjs', import.meta.url));
-  const server = createServer((req, res) => {
-    if (req.method === 'POST') {
-      let body = '';
-      req.on('data', (d) => { body += d; });
-      req.on('end', () => {
-        if (req.url === '/stop') relay.kill('SIGTERM');
-        if (req.url === '/result') finish(JSON.parse(body));
-        res.end();
-      });
-      return;
-    }
-    const js = req.url === '/webrtc-relay.mjs';
-    res.setHeader('content-type', js ? 'text/javascript' : 'text/html');
-    res.end(js ? module : PAGE);
-  }).listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); server.close(); });
-
-  const profile = mkdtempSync(join(tmpdir(), 'ncmesh-browser-'));
-  t.after(() => rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
-  const page = `http://127.0.0.1:${server.address().port}/?relay=${encodeURIComponent(url)}`;
-  if (firefox) {
-    writeFileSync(join(profile, 'user.js'), [
-      'user_pref("browser.shell.checkDefaultBrowser", false);',
-      'user_pref("datareporting.policy.dataSubmissionEnabled", false);',
-    ].join('\n'));
-  }
-  const args = firefox
-    ? ['--headless', '--no-remote', '--profile', profile, page]
-    : ['--headless=new', '--disable-gpu', '--no-first-run', `--user-data-dir=${profile}`, page];
-  const child = spawn(browser, args, { stdio: 'ignore', detached: true });
-  t.after(async () => {
-    const exited = once(child, 'exit');
-    try {
-      process.kill(-child.pid, 'SIGKILL');
-      await exited;
-    } catch {}
+  const relay = await startRelay(t);
+  const result = await runPage(t, {
+    page: PAGE,
+    files: new URL('./', import.meta.url),
+    query: { relay: relay.webrtc },
+    onAct: () => relay.process.kill('SIGTERM'),
   });
-  assert.deepEqual(await result, { count: 100 });
+  assert.deepEqual(result, { count: 100 });
 });

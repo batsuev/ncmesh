@@ -16,6 +16,12 @@
 - `browser/webrtc-relay.mjs` writes the relay's SDP answer. Keep the channel options, the
   shared ICE secret and the size limits in step with `src/bin/mesh-relay/src/webrtc.rs`.
 
+- `browser/peer.mjs` and `peer.d.mts` wrap `mesh-wasm/src/lib.rs`. Keep the `Host` methods
+  in step with `src/shared/mesh/rust/browser.rs`. The app owns storage: never add a default
+  that persists, and never resolve `put` early.
+- `make browser` builds the npm package `@normacore/mesh-browser`. Keep the version in its
+  `package.json` equal to the workspace version, and list new files in `files`.
+
 ## Known Gaps (Do Not Assume)
 
 - `mesh-napi/src/napi_sys.rs`: `promise_from_oneshot` blocks libuv threads via
@@ -30,3 +36,4 @@
 - Node debug: `cargo build --locked -p mesh-napi`, then
   `MESH_NAPI_PATH=target/debug/libmesh_napi.dylib node --test src/bindings/node/test.mjs`
   (`.so` Linux, `mesh_napi.dll` Windows); Python via `make test-python`.
+- Browser peer: `make test-wasm`.

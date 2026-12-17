@@ -11,9 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+#[cfg(not(target_family = "wasm"))]
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use crate::rt;
 use crate::service::{MeshEvent, MeshHandle};
 use crate::{CHUNK_CAP, MeshError, NodeId, sys};
 
@@ -443,7 +446,7 @@ impl MeshStreamMux {
             cmd_rx,
             Arc::clone(&mux_notify),
         );
-        tokio::spawn(worker.run());
+        rt::spawn(worker.run());
         (
             Self {
                 handle,
@@ -499,7 +502,7 @@ impl MeshStreamMux {
             self.mux_notify.notify_one();
             res
         };
-        tokio::time::timeout(timeout, fut)
+        rt::timeout(timeout, fut)
             .await
             .map_err(|_| MeshError::Timeout)?
     }
@@ -525,7 +528,7 @@ impl MeshStreamMux {
         {
             return Ok(());
         }
-        tokio::time::timeout(timeout, rx)
+        rt::timeout(timeout, rx)
             .await
             .map_err(|_| MeshError::Timeout)?
             .map_err(|_| MeshError::Rejected)?
@@ -562,6 +565,7 @@ pub fn accept_retry_delay(error: io::Error, delay: Duration) -> io::Result<Durat
 /// Bridges an accepted local `TcpListener` (such as `127.0.0.1:8888` for NormFS TCP clients
 /// or `127.0.0.1:8889` for Station HTTP + WebSocket UI) onto `remote_port` of `target_peer`
 /// over `mux`, enforcing `max_connections` concurrent local sockets.
+#[cfg(not(target_family = "wasm"))]
 pub async fn proxy_tcp_listener(
     listener: tokio::net::TcpListener,
     mux: MeshStreamMux,
@@ -789,8 +793,8 @@ impl MuxWorker {
     }
 
     async fn run(mut self) {
-        let mut ticker = tokio::time::interval(Duration::from_millis(MUX_TICK_MS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ticker = rt::interval(Duration::from_millis(MUX_TICK_MS));
+        ticker.set_missed_tick_behavior(rt::MissedTickBehavior::Skip);
 
         loop {
             let continue_flush = tokio::select! {

@@ -14,6 +14,8 @@ tests start local UDP and TCP listeners on loopback.
 | `make lint` | Formatting, go vet, Go module consistency and Clippy with warnings denied |
 | `make test` | Rust tests, Go peers, peer processes, Python, Node and browser bindings |
 | `make test-python` | Build and install the Python package into `target/python-test`, then test real loopback streams |
+| `make browser` | Browser peer in `target/browser`. Needs `clang` with the wasm32 target and `rustup target add wasm32-unknown-unknown` |
+| `make test-wasm` | C suite as WebAssembly and the browser peer against native peers. Also needs `lld` |
 | `make test-browser` | WebRTC relay client in headless Chrome or Firefox, if one is installed |
 | `make test-go` | Pure Go peer against loopback Go and Rust peers and the UDP/TCP relay |
 | `make test-go-parity` | Go race detector and cgo differential tests against the C archive |

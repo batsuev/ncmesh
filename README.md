@@ -16,8 +16,8 @@ can pair until you change identities. Paired peers can reconnect by ID.
 | [Python](src/bindings/python) | `MeshClient` | From source |
 | [Node.js and Electron](src/bindings/node) | `MeshClient`, `startLocalRelay` | From source |
 
-Browsers can reach a relay over [WebRTC](src/bindings/browser). That is a
-transport only. There is no browser peer yet.
+Browsers can reach a relay over [WebRTC](src/bindings/browser). A page can
+run a full peer, built from the same C and Rust code as WebAssembly.
 
 Use one state directory per identity and keep its `.crypto_seed` private.
 

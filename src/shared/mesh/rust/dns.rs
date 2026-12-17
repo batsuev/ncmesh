@@ -2,15 +2,25 @@
 //! boundary. All IP answers live in the service that requested them.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+#[cfg(target_family = "wasm")]
+use std::net::IpAddr;
 use std::net::SocketAddr;
+#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep_until, timeout};
+
+use crate::rt::{TimerInstant as Instant, sleep_until, timeout};
+#[cfg(target_family = "wasm")]
+use crate::{browser::Host, rt, settings::Lookup};
 
 use crate::canonicalize_socket_addr;
 
+#[cfg(not(target_family = "wasm"))]
 const REFRESH: Duration = Duration::from_secs(60);
+#[cfg(not(target_family = "wasm"))]
 const TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(target_family = "wasm"))]
 const PARALLEL: usize = 8;
 
 /// Hostnames remain separate from literal addresses and peer-provided wire hints.
@@ -130,9 +140,15 @@ type Answers = BTreeMap<String, Vec<SocketAddr>>;
 pub struct Dns {
     records: Answers,
     next: Option<Instant>,
+    #[cfg(not(target_family = "wasm"))]
     jobs: JoinSet<(String, Vec<SocketAddr>)>,
+    #[cfg(not(target_family = "wasm"))]
     pending: Vec<String>,
     batch: Answers,
+    #[cfg(target_family = "wasm")]
+    host: Option<Host>,
+    #[cfg(target_family = "wasm")]
+    lookups: Vec<(String, rt::JoinHandle<Vec<SocketAddr>>)>,
 }
 
 impl Dns {
@@ -190,8 +206,51 @@ impl Dns {
         changed
     }
 
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn new(host: Host) -> Self {
+        Self {
+            host: Some(host),
+            ..Self::default()
+        }
+    }
+
+    /// A page cannot look up names, so the app does. Cancellation-safe: the
+    /// lookups run as tasks and a finished one is removed without waiting.
+    #[cfg(target_family = "wasm")]
+    pub async fn refresh(&mut self) -> bool {
+        let Some(host) = self.host.clone().filter(|_| !self.records.is_empty()) else {
+            return std::future::pending().await;
+        };
+        if self.lookups.is_empty() {
+            if let Some(next) = self.next {
+                sleep_until(next).await;
+            }
+            for name in self.records.keys() {
+                let task = rt::spawn(lookup(host.clone(), name.clone()));
+                self.lookups.push((name.clone(), task));
+            }
+        }
+        // Every task ends within the timeout. Publish one set per pass.
+        while let Some((name, task)) = self.lookups.last_mut() {
+            let addrs = task.await.unwrap_or_default();
+            self.batch.insert(std::mem::take(name), addrs);
+            self.lookups.pop();
+        }
+        let batch = std::mem::take(&mut self.batch);
+        let changed = self.apply(batch);
+        // Without any address for a name the page may be offline. Retry soon.
+        let wait = if self.records.values().any(Vec::is_empty) {
+            Lookup::retry()
+        } else {
+            Lookup::refresh()
+        };
+        self.next = Some(Instant::now() + wait);
+        changed
+    }
+
     /// Cancellation-safe. A slow name cannot block packet handling or replace
     /// another name's last good answers. Publish one coherent set per pass.
+    #[cfg(not(target_family = "wasm"))]
     pub async fn refresh(&mut self) -> bool {
         if self.jobs.is_empty() && self.pending.is_empty() {
             if self.records.is_empty() {
@@ -227,6 +286,30 @@ impl Dns {
         self.next.get_or_insert_with(|| Instant::now() + REFRESH);
         let batch = std::mem::take(&mut self.batch);
         self.apply(batch)
+    }
+}
+
+/// Ask the app for the addresses of `name`, which ends in a port.
+#[cfg(target_family = "wasm")]
+async fn lookup(host: Host, name: String) -> Vec<SocketAddr> {
+    let Some((hostname, port)) = name.rsplit_once(':') else {
+        return Vec::new();
+    };
+    let Ok(port) = port.parse() else {
+        return Vec::new();
+    };
+    match timeout(Lookup::timeout(), host.lookup(hostname)).await {
+        Ok(Ok(ips)) => ips
+            .iter()
+            .filter_map(|ip| ip.as_string()?.parse::<IpAddr>().ok())
+            .map(|ip| canonicalize_socket_addr(SocketAddr::new(ip, port)))
+            .take(Lookup::max_addresses())
+            .collect(),
+        Ok(Err(error)) => {
+            log::warn!("looking up {hostname} failed: {error:?}");
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
     }
 }
 

@@ -1385,6 +1385,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-wasm"
+version = "0.1.3"
+dependencies = [
+ "js-sys",
+ "ncmesh",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1407,10 +1418,13 @@ version = "0.1.3"
 dependencies = [
  "aws-lc-sys",
  "cc",
+ "js-sys",
  "libc",
  "log",
  "tempfile",
  "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "windows-sys 0.61.1",
 ]
 

@@ -6,8 +6,10 @@ pub(crate) const fn peer_event_capacity() -> usize {
     512
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct SeedStore;
 
+#[cfg(not(target_family = "wasm"))]
 impl SeedStore {
     /// With `lock_retry`, how long a creator waits for another one.
     #[cfg(unix)]
@@ -62,11 +64,9 @@ impl Liveness {
 
 pub(crate) struct TcpRelay;
 
+/// Only for the TCP socket itself.
+#[cfg(not(target_family = "wasm"))]
 impl TcpRelay {
-    pub(crate) const fn queue_capacity() -> usize {
-        64
-    }
-
     pub(crate) const fn buffer_size() -> usize {
         32 * 1024
     }
@@ -86,6 +86,12 @@ impl TcpRelay {
     pub(crate) const fn write_timeout() -> Duration {
         Duration::from_secs(5)
     }
+}
+
+impl TcpRelay {
+    pub(crate) const fn queue_capacity() -> usize {
+        64
+    }
 
     pub(crate) fn read_timeout(keepalive: Duration) -> Duration {
         keepalive
@@ -99,6 +105,51 @@ impl TcpRelay {
 
     pub(crate) const fn health_probes() -> u8 {
         2
+    }
+}
+
+/// Relay names that the app looks up for a page.
+#[cfg(target_family = "wasm")]
+pub(crate) struct Lookup;
+
+#[cfg(target_family = "wasm")]
+impl Lookup {
+    pub(crate) const fn refresh() -> Duration {
+        Duration::from_secs(60)
+    }
+
+    /// While a name has no address at all.
+    pub(crate) const fn retry() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    pub(crate) const fn timeout() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    /// Per name. Each address gets its own WebRTC connection.
+    pub(crate) const fn max_addresses() -> usize {
+        8
+    }
+}
+
+/// Queue size, health checks and timeouts otherwise follow [`TcpRelay`].
+#[cfg(target_family = "wasm")]
+pub(crate) struct WebRtcRelay;
+
+#[cfg(target_family = "wasm")]
+impl WebRtcRelay {
+    /// Datagrams waiting for the service. More are dropped.
+    pub(crate) const fn inbound_capacity() -> usize {
+        256
+    }
+
+    pub(crate) const fn reconnect_min() -> Duration {
+        Duration::from_millis(250)
+    }
+
+    pub(crate) const fn reconnect_max() -> Duration {
+        Duration::from_secs(10)
     }
 }
 

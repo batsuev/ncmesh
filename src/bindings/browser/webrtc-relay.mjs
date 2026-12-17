@@ -8,6 +8,8 @@
 // and never send plain data.
 
 export const MAX_DATAGRAM = 1200;
+/** The port of `webrtc://ip`, and of `mesh-relay --webrtc-listen`. */
+export const DEFAULT_PORT = 47621;
 const MIN_DATAGRAM = 5;
 // Browsers require a certificate hash. All relays share one public certificate.
 const CERT_SHA256 =
@@ -16,12 +18,12 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 // Drop datagrams instead of letting a slow path build up delay.
 const MAX_BUFFERED = 64 * 1024;
 
-/** Parse `webrtc://ip:port`. */
+/** Parse `webrtc://ip` or `webrtc://ip:port`. */
 export function parseRelayUrl(url) {
-  const match = /^webrtc:\/\/(?:\[([0-9a-f:.]+)\]|([0-9.]+)):(\d{1,5})$/i.exec(url);
-  const port = Number(match?.[3]);
+  const match = /^webrtc:\/\/(?:\[([0-9a-f:.]+)\]|([0-9.]+))(?::(\d{1,5}))?$/i.exec(url);
+  const port = Number(match?.[3] ?? DEFAULT_PORT);
   if (!match || port < 1 || port > 65535) {
-    throw new TypeError('expected webrtc://ip:port');
+    throw new TypeError('expected webrtc://ip or webrtc://ip:port');
   }
   return {
     ip: match[1] ?? match[2],

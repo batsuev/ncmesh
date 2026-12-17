@@ -88,6 +88,9 @@ This produces a single self-contained binary at `target/release/mesh-relay`.
   --stats-interval-secs 60
 ```
 
+On Linux a `[::]` listener serves IPv4 and IPv6. Do not add `0.0.0.0` on the same
+port, because the second bind fails.
+
 Open UDP (and optional Tier-3 `--tcp-listen` TCP) port `47620` or `443`
 inbound/outbound in your server firewall. `mesh-relay` bridges asymmetrically
 across UDP and TCP (`TCP <-> mesh-relay <-> UDP`), so a peer on a UDP-blocked

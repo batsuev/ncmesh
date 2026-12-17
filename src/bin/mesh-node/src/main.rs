@@ -124,7 +124,7 @@ enum Commands {
         #[arg(long)]
         direct_dead_ms: Option<u64>,
 
-        /// Total silence before closing the session and its streams, in milliseconds (default: 5000).
+        /// Total silence before closing the session and its streams, in milliseconds (default: 10000).
         #[arg(long)]
         peer_timeout_ms: Option<u64>,
 

@@ -420,7 +420,7 @@ async fn silent_peer(relayed: bool) -> anyhow::Result<()> {
     for step in 0..3 {
         match step {
             // Idle for longer than the timeout. Pings must keep it open.
-            0 => tokio::time::sleep(Duration::from_secs(6)).await,
+            0 => tokio::time::sleep(Duration::from_secs(12)).await,
             // A suspend makes the peer look silent for a minute.
             1 => {
                 client.clock().advance_by_ms(60_000);
@@ -428,7 +428,7 @@ async fn silent_peer(relayed: bool) -> anyhow::Result<()> {
             }
             _ => {
                 blocked.store(true, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::time::sleep(Duration::from_secs(7)).await;
                 blocked.store(false, Ordering::Relaxed);
             }
         }
@@ -440,7 +440,7 @@ async fn silent_peer(relayed: bool) -> anyhow::Result<()> {
 
     blocked.store(true, Ordering::Relaxed);
     let start = std::time::Instant::now();
-    let limit = Duration::from_secs(8);
+    let limit = Duration::from_secs(13);
     let (left, right) = tokio::join!(
         tokio::time::timeout(limit, tx.read_u8()),
         tokio::time::timeout(limit, rx.read_u8())
@@ -451,7 +451,7 @@ async fn silent_peer(relayed: bool) -> anyhow::Result<()> {
             std::io::ErrorKind::ConnectionReset
         );
     }
-    assert!(start.elapsed() >= Duration::from_secs(4));
+    assert!(start.elapsed() >= Duration::from_secs(9));
     for (peer, events) in [(target, &mut client_events), (id, &mut host_events)] {
         let closed = tokio::time::timeout(Duration::from_secs(1), async {
             loop {

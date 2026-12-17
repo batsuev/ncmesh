@@ -26,7 +26,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.1.2"
+ncmesh = "0.1.3"
 ```
 
 ```rust
@@ -162,7 +162,7 @@ active session preserves the streams.
 
 Both ends ping a silent peer, on direct and relayed paths. With the default
 timers pings start after 2 seconds of silence and repeat every 250 ms. After
-3 seconds the peer tries another relay if it knows one. After 5 seconds it
+3 seconds the peer tries another relay if it knows one. After 10 seconds it
 ends the session, which resets the streams, and redials if `auto_connect` is
 set. An outage longer than that closes streams even if the peer comes back.
 Set `peer_timeout` to change the limit, and `direct_keepalive_interval` to

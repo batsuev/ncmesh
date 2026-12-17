@@ -316,7 +316,7 @@ func TestRestartBeforeExpiry(t *testing.T) {
 // An idle peer stays connected because it answers pings. A silent one loses
 // its session and streams long before the session would expire.
 func TestSilentPeerTimeout(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	a, b := testPeer(t, Config{}), testPeer(t, Config{})
 	l, err := b.Listen(77)

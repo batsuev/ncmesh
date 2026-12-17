@@ -39,8 +39,10 @@ impl Liveness {
         Duration::from_secs(1)
     }
 
+    /// Replacing a silently lost TCP relay connection takes 4 to 5 seconds
+    /// when a mobile peer changes networks. Leave room for a slow recovery.
     pub(crate) const fn peer_timeout() -> Duration {
-        Duration::from_secs(5)
+        Duration::from_secs(10)
     }
 
     /// Retry quickly so that ordinary packet loss cannot end a session.

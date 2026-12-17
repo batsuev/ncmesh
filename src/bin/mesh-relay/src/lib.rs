@@ -29,7 +29,8 @@ use crate::federation::{
     BridgeTable, FederationEngine, OutboundTrunkPacket, PendingBindLookup, TrunkEndpoint,
     is_federation_packet,
 };
-use crate::webrtc::{BoundWebRtcListener, Identity};
+use crate::webrtc::BoundWebRtcListener;
+pub use crate::webrtc::WEBRTC_CERT_SHA256;
 
 const MAX_TCP_RELAY_CONNECTIONS: usize = 1024;
 const TCP_CLIENT_TX_QUEUE: usize = 128;
@@ -634,14 +635,10 @@ impl RelayServer {
         }
 
         let mut webrtc_listeners = Vec::with_capacity(config.webrtc_listen_addrs.len());
-        if !config.webrtc_listen_addrs.is_empty() {
-            let identity = Identity::open(identity_store.as_ref())?;
-            for addr in &config.webrtc_listen_addrs {
-                let socket_id = generate_unique_socket_id(&used_ids)?;
-                used_ids.push(socket_id);
-                webrtc_listeners
-                    .push(BoundWebRtcListener::bind(*addr, socket_id, identity.clone()).await?);
-            }
+        for addr in &config.webrtc_listen_addrs {
+            let socket_id = generate_unique_socket_id(&used_ids)?;
+            used_ids.push(socket_id);
+            webrtc_listeners.push(BoundWebRtcListener::bind(*addr, socket_id).await?);
         }
 
         let adv_udp = config.advertise_udp_addrs.first().copied().or_else(|| {
@@ -718,9 +715,12 @@ impl RelayServer {
             .collect()
     }
 
-    /// `webrtc://address/<certificate SHA-256>` for each WebRTC listener.
+    /// `webrtc://ip:port` for each WebRTC listener.
     pub fn webrtc_urls(&self) -> Vec<String> {
-        self.webrtc_listeners.iter().map(|l| l.url()).collect()
+        self.webrtc_local_addrs()
+            .iter()
+            .map(|addr| format!("webrtc://{addr}"))
+            .collect()
     }
 
     pub fn stats(&self) -> Arc<AtomicRelayStats> {

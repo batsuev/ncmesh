@@ -1,27 +1,32 @@
 // Reach a mesh-relay from a browser over a WebRTC data channel.
 //
 // Each message carries one mesh datagram, as on UDP: unordered, never resent,
-// at most 1,200 bytes. The relay's answer is written here from its address and
-// certificate fingerprint, so there is no signaling server to run.
+// at most 1,200 bytes. The relay's answer is written here from its address, so
+// there is no signaling server to run.
+//
+// This link does not prove which relay answered. Run a mesh session inside it
+// and never send plain data.
 
 export const MAX_DATAGRAM = 1200;
 const MIN_DATAGRAM = 5;
+// Browsers require a certificate hash. All relays share one public certificate.
+const CERT_SHA256 =
+  '48:88:08:74:D3:04:44:30:69:86:60:61:8D:C6:6A:33:DE:26:82:B3:8F:A6:17:2D:D5:C2:C7:B0:B3:FF:EF:B3';
 const DEFAULT_TIMEOUT_MS = 10_000;
 // Drop datagrams instead of letting a slow path build up delay.
 const MAX_BUFFERED = 64 * 1024;
 
-/** Parse `webrtc://ip:port/<certificate SHA-256 in hex>`. */
+/** Parse `webrtc://ip:port`. */
 export function parseRelayUrl(url) {
-  const match = /^webrtc:\/\/(?:\[([0-9a-f:.]+)\]|([0-9.]+)):(\d{1,5})\/([0-9a-f]{64})$/i.exec(url);
+  const match = /^webrtc:\/\/(?:\[([0-9a-f:.]+)\]|([0-9.]+)):(\d{1,5})$/i.exec(url);
   const port = Number(match?.[3]);
   if (!match || port < 1 || port > 65535) {
-    throw new TypeError('expected webrtc://ip:port/<64 hex digits>');
+    throw new TypeError('expected webrtc://ip:port');
   }
   return {
     ip: match[1] ?? match[2],
     family: match[1] ? 6 : 4,
     port,
-    fingerprint: match[4].toUpperCase().match(/../g).join(':'),
   };
 }
 
@@ -39,7 +44,7 @@ export function relayAnswer(relay, secret, mid = '0') {
     `a=mid:${mid}`,
     `a=ice-ufrag:${secret}`,
     `a=ice-pwd:${secret}`,
-    `a=fingerprint:sha-256 ${relay.fingerprint}`,
+    `a=fingerprint:sha-256 ${CERT_SHA256}`,
     'a=setup:passive',
     'a=sctp-port:5000',
     `a=max-message-size:${MAX_DATAGRAM}`,
@@ -92,7 +97,7 @@ export class RelayChannel {
   }
 }
 
-/** Connect to a relay. Rejects on timeout, abort or a certificate mismatch. */
+/** Connect to a relay. Rejects on timeout or abort. */
 export async function connectRelay(url, { timeoutMs = DEFAULT_TIMEOUT_MS, signal } = {}) {
   const relay = parseRelayUrl(url);
   signal?.throwIfAborted();

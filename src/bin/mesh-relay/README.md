@@ -100,20 +100,18 @@ is one mesh datagram, and the relay forwards between data channel, UDP and TCP
 clients, including clients of federated relays.
 
 ```bash
-./target/release/mesh-relay --webrtc-listen 203.0.113.10:47621 --state-dir ./relay
+./target/release/mesh-relay --webrtc-listen 203.0.113.10:47621
 ```
 
-At startup the relay logs a URL with its certificate fingerprint. Give that
-URL to [the browser client](../../bindings/browser/README.md):
+Give [the browser client](../../bindings/browser/README.md) the address as
+`webrtc://203.0.113.10:47621`. With a wildcard listener, use the public IP. There
+is no signaling or HTTPS server to run, and pages served over HTTPS can connect.
 
-```text
-webrtc://203.0.113.10:47621/<certificate SHA-256>
-```
-
-With a wildcard listener, replace the address with the public one. Pass
-`--state-dir` to keep the certificate, and so the URL, across restarts. Without
-it, every start creates a new one. There is no signaling or HTTPS server to
-run, and pages served over HTTPS can connect.
+Browsers require a DTLS certificate and its hash. All relays use
+[one certificate](src/webrtc.rs) whose private key is public, so the hash is a
+constant in the client. It does not identify a relay. As over UDP, someone on
+the network can pose as one, see which peers connect and drop traffic. Mesh
+sessions between the peers protect the content.
 
 The client picks the ICE password, so a STUN request does not prove where it
 came from. The relay starts at most 64 handshakes per second and sends at most

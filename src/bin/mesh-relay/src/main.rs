@@ -24,7 +24,7 @@ struct Cli {
     #[arg(short = 'w', long = "webrtc-listen")]
     webrtc_listen: Vec<SocketAddr>,
 
-    /// Optional directory storing this relay's persistent identity and WebRTC certificate.
+    /// Optional directory storing this relay's persistent ML-DSA-65 federation identity.
     #[arg(long)]
     state_dir: Option<PathBuf>,
 

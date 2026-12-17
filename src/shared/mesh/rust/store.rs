@@ -208,26 +208,6 @@ impl DurableStore {
         Ok((seed, pk))
     }
 
-    /// Load a private file from the state root, or create and publish it with
-    /// the same protection as other secrets. The store lock excludes other
-    /// writers, so a missing file cannot appear in between.
-    pub fn load_or_create_secret(
-        &self,
-        name: &str,
-        create: impl FnOnce() -> io::Result<Vec<u8>>,
-    ) -> io::Result<Vec<u8>> {
-        let path = self.root.join(name);
-        match fs::read(&path) {
-            Ok(bytes) => Ok(bytes),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let bytes = create()?;
-                atomic_write(&path, &bytes, true)?;
-                Ok(bytes)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
     /// Store the confidential two-key pin with the same protection as the seed.
     pub fn write_contact(path: &Path, pk: &PublicKey) -> io::Result<()> {
         let mut raw = pk

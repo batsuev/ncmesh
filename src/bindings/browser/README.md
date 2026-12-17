@@ -6,7 +6,7 @@ over a data channel. It has no dependencies.
 ```js
 import { connectRelay } from './webrtc-relay.mjs';
 
-const relay = await connectRelay('webrtc://203.0.113.10:47621/<certificate SHA-256>');
+const relay = await connectRelay('webrtc://203.0.113.10:47621');
 relay.ondatagram = (bytes) => { /* Uint8Array */ };
 relay.onclose = () => { /* connect again */ };
 relay.send(datagram); // false if it was dropped
@@ -17,8 +17,11 @@ sends over UDP, from 5 to 1,200 bytes, which may be lost or reordered. The
 page still has to speak the [relay protocol](../../../protobufs/mesh/relay.proto)
 and the session protocol inside it. No browser build of the mesh core exists yet.
 
-The browser checks the relay's certificate against the URL. That identifies
-the relay. Peers authenticate each other separately, inside the session.
+**Always run a mesh session inside the channel.** All relays share one
+certificate with a public private key, because browsers require one. Someone on
+the network can pose as the relay, as they can over UDP. They can see which
+peers connect and drop traffic. The mesh session authenticates the peer and
+protects the content. Plain data sent over this channel is not protected.
 
 ## Tests
 

@@ -15,7 +15,6 @@ import { parseRelayUrl, relayAnswer } from './webrtc-relay.mjs';
 
 const ROOT = new URL('../../../', import.meta.url).pathname;
 const RELAY = process.env.NCMESH_RELAY ?? join(ROOT, 'target/debug/mesh-relay');
-const HEX = 'ab'.repeat(32);
 
 function findBrowser() {
   if (process.env.MESH_BROWSER) return process.env.MESH_BROWSER;
@@ -30,18 +29,17 @@ function findBrowser() {
   return null;
 }
 
-test('relay URLs carry an address and a certificate fingerprint', () => {
-  const v4 = parseRelayUrl(`webrtc://192.0.2.1:47621/${HEX}`);
+test('relay URLs carry an address', () => {
+  const v4 = parseRelayUrl('webrtc://192.0.2.1:47621');
   assert.deepEqual([v4.ip, v4.family, v4.port], ['192.0.2.1', 4, 47621]);
-  assert.equal(v4.fingerprint, Array(32).fill('AB').join(':'));
-  assert.equal(parseRelayUrl(`webrtc://[2001:db8::1]:443/${HEX}`).family, 6);
+  assert.equal(parseRelayUrl('webrtc://[2001:db8::1]:443').family, 6);
   for (const bad of [
-    `webrtc://192.0.2.1/${HEX}`,
-    `webrtc://192.0.2.1:0/${HEX}`,
-    `webrtc://192.0.2.1:65536/${HEX}`,
-    `webrtc://192.0.2.1:1/${HEX}00`,
-    `webrtc://192.0.2.1:1/${HEX}\r\na=x`,
-    `https://192.0.2.1:1/${HEX}`,
+    'webrtc://192.0.2.1',
+    'webrtc://192.0.2.1:0',
+    'webrtc://192.0.2.1:65536',
+    'webrtc://192.0.2.1:1/path',
+    'webrtc://192.0.2.1:1\r\na=x',
+    'https://192.0.2.1:1',
   ]) {
     assert.throws(() => parseRelayUrl(bad), TypeError);
   }
@@ -100,10 +98,6 @@ class Client {
 }
 async function run() {
   const url = new URLSearchParams(location.search).get('relay');
-  const wrong = url.slice(0, -64) + '0'.repeat(64);
-  let refused = false;
-  await connectRelay(wrong, { timeoutMs: 5000 }).catch(() => { refused = true; });
-  if (!refused) throw new Error('connected to a relay with the wrong certificate');
   const a = new Client(await connectRelay(url), bytes(48, 1));
   const b = new Client(await connectRelay(url), bytes(48, 2));
   await a.bind(b.id);

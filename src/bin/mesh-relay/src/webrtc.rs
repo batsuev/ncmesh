@@ -2,21 +2,19 @@
 //!
 //! There is no signaling server. A client picks a random ICE user name, uses
 //! it as the relay's ICE password too, and writes the relay's SDP answer from
-//! the address and certificate fingerprint in `webrtc://host:port/<sha256>`.
+//! the address in `webrtc://ip:port`. All relays share one public certificate.
 //!
 //! The client chooses that password, so a valid STUN request does not prove its
 //! source address. Until the SCTP handshake echoes a cookie sent to the client,
 //! send at most three bytes for each byte received, as QUIC does.
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use log::{debug, warn};
-use ncmesh::store::DurableStore;
 use ncmesh::{UDP_CAP, canonicalize_socket_addr};
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::{CryptoProvider, DtlsCert, Fingerprint};
@@ -29,65 +27,20 @@ use tokio::sync::mpsc;
 use crate::settings::{self, WebRtc};
 use crate::{AtomicRelayStats, BoundUdpSocket, InboundEvent, TcpIpPermit, TcpPerIpLimiter};
 
-const CERT_FILE: &str = ".webrtc_cert";
 const MIN_FRAME: usize = 5;
 
-/// The certificate clients pin. It must survive restarts with the relay ID.
-#[derive(Clone)]
-pub(crate) struct Identity {
-    crypto: Arc<CryptoProvider>,
-    cert: DtlsCert,
-    fingerprint: [u8; 32],
-}
+// Every relay uses this certificate. Its private key is public on purpose:
+// browsers insist on DTLS and a certificate hash, but the relay is untrusted
+// and mesh sessions protect the traffic, as they do over UDP and TCP. Never
+// use this key to identify a relay or to keep anything secret.
+const CERT: &[u8] = include_bytes!("webrtc_cert.der");
+const PUBLIC_KEY_PAIR: &[u8] = include_bytes!("webrtc_key.der");
 
-impl Identity {
-    pub(crate) fn open(store: Option<&DurableStore>) -> Result<Self> {
-        let crypto = Arc::new(str0m::crypto::from_feature_flags());
-        let generate = || {
-            crypto
-                .dtls_provider
-                .generate_certificate()
-                .map(|cert| encode_cert(&cert))
-                .ok_or_else(|| io::Error::other("failed to generate a WebRTC certificate"))
-        };
-        let bytes = match store {
-            Some(store) => store.load_or_create_secret(CERT_FILE, generate),
-            None => generate(),
-        }
-        .context("failed to load the WebRTC certificate")?;
-        let cert = decode_cert(&bytes).ok_or_else(|| anyhow!("{CERT_FILE} is damaged"))?;
-        let fingerprint = crypto.sha256_provider.sha256(&cert.certificate);
-        Ok(Self {
-            crypto,
-            cert,
-            fingerprint,
-        })
-    }
-
-    fn fingerprint_hex(&self) -> String {
-        self.fingerprint
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
-}
-
-// Four-byte big-endian certificate length, certificate DER, private key DER.
-fn encode_cert(cert: &DtlsCert) -> Vec<u8> {
-    let mut out = (cert.certificate.len() as u32).to_be_bytes().to_vec();
-    out.extend_from_slice(&cert.certificate);
-    out.extend_from_slice(&cert.private_key);
-    out
-}
-
-fn decode_cert(bytes: &[u8]) -> Option<DtlsCert> {
-    let (len, rest) = bytes.split_first_chunk::<4>()?;
-    let (certificate, key) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
-    (!certificate.is_empty() && !key.is_empty()).then(|| DtlsCert {
-        certificate: certificate.to_vec(),
-        private_key: key.to_vec(),
-    })
-}
+/// SHA-256 of the certificate every relay presents, for the SDP answer.
+pub const WEBRTC_CERT_SHA256: [u8; 32] = [
+    0x48, 0x88, 0x08, 0x74, 0xd3, 0x04, 0x44, 0x30, 0x69, 0x86, 0x60, 0x61, 0x8d, 0xc6, 0x6a, 0x33,
+    0xde, 0x26, 0x82, 0xb3, 0x8f, 0xa6, 0x17, 0x2d, 0xd5, 0xc2, 0xc7, 0xb0, 0xb3, 0xff, 0xef, 0xb3,
+];
 
 /// A datagram for the client with this connection ID.
 pub(crate) type Outbound = (u64, Box<[u8]>);
@@ -96,15 +49,10 @@ pub(crate) struct BoundWebRtcListener {
     pub(crate) udp: BoundUdpSocket,
     pub(crate) tx: mpsc::Sender<Outbound>,
     rx: Option<mpsc::Receiver<Outbound>>,
-    identity: Identity,
 }
 
 impl BoundWebRtcListener {
-    pub(crate) async fn bind(
-        addr: SocketAddr,
-        socket_id: [u8; 16],
-        identity: Identity,
-    ) -> Result<Self> {
+    pub(crate) async fn bind(addr: SocketAddr, socket_id: [u8; 16]) -> Result<Self> {
         let socket = UdpSocket::bind(addr)
             .await
             .with_context(|| format!("failed to bind WebRTC relay socket on {addr}"))?;
@@ -120,17 +68,7 @@ impl BoundWebRtcListener {
             },
             tx,
             rx: Some(rx),
-            identity,
         })
-    }
-
-    /// What a client needs to connect. Replace a wildcard IP before sharing it.
-    pub(crate) fn url(&self) -> String {
-        format!(
-            "webrtc://{}/{}",
-            self.udp.local_addr,
-            self.identity.fingerprint_hex()
-        )
     }
 
     /// Returns the worker once. It stops when the event receiver closes.
@@ -145,7 +83,7 @@ impl BoundWebRtcListener {
         let worker = Worker {
             idx,
             udp: self.udp.clone(),
-            identity: self.identity.clone(),
+            crypto: Arc::new(str0m::crypto::from_feature_flags()),
             events,
             limiter,
             stats,
@@ -257,7 +195,7 @@ enum Next {
 struct Worker {
     idx: usize,
     udp: BoundUdpSocket,
-    identity: Identity,
+    crypto: Arc<CryptoProvider>,
     events: mpsc::Sender<InboundEvent>,
     limiter: Arc<TcpPerIpLimiter>,
     stats: Arc<AtomicRelayStats>,
@@ -392,10 +330,7 @@ impl Worker {
             || !(4..=256).contains(&remote.len())
             || !local.bytes().all(|b| b.is_ascii_alphanumeric())
             || !message.verify(local.as_bytes(), |key, parts| {
-                self.identity
-                    .crypto
-                    .sha1_hmac_provider
-                    .sha1_hmac(key, parts)
+                self.crypto.sha1_hmac_provider.sha1_hmac(key, parts)
             })
         {
             return None;
@@ -438,8 +373,11 @@ impl Worker {
         // Circuits belong to whoever completes the relay's own HELLO and BIND,
         // as on UDP. The client certificate adds nothing to that.
         let mut rtc = RtcConfig::new()
-            .set_crypto_provider(Arc::clone(&self.identity.crypto))
-            .set_dtls_cert(self.identity.cert.clone())
+            .set_crypto_provider(Arc::clone(&self.crypto))
+            .set_dtls_cert(DtlsCert {
+                certificate: CERT.to_vec(),
+                private_key: PUBLIC_KEY_PAIR.to_vec(),
+            })
             .set_fingerprint_verification(false)
             .set_local_ice_credentials(creds(local, local))
             .set_ice_lite(true)
@@ -775,16 +713,14 @@ mod tests {
     }
 
     #[test]
-    fn certificate_survives_a_restart_and_rejects_damage() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = {
-            let store = DurableStore::open(dir.path()).unwrap();
-            Identity::open(Some(&store)).unwrap().fingerprint
-        };
-        let store = DurableStore::open(dir.path()).unwrap();
-        assert_eq!(Identity::open(Some(&store)).unwrap().fingerprint, first);
-        assert_ne!(Identity::open(None).unwrap().fingerprint, first);
-        std::fs::write(dir.path().join(CERT_FILE), [0, 0, 1, 0, 7]).unwrap();
-        assert!(Identity::open(Some(&store)).is_err());
+    fn the_browser_client_expects_this_certificate() {
+        let crypto = str0m::crypto::from_feature_flags();
+        assert_eq!(crypto.sha256_provider.sha256(CERT), WEBRTC_CERT_SHA256);
+        let hex: Vec<_> = WEBRTC_CERT_SHA256
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        let client = include_str!("../../../bindings/browser/webrtc-relay.mjs");
+        assert!(client.contains(&hex.join(":")));
     }
 }

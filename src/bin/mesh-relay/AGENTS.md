@@ -28,6 +28,8 @@
   password, so STUN proves nothing about the source. Keep the admission rate and the
   send allowance until SCTP opens, pin one address before SCTP sends its cookie, and never
   reassign an address while its connection lives. Reject federation packets on data channels.
+  The shared certificate's private key is public on purpose. Never treat it as identity, and
+  change it only together with the hash in `src/bindings/browser/webrtc-relay.mjs`.
 
 ## Known Gaps (Do Not Assume)
 

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use mesh_relay::{AtomicRelayStats, RelayConfig, RelayServer, RelayStatsSnapshot};
+use mesh_relay::{
+    AtomicRelayStats, RelayConfig, RelayServer, RelayStatsSnapshot, WEBRTC_CERT_SHA256,
+};
 use ncmesh::{
     CircuitId, NodeId, RELAY_BIND_SIZE, RELAY_HELLO_SIZE, RelayPeers, UDP_CAP, random_bytes,
     relay_bind_encode, relay_challenge_check, relay_forward_unwrap, relay_forward_wrap,
@@ -26,7 +28,6 @@ const WAIT: Duration = Duration::from_secs(10);
 struct Relay {
     udp: SocketAddr,
     webrtc: SocketAddr,
-    url: String,
     stats: Arc<AtomicRelayStats>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<RelayStatsSnapshot>,
@@ -47,7 +48,6 @@ impl Relay {
         Self {
             udp: server.local_addrs()[0],
             webrtc: server.webrtc_local_addrs()[0],
-            url: server.webrtc_urls().remove(0),
             stats: server.stats(),
             stop,
             task: tokio::spawn(async move {
@@ -64,14 +64,6 @@ impl Relay {
     async fn stop(self) -> RelayStatsSnapshot {
         self.stop.send(()).unwrap();
         timeout(WAIT, self.task).await.unwrap().unwrap()
-    }
-
-    fn fingerprint(&self) -> Vec<u8> {
-        let hex = self.url.rsplit('/').next().unwrap();
-        (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect()
     }
 }
 
@@ -90,7 +82,7 @@ enum Happened {
 }
 
 impl Client {
-    async fn new(relay: SocketAddr, fingerprint: Vec<u8>) -> Self {
+    async fn new(relay: SocketAddr) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut rtc = RtcConfig::new().clear_codecs().build(Instant::now());
         let local = Candidate::host(socket.local_addr().unwrap(), "udp").unwrap();
@@ -102,7 +94,7 @@ impl Client {
         let mut api = rtc.direct_api();
         api.set_remote_fingerprint(Fingerprint {
             hash_func: "sha-256".into(),
-            bytes: fingerprint,
+            bytes: WEBRTC_CERT_SHA256.to_vec(),
         });
         api.set_remote_ice_credentials(IceCreds {
             ufrag: secret.clone(),
@@ -126,7 +118,7 @@ impl Client {
     }
 
     async fn open(relay: &Relay) -> Self {
-        let mut client = Self::new(relay.webrtc, relay.fingerprint()).await;
+        let mut client = Self::new(relay.webrtc).await;
         assert!(matches!(client.next().await, Happened::Open));
         client
     }
@@ -356,14 +348,6 @@ async fn data_channel_clients_reach_peers_on_a_federated_relay() {
 }
 
 #[tokio::test]
-async fn clients_refuse_a_relay_with_another_certificate() {
-    let relay = Relay::start(RelayConfig::default()).await;
-    let mut client = Client::new(relay.webrtc, vec![7; 32]).await;
-    assert!(matches!(client.next().await, Happened::Closed));
-    assert_eq!(relay.stop().await.active_webrtc_conns, 0);
-}
-
-#[tokio::test]
 async fn open_channels_count_against_the_per_ip_limit() {
     let relay = Relay::start(RelayConfig {
         per_ip: 1,
@@ -371,7 +355,7 @@ async fn open_channels_count_against_the_per_ip_limit() {
     })
     .await;
     let mut first = Client::open(&relay).await;
-    let mut second = Client::new(relay.webrtc, relay.fingerprint()).await;
+    let mut second = Client::new(relay.webrtc).await;
     // SCTP may finish on the client before the relay turns it away.
     let mut outcome = second.next().await;
     if matches!(outcome, Happened::Open) {
@@ -407,7 +391,7 @@ async fn data_channels_reject_junk_and_relay_to_relay_traffic() {
 async fn an_open_channel_keeps_its_address() {
     let relay = Relay::start(RelayConfig::default()).await;
     let mut client = Client::open(&relay).await;
-    let mut intruder = Client::new(relay.webrtc, relay.fingerprint()).await;
+    let mut intruder = Client::new(relay.webrtc).await;
     let check = loop {
         match intruder.rtc.poll_output().unwrap() {
             Output::Transmit(packet) => break packet.contents,

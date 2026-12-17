@@ -13,6 +13,8 @@
   each peer's last close and what followed it, at most `MaxPeers` peers. Wipe derived keys via `clear(...)`.
 - Clear `p.closed` in `disconnect`. After a session replacement keep `confirmPeer`
   probes running until a segment on the new session answers.
+- Keep the ping and `PeerTimeout` defaults in step with Rust's `Liveness`. Count any record
+  on the current session as alive, on any path.
 - Bound TCP reads and writes. Reset registration on reconnect. Keep probes independent
   of discovery queries and test timeouts with `testing/synctest`.
 - Publish only a synced, complete seed without replacement. Follow the seed directory

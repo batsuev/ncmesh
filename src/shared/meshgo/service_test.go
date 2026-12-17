@@ -313,6 +313,60 @@ func TestRestartBeforeExpiry(t *testing.T) {
 	}
 }
 
+// An idle peer stays connected because it answers pings. A silent one loses
+// its session and streams long before the session would expire.
+func TestSilentPeerTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	a, b := testPeer(t, Config{}), testPeer(t, Config{})
+	l, err := b.Listen(77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	context.AfterFunc(ctx, func() { l.Close() })
+	if _, err := a.Dial(ctx, testShare(t, b), 77, b.LocalAddr().String()); err != nil {
+		t.Fatal(err)
+	}
+	d, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Look silent for a minute, as after a suspend. The peer still answers.
+	b.mu.Lock()
+	p := b.peers[a.ID()]
+	sid := p.current.sid
+	p.lastAlive = time.Now().Add(-time.Minute)
+	b.mu.Unlock()
+	d.SetReadDeadline(time.Now().Add(b.timers.PeerTimeout + time.Second))
+	if _, err := d.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("idle stream: %v", err)
+	}
+	b.mu.Lock()
+	same := p.current != nil && bytes.Equal(p.current.sid, sid)
+	b.mu.Unlock()
+	if !same {
+		t.Fatal("idle peer lost its session")
+	}
+	// Exit without sending a close.
+	a.mu.Lock()
+	a.peers[b.ID()].current = nil
+	a.mu.Unlock()
+	a.Close()
+	start := time.Now()
+	d.SetReadDeadline(time.Time{})
+	context.AfterFunc(ctx, func() { d.SetReadDeadline(time.Now()) })
+	if _, err := d.Read(make([]byte, 1)); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("stream of a silent peer: %v", err)
+	}
+	if took := time.Since(start); took > b.timers.PeerTimeout+time.Second {
+		t.Fatalf("noticed a silent peer after %v", took)
+	}
+	if event(t, ctx, b, PeerClosed).Peer.ID != a.ID() {
+		t.Fatal("close event")
+	}
+}
+
 func TestChunkReassembly(t *testing.T) {
 	s := session{}
 	data := random(8192)

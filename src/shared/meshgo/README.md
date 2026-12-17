@@ -91,6 +91,11 @@ prices each percentage point of smoothed probe loss at 5 ms. A healthy path
 changes only after two better paired scores and a return-path challenge.
 Timers are configurable through `Config.Timers`.
 
+A silent peer is pinged on direct and relayed paths. After 5 seconds without
+an answer its session ends, `PeerClosed` is delivered and its streams return
+`ErrDisconnected`. Set `Timers.PeerTimeout` to change the limit. Peers with
+automatic connection enabled are redialed.
+
 ## Interoperability checks
 
 Run these commands at the repository root.

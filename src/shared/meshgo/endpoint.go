@@ -106,6 +106,10 @@ type peer struct {
 	rtt                               map[route]time.Duration
 	lastHeard, lastPing, lastHint     time.Time
 	lastUpgrade, lastPong, lastUpdate time.Time
+	// Any authenticated record on the current session and any path counts as
+	// alive, while lastHeard tracks only the primary path.
+	lastAlive, firstUnanswered, lastRetry time.Time
+	unanswered                            int
 
 	hs                    *handshake
 	current, pending, old *session

@@ -304,3 +304,183 @@ async fn tcp_handover(keepalive: Option<Duration>) -> anyhow::Result<()> {
     relay_task.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn silent_direct_peer_is_closed() -> anyhow::Result<()> {
+    silent_peer(false).await
+}
+
+#[tokio::test]
+async fn silent_relayed_peer_is_closed() -> anyhow::Result<()> {
+    silent_peer(true).await
+}
+
+/// Default timers. A stream survives a suspend and a short outage. If the
+/// outage lasts, both ends close the session and wake their idle readers.
+async fn silent_peer(relayed: bool) -> anyhow::Result<()> {
+    use mesh_relay::{RelayConfig, RelayServer};
+    use ncmesh::service::PeerConfig;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::UdpSocket;
+    use tokio::sync::oneshot;
+
+    let bind = "127.0.0.1:0".parse()?;
+    let relay = RelayServer::bind(RelayConfig {
+        listen_addrs: vec![bind],
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await?;
+    let relay_addr = relay.local_addrs()[0];
+    let (stop, done) = oneshot::channel();
+    let relay_task = tokio::spawn(relay.run(async move {
+        let _ = done.await;
+    }));
+
+    let (a, b) = (tempdir()?, tempdir()?);
+    let pa = DurableStore::open(a.path())?.load_or_generate_identity()?.1;
+    let pb = DurableStore::open(b.path())?.load_or_generate_identity()?.1;
+    let mut cb = MeshServiceConfig::new(b.path(), bind);
+    // The host must know the client's address to dial it in the A role.
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let client_addr = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    let host_addr = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    cb.listen_addr = host_addr;
+    let mut ca = MeshServiceConfig::new(a.path(), client_addr);
+    let blocked = Arc::new(AtomicBool::new(false));
+    // One proxy carries all traffic between the peers, in both directions.
+    // Each source gets its own upstream socket, so a relay sees two clients.
+    let proxy = {
+        let (front, blocked) = (Arc::clone(&front), Arc::clone(&blocked));
+        tokio::spawn(async move {
+            let mut upstream = HashMap::new();
+            let mut buf = [0; 2048];
+            loop {
+                let (n, from) = front.recv_from(&mut buf).await.unwrap();
+                if blocked.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if !relayed {
+                    let to = if from == host_addr {
+                        client_addr
+                    } else {
+                        host_addr
+                    };
+                    let _ = front.send_to(&buf[..n], to).await;
+                    continue;
+                }
+                let socket: &Arc<UdpSocket> = match upstream.entry(from) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                        let (front, back) = (Arc::clone(&front), Arc::clone(&socket));
+                        let blocked = Arc::clone(&blocked);
+                        tokio::spawn(async move {
+                            let mut buf = [0; 2048];
+                            while let Ok((n, _)) = back.recv_from(&mut buf).await {
+                                if !blocked.load(Ordering::Relaxed) {
+                                    let _ = front.send_to(&buf[..n], from).await;
+                                }
+                            }
+                        });
+                        e.insert(socket)
+                    }
+                };
+                let _ = socket.send_to(&buf[..n], relay_addr).await;
+            }
+        })
+    };
+    let through = front.local_addr()?;
+    for (cfg, public_key) in [(&mut ca, pb), (&mut cb, pa)] {
+        cfg.peers.push(PeerConfig {
+            public_key,
+            direct_addr: (!relayed).then_some(through),
+            name: None,
+        });
+        cfg.auto_upgrade_direct = false;
+        if relayed {
+            cfg.relay_only = true;
+            cfg.relays.push(through);
+        }
+    }
+    let (client, rx, mut client_events, client_task) = MeshService::start_observed(ca).await?;
+    let (dialer, _raw_a) = MeshStreamMux::new(client.clone(), rx);
+    let (host, rx, mut host_events, host_task) = MeshService::start_observed(cb).await?;
+    let (server, _raw_b) = MeshStreamMux::new(host.clone(), rx);
+    let mut listener = server.listen(7).await?;
+    let target = host.local_node_id();
+    let mut tx = tokio::time::timeout(Duration::from_secs(8), dialer.connect(target, 7)).await??;
+    let (id, mut rx) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await?
+        .unwrap();
+
+    let floor = host.peer_status(id).await.unwrap().floor;
+    for step in 0..3 {
+        match step {
+            // Idle for longer than the timeout. Pings must keep it open.
+            0 => tokio::time::sleep(Duration::from_secs(6)).await,
+            // A suspend makes the peer look silent for a minute.
+            1 => {
+                client.clock().advance_by_ms(60_000);
+                host.clock().advance_by_ms(60_000);
+            }
+            _ => {
+                blocked.store(true, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                blocked.store(false, Ordering::Relaxed);
+            }
+        }
+        tx.write_u8(step).await?;
+        let got = tokio::time::timeout(Duration::from_secs(3), rx.read_u8()).await??;
+        assert_eq!(got, step);
+    }
+    assert_eq!(host.peer_status(id).await.unwrap().floor, floor);
+
+    blocked.store(true, Ordering::Relaxed);
+    let start = std::time::Instant::now();
+    let limit = Duration::from_secs(8);
+    let (left, right) = tokio::join!(
+        tokio::time::timeout(limit, tx.read_u8()),
+        tokio::time::timeout(limit, rx.read_u8())
+    );
+    for result in [left?, right?] {
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+    }
+    assert!(start.elapsed() >= Duration::from_secs(4));
+    for (peer, events) in [(target, &mut client_events), (id, &mut host_events)] {
+        let closed = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let PeerEvent::Closed { peer_id, peer_code } = events.recv().await.unwrap() {
+                    break (peer_id, peer_code);
+                }
+            }
+        })
+        .await?;
+        assert_eq!(closed, (peer, None));
+    }
+
+    // The peers redial on their own once the network returns.
+    blocked.store(false, Ordering::Relaxed);
+    let mut tx = tokio::time::timeout(Duration::from_secs(15), dialer.connect(target, 7)).await??;
+    let (_, mut rx) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await?
+        .unwrap();
+    tx.write_u8(9).await?;
+    assert_eq!(rx.read_u8().await?, 9);
+
+    dialer.shutdown().await;
+    server.shutdown().await;
+    client.shutdown().await;
+    host.shutdown().await;
+    client_task.await?;
+    host_task.await?;
+    proxy.abort();
+    let _ = stop.send(());
+    relay_task.await??;
+    Ok(())
+}

@@ -116,13 +116,17 @@ enum Commands {
         #[arg(long)]
         print_address: bool,
 
-        /// Optional direct-UDP NAT keepalive interval override in milliseconds (default: 15000).
+        /// Silence before pinging a peer, in milliseconds (default: 2000).
         #[arg(long)]
         direct_keepalive_ms: Option<u64>,
 
-        /// Optional direct-UDP dead-path fallback window override in milliseconds (default: 4500).
+        /// Further silence before trying another relay, in milliseconds (default: 1000).
         #[arg(long)]
         direct_dead_ms: Option<u64>,
+
+        /// Total silence before closing the session and its streams, in milliseconds (default: 5000).
+        #[arg(long)]
+        peer_timeout_ms: Option<u64>,
 
         /// Optional relay presence keepalive interval override in milliseconds (default: 10000).
         #[arg(long)]
@@ -367,6 +371,7 @@ async fn main() -> Result<()> {
             print_address,
             direct_keepalive_ms,
             direct_dead_ms,
+            peer_timeout_ms,
             discovery_keepalive_ms,
             no_direct_upgrade,
             relay_only,
@@ -425,6 +430,9 @@ async fn main() -> Result<()> {
             }
             if let Some(ms) = direct_dead_ms {
                 cfg.direct_dead_timeout = Duration::from_millis(ms.max(200));
+            }
+            if let Some(ms) = peer_timeout_ms {
+                cfg.peer_timeout = Duration::from_millis(ms.max(1000));
             }
             if let Some(ms) = discovery_keepalive_ms {
                 cfg.discovery_keepalive_interval = Duration::from_millis(ms.max(200));

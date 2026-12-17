@@ -26,7 +26,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.1.1"
+ncmesh = "0.2.0"
 ```
 
 ```rust
@@ -156,9 +156,17 @@ receiver makes room. Earlier changes for that peer are merged into them.
 Messages are dropped until the waiting events are delivered, so none can
 arrive ahead of a session boundary.
 
-A local or remote close, or hard expiry of the current session, delivers
+A local or remote close, a peer that stops answering, or hard expiry delivers
 `MeshEvent::PeerClosed` and resets that peer's open streams. Rekeying an
 active session preserves the streams.
+
+Both ends ping a silent peer, on direct and relayed paths. With the default
+timers pings start after 2 seconds of silence and repeat every 250 ms. After
+3 seconds the peer tries another relay if it knows one. After 5 seconds it
+ends the session, which resets the streams, and redials if `auto_connect` is
+set. An outage longer than that closes streams even if the peer comes back.
+Set `peer_timeout` to change the limit, and `direct_keepalive_interval` to
+ping less often. After a suspend the peer still gets time to answer.
 
 A peer can also restart and reconnect before its old session expires. After
 every session replacement, both ends probe their existing streams until the
@@ -189,7 +197,7 @@ needs to drain session changes so the mux can preserve connection boundaries.
 and any change to the reported hops. It also reports the first authenticated
 data on a replacement TCP socket for the selected path. In that case the
 relay and circuit can be unchanged. A received close preserves the
-peer's code, including zero. Local close and hard expiry produce
+peer's code, including zero. Local close, an unanswered peer and hard expiry produce
 `PeerEvent::Closed` with no peer code. Raw messages cannot displace
 these events. Use the status snapshot for measurements.
 

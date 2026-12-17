@@ -96,7 +96,7 @@ enum Commands {
         #[arg(short = 't', long = "tcp-relay")]
         tcp_relays: Vec<String>,
 
-        /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`relay*.mesh.normacore.dev`) once provisioned.
+        /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`mesh.normacore.dev`).
         #[arg(long)]
         use_default_relays: bool,
 
@@ -184,7 +184,7 @@ enum Commands {
         #[arg(short = 't', long = "tcp-relay")]
         tcp_relays: Vec<String>,
 
-        /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`relay*.mesh.normacore.dev`).
+        /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`mesh.normacore.dev`).
         #[arg(long)]
         use_default_relays: bool,
 

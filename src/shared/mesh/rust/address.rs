@@ -6,17 +6,11 @@ use std::sync::Arc;
 
 use crate::{MeshError, NodeId, canonicalize_socket_addr, sys};
 
-/// Default public open Tier-2 UDP relays used when no explicit relay list is supplied.
-pub const DEFAULT_RELAY_HOSTS: &[&str] = &[
-    "relay1.mesh.normacore.dev:47610",
-    "relay2.mesh.normacore.dev:47610",
-];
+/// Default public open Tier-2 UDP relays. The name has one address per relay.
+pub const DEFAULT_RELAY_HOSTS: &[&str] = &["mesh.normacore.dev:443"];
 
 /// Default public open Tier-3 TCP relays (`--tcp-listen`) for UDP-blocked networks.
-pub const DEFAULT_TCP_RELAY_HOSTS: &[&str] = &[
-    "relay1.mesh.normacore.dev:443",
-    "relay2.mesh.normacore.dev:443",
-];
+pub const DEFAULT_TCP_RELAY_HOSTS: &[&str] = &["mesh.normacore.dev:443"];
 
 const URI_PREFIX: &str = "ncmesh://";
 

@@ -18,6 +18,9 @@ const (
 	PortNormFS uint16 = 1
 	PortWeb    uint16 = 2
 	maxPeers          = 128
+
+	// Public relays on UDP and TCP. The name has one address per relay.
+	defaultRelayHost = "mesh.normacore.dev:443"
 )
 
 // Config describes one peer. Newly authenticated peers are saved unless
@@ -141,8 +144,8 @@ func Open(cfg Config) (*Endpoint, error) {
 		return nil, err
 	}
 	if cfg.UseDefaultRelays {
-		cfg.Relays = append(append([]string{}, cfg.Relays...), "relay1.mesh.normacore.dev:47610", "relay2.mesh.normacore.dev:47610")
-		cfg.TCPRelays = append(append([]string{}, cfg.TCPRelays...), "relay1.mesh.normacore.dev:443", "relay2.mesh.normacore.dev:443")
+		cfg.Relays = append(append([]string{}, cfg.Relays...), defaultRelayHost)
+		cfg.TCPRelays = append(append([]string{}, cfg.TCPRelays...), defaultRelayHost)
 	}
 	if cfg.MaxPeers < 0 {
 		return nil, errors.New("invalid peer limit")
@@ -194,8 +197,9 @@ func Open(cfg Config) (*Endpoint, error) {
 	return e, nil
 }
 
-func (e *Endpoint) ID() ID                    { return e.local.id }
-func (e *Endpoint) Address() string           { return e.ID().Address() }
+func (e *Endpoint) ID() ID          { return e.local.id }
+func (e *Endpoint) Address() string { return e.ID().Address() }
+
 func (e *Endpoint) LocalAddr() netip.AddrPort { return e.socket.LocalAddr().(*net.UDPAddr).AddrPort() }
 
 func (e *Endpoint) signal() { close(e.changed); e.changed = make(chan struct{}) }

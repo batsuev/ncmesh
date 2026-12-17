@@ -146,14 +146,11 @@ impl Endpoint {
         })
     }
 
-    fn create_invite<'py>(&self, py: Python<'py>, ttl: u32) -> PyResult<Bound<'py, PyAny>> {
-        if ttl == 0 {
-            return Err(PyValueError::new_err("expected a positive lifetime"));
-        }
+    fn private_address<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.mux.handle().clone();
         future_into_py(py, async move {
             handle
-                .create_invite(Duration::from_secs(u64::from(ttl)), true, false)
+                .private_address(false)
                 .await
                 .map(|contact| contact.to_uri())
                 .map_err(mesh_error)

@@ -29,8 +29,9 @@ Use one private state directory per running client. Reopening it preserves
 `client.mesh_id` and `client.address`. Keep its seed and peer records private.
 A client can share its connection across multiple virtual ports. For direct
 UDP with no relay pass `direct_addrs=["192.0.2.1:47621"]` to `open_stream`.
-For first pairing, the host calls `await client.create_invite(ttl=300)` and
-sends the resulting URI privately to the caller. Use that URI for
+For first pairing, the host calls `await client.private_address()` and
+sends the resulting URI privately to the caller. The URI is permanent and
+anyone who has it can pair. Use that URI for
 `open_stream`. Once paired, use the public `client.address` to reconnect.
 Configure UDP and TCP relays separately. Use `relay_only=True` to suppress direct upgrades.
 

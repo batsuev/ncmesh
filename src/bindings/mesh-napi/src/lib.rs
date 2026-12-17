@@ -80,7 +80,7 @@ struct ParsedAddressOut {
     relays: Vec<String>,
     tcp_relays: Vec<String>,
     direct_addrs: Vec<String>,
-    has_invite: bool,
+    has_keys: bool,
 }
 
 fn address_to_parsed_out(addr: &MeshAddress) -> ParsedAddressOut {
@@ -110,7 +110,7 @@ fn address_to_parsed_out(addr: &MeshAddress) -> ParsedAddressOut {
             .map(ToString::to_string)
             .chain(addr.hosts.direct.iter().cloned())
             .collect(),
-        has_invite: addr.invite.is_some(),
+        has_keys: addr.invite.is_some(),
     }
 }
 
@@ -181,10 +181,8 @@ struct ClientStartedOut {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CreateInviteArgs {
+struct PrivateAddressArgs {
     client_id: u64,
-    ttl_secs: Option<u64>,
-    single_use: Option<bool>,
     include_relays: Option<bool>,
 }
 
@@ -537,7 +535,7 @@ unsafe extern "C" fn napi_start_client_json(env: napi_env, info: napi_callback_i
     unsafe { promise_from_oneshot(env, "mesh:startClient", rx) }
 }
 
-unsafe extern "C" fn napi_create_invite_json(
+unsafe extern "C" fn napi_private_address_json(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
@@ -545,7 +543,7 @@ unsafe extern "C" fn napi_create_invite_json(
         Ok(s) => s,
         Err(e) => return unsafe { throw_js_error(env, &e) },
     };
-    let args: CreateInviteArgs = match serde_json::from_str(&raw) {
+    let args: PrivateAddressArgs = match serde_json::from_str(&raw) {
         Ok(a) => a,
         Err(e) => return unsafe { throw_js_error(env, &format!("invalid JSON: {e}")) },
     };
@@ -562,18 +560,16 @@ unsafe extern "C" fn napi_create_invite_json(
         }
     };
     rt_handle.spawn(async move {
-        let ttl = Duration::from_secs(args.ttl_secs.unwrap_or(3600).max(1));
-        let single = args.single_use.unwrap_or(true);
         let inc_relays = args.include_relays.unwrap_or(ctx.has_explicit_relays);
-        let res = match ctx.handle.create_invite(ttl, single, inc_relays).await {
-            Ok(inv) => {
-                serde_json::to_string(&address_to_parsed_out(&inv)).map_err(|e| e.to_string())
+        let res = match ctx.handle.private_address(inc_relays).await {
+            Ok(addr) => {
+                serde_json::to_string(&address_to_parsed_out(&addr)).map_err(|e| e.to_string())
             }
-            Err(e) => Err(format!("create_invite failed: {e}")),
+            Err(e) => Err(format!("private_address failed: {e}")),
         };
         let _ = tx.send(res);
     });
-    unsafe { promise_from_oneshot(env, "mesh:createInvite", rx) }
+    unsafe { promise_from_oneshot(env, "mesh:privateAddress", rx) }
 }
 
 unsafe extern "C" fn napi_open_tunnel_json(env: napi_env, info: napi_callback_info) -> napi_value {
@@ -1039,7 +1035,7 @@ pub unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_va
             napi_derive_address_from_public_key_json,
         ),
         ("startClientJson", napi_start_client_json),
-        ("createInviteJson", napi_create_invite_json),
+        ("privateAddressJson", napi_private_address_json),
         ("openTunnelJson", napi_open_tunnel_json),
         ("closeTunnelJson", napi_close_tunnel_json),
         ("peerStatusesJson", napi_peer_statuses_json),

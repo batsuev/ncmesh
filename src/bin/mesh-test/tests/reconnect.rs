@@ -86,7 +86,7 @@ async fn closing_responder_can_restart_on_a_new_port_while_the_initiator_stays_u
     let (host, rx, mut changes, worker) = MeshService::start_observed(config).await.unwrap();
     let (mux, _) = MeshStreamMux::new(host.clone(), rx);
     let destination = host
-        .create_invite(Duration::from_secs(60), true, false)
+        .private_address(false)
         .await
         .unwrap()
         .with_direct_addrs([host.local_addr()]);

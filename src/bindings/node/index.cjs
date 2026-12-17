@@ -148,13 +148,11 @@ class MeshClient {
     return this.#closed;
   }
 
-  async createInvite(options = {}) {
+  async privateAddress(options = {}) {
     return JSON.parse(
-      await this.#native.createInviteJson(
+      await this.#native.privateAddressJson(
         JSON.stringify({
           clientId: this.#clientId,
-          ttlSecs: options.ttlSecs,
-          singleUse: options.singleUse,
           includeRelays: options.includeRelays,
         }),
       ),

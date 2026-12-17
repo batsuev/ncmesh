@@ -158,7 +158,7 @@ func rustRelayWithTCP(t *testing.T, ctx context.Context, tcp string, args ...str
 
 // Exercise both issuers with the actual mesh-node CLI and transfer eight
 // chunks in each direction. Keep the child output private (it includes a private contact).
-func TestRustInvitesAndDatagrams(t *testing.T) {
+func TestRustPairingAndDatagrams(t *testing.T) {
 	node := os.Getenv("NCMESH_NODE")
 	if node == "" {
 		t.Skip("set NCMESH_NODE to a built mesh-node executable")
@@ -172,13 +172,9 @@ func TestRustInvitesAndDatagrams(t *testing.T) {
 			args := []string{"run", "--state-dir", t.TempDir(), "--listen", "127.0.0.1:0", "--send-message", payload, "--exit-after-messages", "1"}
 			if issuer == "Rust" {
 				udp, _ := rustRelay(t, ctx)
-				args = append(args, "--print-invite", "--relay", udp)
+				args = append(args, "--print-address", "--relay", udp)
 			} else {
-				invite, err := local.CreateInvite(time.Minute, true, true)
-				if err != nil {
-					t.Fatal(err)
-				}
-				args = append(args, "--connect", invite)
+				args = append(args, "--connect", local.PrivateAddress(true))
 			}
 			child := exec.CommandContext(ctx, node, args...)
 			output, err := child.StdoutPipe()
@@ -196,10 +192,10 @@ func TestRustInvitesAndDatagrams(t *testing.T) {
 			}()
 			scan := bufio.NewScanner(output)
 			if issuer == "Rust" {
-				if !scan.Scan() || !strings.HasPrefix(scan.Text(), "INVITE ") {
-					t.Fatal("missing Rust invite")
+				if !scan.Scan() || !strings.HasPrefix(scan.Text(), "ADDRESS ") {
+					t.Fatal("missing Rust address")
 				}
-				if _, err = local.Connect(ctx, strings.TrimPrefix(scan.Text(), "INVITE ")); err != nil {
+				if _, err = local.Connect(ctx, strings.TrimPrefix(scan.Text(), "ADDRESS ")); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -250,11 +246,7 @@ func handoff(t *testing.T, node string, goFirst bool) {
 		dirA, dirB = dirB, dirA
 	}
 	dir := dirB
-	invite, err := b.CreateInvite(time.Minute, true, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = a.Connect(ctx, invite); err != nil {
+	if _, err := a.Connect(ctx, b.PrivateAddress(true)); err != nil {
 		t.Fatal(err)
 	}
 	roundTrip(t, a, b, 1, b.LocalAddr().String())

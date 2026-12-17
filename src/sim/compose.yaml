@@ -161,7 +161,7 @@ services:
           --name station-lte \
           --relay 172.28.0.10:47620 \
           --relay 172.28.0.11:47620 \
-          --print-invite
+          --print-address
     networks:
       lan_lte:
         ipv4_address: 10.42.3.10

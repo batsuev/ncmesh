@@ -34,11 +34,7 @@ func testPeer(t *testing.T, c Config) *Endpoint {
 
 func testShare(t *testing.T, b *Endpoint) string {
 	t.Helper()
-	address, err := b.CreateInvite(time.Minute, true, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return address
+	return b.PrivateAddress(false)
 }
 
 func roundTrip(t *testing.T, a, b *Endpoint, port uint16, addrs ...string) {
@@ -156,10 +152,7 @@ func TestRejectStandaloneSeed(t *testing.T) {
 
 func TestPrivateContactFormat(t *testing.T) {
 	issuer := testPeer(t, Config{})
-	uri, err := issuer.CreateInvite(time.Minute, true, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	uri := issuer.PrivateAddress(false)
 	encoded := strings.TrimPrefix(uri, "ncmesh://")
 	for _, old := range []string{"mesh://" + encoded, issuer.Address() + "?invite=unused", issuer.Address() + "?token=unused"} {
 		if _, err := parseDestination(old, nil); err == nil {

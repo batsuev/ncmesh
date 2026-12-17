@@ -2,9 +2,9 @@
 
 Run a peer with a persistent identity. Each peer needs its own state directory.
 Keep the seed and two-key contacts private. For one-way pairing, start
-the target with `run --print-invite` and deliver the printed URI privately
-to the caller for `run --connect`. Anyone holding the URI can use an active
-invitation. The same URI works again if you reactivate that identity.
+the target with `run --print-address` and deliver the printed URI privately
+to the caller for `run --connect`. The URI is permanent. Anyone who has it
+can pair with the target at any time.
 
 The example below preconfigures both peers with private contact files.
 

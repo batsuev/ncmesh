@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"time"
 )
 
 // ShareableAddress optionally includes bootstrap endpoints. Address always
@@ -112,33 +111,14 @@ func parseDestination(address string, direct []string) (destination, error) {
 	return d, nil
 }
 
-type invite struct {
-	until time.Time
-	once  bool
-}
-
-// CreateInvite authorizes a new peer until expiry. A single-use invite is
-// consumed only after authentication. Treat the returned URI as a secret.
-func (e *Endpoint) CreateInvite(ttl time.Duration, singleUse, includeEndpoints bool) (string, error) {
+// PrivateAddress returns this identity's permanent private address. It holds
+// both public keys. Anyone who has it can pair with this peer at any time.
+func (e *Endpoint) PrivateAddress(includeEndpoints bool) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed {
-		return "", net.ErrClosed
-	}
-	e.expireInvite(time.Now())
-	if ttl <= 0 || e.activeInvite != nil {
-		return "", errors.New("invalid lifetime or private address already active")
-	}
 	raw := privateAddress(e.local.public, e.local.dk.EncapsulationKey().Bytes())
 	defer clear(raw)
-	e.activeInvite = &invite{until: time.Now().Add(ttl), once: singleUse}
-	return e.share(includeEndpoints, raw), nil
-}
-
-func (e *Endpoint) expireInvite(now time.Time) {
-	if v := e.activeInvite; v != nil && !now.Before(v.until) {
-		e.activeInvite = nil
-	}
+	return e.share(includeEndpoints, raw)
 }
 
 // Addresses advertised by another machine must not direct local probes

@@ -581,7 +581,7 @@ async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() 
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    // Station B binds ONLY to R3 (`relay_only = true`), and mints a single-use invite WITHOUT relay hints (`include_relays = false`).
+    // Station B binds ONLY to R3 (`relay_only = true`), and shares its private address WITHOUT relay hints (`include_relays = false`).
     let dir_b = TestTempDir::new("station-b");
     let mut cfg_b = MeshServiceConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
     cfg_b.relays = vec![r3_udp];
@@ -590,10 +590,7 @@ async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() 
     cfg_b.discovery_fast_interval = Duration::from_millis(80);
     let (handle_b, ev_b, join_b) = MeshService::start(cfg_b).await.unwrap();
     let id_b = handle_b.local_node_id();
-    let invite_uri = handle_b
-        .create_invite(Duration::from_secs(120), true, false)
-        .await
-        .unwrap();
+    let invite_uri = handle_b.private_address(false).await.unwrap();
     assert!(invite_uri.relays.is_empty());
     assert!(invite_uri.direct_addrs.is_empty());
 

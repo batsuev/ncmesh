@@ -112,13 +112,9 @@ enum Commands {
         #[arg(long, default_value_t = 128)]
         max_peers: usize,
 
-        /// Mint and print a single-use private pairing URI on stdout at startup.
+        /// Print the permanent private address on stdout at startup. Anyone who has it can pair.
         #[arg(long)]
-        print_invite: bool,
-
-        /// Validity window in seconds for `--print-invite`.
-        #[arg(long, default_value_t = 3600)]
-        invite_ttl_secs: u64,
+        print_address: bool,
 
         /// Optional direct-UDP NAT keepalive interval override in milliseconds (default: 15000).
         #[arg(long)]
@@ -192,7 +188,7 @@ enum Commands {
         #[arg(long)]
         relay_only: bool,
 
-        /// Target Station `ncmesh://...` address or single-use invite URI (mutually exclusive with `--peer`).
+        /// Target Station `ncmesh://...` address, public or private (mutually exclusive with `--peer`).
         #[arg(short = 'c', long = "connect")]
         connect: Option<String>,
 
@@ -368,8 +364,7 @@ async fn main() -> Result<()> {
             peers,
             connect_addrs,
             max_peers,
-            print_invite,
-            invite_ttl_secs,
+            print_address,
             direct_keepalive_ms,
             direct_dead_ms,
             discovery_keepalive_ms,
@@ -384,9 +379,9 @@ async fn main() -> Result<()> {
                 if target == 0 {
                     bail!("--exit-after-messages requires >= 1");
                 }
-                if peers.is_empty() && connect_addrs.is_empty() && !print_invite {
+                if peers.is_empty() && connect_addrs.is_empty() && !print_address {
                     bail!(
-                        "--exit-after-messages requires at least one --peer, --connect, or --print-invite"
+                        "--exit-after-messages requires at least one --peer, --connect, or --print-address"
                     );
                 }
             }
@@ -466,16 +461,12 @@ async fn main() -> Result<()> {
                 public_addr.to_uri()
             );
 
-            if print_invite {
-                let invite = handle
-                    .create_invite(
-                        Duration::from_secs(invite_ttl_secs.max(1)),
-                        true,
-                        has_explicit_relays,
-                    )
+            if print_address {
+                let address = handle
+                    .private_address(has_explicit_relays)
                     .await
-                    .map_err(|e| anyhow!("failed to create invite: {e}"))?;
-                println!("INVITE {}", invite.to_uri());
+                    .map_err(|e| anyhow!("failed to read the private address: {e}"))?;
+                println!("ADDRESS {}", address.to_uri());
                 let _ = io::stdout().flush();
             }
 

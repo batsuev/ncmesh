@@ -115,11 +115,11 @@ class MeshClient:
             state_dir, listen, relays, tcp_relays, relay_only, allowed_peers,
         ))
 
-    async def create_invite(self, *, ttl: int = 300) -> str:
-        """Activate one pairing for ttl seconds. Share the returned address privately."""
+    async def private_address(self) -> str:
+        """Return the permanent private address. Anyone who has it can pair at any time."""
         if self._shutdown is not None:
             raise ConnectionError("Mesh client closed")
-        return await self._endpoint.create_invite(ttl)
+        return await self._endpoint.private_address()
 
     async def peer_status(self, mesh_id: str) -> PeerStatus | None:
         """Return the last known route, or None if this peer is unknown."""

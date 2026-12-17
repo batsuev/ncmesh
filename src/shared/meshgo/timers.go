@@ -21,7 +21,7 @@ func (t *Timers) defaults() error {
 		&t.DiscoveryKeepaliveInterval: 10 * time.Second,
 		&t.DirectKeepaliveInterval:    2 * time.Second,
 		&t.DirectDeadTimeout:          3 * time.Second,
-		&t.PeerTimeout:                5 * time.Second,
+		&t.PeerTimeout:                10 * time.Second,
 		&t.UpgradeRetryInterval:       30 * time.Second,
 	} {
 		if *field < 0 {

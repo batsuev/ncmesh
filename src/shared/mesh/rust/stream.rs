@@ -1897,7 +1897,12 @@ mod tests {
                 old_task.await.unwrap();
                 io::ErrorKind::UnexpectedEof
             } else {
-                // Disappear with no FIN, CLOSE or unacknowledged writes.
+                // Disappear with no FIN or CLOSE. Wait until the peer has
+                // acknowledged everything, including the SYN-ACK. Otherwise
+                // the clock jump below can time out the stream first.
+                old.write_u8(1).await.unwrap();
+                old.flush().await.unwrap();
+                assert_eq!(outgoing.read_u8().await.unwrap(), 1);
                 old_task.abort();
                 assert!(old_task.await.unwrap_err().is_cancelled());
                 server.clock().advance_by_ms(181_000);

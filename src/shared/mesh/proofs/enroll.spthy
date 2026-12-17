@@ -42,7 +42,7 @@ rule Provision_Node_From_Root_Seed:
   --[ NodeCreated(id, vk_mesh, ~root)
     , BoundAt(id, $p), ContactKey(id,kem_pk(~dk)) ]->
   [ !NodeMeshKey(id, ~root, sk_mesh, vk_mesh)
-  , CanIssue(id), !NodeDecrypt(id,~dk), !NodeEncrypt(id,kem_pk(~dk))
+  , !NodeDecrypt(id,~dk), !NodeEncrypt(id,kem_pk(~dk))
   , !NodeNormfsKey(id, sk_normfs)
   , !NodeCookie(id, $p, ~ckey, ~boot)
   , Out(<id, vk_mesh, pk(sk_normfs), ~boot>) ]
@@ -59,22 +59,16 @@ rule Reveal_Sibling_Normfs_Subkey:
   --[ RevealNormfsKey(id) ]->
   [ Out(sk_normfs) ]
 
-// The private address is permanent. Any number of callers can receive it.
-// The slot names the address in the lemmas and never appears on the wire.
-rule Issue_Private_Contact:
-  [ CanIssue(idB), !NodeMeshKey(idB,rootB,skB,vkB), !NodeEncrypt(idB,ekB), Fr(~slot) ]
-  --[ InviteIssued(idB,~slot) ]->
-  [ !IssuedInvite(~slot,idB,ekB),
-    !ContactForCaller(idB,~slot,vkB,ekB) ]
+// The private address is permanent and holds only the two keys of the
+// target. Any number of callers can receive the same address.
+rule Share_Address_With_Honest_Caller:
+  [ !NodeMeshKey(idB,rootB,skB,vkB), !NodeEncrypt(idB,ekB), !NodeMeshKey(idA,rootA,skA,vkA) ]
+  --[ Neq(idA,idB), AddressSharedWith(idB,idA) ]->
+  [ CallerHasAddress(idA,idB,vkB,ekB) ]
 
-rule Share_Invite_With_Honest_Caller:
-  [ !ContactForCaller(idB,slot,vkB,ekB), !NodeMeshKey(idA,rootA,skA,vkA) ]
-  --[ Neq(idA,idB), InviteSharedWith(idB,idA,slot) ]->
-  [ CallerHasInvite(idA,idB,vkB,slot,ekB) ]
-
-rule Leak_Invite_URI:
-  [ !IssuedInvite(slot,idB,ekB) ]
-  --[ RevealInvite(idB,slot) ]->
+rule Leak_Private_Address:
+  [ !NodeEncrypt(idB,ekB) ]
+  --[ RevealAddress(idB) ]->
   [ Out(ekB) ]
 
 // A stored pin contains both keys. A caller knowing an ID has no rule
@@ -94,10 +88,10 @@ rule Observe_Enroll_Cookie:
 
 rule Caller_Send_Enroll_Probe:
   [ !NodeCookie(idA, $p_a, ckeyA, bootA)
-  , CallerHasInvite(idA, idB, vkB, ~inv, ekB)
+  , CallerHasAddress(idA, idB, vkB, ekB)
   , Fr(~en) ]
-  --[ CallerStartedInviteEnroll(idA, idB, ~inv, ~en) ]->
-  [ PendingCallerInvite(idA, $p_a, idB, vkB, ~inv, ~en, ekB)
+  --[ CallerStartedEnroll(idA, idB, ~en) ]->
+  [ PendingCaller(idA, $p_a, idB, vkB, ~en, ekB)
   , Out(<$p_a, $p_b, <'enroll_probe', ~en, idA, idB>>) ]
 
 rule Target_Answer_Enroll_Probe:
@@ -115,7 +109,7 @@ rule Caller_Send_Sealed_Introduction:
       box = sealed(ekB,ctx,<vkA,ekA>,ct)
       tag = mac(h(<'mesh_contact_v1',vkB,ekB>),<ctx,ct,box>)
   in
-  [ PendingCallerInvite(idA,$p_a,idB,vkB,slot,~en,ekB)
+  [ PendingCaller(idA,$p_a,idB,vkB,~en,ekB)
   , !NodeMeshKey(idA,rootA,skA,vkA), !NodeEncrypt(idA,ekA), Fr(~ss)
   , WireECookie($p_b,$p_a,idA,idB,~en,~ckey,~boot) ]
   --[ CallerResolvedKey(idA,idB,vkB) ]->
@@ -131,12 +125,12 @@ rule Target_Accept_Sealed_Introduction:
       tag = mac(h(<'mesh_contact_v1',vkB,ekB>),<ctx,ct,box>)
   in
   [ !NodeCookie(idB,$p_b,~ckey,~boot), !NodeMeshKey(idB,rootB,skB,vkB)
-  , !IssuedInvite(slot,idB,ekB), !NodeDecrypt(idB,dkB)
+  , !NodeDecrypt(idB,dkB)
   , In(<$p_cli,$p_b,<'enroll_push',en,idS,ctag,ct,box,tag>>) ]
   --[ Eq(h(<'mesh_user_id_v1',vkS>),idS), Neq(idS,idB)
-    , VerifiedContact(idB,idS,slot)
+    , VerifiedContact(idB,idS)
     , PinOffered(idB,idS,vkS,ekS), TargetAcceptedPush(idB,$p_cli,idS,vkS,en) ]->
-  [ ProvisionalInvitePeer(idB,idS,vkS,slot,ekS) ]
+  [ ProvisionalPeer(idB,idS,vkS,ekS) ]
 
 // A pre-existing two-key pin supplies the same keys that a successful
 // pairing stores. Optional sealed return-path refreshes are abstracted away.
@@ -162,7 +156,7 @@ rule Caller_Start_Session_M1:
   [ CallerWaitM2(idA, idB, vkB, ~na, ~dk)
   , Out(<m1, sig1>) ]
 
-rule Target_Session_M2_From_Invite_Provisional:
+rule Target_Session_M2_From_Introduction:
   let m1   = <'m1_r2', idS, idB, na>
       ct   = kem_ct(ek, ~ss)
       sid  = h(<'sid_r2', idS, idB, na, ~nb, ct>)
@@ -170,12 +164,12 @@ rule Target_Session_M2_From_Invite_Provisional:
       sig2 = sign(<'resp_r2', sid, ct>, skB)
       finB = mac(<'finB_r2', sid>, root)
   in
-  [ ProvisionalInvitePeer(idB, idS, vkS, ~slot_id, ek)
+  [ ProvisionalPeer(idB, idS, vkS, ek)
   , !NodeMeshKey(idB, rootB, skB, vkB)
   , In(<m1, sig1>)
   , Fr(~nb), Fr(~ss) ]
   --[ Eq(verify(sig1, <'init_r2', m1>, vkS), true) ]->
-  [ TargetWaitM3Invite(idB, idS, vkS, ek, ~slot_id, sid, root)
+  [ TargetWaitM3New(idB, idS, vkS, ek, sid, root)
   , Out(<<'m2_r2', ~nb, ct>, sig2, finB>) ]
 
 rule Target_Session_M2_From_Saved_Pin:
@@ -210,12 +204,12 @@ rule Caller_Session_M3_And_Commit_Pin:
   [ Out(<sig3, finA>) ]
 
 // Save the caller only after the signature and Finished checks.
-rule Target_Session_M3_Commit_Invite:
-  [ TargetWaitM3Invite(idB, idS, vkS, ek, ~slot_id, sid, root)
+rule Target_Session_M3_Commit_Pin:
+  [ TargetWaitM3New(idB, idS, vkS, ek, sid, root)
   , In(<sig3, finA>) ]
   --[ Eq(verify(sig3, <'init_confirm_r2', sid>, vkS), true)
     , Eq(finA, mac(<'finA_r2', sid>, root))
-    , TargetCommittedInvitePin(idB, idS, vkS, ~slot_id, sid, root)
+    , TargetCommittedPin(idB, idS, vkS, sid, root)
     , TargetConfirmed(idB,idS,vkS,sid,root), PinStored(idB,idS,vkS,ek) ]->
   [ !DurablePin(idB,idS,vkS,ek) ]
 
@@ -228,62 +222,73 @@ rule Target_Session_M3_Confirm_Saved_Pin:
     , Reconnected(idB,idS,vkS,sid,root) ]->
   [ ]
 
+// Only someone with both target keys can compute the introduction tag.
+// Solve for it first. This sets the search order, not the property.
+tactic: introduction_tag
+presort: s
+prio:
+  regex "mac\(h\(<'mesh_contact_v1'"
+prio:
+  regex "KU\( h\(<'mesh_contact_v1'"
+prio:
+  regex "KU\( kem_pk\("
+
 // ===================================================================== Lemmas
 
 lemma private_contact_key_requires_disclosure [reuse]:
   "All id ek #i #k. ContactKey(id,ek) @i & K(ek) @k
-   ==> (Ex slot #r. RevealInvite(id,slot) @r & r < k)"
+   ==> (Ex #r. RevealAddress(id) @r & r < k)"
 
-lemma verified_push_requires_contact [reuse]:
-  "All idB idS slot #i.
-     VerifiedContact(idB,idS,slot) @i
-     ==> (Ex #j. InviteSharedWith(idB,idS,slot) @j & j < i)
-       | (Ex #r. RevealInvite(idB,slot) @r & r < i)"
+lemma verified_push_requires_contact [reuse, heuristic={introduction_tag}]:
+  "All idB idS #i.
+     VerifiedContact(idB,idS) @i
+     ==> (Ex #j. AddressSharedWith(idB,idS) @j & j < i)
+       | (Ex #r. RevealAddress(idB) @r & r < i)"
 
-lemma honest_invite_enrollment_and_session:
+lemma honest_enrollment_and_session:
   exists-trace
-  "Ex idA idB vkA vkB inv sid root #i #j.
+  "Ex idA idB vkA vkB sid root #i #j.
      CallerCommittedPin(idA, idB, vkB, sid, root) @i
-   & TargetCommittedInvitePin(idB, idA, vkA, inv, sid, root) @j
+   & TargetCommittedPin(idB, idA, vkA, sid, root) @j
    & not (Ex id #r. RevealMeshKey(id) @r)
-   & not (Ex b v #r. RevealInvite(b, v) @r)"
+   & not (Ex b #r. RevealAddress(b) @r)"
 
-// A fresh invite probe is visible in plaintext. Merely checking K(idB)
-// would be vacuous evidence of a packet observation because provisioning
-// also publishes the ID. The invite itself stays out of the probe.
-lemma invite_probe_is_public:
+// A fresh probe is visible in plaintext. Merely checking K(idB) would be
+// vacuous evidence of a packet observation because provisioning also
+// publishes the ID. The private address itself stays out of the probe.
+lemma enroll_probe_is_public:
   exists-trace
-  "Ex idC idB inv en p q #s #seen.
-     CallerStartedInviteEnroll(idC, idB, inv, en) @s
+  "Ex idC idB en p q #s #seen.
+     CallerStartedEnroll(idC, idB, en) @s
    & K(<p, q, <'enroll_probe', en, idC, idB>>) @seen
    & s < seen
    & not (Ex id #r. RevealMeshKey(id) @r)
-   & not (Ex b v #r. RevealInvite(b, v) @r)"
+   & not (Ex b #r. RevealAddress(b) @r)"
 
 // Cover every target confirmation, including the first session. A peer
 // that only sees a probe has neither a saved pin nor a private transfer.
 lemma public_probe_does_not_authorize_another_peer:
   all-traces
-  "not (Ex idC idB inv enC p q idA vkA seedA sid root
+  "not (Ex idC idB enC p q idA vkA seedA sid root
            #c #seen #new #j.
-     CallerStartedInviteEnroll(idC, idB, inv, enC) @c
+     CallerStartedEnroll(idC, idB, enC) @c
    & K(<p, q, <'enroll_probe', enC, idC, idB>>) @seen
    & NodeCreated(idA, vkA, seedA) @new
    & TargetConfirmed(idB, idA, vkA, sid, root) @j
    & c < seen & seen < new & new < j
    & not (idA = idC)
    & not (Ex #a. PeerAllowed(idB, idA) @a & a < j)
-   & not (Ex v #s. InviteSharedWith(idB,idA,v) @s & s < j)
+   & not (Ex #s. AddressSharedWith(idB,idA) @s & s < j)
    & not (Ex id #r. RevealMeshKey(id) @r)
-   & not (Ex b v #r. RevealInvite(b, v) @r))"
+   & not (Ex b #r. RevealAddress(b) @r))"
 
 lemma public_id_alone_cannot_enroll:
   all-traces
   "All idA idB vkA sid root #j.
      TargetConfirmed(idB, idA, vkA, sid, root) @j
      ==> (Ex #a. PeerAllowed(idB, idA) @a & a < j)
-       | (Ex v #s. InviteSharedWith(idB,idA,v) @s & s < j)
-       | (Ex v #r. RevealInvite(idB,v) @r & r < j)"
+       | (Ex #s. AddressSharedWith(idB,idA) @s & s < j)
+       | (Ex #r. RevealAddress(idB) @r & r < j)"
 
 lemma saved_two_key_contact_can_reconnect:
   exists-trace
@@ -305,25 +310,25 @@ lemma self_certifying_id_prevents_key_substitution:
    & NodeCreated(idB, vkB_real, rootB) @j
      ==> vkB = vkB_real"
 
-lemma invite_enrollment_authenticates_authorized_caller:
-  "All idB idS vkS inv sid root #i.
-     TargetCommittedInvitePin(idB, idS, vkS, inv, sid, root) @i
-     ==> (Ex #j. InviteSharedWith(idB, idS, inv) @j & j < i)
-       | (Ex #r. RevealInvite(idB, inv) @r & r < i)"
+lemma enrollment_authenticates_authorized_caller:
+  "All idB idS vkS sid root #i.
+     TargetCommittedPin(idB, idS, vkS, sid, root) @i
+     ==> (Ex #j. AddressSharedWith(idB, idS) @j & j < i)
+       | (Ex #r. RevealAddress(idB) @r & r < i)"
 
 lemma stored_pin_matches_sealed_contact:
   "All idB idA vk ek #j. PinStored(idB,idA,vk,ek) @j
     ==> (Ex #i. PinOffered(idB,idA,vk,ek) @i & i < j)
       & idA = h(<'mesh_user_id_v1',vk>)"
 
-lemma permanent_contact_pairs_two_callers:
+lemma private_address_pairs_two_callers [heuristic=c]:
   exists-trace
-  "Ex idB idS1 idS2 vk1 vk2 inv sid1 sid2 root1 root2 #i #j.
-     TargetCommittedInvitePin(idB, idS1, vk1, inv, sid1, root1) @i
-   & TargetCommittedInvitePin(idB, idS2, vk2, inv, sid2, root2) @j
+  "Ex idB idS1 idS2 vk1 vk2 sid1 sid2 root1 root2 #i #j.
+     TargetCommittedPin(idB, idS1, vk1, sid1, root1) @i
+   & TargetCommittedPin(idB, idS2, vk2, sid2, root2) @j
    & i < j & not (idS1 = idS2)
    & not (Ex id #r. RevealMeshKey(id) @r)
-   & not (Ex b v #r. RevealInvite(b, v) @r)"
+   & not (Ex b #r. RevealAddress(b) @r)"
 
 lemma subkey_isolation_from_normfs_signature_leak:
   "All idA idB vkB rootB sid root #i #j #k.

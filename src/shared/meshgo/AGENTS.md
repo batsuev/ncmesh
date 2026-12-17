@@ -11,6 +11,8 @@
   16-byte enrollment nonces in C11 `enroll.c`; `enrollment.go` does not reject zero yet).
 - Keep the 256-entry event channel non-blocking. Drop messages when it is full, but keep
   each peer's last close and what followed it, at most `MaxPeers` peers. Wipe derived keys via `clear(...)`.
+- Clear `p.closed` in `disconnect`. After a session replacement keep `confirmPeer`
+  probes running until a segment on the new session answers.
 - Bound TCP reads and writes. Reset registration on reconnect. Keep probes independent
   of discovery queries and test timeouts with `testing/synctest`.
 - Publish only a synced, complete seed without replacement. Follow the seed directory

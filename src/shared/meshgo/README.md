@@ -41,6 +41,8 @@ import ncmesh "github.com/norma-core/ncmesh/src/shared/meshgo"
   `PeerStatus(id)` or `AllStatuses()` to inspect current paths and RTTs.
   `RekeyPeer(id)` starts a replacement handshake. `ClosePeer(id, reason)`
   sends an authenticated one-byte reason and closes the peer's streams.
+  Streams survive a rekey. If the peer restarted instead, its old streams
+  fail once the replacement session is up.
 
 ## Admission and persistence
 

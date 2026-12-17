@@ -151,6 +151,12 @@ func (e *Endpoint) activate(p *peer, r route, report *w.Forward) {
 	p.challenges = make(map[route]challenge)
 	if fresh {
 		e.emit(p, PeerConnected, nil, 0)
+	} else {
+		for _, s := range p.streams {
+			s.confirmPeer = true
+			s.lastProbe = time.Time{}
+			s.probeDelay = 0
+		}
 	}
 	e.signal()
 }

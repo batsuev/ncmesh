@@ -117,10 +117,10 @@ pub enum MeshEvent {
         /// record. Retired sessions can deliver data but cannot update flow control.
         record_order: Option<(u64, u64)>,
     },
-    PeerClosed {
-        peer_id: NodeId,
-        reason: u8,
-    },
+    /// The peer's stream namespace ended. The reason is zero on local
+    /// close or hard expiry. Use PeerEvent::Closed to distinguish a received
+    /// CLOSE with code zero from a local end of session.
+    PeerClosed { peer_id: NodeId, reason: u8 },
 }
 
 /// Lifecycle events that did not fit in the event queue. Each peer keeps its
@@ -341,6 +341,7 @@ enum Command {
 
 #[derive(Clone)]
 pub struct MeshHandle {
+    pub(super) stream_seed: u64,
     local_addr: SocketAddr,
     local_pk: PublicKey,
     local_id: NodeId,
@@ -1634,7 +1635,12 @@ impl MeshService {
 
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (event_tx, event_rx) = mpsc::channel(512);
+        // A restart can reconnect before the remote session expires. Avoid
+        // allocating IDs that still belong to its streams from our last run.
+        let mut stream_seed = [0; 8];
+        random_bytes(&mut stream_seed).map_err(|e| io::Error::other(e.to_string()))?;
         let handle = MeshHandle {
+            stream_seed: u64::from_ne_bytes(stream_seed),
             local_addr,
             local_pk,
             local_id,
@@ -2220,6 +2226,16 @@ impl MeshService {
 
     fn observe_close(&mut self, peer_id: NodeId, peer_code: Option<u8>) {
         self.observe(PeerEvent::Closed { peer_id, peer_code });
+    }
+
+    fn end_session(&mut self, idx: usize, now: u64, peer_code: Option<u8>) {
+        let peer_id = self.peers[idx].peer_id;
+        self.peers[idx].session_closed(now);
+        self.observe_close(peer_id, peer_code);
+        self.emit_event(MeshEvent::PeerClosed {
+            peer_id,
+            reason: peer_code.unwrap_or_default(),
+        });
     }
 
     /// Never blocks packet intake. A full queue drops messages. Lifecycle
@@ -3341,8 +3357,14 @@ impl MeshService {
     async fn poll_all_peers(&mut self, now: u64) {
         let mut tx_buf = [0u8; UDP_CAP];
         for idx in 0..self.peers.len() {
+            // Polling can expire the current session even when there is no
+            // packet to send. A successful rekey keeps a current session.
+            let connected = self.hub.link_is_connected(idx).unwrap_or(false);
             while let Ok(Some((n, tx_path))) = self.hub.poll_to(idx, &mut tx_buf, now) {
                 self.send_on_path(&tx_buf[..n], &tx_path).await;
+            }
+            if connected && !self.hub.link_is_connected(idx).unwrap_or(false) {
+                self.end_session(idx, now, None);
             }
         }
     }
@@ -3856,16 +3878,11 @@ impl MeshService {
                     }
                 }
                 LinkEvent::Closed(reason) => {
-                    self.peers[idx].session_closed(now);
                     info!(
                         "mesh peer {} closed session (reason={reason})",
                         self.peers[idx].name
                     );
-                    self.observe_close(pid, Some(reason));
-                    self.emit_event(MeshEvent::PeerClosed {
-                        peer_id: pid,
-                        reason,
-                    });
+                    self.end_session(idx, now, Some(reason));
                 }
             }
         }
@@ -3956,9 +3973,8 @@ impl MeshService {
                     let route = self.hub.route(idx)?.ok_or(MeshError::Rejected)?;
                     let mut out = [0u8; UDP_CAP];
                     let n = self.hub.close(idx, reason, &mut out, now)?;
-                    self.peers[idx].session_closed(now);
+                    self.end_session(idx, now, None);
                     self.send_on_path(&out[..n], &route).await;
-                    self.observe_close(peer_id, None);
                     Ok(())
                 }
                 .await;

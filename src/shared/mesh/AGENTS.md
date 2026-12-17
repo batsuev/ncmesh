@@ -30,6 +30,9 @@
   reserve sends via `reserve_stream_batch`. Prioritize `immediate_ctrl`, guard
   `peer_rwnd_segs` with `current_ack`, drop post-`FIN` data, keep fast-retransmit
   idempotent (`!needs_send`), and prune closed `peer_waiters`.
+- End a session only through `end_session`, so the mux resets that peer's streams and
+  tombstones. After a session replacement keep `confirm_peer` probes running until a record
+  on the new session answers. Keep stream ID starts random per run.
 - Record a zero window only on a sent ACK. Back off probes and bound stalled writes
   even if the peer keeps replying with a zero window.
 - Lock `.store.lock` and sync the complete seed before publishing without replacement.

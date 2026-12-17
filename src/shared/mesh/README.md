@@ -156,6 +156,16 @@ receiver makes room. Earlier changes for that peer are merged into them.
 Messages are dropped until the waiting events are delivered, so none can
 arrive ahead of a session boundary.
 
+A local or remote close, or hard expiry of the current session, delivers
+`MeshEvent::PeerClosed` and resets that peer's open streams. Rekeying an
+active session preserves the streams.
+
+A peer can also restart and reconnect before its old session expires. After
+every session replacement, both ends probe their existing streams until the
+peer answers. A rekeyed peer acknowledges the probe. A restarted peer no
+longer knows the stream and resets it, even if the stream was idle. Each run
+starts at a random stream ID so that new streams do not collide with old ones.
+
 On a Rust `MeshStream`, `flush()` waits for the peer to acknowledge the
 bytes written so far. `shutdown()` also waits for acknowledgement of the
 write half's FIN. The peer application may still have unread bytes.
@@ -179,9 +189,9 @@ needs to drain session changes so the mux can preserve connection boundaries.
 and any change to the reported hops. It also reports the first authenticated
 data on a replacement TCP socket for the selected path. In that case the
 relay and circuit can be unchanged. A received close preserves the
-peer's code, including zero. A local close has no peer code. Raw messages
-cannot displace these events. Use the status snapshot for measurements
-and for silent peers that expire without sending a close.
+peer's code, including zero. Local close and hard expiry produce
+`PeerEvent::Closed` with no peer code. Raw messages cannot displace
+these events. Use the status snapshot for measurements.
 
 ## Using it
 

@@ -26,7 +26,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.1.3"
+ncmesh = "0.1.4"
 ```
 
 ```rust

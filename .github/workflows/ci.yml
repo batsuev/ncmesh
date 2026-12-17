@@ -148,6 +148,36 @@ jobs:
         if: matrix.runner == 'ubuntu-24.04'
         run: make test-sim
 
+  netlab:
+    name: NAT and fault lab (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build and lab tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang cmake nasm ninja-build libclang-dev nftables iproute2 uidmap conntrack
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Run the NAT and fault lab
+        run: src/sim/netlab/run.sh --no-fail-fast -- --test-threads=1
+
   windows-store:
     name: Windows x86-64 store permissions
     runs-on: windows-2025

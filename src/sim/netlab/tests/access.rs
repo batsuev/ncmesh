@@ -1,0 +1,158 @@
+#![cfg(target_os = "linux")]
+
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use mesh_netlab::{Checks, Kind, Node, NodeArgs, PairOpts, Path, Plan, SECOND};
+
+#[ctor::ctor(unsafe)]
+fn init() {
+    mesh_netlab::init();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    PublicAddress,
+    PrivateAddress,
+}
+
+async fn third_node(label: &str, attempt: Attempt) -> Result<()> {
+    let pair = Plan::new(label, Kind::Easy, Kind::Easy)
+        .await?
+        .connect(PairOpts::default())
+        .await?;
+    let mut checks = Checks::new();
+    if attempt == Attempt::PrivateAddress {
+        pair.reach(Path::Direct).await?;
+    } else {
+        pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+            .await?;
+    }
+    let private = pair.a.private_address().await?;
+    let uri = match attempt {
+        Attempt::PublicAddress => {
+            let public = pair.a.shareable_uri()?;
+            checks.require(public != private, || {
+                "peer-a's public address equals its private address".to_string()
+            });
+            public
+        }
+        Attempt::PrivateAddress => private,
+    };
+    let site_c = pair.world.add_site("site-c", Kind::Easy).await?;
+    let dev_c = site_c.add_peer(&pair.world, "peer-c").await?;
+    let dir_c = tempfile::tempdir()?;
+    let moves = (pair.a.transport_count(), pair.b.transport_count());
+    let start = Instant::now();
+    let node_c = Node::start(
+        &dev_c,
+        dir_c.path(),
+        NodeArgs {
+            name: "peer-c".to_string(),
+            relays: vec![pair.world.relay.udp()],
+            tcp_relays: vec![pair.world.relay.tcp()],
+            connect: Some(uri),
+            print_address: false,
+            message: "from-c".to_string(),
+            send_interval_ms: 250,
+            fast_keepalive: false,
+            no_direct_upgrade: false,
+            listen_v6: false,
+            also_connect: Vec::new(),
+            peers: Vec::new(),
+        },
+    )
+    .await?;
+    pair.observe(
+        &mut checks,
+        "enrolled pair while a third node dials the listener",
+        start,
+        Duration::from_secs(20),
+        0.9,
+        SECOND,
+    )
+    .await;
+    let health = node_c.check_health().await;
+    let refused = attempt == Attempt::PublicAddress
+        && node_c
+            .output()
+            .contains("first pairing requires a private address");
+    if !refused {
+        checks.check("third node keeps running", health);
+        checks.check("third node", node_c.assert_no_errors());
+    }
+    if attempt == Attempt::PrivateAddress {
+        checks.require(node_c.connect_count() == 1, || {
+            format!(
+                "the third node connected {} time(s) with the private address, so the rejection test proves nothing: {:?}\n{}",
+                node_c.connect_count(),
+                node_c.transports(),
+                node_c.output()
+            )
+        });
+        checks.require(pair.a.message_count("from-c") > 0, || {
+            "peer-a heard nothing from the third node it accepted".to_string()
+        });
+        checks.require(node_c.message_count("from-a") > 0, || {
+            "the third node heard nothing from peer-a".to_string()
+        });
+        checks.require(pair.a.connect_count() == 2, || {
+            format!(
+                "peer-a connected {} time(s) for 2 peers",
+                pair.a.connect_count()
+            )
+        });
+        checks.check("peer-b session", pair.b.assert_single_session());
+    } else {
+        checks.require(node_c.connect_count() == 0, || {
+            format!(
+                "the third node connected with only the public address: {:?}",
+                node_c.transports()
+            )
+        });
+        checks.require(pair.a.message_count("from-c") == 0, || {
+            format!(
+                "peer-a accepted {} message(s) from the third node",
+                pair.a.message_count("from-c")
+            )
+        });
+        checks.require(node_c.message_count("from-a") == 0, || {
+            format!(
+                "the third node received {} message(s) from peer-a",
+                node_c.message_count("from-a")
+            )
+        });
+        checks.require(
+            (pair.a.transport_count(), pair.b.transport_count()) == moves,
+            || {
+                format!(
+                    "the enrolled pair changed path while the third node dialled: a={:?} b={:?}",
+                    pair.a.transports(),
+                    pair.b.transports()
+                )
+            },
+        );
+        pair.check_sessions(&mut checks, "enrolled session is not disturbed");
+    }
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn public_address_alone_does_not_pair() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    third_node("public_address_alone_does_not_pair", Attempt::PublicAddress).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn private_address_admits_another_peer() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    third_node(
+        "private_address_admits_another_peer",
+        Attempt::PrivateAddress,
+    )
+    .await
+}

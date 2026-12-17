@@ -48,7 +48,7 @@ streams over the same session as [chunked messages](https://github.com/norma-cor
 
 ```rust
 use ncmesh::service::MeshServiceConfig;
-let mut config = MeshServiceConfig::new("state", "0.0.0.0:0".parse()?);
+let mut config = MeshServiceConfig::new("state", "[::]:0".parse()?);
 config.set_relays(&["pool.example:47620".into()], &["pool.example:443".into()])?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```

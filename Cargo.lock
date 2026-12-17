@@ -1421,6 +1421,7 @@ dependencies = [
  "js-sys",
  "libc",
  "log",
+ "socket2",
  "tempfile",
  "tokio",
  "wasm-bindgen",

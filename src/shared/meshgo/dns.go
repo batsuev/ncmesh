@@ -78,7 +78,7 @@ func relayNames(udp, tcp []string, local netip.AddrPort) (targets, error) {
 		}
 	}
 	for t := range names {
-		if a, err := netip.ParseAddr(t.host); err == nil && t.kind == "relay" && a.Is4() != local.Addr().Is4() {
+		if a, err := netip.ParseAddr(t.host); err == nil && t.kind == "relay" && !reaches(local, a) {
 			return nil, errors.New("UDP relay and listener use different address families")
 		}
 	}
@@ -242,7 +242,7 @@ func (e *Endpoint) updateRoutes() {
 			}
 			for _, ip := range ips {
 				path := route{addr: netip.AddrPortFrom(ip, t.port), tcp: t.kind == "tcp"}
-				if !path.tcp && ip.Is4() != e.LocalAddr().Addr().Is4() {
+				if !path.tcp && !reaches(e.LocalAddr(), ip) {
 					continue
 				}
 				if t.kind == "direct" {

@@ -284,7 +284,7 @@ func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte, report *w.For
 }
 
 func (e *Endpoint) tryDirect(p *peer, addr netip.AddrPort) {
-	if e.relayOnly || e.noUpgrade || !validEndpoint(addr) || addr == e.LocalAddr() || addr.Addr().Is4() != e.LocalAddr().Addr().Is4() {
+	if e.relayOnly || e.noUpgrade || !validEndpoint(addr) || addr == e.LocalAddr() || !reaches(e.LocalAddr(), addr.Addr()) {
 		return
 	}
 	path := route{addr: addr}

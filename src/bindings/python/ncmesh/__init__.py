@@ -104,7 +104,7 @@ class MeshClient:
         cls,
         state_dir: str | os.PathLike[str],
         *,
-        listen: str = "0.0.0.0:0",
+        listen: str = "[::]:0",
         relays: Sequence[str] = (),
         tcp_relays: Sequence[str] = (),
         relay_only: bool = False,

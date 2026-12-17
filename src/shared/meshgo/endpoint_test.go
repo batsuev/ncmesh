@@ -285,3 +285,17 @@ func TestUDPReadErrorBackoff(t *testing.T) {
 		})
 	})
 }
+
+func TestUnspecifiedIPv6ListenerServesBothFamilies(t *testing.T) {
+	a := testPeer(t, Config{Listen: "[::]:0"})
+	hosts := []string{"127.0.0.1"}
+	if !a.LocalAddr().Addr().Is4() {
+		hosts = append(hosts, "[::1]")
+	}
+	for _, host := range hosts {
+		b := testPeer(t, Config{Listen: host + ":0"})
+		roundTrip(t, a, b, 1, b.LocalAddr().String())
+		c := testPeer(t, Config{Listen: host + ":0"})
+		roundTrip(t, c, a, 2, netip.AddrPortFrom(c.LocalAddr().Addr(), a.LocalAddr().Port()).String())
+	}
+}

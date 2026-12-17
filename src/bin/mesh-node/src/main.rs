@@ -85,7 +85,7 @@ enum Commands {
         name: Option<String>,
 
         /// Local UDP socket address to bind.
-        #[arg(short = 'l', long, default_value = "0.0.0.0:0")]
+        #[arg(short = 'l', long, default_value = "[::]:0")]
         listen: SocketAddr,
 
         /// Tier-2 open `mesh-relay` UDP server address(es) for ID broadcast & NAT traversal.
@@ -173,7 +173,7 @@ enum Commands {
         name: Option<String>,
 
         /// Local UDP socket address to bind for mesh transport.
-        #[arg(short = 'l', long, default_value = "0.0.0.0:0")]
+        #[arg(short = 'l', long, default_value = "[::]:0")]
         listen: SocketAddr,
 
         /// Tier-2 open `mesh-relay` UDP server address(es).

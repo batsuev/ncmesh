@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -29,7 +30,7 @@ type Config struct {
 	StateDir string // Required. One writer per directory.
 	SeedDir  string // Optional root seed directory, shared with the Rust service.
 	Name     string
-	Listen   string // Local UDP IP:port. Defaults to 0.0.0.0:0.
+	Listen   string // Local UDP IP:port. Defaults to [::]:0, for IPv4 and IPv6.
 
 	Relays, TCPRelays    []string
 	UseDefaultRelays     bool
@@ -137,7 +138,7 @@ func Open(cfg Config) (*Endpoint, error) {
 		cfg.VerifyHorizon = 1 << 50
 	}
 	if cfg.Listen == "" {
-		cfg.Listen = "0.0.0.0:0"
+		cfg.Listen = "[::]:0"
 	}
 	listen, err := netip.ParseAddrPort(cfg.Listen)
 	if err != nil {
@@ -161,11 +162,7 @@ func Open(cfg Config) (*Endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	network := "udp4"
-	if listen.Addr().Is6() {
-		network = "udp6"
-	}
-	socket, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(listen))
+	socket, err := listenUDP(listen)
 	if err != nil {
 		store.lock.Close()
 		return nil, err
@@ -199,6 +196,29 @@ func Open(cfg Config) (*Endpoint, error) {
 
 func (e *Endpoint) ID() ID          { return e.local.id }
 func (e *Endpoint) Address() string { return e.ID().Address() }
+
+// listenUDP binds [::] for both families, or for IPv4 alone where IPv6 is
+// disabled.
+func listenUDP(addr netip.AddrPort) (*net.UDPConn, error) {
+	network := "udp4"
+	if addr.Addr() == netip.IPv6Unspecified() {
+		network = "udp"
+	} else if addr.Addr().Is6() {
+		network = "udp6"
+	}
+	socket, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(addr))
+	if err != nil && network == "udp" && !errors.Is(err, syscall.EADDRINUSE) && !errors.Is(err, syscall.EACCES) {
+		any4 := netip.AddrPortFrom(netip.IPv4Unspecified(), addr.Port())
+		return net.ListenUDP("udp4", net.UDPAddrFromAddrPort(any4))
+	}
+	return socket, err
+}
+
+// reaches reports whether a UDP socket bound to local can send to ip.
+func reaches(local netip.AddrPort, ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return local.Addr().Unmap().Is4() == ip.Is4() || ip.Is4() && local.Addr() == netip.IPv6Unspecified()
+}
 
 func (e *Endpoint) LocalAddr() netip.AddrPort { return e.socket.LocalAddr().(*net.UDPAddr).AddrPort() }
 
@@ -294,7 +314,7 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 		return ID{}, errors.New("direct addresses disabled in relay-only mode")
 	}
 	for t := range d.targets {
-		if ip, err := netip.ParseAddr(t.host); err == nil && !e.relayOnly && t.kind == "direct" && ip.Is4() != e.LocalAddr().Addr().Is4() {
+		if ip, err := netip.ParseAddr(t.host); err == nil && !e.relayOnly && t.kind == "direct" && !reaches(e.LocalAddr(), ip) {
 			return ID{}, errors.New("direct address and UDP listener use different address families")
 		}
 	}
@@ -409,6 +429,8 @@ func (e *Endpoint) receiveUDP(read func([]byte) (int, netip.AddrPort, error)) {
 		if n == 0 || n > mtu {
 			continue
 		}
+		// A socket for both families reports IPv4 senders as ::ffff:a.b.c.d.
+		addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
 		e.ingest(route{addr: addr}, b[:n])
 	}
 }

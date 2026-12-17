@@ -551,6 +551,14 @@ pub fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Whether a UDP socket bound to `local` can send to `remote`. A socket on
+/// `[::]` serves both families.
+pub(crate) fn socket_reaches(local: SocketAddr, remote: SocketAddr) -> bool {
+    let remote = canonicalize_socket_addr(remote);
+    canonicalize_socket_addr(local).is_ipv4() == remote.is_ipv4()
+        || (remote.is_ipv4() && local.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+}
+
 fn addr_to_raw(addr: SocketAddr) -> (u8, [u8; 16], u16) {
     match canonicalize_socket_addr(addr) {
         SocketAddr::V4(v4) => {

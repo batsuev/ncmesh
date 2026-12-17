@@ -266,7 +266,7 @@ impl MeshServiceConfig {
         if ips
             .udp
             .iter()
-            .any(|a| a.is_ipv4() != self.listen_addr.is_ipv4())
+            .any(|a| !crate::socket_reaches(self.listen_addr, *a))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1314,6 +1314,35 @@ fn detect_local_lan_addrs(bound_addr: SocketAddr, route_hints: &[SocketAddr]) ->
     out
 }
 
+/// Bind `[::]` for both families, or for IPv4 alone where IPv6 is disabled.
+#[cfg(not(target_family = "wasm"))]
+fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let bind = |addr: SocketAddr| {
+        let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+        if addr.is_ipv6() {
+            socket.set_only_v6(!addr.ip().is_unspecified())?;
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        UdpSocket::from_std(socket.into())
+    };
+    match bind(addr) {
+        Err(err)
+            if addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                && err.kind() != io::ErrorKind::AddrInUse
+                && err.kind() != io::ErrorKind::PermissionDenied =>
+        {
+            debug!("IPv6 is unavailable, listening on IPv4 only: {err}");
+            bind(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                addr.port(),
+            ))
+        }
+        bound => bound,
+    }
+}
+
 fn push_unique_sock(list: &mut Vec<SocketAddr>, addr: SocketAddr) -> bool {
     let canon = canonicalize_socket_addr(addr);
     if list.contains(&canon) {
@@ -1516,6 +1545,9 @@ impl MeshService {
         let local_id = local_pk.node_id();
         let saved_peers = store.load_saved_peers()?;
 
+        #[cfg(not(target_family = "wasm"))]
+        let socket = bind_udp(config.listen_addr)?;
+        #[cfg(target_family = "wasm")]
         let socket = UdpSocket::bind(config.listen_addr).await?;
         let local_addr = socket.local_addr()?;
         let mut socket_id = [0u8; 16];
@@ -4271,6 +4303,37 @@ impl MeshService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unspecified_ipv6_listener_serves_both_families() {
+        let listener = bind_udp("[::]:0".parse().unwrap()).unwrap();
+        let local = listener.local_addr().unwrap();
+        for ip in ["127.0.0.1", "::1"] {
+            let Ok(client) = UdpSocket::bind(SocketAddr::new(ip.parse().unwrap(), 0)).await else {
+                continue; // This machine has no IPv6.
+            };
+            let to = SocketAddr::new(ip.parse().unwrap(), local.port());
+            assert!(crate::socket_reaches(local, to));
+            client.send_to(b"hi", to).await.unwrap();
+            let mut buf = [0; 8];
+            let (len, from) = listener.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], b"hi");
+            assert_eq!(canonicalize_socket_addr(from), client.local_addr().unwrap());
+        }
+    }
+
+    #[test]
+    fn relays_must_be_reachable_from_the_listener() {
+        let (v4, v6) = ("192.0.2.1:1".to_string(), "[2001:db8::1]:1".to_string());
+        let accepts = |listen: &str, relay: &String| {
+            MeshServiceConfig::new("", listen.parse().unwrap())
+                .set_relays(std::slice::from_ref(relay), &[])
+                .is_ok()
+        };
+        assert!(accepts("[::]:0", &v4) && accepts("[::]:0", &v6));
+        assert!(accepts("0.0.0.0:0", &v4) && !accepts("0.0.0.0:0", &v6));
+        assert!(!accepts("[::1]:0", &v4) && accepts("[::1]:0", &v6));
+    }
 
     #[tokio::test]
     async fn unknown_id_does_not_create_enrollment_or_peer_state() {

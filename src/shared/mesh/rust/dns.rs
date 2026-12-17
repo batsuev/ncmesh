@@ -14,7 +14,7 @@ use crate::rt::{TimerInstant as Instant, sleep_until, timeout};
 #[cfg(target_family = "wasm")]
 use crate::{browser::Host, rt, settings::Lookup};
 
-use crate::canonicalize_socket_addr;
+use crate::{canonicalize_socket_addr, socket_reaches};
 
 #[cfg(not(target_family = "wasm"))]
 const REFRESH: Duration = Duration::from_secs(60);
@@ -172,7 +172,7 @@ impl Dns {
                 .filter_map(|name| self.records.get(name))
                 .flatten()
                 .copied()
-                .filter(|addr| local.is_none_or(|a| addr.is_ipv4() == a.is_ipv4()))
+                .filter(|addr| local.is_none_or(|local| socket_reaches(local, *addr)))
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect()

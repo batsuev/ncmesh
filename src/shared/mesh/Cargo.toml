@@ -24,6 +24,7 @@ log = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 aws-lc-sys.workspace = true
+socket2 = "0.6.5"
 tokio = { workspace = true }
 
 # A browser peer. Tokio supplies channels and I/O traits there, not a runtime.

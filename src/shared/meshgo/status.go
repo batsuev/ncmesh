@@ -221,6 +221,9 @@ func (e *Endpoint) disconnect(p *peer, reason byte) {
 	p.rekey = false
 	p.auto = false
 	p.failStreams(ErrDisconnected)
+	// Late packets cannot cross the session boundary. A restarted peer
+	// can reuse IDs, including those just retired by failStreams.
+	clear(p.closed)
 	e.emit(p, PeerClosed, nil, reason)
 	e.signal()
 }

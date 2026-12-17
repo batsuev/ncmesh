@@ -27,6 +27,37 @@ impl SeedStore {
     }
 }
 
+/// Peer pings on direct and relayed paths. Keep in step with Go's `Timers`.
+pub(crate) struct Liveness;
+
+impl Liveness {
+    pub(crate) const fn keepalive() -> Duration {
+        Duration::from_secs(2)
+    }
+
+    pub(crate) const fn failover() -> Duration {
+        Duration::from_secs(1)
+    }
+
+    pub(crate) const fn peer_timeout() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    /// Retry quickly so that ordinary packet loss cannot end a session.
+    pub(crate) const fn retry_ms() -> u64 {
+        250
+    }
+
+    /// A new path probe replaces the previous one, so let each finish.
+    pub(crate) const fn failover_retry_ms() -> u64 {
+        1_000
+    }
+
+    pub(crate) const fn min_pings() -> u32 {
+        3
+    }
+}
+
 pub(crate) struct TcpRelay;
 
 impl TcpRelay {

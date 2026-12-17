@@ -649,6 +649,9 @@ struct StreamEntry {
     recovery_until: u32,
     last_win_probe_sent_ms: u64,
     probe_delay_ms: u64,
+    /// The session was replaced. Probe until the peer answers on the new one:
+    /// an ACK after a rekey, or RST if it restarted and lost this stream.
+    confirm_peer: bool,
     stalled_since: Option<u64>,
     tx_inflight: BTreeMap<u32, InflightSeg>,
     ooo_rx: BTreeMap<u32, OutOfOrderItem>,
@@ -708,6 +711,8 @@ impl MuxWorker {
         mux_notify: Arc<Notify>,
     ) -> Self {
         let local_id = handle.local_node_id();
+        // Keep the low bit for role parity and leave room for the counter.
+        let first = (handle.stream_seed >> 2) << 1;
         Self {
             handle,
             local_id,
@@ -719,8 +724,8 @@ impl MuxWorker {
             connected_peers: HashSet::new(),
             peer_waiters: HashMap::new(),
             syn_buckets: HashMap::new(),
-            next_odd_id: 1,
-            next_even_id: 2,
+            next_odd_id: first + 1,
+            next_even_id: first + 2,
             streams: HashMap::new(),
             tombstones: HashMap::new(),
             immediate_ctrl: Vec::new(),
@@ -858,6 +863,9 @@ impl MuxWorker {
                 st.shared.lock().unwrap().fail(kind);
             }
         }
+        // A restarted process can reuse stream IDs immediately. Late FINs
+        // from the closed session can no longer reach this mux.
+        self.tombstones.retain(|(pid, _), _| *pid != peer_id);
         self.syn_buckets.remove(&peer_id);
     }
 
@@ -923,6 +931,7 @@ impl MuxWorker {
                     recovery_until: 0,
                     last_win_probe_sent_ms: 0,
                     probe_delay_ms: WIN_PROBE_INTERVAL_MS,
+                    confirm_peer: false,
                     stalled_since: None,
                     tx_inflight,
                     ooo_rx: BTreeMap::new(),
@@ -950,6 +959,14 @@ impl MuxWorker {
         match &ev {
             MeshEvent::PeerConnected { peer_id, .. } => {
                 self.connected_peers.insert(*peer_id);
+                for st in self.streams.values_mut() {
+                    // An unanswered SYN already has its own retransmission.
+                    if st.peer_id == *peer_id && st.rcv_nxt >= 1 {
+                        st.confirm_peer = true;
+                        st.last_win_probe_sent_ms = 0;
+                        st.probe_delay_ms = WIN_PROBE_INTERVAL_MS;
+                    }
+                }
                 if let Some(waiters) = self.peer_waiters.remove(peer_id) {
                     for w in waiters {
                         let _ = w.send(Ok(()));
@@ -1132,6 +1149,7 @@ impl MuxWorker {
                     recovery_until: 0,
                     last_win_probe_sent_ms: 0,
                     probe_delay_ms: WIN_PROBE_INTERVAL_MS,
+                    confirm_peer: false,
                     stalled_since: None,
                     tx_inflight,
                     ooo_rx: BTreeMap::new(),
@@ -1177,6 +1195,10 @@ impl MuxWorker {
             }
 
             if !abort_protocol_violation {
+                // Late records from the retired session carry no order.
+                if record_order.is_some() {
+                    st.confirm_peer = false;
+                }
                 // Equal ACKs can reopen a window without advancing the sequence.
                 // A reordered DATA frame can still carry useful receive bytes.
                 let current_ack =
@@ -1439,8 +1461,8 @@ impl MuxWorker {
                 st.recovery_until = st.snd_nxt;
             }
 
-            if st.peer_rwnd_segs == 0
-                && st.tx_inflight.is_empty()
+            let window_closed = st.peer_rwnd_segs == 0 && st.tx_inflight.is_empty();
+            if (window_closed || st.confirm_peer)
                 && st.rcv_nxt >= 1
                 && now.saturating_sub(st.last_win_probe_sent_ms) >= st.probe_delay_ms
             {
@@ -1451,7 +1473,8 @@ impl MuxWorker {
                         guard.current_rwnd_segs(st.ooo_bytes),
                     )
                 };
-                if has_pending_tx {
+                let blocked = window_closed && has_pending_tx;
+                if blocked {
                     // An unchanged zero window acknowledges no more bytes.
                     // Bound retained writes even if every probe gets a reply.
                     let since = *st.stalled_since.get_or_insert(now);
@@ -1459,6 +1482,8 @@ impl MuxWorker {
                         timed_out_keys.push(key);
                         continue;
                     }
+                }
+                if blocked || st.confirm_peer {
                     st.last_win_probe_sent_ms = now;
                     st.probe_delay_ms = (st.probe_delay_ms * 2).min(MAX_RTO_MS);
                     self.immediate_ctrl.push((
@@ -1810,6 +1835,248 @@ mod tests {
         } else {
             (dir_2, pk_2, dir_1, pk_1)
         }
+    }
+
+    fn pinned_peer(
+        dir: &std::path::Path,
+        remote: crate::PublicKey,
+        addr: Option<std::net::SocketAddr>,
+    ) -> MeshServiceConfig {
+        let mut config = MeshServiceConfig::new(dir, "127.0.0.1:0".parse().unwrap());
+        config.auto_connect = addr.is_some();
+        config.peers.push(PeerConfig {
+            public_key: remote,
+            direct_addr: addr,
+            name: None,
+        });
+        config
+    }
+
+    #[tokio::test]
+    async fn expired_session_resets_idle_stream_before_same_peer_reconnects() {
+        restart_peer(None).await;
+    }
+
+    #[tokio::test]
+    async fn graceful_close_allows_immediate_stream_id_reuse() {
+        restart_peer(Some(0)).await;
+    }
+
+    async fn restart_peer(peer_code: Option<u8>) {
+        use crate::service::PeerEvent;
+
+        let (dir_a, pk_a, dir_b, pk_b) = make_ordered_pair_dirs("restart");
+        let b = pinned_peer(&dir_b, pk_a, None);
+        let (server, events, mut changes, task) = MeshService::start_observed(b).await.unwrap();
+        let server_id = server.local_node_id();
+        let (mux, _raw) = MeshStreamMux::new(server.clone(), events);
+        let mut listener = mux.listen(PORT_NORMFS).await.unwrap();
+
+        let client = pinned_peer(&dir_a, pk_b, Some(server.local_addr()));
+        let dial = async || {
+            let (mut handle, events, task) = MeshService::start(client.clone()).await.unwrap();
+            // Exercise a peer that always restarts its counter at one.
+            handle.stream_seed = 0;
+            let (mux, _raw) = MeshStreamMux::new(handle.clone(), events);
+            let stream = mux.connect(server_id, PORT_NORMFS).await.unwrap();
+            (handle, mux, stream, task)
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (first, old_mux, mut outgoing, old_task) = dial().await;
+            let (id, mut old) = listener.accept().await.unwrap();
+            assert_eq!(id, first.local_node_id());
+            assert!(matches!(changes.recv().await, Some(PeerEvent::Active(_))));
+
+            let expected = if let Some(code) = peer_code {
+                // Both FINs are acknowledged. A late segment could normally
+                // still find a tombstone until its 15-second timeout.
+                tokio::try_join!(outgoing.shutdown(), old.shutdown()).unwrap();
+                first.close_peer(server_id, code).await.unwrap();
+                first.shutdown().await;
+                old_task.await.unwrap();
+                io::ErrorKind::UnexpectedEof
+            } else {
+                // Disappear with no FIN, CLOSE or unacknowledged writes.
+                old_task.abort();
+                assert!(old_task.await.unwrap_err().is_cancelled());
+                server.clock().advance_by_ms(181_000);
+                io::ErrorKind::ConnectionReset
+            };
+            old_mux.shutdown().await;
+            let error = tokio::time::timeout(Duration::from_secs(2), old.read_u8())
+                .await
+                .expect("session ended without waking the idle reader")
+                .unwrap_err();
+            assert_eq!(error.kind(), expected);
+            assert_eq!(
+                changes.recv().await,
+                Some(PeerEvent::Closed {
+                    peer_id: id,
+                    peer_code
+                })
+            );
+            assert!(!server.peer_status(id).await.unwrap().connected);
+
+            // Restart with the same keys and allow the new process to reuse a stream ID.
+            let (second, new_mux, mut fresh, new_task) = dial().await;
+            assert_eq!(second.local_node_id(), id);
+            assert_eq!(fresh.stream_id(), old.stream_id());
+            let (peer, mut incoming) = listener.accept().await.unwrap();
+            assert_eq!(peer, id);
+            assert!(matches!(changes.recv().await, Some(PeerEvent::Active(_))));
+            fresh.write_all(b"new").await.unwrap();
+            let mut data = [0; 3];
+            incoming.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"new");
+            assert_eq!(old.read_u8().await.unwrap_err().kind(), expected);
+            new_mux.shutdown().await;
+            second.shutdown().await;
+            new_task.await.unwrap();
+        })
+        .await
+        .expect("same-identity reconnect stalled");
+
+        mux.shutdown().await;
+        server.shutdown().await;
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[tokio::test]
+    async fn restarted_initiator_resets_old_stream_before_expiry() {
+        fast_restart(make_ordered_pair_dirs("fast_restart_a")).await;
+    }
+
+    #[tokio::test]
+    async fn restarted_responder_resets_old_stream_before_expiry() {
+        let (dir_a, pk_a, dir_b, pk_b) = make_ordered_pair_dirs("fast_restart_b");
+        fast_restart((dir_b, pk_b, dir_a, pk_a)).await;
+    }
+
+    /// The client restarts while the server still holds its session.
+    async fn fast_restart(
+        (dir_a, pk_a, dir_b, pk_b): (
+            std::path::PathBuf,
+            crate::PublicKey,
+            std::path::PathBuf,
+            crate::PublicKey,
+        ),
+    ) {
+        // Keep the client's address so that the server can dial in its role too.
+        let client_addr = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let server_config = pinned_peer(&dir_b, pk_a, Some(client_addr));
+        let (b, events, b_job) = MeshService::start(server_config).await.unwrap();
+        let (server, mut raw) = MeshStreamMux::new(b.clone(), events);
+        let mut listener = server.listen(PORT_NORMFS).await.unwrap();
+        let mut config = pinned_peer(&dir_a, pk_b, Some(b.local_addr()));
+        config.listen_addr = client_addr;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (a, events, job) = MeshService::start(config.clone()).await.unwrap();
+            let (mux, _) = MeshStreamMux::new(a, events);
+            let mut first = mux.connect(b.local_node_id(), PORT_NORMFS).await.unwrap();
+            let (_, mut old) = listener.accept().await.unwrap();
+            assert!(matches!(
+                raw.recv().await,
+                Some(MeshEvent::PeerConnected { .. })
+            ));
+            first.write_all(b"a").await.unwrap();
+            assert_eq!(old.read_u8().await.unwrap(), b'a');
+            first.flush().await.unwrap();
+            job.abort();
+            assert!(job.await.unwrap_err().is_cancelled());
+            mux.shutdown().await;
+            let (a, events, job) = MeshService::start(config).await.unwrap();
+            let (mux, _) = MeshStreamMux::new(a.clone(), events);
+            if b.local_node_id().as_bytes() < a.local_node_id().as_bytes() {
+                // Only this side can start a handshake. Do not wait for its
+                // next scheduled rekey.
+                b.rekey_peer(a.local_node_id()).await.unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(3), raw.recv())
+                .await
+                .expect("fresh session not connected")
+                .unwrap();
+            let mut stream = tokio::time::timeout(
+                Duration::from_secs(4),
+                mux.connect(b.local_node_id(), PORT_NORMFS),
+            )
+            .await
+            .expect("new stream did not open")
+            .unwrap();
+            let (_, mut fresh) = listener.accept().await.unwrap();
+            stream.write_all(b"b").await.unwrap();
+            assert_eq!(fresh.read_u8().await.unwrap(), b'b');
+            assert_eq!(
+                old.read_u8().await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+            mux.shutdown().await;
+            a.shutdown().await;
+            job.await.unwrap();
+        })
+        .await
+        .expect("immediate restart stalled");
+        server.shutdown().await;
+        b.shutdown().await;
+        b_job.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[tokio::test]
+    async fn rekey_preserves_stream_until_local_and_remote_close() {
+        let (dir_a, pk_a, dir_b, pk_b) = make_ordered_pair_dirs("rekey_close");
+        let b = pinned_peer(&dir_b, pk_a, None);
+        let (h_b, ev_b, j_b) = MeshService::start(b).await.unwrap();
+        let (mux_b, mut raw_b) = MeshStreamMux::new(h_b.clone(), ev_b);
+        let mut listener = mux_b.listen(PORT_NORMFS).await.unwrap();
+        let a = pinned_peer(&dir_a, pk_b, Some(h_b.local_addr()));
+        let (h_a, ev_a, j_a) = MeshService::start(a).await.unwrap();
+        let (mux_a, _raw_a) = MeshStreamMux::new(h_a.clone(), ev_a);
+        let id_b = h_b.local_node_id();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let mut writer = mux_a.connect(id_b, PORT_NORMFS).await.unwrap();
+            let (_, mut reader) = listener.accept().await.unwrap();
+            assert!(matches!(
+                raw_b.recv().await,
+                Some(MeshEvent::PeerConnected { .. })
+            ));
+            writer.write_u8(1).await.unwrap();
+            assert_eq!(reader.read_u8().await.unwrap(), 1);
+            h_a.rekey_peer(id_b).await.unwrap();
+            assert!(matches!(
+                raw_b.recv().await,
+                Some(MeshEvent::PeerConnected { .. })
+            ));
+            writer.write_u8(2).await.unwrap();
+            assert_eq!(reader.read_u8().await.unwrap(), 2);
+
+            writer.flush().await.unwrap();
+            h_a.close_peer(id_b, 7).await.unwrap();
+            assert_eq!(
+                reader.read_u8().await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+            let local = tokio::time::timeout(Duration::from_secs(2), writer.read_u8())
+                .await
+                .expect("local close left a stream open");
+            assert_eq!(local.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        })
+        .await
+        .expect("stream stopped working during rekey");
+        mux_a.shutdown().await;
+        mux_b.shutdown().await;
+        h_a.shutdown().await;
+        h_b.shutdown().await;
+        j_a.await.unwrap();
+        j_b.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 
     #[tokio::test]

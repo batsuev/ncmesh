@@ -11,14 +11,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 
 [workspace.dependencies]
-ncmesh = { version = "0.1.1", path = "src/shared/mesh" }
-mesh-relay = { version = "0.1.1", path = "src/bin/mesh-relay" }
+ncmesh = { version = "0.1.2", path = "src/shared/mesh" }
+mesh-relay = { version = "0.1.2", path = "src/bin/mesh-relay" }
 # Keep the standalone C Makefile in sync with this release.
 aws-lc-sys = "=0.47.0"
 bytes = "1.12.2"

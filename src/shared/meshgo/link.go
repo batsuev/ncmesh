@@ -40,7 +40,10 @@ func (e *Endpoint) tick(p *peer, now time.Time) {
 		p.old = nil
 	}
 	if p.current != nil && !p.current.valid() {
-		e.disconnect(p, 0)
+		e.lose(p)
+	}
+	if p.current != nil {
+		e.checkAlive(p, now)
 	}
 	if p.hs != nil {
 		if now.Sub(p.hs.started) > 12*time.Second {
@@ -75,8 +78,7 @@ func (e *Endpoint) tick(p *peer, now time.Time) {
 	}
 	e.measure(p, now)
 	dead := now.Sub(p.lastHeard) > e.timers.DirectDeadTimeout
-	pingInterval := min(e.timers.DirectKeepaliveInterval, e.timers.DirectDeadTimeout/2)
-	if now.Sub(p.lastPing) > pingInterval {
+	if now.Sub(p.lastPing) > e.timers.pingInterval() {
 		p.lastPing = now
 		if p.primary.addr.IsValid() {
 			e.challenge(p, p.primary)
@@ -102,6 +104,41 @@ func (e *Endpoint) tick(p *peer, now time.Time) {
 			}
 		}
 	}
+}
+
+func (p *peer) alive() {
+	p.lastAlive = time.Now()
+	p.unanswered = 0
+}
+
+// checkAlive pings a silent peer and ends its session if nothing answers.
+// Measure from the first unanswered ping. After a suspend the clock can jump,
+// and the peer still needs a chance to answer.
+func (e *Endpoint) checkAlive(p *peer, now time.Time) {
+	if now.Sub(p.lastAlive) < e.timers.pingInterval() {
+		return
+	}
+	if p.unanswered >= e.timers.minPings() && now.Sub(p.firstUnanswered) >= e.timers.unansweredTimeout() {
+		e.transmit(p.primary, p.current.seal(w.RecordType_RECORD_CLOSE, []byte{0}))
+		e.lose(p)
+		return
+	}
+	if p.unanswered > 0 && now.Sub(p.lastRetry) < e.timers.pingRetry() {
+		return
+	}
+	if p.unanswered == 0 {
+		p.firstUnanswered = now
+	}
+	p.unanswered++
+	p.lastRetry = now
+	e.hints(p, true)
+}
+
+// lose ends a session that the application did not close. Keep redialing.
+func (e *Endpoint) lose(p *peer) {
+	auto := p.auto
+	e.disconnect(p, 0)
+	p.auto = auto
 }
 
 func reportedHops(f *w.Forward) []RelayHop {
@@ -146,11 +183,18 @@ func (e *Endpoint) activate(p *peer, r route, report *w.Forward) {
 	p.primary = r
 	p.trace = reportedHops(report)
 	p.lastHeard = time.Now()
+	p.alive()
 	p.addRoute(r, time.Now().Add(30*time.Second))
 	p.rtt = make(map[route]time.Duration)
 	p.challenges = make(map[route]challenge)
 	if fresh {
 		e.emit(p, PeerConnected, nil, 0)
+	} else {
+		for _, s := range p.streams {
+			s.confirmPeer = true
+			s.lastProbe = time.Time{}
+			s.probeDelay = 0
+		}
 	}
 	e.signal()
 }
@@ -181,6 +225,9 @@ func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte, report *w.For
 			}
 			if s == p.old && time.Now().After(p.grace) {
 				return
+			}
+			if s == p.current {
+				p.alive()
 			}
 			// An alternate's trace must not replace the active circuit's.
 			if s == p.current && r == p.primary && report != nil {

@@ -17,7 +17,7 @@ use crate::chunk::{
     DEFAULT_REASSEMBLY_SLOTS, MAX_MESSAGE_SIZE, MessageReassembler, record_wire_meta,
 };
 use crate::introduction::{self, Contact, Sealed};
-use crate::settings::{self, TcpRelay};
+use crate::settings::{self, Liveness, TcpRelay};
 use crate::store::DurableStore;
 use crate::{
     CircuitId, DEFAULT_VERIFY_HORIZON, ENROLL_HELLO_SIZE, EncodedPath, EnrollCookieBox,
@@ -117,10 +117,10 @@ pub enum MeshEvent {
         /// record. Retired sessions can deliver data but cannot update flow control.
         record_order: Option<(u64, u64)>,
     },
-    PeerClosed {
-        peer_id: NodeId,
-        reason: u8,
-    },
+    /// The peer's stream namespace ended. The reason is zero on local
+    /// close, when the peer stops answering, or on hard expiry. Use PeerEvent::Closed to distinguish a received
+    /// CLOSE with code zero from a local end of session.
+    PeerClosed { peer_id: NodeId, reason: u8 },
 }
 
 /// Lifecycle events that did not fit in the event queue. Each peer keeps its
@@ -221,10 +221,14 @@ pub struct MeshServiceConfig {
     pub tick_interval: Duration,
     pub discovery_fast_interval: Duration,
     pub discovery_keepalive_interval: Duration,
-    /// Idle duration on a Direct UDP path before sending a `PATH_CHALLENGE` NAT keepalive.
+    /// Silence on a direct or relayed path before pinging the peer.
     pub direct_keepalive_interval: Duration,
-    /// Unanswered keepaliveprobe window on Direct UDP before seamless fallback to best relay.
+    /// Further silence before trying another relay while the session stays open.
     pub direct_dead_timeout: Duration,
+    /// Total silence before ending the session and resetting its streams.
+    /// Pings must go unanswered for the part of this window after the
+    /// keepalive interval, and for at least half of it.
+    pub peer_timeout: Duration,
     /// Periodic background upgrade re-probing interval while on a relay (`RS-3` / `RS-4`).
     pub upgrade_retry_interval: Duration,
 }
@@ -284,8 +288,9 @@ impl MeshServiceConfig {
             tick_interval: Duration::from_millis(50),
             discovery_fast_interval: Duration::from_millis(400),
             discovery_keepalive_interval: Duration::from_secs(10),
-            direct_keepalive_interval: Duration::from_secs(15),
-            direct_dead_timeout: Duration::from_millis(4_500),
+            direct_keepalive_interval: Liveness::keepalive(),
+            direct_dead_timeout: Liveness::failover(),
+            peer_timeout: Liveness::peer_timeout(),
             upgrade_retry_interval: Duration::from_secs(30),
         }
     }
@@ -341,6 +346,7 @@ enum Command {
 
 #[derive(Clone)]
 pub struct MeshHandle {
+    pub(super) stream_seed: u64,
     local_addr: SocketAddr,
     local_pk: PublicKey,
     local_id: NodeId,
@@ -740,6 +746,9 @@ struct PeerRuntime {
     last_inbound_ms: u64,
     last_keepalive_probe_ms: u64,
     keepalive_unanswered: u32,
+    /// First ping since the peer was last heard.
+    unanswered_since_ms: Option<u64>,
+    last_failover_ms: u64,
     last_hints_sent_ms: u64,
     last_hints_update_ms: u64,
     redial_after_ms: u64,
@@ -747,6 +756,29 @@ struct PeerRuntime {
 }
 
 impl PeerRuntime {
+    fn heard(&mut self, now: u64) {
+        self.last_inbound_ms = now;
+        self.keepalive_unanswered = 0;
+        self.unanswered_since_ms = None;
+        self.last_failover_ms = 0;
+    }
+
+    fn pinged(&mut self, now: u64) {
+        self.last_keepalive_probe_ms = now;
+        self.keepalive_unanswered = self.keepalive_unanswered.saturating_add(1);
+        self.unanswered_since_ms.get_or_insert(now);
+    }
+
+    /// Measure from the first unanswered ping. After a suspend the clock can
+    /// jump, and the peer still needs a chance to answer.
+    fn timed_out(&self, keepalive_ms: u64, timeout_ms: u64, now: u64) -> bool {
+        let window = timeout_ms.saturating_sub(keepalive_ms).max(timeout_ms / 2);
+        self.keepalive_unanswered >= Liveness::min_pings()
+            && self
+                .unanswered_since_ms
+                .is_some_and(|since| now.saturating_sub(since) >= window)
+    }
+
     fn session_closed(&mut self, now: u64) {
         self.reassembler.clear();
         self.pending_attempt_relay = None;
@@ -1540,6 +1572,8 @@ impl MeshService {
                 last_inbound_ms: now_init,
                 last_keepalive_probe_ms: 0,
                 keepalive_unanswered: 0,
+                unanswered_since_ms: None,
+                last_failover_ms: 0,
                 last_hints_sent_ms: 0,
                 last_hints_update_ms: 0,
                 redial_after_ms: 0,
@@ -1617,6 +1651,8 @@ impl MeshService {
                     last_inbound_ms: now_init,
                     last_keepalive_probe_ms: 0,
                     keepalive_unanswered: 0,
+                    unanswered_since_ms: None,
+                    last_failover_ms: 0,
                     last_hints_sent_ms: 0,
                     last_hints_update_ms: 0,
                     redial_after_ms: 0,
@@ -1634,7 +1670,12 @@ impl MeshService {
 
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (event_tx, event_rx) = mpsc::channel(512);
+        // A restart can reconnect before the remote session expires. Avoid
+        // allocating IDs that still belong to its streams from our last run.
+        let mut stream_seed = [0; 8];
+        random_bytes(&mut stream_seed).map_err(|e| io::Error::other(e.to_string()))?;
         let handle = MeshHandle {
+            stream_seed: u64::from_ne_bytes(stream_seed),
             local_addr,
             local_pk,
             local_id,
@@ -2222,6 +2263,25 @@ impl MeshService {
         self.observe(PeerEvent::Closed { peer_id, peer_code });
     }
 
+    fn end_session(&mut self, idx: usize, now: u64, peer_code: Option<u8>) {
+        let peer_id = self.peers[idx].peer_id;
+        self.peers[idx].session_closed(now);
+        self.observe_close(peer_id, peer_code);
+        self.emit_event(MeshEvent::PeerClosed {
+            peer_id,
+            reason: peer_code.unwrap_or_default(),
+        });
+    }
+
+    async fn close_session(&mut self, idx: usize, reason: u8, now: u64) -> Result<(), MeshError> {
+        let route = self.hub.route(idx)?.ok_or(MeshError::Rejected)?;
+        let mut out = [0u8; UDP_CAP];
+        let n = self.hub.close(idx, reason, &mut out, now)?;
+        self.end_session(idx, now, None);
+        self.send_on_path(&out[..n], &route).await;
+        Ok(())
+    }
+
     /// Never blocks packet intake. A full queue drops messages. Lifecycle
     /// events wait, and later messages are dropped until they are delivered, so
     /// no message can overtake the session boundary before it.
@@ -2631,6 +2691,8 @@ impl MeshService {
             last_inbound_ms: now,
             last_keepalive_probe_ms: 0,
             keepalive_unanswered: 0,
+            unanswered_since_ms: None,
+            last_failover_ms: 0,
             last_hints_sent_ms: 0,
             last_hints_update_ms: 0,
             redial_after_ms: 0,
@@ -3161,6 +3223,8 @@ impl MeshService {
         let keepalive_ms =
             u64::try_from(self.config.direct_keepalive_interval.as_millis()).unwrap_or(15_000);
         let dead_ms = u64::try_from(self.config.direct_dead_timeout.as_millis()).unwrap_or(4_500);
+        let peer_timeout_ms =
+            u64::try_from(self.config.peer_timeout.as_millis()).unwrap_or(u64::MAX);
         let retry_upgrade_ms =
             u64::try_from(self.config.upgrade_retry_interval.as_millis()).unwrap_or(30_000);
 
@@ -3229,6 +3293,11 @@ impl MeshService {
             if !connected {
                 continue;
             }
+            if self.peers[idx].timed_out(keepalive_ms, peer_timeout_ms, now) {
+                info!("mesh peer {} stopped responding", self.peers[idx].name);
+                self.close_session(idx, 0, now).await.ok();
+                continue;
+            }
 
             let supports_rtt = self.peers[idx].measurements.supported;
             if supports_rtt == Some(true) {
@@ -3240,12 +3309,15 @@ impl MeshService {
                     // Note: `mesh_link_probe_path` intentionally rejects probing the *current*
                     // `active_path`, so active-path keepalive sends an AEAD-authenticated
                     // `Hints(ping=true)` DATA control frame expecting a `ping=false` pong.
-                    let probe_spacing_ms = (dead_ms / 3).clamp(100, 1_500);
+                    let probe_spacing_ms = Liveness::retry_ms();
                     let probe_ready = self.peers[idx].last_keepalive_probe_ms == 0
                         || now.saturating_sub(self.peers[idx].last_keepalive_probe_ms)
                             >= probe_spacing_ms;
                     let idle_ms = now.saturating_sub(self.peers[idx].last_inbound_ms);
-                    if probe_ready
+                    let failover_ready = self.peers[idx].last_failover_ms == 0
+                        || now.saturating_sub(self.peers[idx].last_failover_ms)
+                            >= Liveness::failover_retry_ms();
+                    if failover_ready
                         && idle_ms >= keepalive_ms.saturating_add(dead_ms)
                         && self.peers[idx].keepalive_unanswered >= 2
                         && let Some((best_r, best_cid, _)) =
@@ -3257,14 +3329,12 @@ impl MeshService {
                         )
                         && self.hub.probe_path(idx, &relay_path, now).is_ok()
                     {
-                        self.peers[idx].last_keepalive_probe_ms = now;
+                        self.peers[idx].last_failover_ms = now;
                     } else if probe_ready
                         && idle_ms >= keepalive_ms
                         && self.send_endpoint_hints_with_ping(idx, true, now).await
                     {
-                        self.peers[idx].last_keepalive_probe_ms = now;
-                        self.peers[idx].keepalive_unanswered =
-                            self.peers[idx].keepalive_unanswered.saturating_add(1);
+                        self.peers[idx].pinged(now);
                     }
                 }
                 Some(TransportKind::Relayed { .. } | TransportKind::RelayedTcp { .. }) => {
@@ -3288,12 +3358,15 @@ impl MeshService {
                     let active_rel = self.active_relay_endpoint(idx);
 
                     // 0. Active relay health monitor + disjoint warm-standby failover (Valve SDR model).
-                    let probe_spacing_ms = (dead_ms / 3).clamp(100, 1_500);
+                    let probe_spacing_ms = Liveness::retry_ms();
                     let probe_ready = self.peers[idx].last_keepalive_probe_ms == 0
                         || now.saturating_sub(self.peers[idx].last_keepalive_probe_ms)
                             >= probe_spacing_ms;
                     let idle_ms = now.saturating_sub(self.peers[idx].last_inbound_ms);
-                    if probe_ready
+                    let failover_ready = self.peers[idx].last_failover_ms == 0
+                        || now.saturating_sub(self.peers[idx].last_failover_ms)
+                            >= Liveness::failover_retry_ms();
+                    if failover_ready
                         && idle_ms >= keepalive_ms.saturating_add(dead_ms)
                         && self.peers[idx].keepalive_unanswered >= 2
                         && let Some((standby_r, standby_cid, _)) =
@@ -3313,15 +3386,13 @@ impl MeshService {
                         {
                             dead_cand.failures = dead_cand.failures.saturating_add(1);
                         }
-                        self.peers[idx].last_keepalive_probe_ms = now;
+                        self.peers[idx].last_failover_ms = now;
                         continue;
                     } else if probe_ready
                         && idle_ms >= keepalive_ms
                         && self.send_endpoint_hints_with_ping(idx, true, now).await
                     {
-                        self.peers[idx].last_keepalive_probe_ms = now;
-                        self.peers[idx].keepalive_unanswered =
-                            self.peers[idx].keepalive_unanswered.saturating_add(1);
+                        self.peers[idx].pinged(now);
                     }
 
                     // Reachability alone is insufficient to displace a healthy
@@ -3341,8 +3412,14 @@ impl MeshService {
     async fn poll_all_peers(&mut self, now: u64) {
         let mut tx_buf = [0u8; UDP_CAP];
         for idx in 0..self.peers.len() {
+            // Polling can expire the current session even when there is no
+            // packet to send. A successful rekey keeps a current session.
+            let connected = self.hub.link_is_connected(idx).unwrap_or(false);
             while let Ok(Some((n, tx_path))) = self.hub.poll_to(idx, &mut tx_buf, now) {
                 self.send_on_path(&tx_buf[..n], &tx_path).await;
+            }
+            if connected && !self.hub.link_is_connected(idx).unwrap_or(false) {
+                self.end_session(idx, now, None);
             }
         }
     }
@@ -3641,8 +3718,13 @@ impl MeshService {
             }
 
             if outcome.on_current_session {
-                self.peers[idx].last_inbound_ms = now;
-                self.peers[idx].keepalive_unanswered = 0;
+                if self.peers[idx].last_failover_ms != 0 {
+                    // Only one path probe can run. Replace the failover guess
+                    // with the path the peer just used. This is a no-op if
+                    // that path is already active.
+                    let _ = self.hub.probe_path(idx, in_path, now);
+                }
+                self.peers[idx].heard(now);
 
                 if self.config.auto_upgrade_direct
                     && self.hub.link_is_connected(idx).unwrap_or(false)
@@ -3856,16 +3938,11 @@ impl MeshService {
                     }
                 }
                 LinkEvent::Closed(reason) => {
-                    self.peers[idx].session_closed(now);
                     info!(
                         "mesh peer {} closed session (reason={reason})",
                         self.peers[idx].name
                     );
-                    self.observe_close(pid, Some(reason));
-                    self.emit_event(MeshEvent::PeerClosed {
-                        peer_id: pid,
-                        reason,
-                    });
+                    self.end_session(idx, now, Some(reason));
                 }
             }
         }
@@ -3953,13 +4030,7 @@ impl MeshService {
                         .peer_by_id
                         .get(&peer_id)
                         .ok_or(MeshError::InvalidArgument("unknown peer_id"))?;
-                    let route = self.hub.route(idx)?.ok_or(MeshError::Rejected)?;
-                    let mut out = [0u8; UDP_CAP];
-                    let n = self.hub.close(idx, reason, &mut out, now)?;
-                    self.peers[idx].session_closed(now);
-                    self.send_on_path(&out[..n], &route).await;
-                    self.observe_close(peer_id, None);
-                    Ok(())
+                    self.close_session(idx, reason, now).await
                 }
                 .await;
                 let _ = resp.send(res);

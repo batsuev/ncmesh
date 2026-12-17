@@ -9,6 +9,9 @@ import (
 type Timers struct {
 	TickInterval, DiscoveryFastInterval, DiscoveryKeepaliveInterval  time.Duration
 	DirectKeepaliveInterval, DirectDeadTimeout, UpgradeRetryInterval time.Duration
+	// PeerTimeout ends a session, and its streams, after this much silence.
+	// Pings must go unanswered for at least half of it.
+	PeerTimeout time.Duration
 }
 
 func (t *Timers) defaults() error {
@@ -16,8 +19,9 @@ func (t *Timers) defaults() error {
 		&t.TickInterval:               20 * time.Millisecond,
 		&t.DiscoveryFastInterval:      400 * time.Millisecond,
 		&t.DiscoveryKeepaliveInterval: 10 * time.Second,
-		&t.DirectKeepaliveInterval:    15 * time.Second,
-		&t.DirectDeadTimeout:          4500 * time.Millisecond,
+		&t.DirectKeepaliveInterval:    2 * time.Second,
+		&t.DirectDeadTimeout:          3 * time.Second,
+		&t.PeerTimeout:                5 * time.Second,
 		&t.UpgradeRetryInterval:       30 * time.Second,
 	} {
 		if *field < 0 {
@@ -40,6 +44,16 @@ func (Timers) tcpReconnectDelay() time.Duration { return 200 * time.Millisecond 
 func (Timers) tcpQueueSize() int                { return 64 }
 func (t Timers) tcpReadTimeout() time.Duration {
 	return min(t.DiscoveryKeepaliveInterval, 42*time.Second) + 3*time.Second
+}
+
+// Peer pings mirror the Rust Liveness settings.
+func (t Timers) pingInterval() time.Duration {
+	return min(t.DirectKeepaliveInterval, t.DirectDeadTimeout/2)
+}
+func (Timers) pingRetry() time.Duration { return 250 * time.Millisecond }
+func (Timers) minPings() int            { return 3 }
+func (t Timers) unansweredTimeout() time.Duration {
+	return max(t.PeerTimeout-t.pingInterval(), t.PeerTimeout/2)
 }
 
 func (Timers) udpRetryDelay() time.Duration          { return 100 * time.Millisecond }

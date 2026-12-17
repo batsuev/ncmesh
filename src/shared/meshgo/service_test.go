@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -201,6 +202,18 @@ func TestMessageRekeyAndClose(t *testing.T) {
 		if _, err = io.ReadFull(d, data[:1]); err != nil || data[0] != 'X' {
 			t.Fatal("stream after rekey", err)
 		}
+		// Both ends stop probing once the peer confirms the stream.
+		waitFor(t, ctx, func() bool {
+			for _, s := range []*Conn{c.(*Conn), d.(*Conn)} {
+				s.e.mu.Lock()
+				confirmed := !s.confirmPeer && s.err == nil
+				s.e.mu.Unlock()
+				if !confirmed {
+					return false
+				}
+			}
+			return true
+		})
 	}
 	if err = b.ClosePeer(a.ID(), 7); err != nil {
 		t.Fatal(err)
@@ -210,6 +223,147 @@ func TestMessageRekeyAndClose(t *testing.T) {
 	}
 	if _, err = c.Read(data); !errors.Is(err, ErrDisconnected) {
 		t.Fatalf("read after peer close: %v", err)
+	}
+
+	// A Rust client restarts its stream counter when it restarts its mux.
+	// Reuse the same ID before the old session's final ACK cache would expire.
+	a.mu.Lock()
+	a.peers[b.ID()].nextID = c.(*Conn).id
+	a.mu.Unlock()
+	fresh, err := a.Dial(ctx, b.Address(), 77, b.LocalAddr().String())
+	if err != nil {
+		t.Fatal("reusing stream ID after close:", err)
+	}
+	defer fresh.Close()
+	incoming, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer incoming.Close()
+	incoming.SetDeadline(until)
+	if _, err := fresh.Write([]byte("next")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(incoming, data[:4]); err != nil || string(data[:4]) != "next" {
+		t.Fatal("replacement stream", err)
+	}
+}
+
+// The client restarts while the server still holds its session. The server's
+// idle stream must fail without waiting for the session to expire.
+func TestRestartBeforeExpiry(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		defer cancel()
+		dir := t.TempDir()
+		a, b := testPeer(t, Config{StateDir: dir}), testPeer(t, Config{})
+		for initiator(a.ID(), b.ID()) != first {
+			b.Close()
+			b = testPeer(t, Config{})
+		}
+		l, err := b.Listen(77)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		context.AfterFunc(ctx, func() { l.Close() })
+		until, _ := ctx.Deadline()
+		open := func(a *Endpoint) net.Conn {
+			t.Helper()
+			c, err := a.Dial(ctx, testShare(t, b), 77, b.LocalAddr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := l.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.SetDeadline(until)
+			if _, err := c.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(d, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+		old := open(a)
+		listen := a.LocalAddr().String()
+		// Exit without sending a close.
+		a.mu.Lock()
+		a.peers[b.ID()].current = nil
+		a.mu.Unlock()
+		a.Close()
+
+		a = testPeer(t, Config{StateDir: dir, Listen: listen})
+		if !first {
+			// Only the server can start a handshake in this role.
+			if err := b.RekeyPeer(a.ID()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fresh := open(a)
+		if _, err := old.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("stream of the old process: %v", err)
+		}
+		fresh.SetReadDeadline(time.Now())
+		if _, err := fresh.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("new stream: %v", err)
+		}
+	}
+}
+
+// An idle peer stays connected because it answers pings. A silent one loses
+// its session and streams long before the session would expire.
+func TestSilentPeerTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	a, b := testPeer(t, Config{}), testPeer(t, Config{})
+	l, err := b.Listen(77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	context.AfterFunc(ctx, func() { l.Close() })
+	if _, err := a.Dial(ctx, testShare(t, b), 77, b.LocalAddr().String()); err != nil {
+		t.Fatal(err)
+	}
+	d, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Look silent for a minute, as after a suspend. The peer still answers.
+	b.mu.Lock()
+	p := b.peers[a.ID()]
+	sid := p.current.sid
+	p.lastAlive = time.Now().Add(-time.Minute)
+	b.mu.Unlock()
+	d.SetReadDeadline(time.Now().Add(b.timers.PeerTimeout + time.Second))
+	if _, err := d.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("idle stream: %v", err)
+	}
+	b.mu.Lock()
+	same := p.current != nil && bytes.Equal(p.current.sid, sid)
+	b.mu.Unlock()
+	if !same {
+		t.Fatal("idle peer lost its session")
+	}
+	// Exit without sending a close.
+	a.mu.Lock()
+	a.peers[b.ID()].current = nil
+	a.mu.Unlock()
+	a.Close()
+	start := time.Now()
+	d.SetReadDeadline(time.Time{})
+	context.AfterFunc(ctx, func() { d.SetReadDeadline(time.Now()) })
+	if _, err := d.Read(make([]byte, 1)); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("stream of a silent peer: %v", err)
+	}
+	if took := time.Since(start); took > b.timers.PeerTimeout+time.Second {
+		t.Fatalf("noticed a silent peer after %v", took)
+	}
+	if event(t, ctx, b, PeerClosed).Peer.ID != a.ID() {
+		t.Fatal("close event")
 	}
 }
 

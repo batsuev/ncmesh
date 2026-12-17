@@ -41,6 +41,8 @@ import ncmesh "github.com/norma-core/ncmesh/src/shared/meshgo"
   `PeerStatus(id)` or `AllStatuses()` to inspect current paths and RTTs.
   `RekeyPeer(id)` starts a replacement handshake. `ClosePeer(id, reason)`
   sends an authenticated one-byte reason and closes the peer's streams.
+  Streams survive a rekey. If the peer restarted instead, its old streams
+  fail once the replacement session is up.
 
 ## Admission and persistence
 
@@ -88,6 +90,11 @@ available. [Path selection](../mesh/README.md#path-selection)
 prices each percentage point of smoothed probe loss at 5 ms. A healthy path
 changes only after two better paired scores and a return-path challenge.
 Timers are configurable through `Config.Timers`.
+
+A silent peer is pinged on direct and relayed paths. After 5 seconds without
+an answer its session ends, `PeerClosed` is delivered and its streams return
+`ErrDisconnected`. Set `Timers.PeerTimeout` to change the limit. Peers with
+automatic connection enabled are redialed.
 
 ## Interoperability checks
 

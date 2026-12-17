@@ -152,6 +152,7 @@ type Conn struct {
 	lastProgress                             time.Time
 	writers                                  int
 	probeDelay                               time.Duration
+	confirmPeer                              bool // probe until the peer answers on a replacement session
 	e                                        *Endpoint
 	p                                        *peer
 	id                                       uint64
@@ -420,6 +421,12 @@ func (s *Conn) send(flags, seq uint32, data []byte) {
 	s.e.sendSegment(s.p, &w.Stream{StreamId: s.id, Flags: flags, Sequence: seq, AckNext: s.recvNext, Sack: sack, Window: s.window(), Payload: data})
 }
 
+func (s *Conn) sendProbe(now time.Time) {
+	s.send(probe|ack, s.sendNext, nil)
+	s.lastProbe = now
+	s.probeDelay = min(s.e.timers.maxWindowProbeInterval(), max(s.e.timers.windowProbeInterval(), 2*s.probeDelay))
+}
+
 func (s *Conn) tick(now time.Time) {
 	if !s.open {
 		if now.Sub(s.openTime) > 12*time.Second {
@@ -433,6 +440,11 @@ func (s *Conn) tick(now time.Time) {
 		s.abort(net.ErrClosed, true)
 		return
 	}
+	// An ACK keeps the stream after a rekey. A restarted peer does not know
+	// the stream and replies with RST.
+	if s.confirmPeer && now.Sub(s.lastProbe) >= s.probeDelay {
+		s.sendProbe(now)
+	}
 	if len(s.sent) == 0 && s.writers == 0 {
 		return
 	}
@@ -444,9 +456,7 @@ func (s *Conn) tick(now time.Time) {
 		if now.Sub(s.lastProbe) < s.probeDelay {
 			return
 		}
-		s.send(probe|ack, s.sendNext, nil)
-		s.lastProbe = now
-		s.probeDelay = min(s.e.timers.maxWindowProbeInterval(), max(s.e.timers.windowProbeInterval(), 2*s.probeDelay))
+		s.sendProbe(now)
 		return
 	}
 	timedOut := false
@@ -572,6 +582,9 @@ func (e *Endpoint) receiveSegment(p *peer, v *w.Stream, source *session, number 
 			s.listener.pending = append(s.listener.pending, s)
 			e.signal()
 		}
+	}
+	if source == p.current {
+		s.confirmPeer = false
 	}
 	s.acknowledge(v, source, number)
 	if v.Flags == ack|probe {

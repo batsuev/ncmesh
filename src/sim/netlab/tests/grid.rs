@@ -14,7 +14,7 @@ fn init() {
     mesh_netlab::init();
 }
 
-fn expected_pair(a: Kind, b: Kind) -> Option<(Path, Path)> {
+fn expected_pair(a: Kind, b: Kind) -> (Path, Path) {
     let is_easy_group = |k: Kind| {
         matches!(
             k,
@@ -25,24 +25,21 @@ fn expected_pair(a: Kind, b: Kind) -> Option<(Path, Path)> {
     let reachable_by_hard = |k: Kind| matches!(k, Kind::Public | Kind::Open | Kind::EasyAf);
 
     if a == Kind::UdpBlocked && b == Kind::UdpBlocked {
-        return Some((Path::RelayTcp, Path::RelayTcp));
+        return (Path::RelayTcp, Path::RelayTcp);
     }
     if a == Kind::UdpBlocked {
-        return Some((Path::RelayTcp, Path::Relay));
+        return (Path::RelayTcp, Path::Relay);
     }
     if b == Kind::UdpBlocked {
-        return Some((Path::Relay, Path::RelayTcp));
+        return (Path::Relay, Path::RelayTcp);
     }
     if is_easy_group(a) && is_easy_group(b) {
-        return Some((Path::Direct, Path::Direct));
+        return (Path::Direct, Path::Direct);
     }
     if (is_hard(a) && reachable_by_hard(b)) || (is_hard(b) && reachable_by_hard(a)) {
-        return Some((Path::Direct, Path::Direct));
+        return (Path::Direct, Path::Direct);
     }
-    if is_hard(a) || is_hard(b) {
-        return Some((Path::Relay, Path::Relay));
-    }
-    None
+    (Path::Relay, Path::Relay)
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +114,7 @@ async fn run_pair(a: Kind, b: Kind) -> Result<PairPaths> {
     if errors > 0 {
         notes.push(format!("error lines {errors}"));
     }
-    if let Err(err) = pair.world.relay.check_health() {
+    if let Err(err) = pair.world.relay.check_health().await {
         eprintln!("grid ({}, {}) relay: {err}", a.name(), b.name());
         notes.push("relay failed".to_string());
     }
@@ -221,10 +218,8 @@ async fn nat_grid() -> Result<()> {
                     (Err(err), _) => {
                         mismatches.push(format!("({}, {}): error: {err}", a.name(), b.name()));
                     }
-                    (Ok(paths), expected) => {
-                        if let Some((ea, eb)) = expected
-                            && (paths.path_a, paths.path_b) != (ea, eb)
-                        {
+                    (Ok(paths), (ea, eb)) => {
+                        if (paths.path_a, paths.path_b) != (ea, eb) {
                             mismatches.push(format!(
                                 "({}, {}): got {} / {}, expected {ea} / {eb}",
                                 a.name(),

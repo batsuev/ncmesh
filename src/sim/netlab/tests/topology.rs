@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use mesh_netlab::{
-    Checks, EXPECT_TIMEOUT, Kind, Node, NodeArgs, Pair, PairOpts, Path, Plan, REGION_DELAY_MS,
-    SETTLE_WINDOW, SiteOpts, Transport, World, watch_health,
+    Checks, DEFAULT_SEND_INTERVAL_MS, DIRECT_RETURN, EXPECT_TIMEOUT, Kind, Node, NodeArgs, Pair,
+    PairOpts, Path, Plan, REGION_DELAY_MS, SECOND, SETTLE_WINDOW, STEADY_MIN_RATIO, SiteOpts,
+    Transport, World, min_messages, watch_health,
 };
 use patchbay::{Router, RouterPreset};
 
-const RETURN_LIMIT: Duration = Duration::from_secs(45);
 const LONGER_MS: u32 = 175;
 
 #[ctor::ctor(unsafe)]
@@ -156,7 +156,7 @@ async fn nearest_relay_is_chosen() -> Result<()> {
         );
     }
     pair.check_sessions(&mut checks, "session while choosing a relay");
-    checks.check("near relay", near.check_health());
+    checks.check("near relay", near.check_health().await);
     pair.finish(checks).await
 }
 
@@ -193,7 +193,7 @@ async fn region_reroute_keeps_session() -> Result<()> {
     .await;
     checks.check(
         "both sides are direct on the longer route",
-        pair.reach_within(Path::Direct, RETURN_LIMIT).await,
+        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
     );
     pair.hold_from(&mut checks, "on the longer route", SETTLE_WINDOW)
         .await;
@@ -210,7 +210,7 @@ async fn region_reroute_keeps_session() -> Result<()> {
     .await;
     checks.check(
         "both sides are direct on the short route",
-        pair.reach_within(Path::Direct, RETURN_LIMIT).await,
+        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
     );
     pair.hold_from(&mut checks, "on the short route again", SETTLE_WINDOW)
         .await;
@@ -237,7 +237,6 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
     let tcp_relays = vec![world.relay.tcp(), backup.tcp()];
     let mut nodes: Vec<Node> = Vec::new();
     let mut uris: Vec<String> = Vec::new();
-    let mut dirs = Vec::new();
     for index in 0..MESH_SIZE {
         let name = format!("n{index}");
         let site = world.add_site(&format!("site-{name}"), Kind::Easy).await?;
@@ -253,18 +252,14 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
                 connect: uris.first().cloned(),
                 print_address: true,
                 message: format!("from-{name}"),
-                send_interval_ms: 250,
-                fast_keepalive: false,
-                no_direct_upgrade: false,
-                listen_v6: false,
                 also_connect: uris.iter().skip(1).cloned().collect(),
-                peers: Vec::new(),
+                ..Default::default()
             },
         )
-        .await?;
+        .await?
+        .with_owned_state(dir);
         uris.push(node.private_address().await?);
         nodes.push(node);
-        dirs.push(dir);
     }
     let mut checks = Checks::new();
     let refs: Vec<&Node> = nodes.iter().collect();
@@ -318,6 +313,10 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
     if !checks.is_clean() {
         return mesh_report(checks, &nodes);
     }
+    let interval = Duration::from_millis(DEFAULT_SEND_INTERVAL_MS);
+    let window = end.duration_since(start);
+    let expected = window.as_secs_f64() / interval.as_secs_f64();
+    let min_count = min_messages(window, interval, STEADY_MIN_RATIO);
     for (i, node) in nodes.iter().enumerate() {
         for (j, id) in ids.iter().enumerate() {
             if i == j {
@@ -338,15 +337,12 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
             });
             let text = format!("from-n{j}");
             let flow = node.flow(&text, start, end);
-            checks.require(
-                flow.count >= 36 && flow.max_gap <= Duration::from_secs(1),
-                || {
-                    format!(
-                        "n{i} heard {} of ~40 {text:?} in 10s, longest silence {:?}",
-                        flow.count, flow.max_gap
-                    )
-                },
-            );
+            checks.require(flow.count >= min_count && flow.max_gap <= SECOND, || {
+                format!(
+                    "n{i} heard {} of ~{expected:.0} {text:?} in {window:?}, longest silence {:?}",
+                    flow.count, flow.max_gap
+                )
+            });
         }
         checks.require(
             node.connect_count() == MESH_SIZE - 1 && node.closed().is_empty(),
@@ -370,7 +366,11 @@ fn mesh_report(checks: Checks, nodes: &[Node]) -> Result<()> {
     if let Err(err) = checks.finish() {
         let mut report = err.to_string();
         for (i, node) in nodes.iter().enumerate() {
-            report.push_str(&format!("\n--- n{i} {:?} ---", node.peer_transports()));
+            report.push_str(&format!(
+                "\n--- n{i} {:?} ---\n{}",
+                node.peer_transports(),
+                node.output()
+            ));
         }
         bail!("{report}");
     }
@@ -459,7 +459,7 @@ async fn dual_stack_homes_direct() -> Result<()> {
         RouterPreset::Home,
         RouterPreset::Home,
         false,
-        false,
+        true,
     )
     .await
 }

@@ -39,7 +39,7 @@ Override the binaries under test with `MESH_NODE_BIN` and `MESH_RELAY_BIN` if ne
   - `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (Ubuntu 24.04+)
   - `sudo sysctl -w kernel.unprivileged_userns_clone=1` (kernels that disable unprivileged userns by default)
 
-On macOS, `run.sh` builds `src/sim/netlab/Dockerfile` and runs the suite inside `docker run --rm --privileged` (verified on OrbStack / Docker Desktop).
+On macOS, `run.sh` builds `src/sim/netlab/Dockerfile` and runs the suite inside a privileged container (`CONTAINER_ENGINE` defaults to `docker`; set `CONTAINER_ENGINE=podman` for Podman, verified on OrbStack / Docker Desktop).
 
 ## Lab Layout
 
@@ -89,6 +89,8 @@ After a fault, traffic is measured in both directions from the arrival times of 
 | `RECOVERY_DEFAULT` | 23 s | kept from the timers this suite was written for; the current defaults (2 s ping, 1 s failover) are well inside it |
 | `DIRECT_RETURN` | 45 s | kept likewise; a return to direct needs two 3 s sampling rounds |
 
+Path choice is measured, so a test only expects a path when the lab makes it better by at least twice the switching threshold (8 ms and 15% of the round trip plus 1 ms per 0.2% of probe loss). `LOSS_MOVE` (60 s) and `LOSS_RETURN` (150 s) follow from the loss average, which moves by one sixteenth per 3 s sample.
+
 A session is closed after 10 s of silence (`--peer-timeout-ms`), so a fault that silences a pair for longer ends in `CLOSED` and a reconnect, which the checks below report.
 
 Both nodes and both directions are always checked, and the session must survive every fault without a `CLOSED` line or a reconnect. When a test expects a path to come back, it then holds that path for `SETTLE_WINDOW` with traffic flowing and no further path change.
@@ -127,7 +129,8 @@ Where a test replaces a phase of the six-phase lab in `src/sim/run_sim.sh`, the 
 | `udp_blocked_uses_tcp_relay` | a UDP-blocked peer uses the TCP relay (sim phase 4) |
 | `udp_blocked_easy_af_partner`, `udp_blocked_double_nat_partner`, `udp_blocked_dialer`, `udp_blocked_pair_tcp_relay` | the same with partners that can otherwise go direct, as dialer, and with both sides blocked |
 | `no_direct_upgrade_stays_relayed` | `--no-direct-upgrade` keeps a pair on the relay |
-| `no_direct_upgrade_same_lan_stays_relayed` | the same for two peers on one LAN |
+| `no_direct_upgrade_same_lan_dials_local` | with the same flag, two peers on one LAN connect over the LAN from the first dial: the flag stops later upgrades, not a direct first dial |
+| `relay_only_stays_relayed`, `relay_only_same_lan_stays_relayed` | `--relay-only` keeps a pair on the relay, also on one LAN |
 | `host_firewall_pair_direct` | both hosts drop unsolicited inbound traffic |
 | `host_firewall_listener_direct`, `host_firewall_dialer_direct`, `host_firewall_public_listener_direct` | only one host does |
 | `host_firewall_hard_nat_relay` | host firewalls plus a symmetric NAT stay on the relay |
@@ -136,7 +139,7 @@ Where a test replaces a phase of the six-phase lab in `src/sim/run_sim.sh`, the 
 | `large_messages_small_mtu_direct`, `_relay`, `_tcp_relay` | 8000-byte messages over a 1280 MTU path |
 | `large_messages_pmtu_blackhole_1280` | the same through a 1280 MTU hop that never reports its MTU |
 | `large_messages_reported_mtu_1100` | a 1100 MTU hop that does report its MTU |
-| `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU. Mesh sends datagrams of up to 1200 bytes and does not probe the path, so this one states the wanted behaviour, not the current one |
+| `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU (`#[ignore]`; run with `-- --ignored`). Mesh sends datagrams of up to 1200 bytes and does not probe the path, so this states the wanted behaviour rather than the current one |
 | `steady_traffic_has_no_gaps` | 40 s of undisturbed traffic, both directions |
 | `simultaneous_dial_makes_one_session` | both nodes dial each other at once and end with one session |
 | `three_nodes_through_one_listener` | one listener, one direct and one relayed dialer; the listener's path to each named peer is checked for the expected tier, downgrades and churn |
@@ -149,7 +152,7 @@ Where a test replaces a phase of the six-phase lab in `src/sim/run_sim.sh`, the 
 | `public_address_alone_does_not_pair` | a third node dialling the listener's public address never connects and does not disturb the paired nodes |
 | `private_address_admits_another_peer` | positive control: the same third node, built the same way, does connect with the listener's private address |
 
-Pairs are made with the listener's permanent private address (`--print-address`, then `--connect`). In the rejection test the third node must either still be running at the end or have exited with the "first pairing requires a private address" refusal, so a node that failed to start for another reason cannot pass as "rejected".
+Pairs are made with the listener's permanent private address (`--print-address`, then `--connect`). In the rejection test `mesh-node` refuses the public address locally with "first pairing requires a private address", so the test accepts that exit (while still checking for malformed output or error/panic lines) and checks that the enrolled pair is undisturbed.
 
 ### Faults & Impairments (`tests/faults.rs`)
 
@@ -159,7 +162,8 @@ Pairs are made with the listener's permanent private address (`--print-address`,
 | `direct_cut_default_timers` | the same cut at default timers |
 | `cut_then_restore_returns_to_direct` | cut, then lift the cut |
 | `relay_loss_keeps_direct_path` | relay dies under a direct pair |
-| `relay_rtt_migration`, `tcp_relay_rtt_migration` | both ends move to the faster relay exactly once and stay (sim phase 3) |
+| `relay_rtt_migration`, `tcp_relay_rtt_migration` | the active relay becomes 120 ms slower per round trip than the other; both ends move exactly once and stay (sim phase 3) |
+| `relay_ignores_a_small_rtt_difference`, `tcp_relay_ignores_a_small_rtt_difference` | the active relay becomes 4 ms slower per round trip, below the 8 ms threshold; neither end moves |
 | `relay_failover`, `tcp_relay_failover` | active relay dies under a relayed pair |
 | `relay_unreachable_for_one_side_moves_both` | only one side loses its route to the active relay; both must move to the other relay |
 | `address_renewal_behind_nat_keeps_session`, `address_renewal_on_same_lan_keeps_session` | a node gets a new address on the same network |
@@ -170,8 +174,9 @@ Pairs are made with the listener's permanent private address (`--print-address`,
 | `nat_rebinding_keeps_session` | a symmetric NAT forgets its mappings while the interface stays up; the peer has a public address |
 | `nat_rebinding_behind_two_nats_keeps_session` | the same with the peer behind its own NAT |
 | `nat_rebinding_keeps_relayed_session` | the same on a relay-only pair |
-| `direct_upgrade_over_slow_reordering_links` | direct path over 60 ms links with jitter, 5% reordering and 2% duplication |
-| `lossy_direct_path_stays_direct` | 3% loss each way must not cause fallback to the relay |
+| `direct_upgrade_over_slow_reordering_links` | direct path over 60 ms links with jitter, 5% reordering and 2% duplication, with a relay about 200 ms slower per round trip |
+| `light_loss_stays_direct` | 3% loss each way on both peers' own links, which the relay path shares, with a relay about 240 ms slower per round trip; the pair must not leave direct |
+| `heavy_loss_on_direct_moves_to_relay_and_back` | 30% loss on the direct path only; both ends move to the UDP relay within `LOSS_MOVE`, hold it, and return to direct within `LOSS_RETURN` after the loss ends |
 | `lossy_relay_carries_traffic` | 10% loss both ways on the relay link, delivery measured (sim phase 5) |
 | `link_flap_recovers` | 3 s link loss |
 | `roam_to_other_network`, `roam_fast_keepalive` | interface replugged to another site |
@@ -186,9 +191,9 @@ Pairs are made with the listener's permanent private address (`--print-address`,
 | `cross_region_pair_direct` | direct path between two regions with the relay in a third, farther one |
 | `cross_region_pair_relayed` | relay-only pair across regions |
 | `nearest_relay_is_chosen` | two relays, one in the pair's region; both ends settle on it after at most one move |
-| `region_reroute_keeps_session` | the route between two regions becomes 350 ms longer per round trip and then recovers |
+| `region_reroute_keeps_session` | the route between two regions becomes 175 ms longer per round trip and then recovers |
 | `full_mesh_of_eight_nodes` | 8 nodes, 28 sessions, two relays; every node's path to every other node is checked for direct, downgrades, churn and traffic |
-| `dual_stack_homes_direct` | dual-stack homes (IPv4 NAT, IPv6 firewall), relay reached over IPv4 |
+| `dual_stack_homes_direct` | dual-stack homes (IPv4 NAT, IPv6 firewall), relay reached over IPv4; the direct path must be IPv6 |
 | `dual_stack_homes_with_ipv6_relay_direct` | the same with the relay reached only over IPv6; the direct path must be IPv6 |
 | `ipv6_only_node_and_dual_stack_home_direct`, `ipv6_only_pair_direct` | IPv6-only nodes behind a firewall; the direct path must be IPv6 |
 

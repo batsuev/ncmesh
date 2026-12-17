@@ -40,16 +40,9 @@ async fn early_exit_fails_fast() -> anyhow::Result<()> {
         NodeArgs {
             name: "peer-a".into(),
             relays: vec!["203.0.113.1:1".parse()?],
-            tcp_relays: vec![],
             connect: Some("not-a-uri".into()),
-            print_address: false,
             message: "hi".into(),
-            send_interval_ms: 250,
-            fast_keepalive: false,
-            no_direct_upgrade: false,
-            listen_v6: false,
-            also_connect: Vec::new(),
-            peers: Vec::new(),
+            ..Default::default()
         },
     )
     .await?;

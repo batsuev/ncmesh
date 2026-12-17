@@ -178,6 +178,17 @@ jobs:
       - name: Run the NAT and fault lab
         run: src/sim/netlab/run.sh --no-fail-fast -- --test-threads=1
 
+      - name: Publish NAT grid summary
+        if: always()
+        run: |
+          if [ -f target/mesh-netlab/grid.md ]; then
+            {
+              echo "## NAT Pair Grid"
+              echo ""
+              cat target/mesh-netlab/grid.md
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   windows-store:
     name: Windows x86-64 store permissions
     runs-on: windows-2025

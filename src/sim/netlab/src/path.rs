@@ -60,7 +60,7 @@ pub enum Event {
     Connected(Transport),
     Migrated(Transport),
     Message(String),
-    Closed(String),
+    Closed { peer: String, reason: String },
 }
 
 fn extract_relay_addr(body: &str) -> Option<SocketAddr> {
@@ -149,8 +149,20 @@ pub fn parse_line(line: &str) -> Result<Option<Event>, String> {
         return Ok(Some(Event::Message(text)));
     }
     if let Some(rest) = trimmed.strip_prefix("CLOSED ") {
+        let peer = rest
+            .split_whitespace()
+            .find_map(|token| token.strip_prefix("peer="))
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| line.to_string())?;
         let (_, reason) = rest.split_once("reason=").ok_or_else(|| line.to_string())?;
-        return Ok(Some(Event::Closed(reason.to_string())));
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(line.to_string());
+        }
+        return Ok(Some(Event::Closed {
+            peer: peer.to_string(),
+            reason: reason.to_string(),
+        }));
     }
     Ok(None)
 }
@@ -191,6 +203,15 @@ mod tests {
             parse_line("ADDRESS ncmesh://x?relay=y"),
             Ok(Some(Event::Address("ncmesh://x?relay=y".into())))
         );
+        assert_eq!(
+            parse_line("CLOSED peer=ab reason=0"),
+            Ok(Some(Event::Closed {
+                peer: "ab".into(),
+                reason: "0".into(),
+            }))
+        );
+        assert!(parse_line("CLOSED reason=0").is_err());
+        assert!(parse_line("CLOSED peer=ab reason=").is_err());
         assert_eq!(parse_line("some log noise"), Ok(None));
         assert!(Path::Local.tier() < Path::Direct.tier());
         assert!(Path::Direct.tier() < Path::Relay.tier());

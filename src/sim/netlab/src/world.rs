@@ -10,6 +10,7 @@ use patchbay::{
 };
 
 use crate::proc::{Node, NodeArgs, Relay};
+use crate::settings::{DEFAULT_SEND_INTERVAL_MS, PUBLIC_BLOCKS, REGION_DELAY_MS, RELAY_DELAY_MS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -51,11 +52,6 @@ impl Kind {
         }
     }
 }
-
-pub const RELAY_DELAY_MS: u32 = 20;
-pub const REGION_DELAY_MS: [u32; 3] = [8, 32, 88];
-
-const BLOCKS: u8 = 8;
 
 fn net(a: u8, b: u8, c: u8, d: u8, prefix: u8) -> Result<Ipv4Net> {
     Ok(Ipv4Net::new(Ipv4Addr::new(a, b, c, d), prefix)?)
@@ -105,8 +101,8 @@ impl World {
 
     fn next_public_block(&self) -> Result<Ipv4Net> {
         let index = self.next_block.fetch_add(1, Ordering::SeqCst);
-        if index >= BLOCKS {
-            bail!("the lab has only {BLOCKS} public blocks");
+        if index >= PUBLIC_BLOCKS {
+            bail!("the lab has only {PUBLIC_BLOCKS} public blocks");
         }
         net(198, 51, 100 + index, 0, 24)
     }
@@ -421,6 +417,7 @@ pub struct PairOpts {
     pub tcp_relays_b: Option<Vec<SocketAddr>>,
     pub fast_keepalive: bool,
     pub no_direct_upgrade: bool,
+    pub relay_only: bool,
     pub mutual: bool,
     pub listen_v6: bool,
     pub send_interval_ms: Option<u64>,
@@ -446,7 +443,7 @@ pub async fn connect_pair_with(
     let tcp_relays_b = opts.tcp_relays_b.unwrap_or_else(|| vec![world.relay.tcp()]);
     let message_a = opts.message_a.unwrap_or_else(|| "from-a".to_string());
     let message_b = opts.message_b.unwrap_or_else(|| "from-b".to_string());
-    let send_interval_ms = opts.send_interval_ms.unwrap_or(250);
+    let send_interval_ms = opts.send_interval_ms.unwrap_or(DEFAULT_SEND_INTERVAL_MS);
     let (contact_a, contact_b) = if opts.mutual {
         let contact_a = dir_a.path().join("own.contact");
         let contact_b = dir_b.path().join("own.contact");
@@ -466,15 +463,15 @@ pub async fn connect_pair_with(
             name: a.name().to_string(),
             relays: relays_a,
             tcp_relays: tcp_relays_a,
-            connect: None,
             print_address: !opts.mutual,
             message: message_a.clone(),
             send_interval_ms,
             fast_keepalive: opts.fast_keepalive,
             no_direct_upgrade: opts.no_direct_upgrade,
+            relay_only: opts.relay_only,
             listen_v6: opts.listen_v6,
-            also_connect: Vec::new(),
             peers: contact_b,
+            ..Default::default()
         },
     )
     .await?
@@ -492,14 +489,14 @@ pub async fn connect_pair_with(
             relays: relays_b,
             tcp_relays: tcp_relays_b,
             connect: uri_a,
-            print_address: false,
             message: message_b.clone(),
             send_interval_ms,
             fast_keepalive: opts.fast_keepalive,
             no_direct_upgrade: opts.no_direct_upgrade,
+            relay_only: opts.relay_only,
             listen_v6: opts.listen_v6,
-            also_connect: Vec::new(),
             peers: contact_a,
+            ..Default::default()
         },
     )
     .await?

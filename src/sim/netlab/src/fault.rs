@@ -57,6 +57,24 @@ pub async fn install_udp_cut(router: &Router, target_ip: Ipv4Addr) -> Result<()>
     feed(child, Some(&script), router.name()).await
 }
 
+pub async fn install_udp_loss(router: &Router, target_ip: Ipv4Addr, percent: u8) -> Result<()> {
+    let script = format!(
+        "table ip loss {{\n    chain forward {{\n        type filter hook forward priority -10; policy accept;\n        ip daddr {target_ip} ip protocol udp numgen random mod 100 < {percent} drop\n        ip saddr {target_ip} ip protocol udp numgen random mod 100 < {percent} drop\n    }}\n}}\n"
+    );
+    let child = router.as_root().spawn_command(nft_stdin())?;
+    feed(child, Some(&script), router.name()).await
+}
+
+pub async fn remove_udp_loss(router: &Router) -> Result<()> {
+    let mut cmd = Command::new("nft");
+    cmd.args(["delete", "table", "ip", "loss"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = router.as_root().spawn_command(cmd)?;
+    feed(child, None, router.name()).await
+}
+
 pub async fn install_pmtu_blackhole(router: &Router) -> Result<()> {
     let script = "table ip pmtu {\n    chain forward {\n        type filter hook forward priority -10; policy accept;\n        icmp type destination-unreachable icmp code 4 drop\n    }\n    chain output {\n        type filter hook output priority -10; policy accept;\n        icmp type destination-unreachable icmp code 4 drop\n    }\n}\n";
     let child = router.as_root().spawn_command(nft_stdin())?;

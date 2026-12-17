@@ -1,7 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -188,6 +189,8 @@ fn punch(dev: Device, port: u16, peer: SocketAddr) -> Result<bool> {
                 && &buf[..n] == b"PUNCH"
             {
                 heard = true;
+                let _ = sock.send_to(b"PUNCH", peer);
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
         Ok(heard)
@@ -231,11 +234,17 @@ fn send_from(dev: &Device, to: SocketAddr, payload: &'static [u8]) -> Result<()>
     })
 }
 
-fn listen_after_outbound(dev: Device, port: u16, contacted: SocketAddr) -> Result<(bool, bool)> {
+fn listen_after_outbound(
+    dev: Device,
+    port: u16,
+    contacted: SocketAddr,
+    ready: mpsc::SyncSender<()>,
+) -> Result<(bool, bool)> {
     dev.run_sync(move || {
         let sock = UdpSocket::bind(any(port))?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         sock.send_to(b"PROBE", contacted)?;
+        let _ = ready.send(());
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut seen = (false, false);
         let mut buf = [0u8; 128];
@@ -275,9 +284,15 @@ async fn nat_filtering_matches_kind() -> Result<()> {
             .add_peer(&world, &format!("peer-{}", kind.name()))
             .await?;
         let mapped = learn_mapping(&dev, 41010, contacted)?;
-        let listener =
-            tokio::task::spawn_blocking(move || listen_after_outbound(dev, 41010, contacted));
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let listener = tokio::task::spawn_blocking(move || {
+            listen_after_outbound(dev, 41010, contacted, ready_tx)
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|err| anyhow!("listener did not bind before probing: {err}"))?;
+        // Allow the outbound PROBE to cross the 20 ms DC link before probing back.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         send_from(&world.relay.dev, mapped, b"SAME")?;
         send_from(&other, mapped, b"OTHER")?;
         let got = listener.await??;
@@ -419,10 +434,16 @@ async fn regions_add_latency_that_can_change() -> Result<()> {
     Ok(())
 }
 
-fn count_sizes(dev: Device, port: u16, window: Duration) -> Result<(usize, usize)> {
+fn count_sizes(
+    dev: Device,
+    port: u16,
+    window: Duration,
+    ready: mpsc::SyncSender<()>,
+) -> Result<(usize, usize)> {
     dev.run_sync(move || {
         let sock = UdpSocket::bind(any(port))?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let _ = ready.send(());
         let deadline = Instant::now() + window;
         let mut seen = (0, 0);
         let mut buf = [0u8; 2048];
@@ -461,12 +482,18 @@ async fn sizes_through(
     let dev = site.add_peer(world, &format!("peer-{name}")).await?;
     let host = world.add_dc_host(&format!("host-{name}")).await?;
     let host_ip = host.ip().ok_or_else(|| anyhow!("dc host has no ip"))?;
-    let receiver = std::thread::spawn(move || count_sizes(host, port, Duration::from_secs(2)));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    send_sizes(&dev, SocketAddr::from((host_ip, port)))?;
-    receiver
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let receiver =
+        std::thread::spawn(move || count_sizes(host, port, Duration::from_secs(2), ready_tx));
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|err| anyhow!("receiver did not bind: {err}"))?;
+    let send_res = send_sizes(&dev, SocketAddr::from((host_ip, port)));
+    let recv_res = receiver
         .join()
-        .map_err(|_| anyhow!("receiver thread panicked"))?
+        .map_err(|_| anyhow!("receiver thread panicked"))?;
+    send_res?;
+    recv_res
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -533,17 +560,36 @@ fn late_push_arrives(
     idle: Duration,
 ) -> Result<bool> {
     let port = addr.port();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let pusher = std::thread::spawn(move || {
         server.run_sync(move || {
             let listener = TcpListener::bind(any(port))?;
-            let (mut stream, _) = listener.accept()?;
+            listener.set_nonblocking(true)?;
+            let _ = ready_tx.send(());
+            let accept_deadline = Instant::now() + Duration::from_secs(4);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= accept_deadline {
+                            bail!("server timed out waiting for client connection");
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            };
+            stream.set_nonblocking(false)?;
             std::thread::sleep(idle);
             let _ = stream.write_all(b"late");
             std::thread::sleep(Duration::from_secs(2));
             Ok(())
         })
     });
-    let arrived = client.run_sync(move || {
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|err| anyhow!("server did not bind TCP port {port}: {err}"))?;
+    let client_res = client.run_sync(move || {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut stream = loop {
             match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
@@ -555,10 +601,12 @@ fn late_push_arrives(
         stream.set_read_timeout(Some(idle + Duration::from_secs(2)))?;
         let mut buf = [0u8; 8];
         Ok(matches!(stream.read(&mut buf), Ok(n) if n > 0))
-    })?;
-    pusher
+    });
+    let server_res = pusher
         .join()
-        .map_err(|_| anyhow!("server thread panicked"))??;
+        .map_err(|_| anyhow!("server thread panicked"))?;
+    let arrived = client_res?;
+    server_res?;
     Ok(arrived)
 }
 
@@ -595,10 +643,16 @@ async fn configured_tcp_timeout_expires_connections() -> Result<()> {
     Ok(())
 }
 
-fn count_bytes(dev: Device, port: u16, window: Duration) -> Result<usize> {
+fn count_bytes(
+    dev: Device,
+    port: u16,
+    window: Duration,
+    ready: mpsc::SyncSender<()>,
+) -> Result<usize> {
     dev.run_sync(move || {
         let sock = UdpSocket::bind(any(port))?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let _ = ready.send(());
         let deadline = Instant::now() + window;
         let mut total = 0;
         let mut buf = [0u8; 2048];
@@ -627,19 +681,25 @@ async fn bytes_through(
     }
     let host = world.add_dc_host(&format!("host-{name}")).await?;
     let to = SocketAddr::from((host.ip().ok_or_else(|| anyhow!("no ip"))?, port));
-    let receiver = std::thread::spawn(move || count_bytes(host, port, Duration::from_secs(4)));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    dev.run_sync(move || {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let receiver =
+        std::thread::spawn(move || count_bytes(host, port, Duration::from_secs(4), ready_tx));
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|err| anyhow!("receiver did not bind: {err}"))?;
+    let send_res = dev.run_sync(move || {
         let sock = UdpSocket::bind(any(0))?;
         for _ in 0..300 {
             let _ = sock.send_to(&[7u8; 1000], to);
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(())
-    })?;
-    receiver
+    });
+    let recv_res = receiver
         .join()
-        .map_err(|_| anyhow!("receiver thread panicked"))?
+        .map_err(|_| anyhow!("receiver thread panicked"))?;
+    send_res?;
+    recv_res
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -723,6 +783,14 @@ fn punch_v6(dev: Device, port: u16, peer: SocketAddr, send: bool) -> Result<bool
                 && &buf[..n] == b"PUNCH"
             {
                 heard = true;
+                if send {
+                    for _ in 0..3 {
+                        let _ = sock.send_to(b"PUNCH", peer);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
         Ok(heard)

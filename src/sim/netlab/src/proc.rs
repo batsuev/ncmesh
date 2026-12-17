@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
@@ -15,14 +15,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::path::{Event, Path, Transport, parse_line};
-
-pub const RELAY_UDP: u16 = 47620;
-pub const RELAY_TCP: u16 = 443;
-pub const EXPECT_TIMEOUT: Duration = Duration::from_secs(30);
-pub const SETTLE_WINDOW: Duration = Duration::from_secs(10);
-
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
-const TAIL_LINES: usize = 40;
+use crate::settings::{
+    DEFAULT_SEND_INTERVAL_MS, EXPECT_TIMEOUT, FAST_DIRECT_DEAD_MS, FAST_DIRECT_KEEPALIVE_MS,
+    FAST_DISCOVERY_KEEPALIVE_MS, MAX_STORED_LINES, POLL_INTERVAL, RELAY_TCP, RELAY_UDP,
+    SETTLE_WINDOW, TAIL_LINES,
+};
 
 fn find_binary(env_var: &str, name: &str) -> Result<PathBuf> {
     if let Some(raw) = std::env::var_os(env_var)
@@ -103,7 +100,11 @@ impl OwnedChild {
     }
 
     fn signal_term(&self) -> Result<()> {
-        let raw = i32::try_from(self.pid).context("pid out of range")?;
+        let guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pid) = guard.id() else {
+            return Ok(());
+        };
+        let raw = i32::try_from(pid).context("pid out of range")?;
         let pid = rustix::process::Pid::from_raw(raw).ok_or_else(|| anyhow!("invalid pid"))?;
         rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
         Ok(())
@@ -118,15 +119,20 @@ impl Drop for OwnedChild {
 
 #[derive(Default)]
 struct ProcState {
-    lines: Vec<String>,
+    lines: VecDeque<String>,
     address: Option<String>,
+    node_id: Option<String>,
+    shareable_uri: Option<String>,
+    relay_ready: bool,
     transports: Vec<(Transport, Instant)>,
     connect_marks: Vec<usize>,
     connects: usize,
     messages: HashMap<String, Vec<Instant>>,
-    closed: Vec<String>,
+    closed: Vec<(String, String)>,
     problems: Vec<String>,
+    problem_count: usize,
     errors: Vec<String>,
+    error_count: usize,
     peers: Vec<(String, Vec<Transport>)>,
     parse_error: Option<String>,
     stdout_done: bool,
@@ -135,15 +141,45 @@ struct ProcState {
 }
 
 impl ProcState {
+    fn push_line(&mut self, line: String) {
+        if self.lines.len() >= MAX_STORED_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+
+    fn record_meta(&mut self, line: &str) {
+        if line.contains("mesh-relay listening on") {
+            self.relay_ready = true;
+        }
+        if self.shareable_uri.is_none()
+            && let Some(uri) = line
+                .split_whitespace()
+                .find_map(|token| token.strip_prefix("shareable="))
+        {
+            self.shareable_uri = Some(uri.to_string());
+        }
+        if self.node_id.is_none()
+            && line.contains("shareable=")
+            && let Some(id) = {
+                let mut tokens = line.split_whitespace();
+                tokens
+                    .find(|token| *token == "mesh-node")
+                    .and_then(|_| tokens.next())
+            }
+        {
+            self.node_id = Some(id.to_string());
+        }
+    }
+
     fn tail(&self) -> String {
-        let kept: Vec<&str> = self
-            .lines
+        let start = self.lines.len().saturating_sub(TAIL_LINES);
+        self.lines
             .iter()
+            .skip(start)
             .map(String::as_str)
-            .filter(|line| !line.starts_with("MESSAGE "))
-            .collect();
-        let start = kept.len().saturating_sub(TAIL_LINES);
-        kept[start..].join("\n")
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -172,7 +208,8 @@ fn spawn_readers(
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
-                guard.lines.push(line.clone());
+                guard.record_meta(&line);
+                let mut keep_line = true;
                 if parse_stdout {
                     match parse_line(&line) {
                         Ok(Some(Event::Address(uri))) => {
@@ -190,10 +227,11 @@ fn spawn_readers(
                             record_peer(&mut guard, &line, t);
                         }
                         Ok(Some(Event::Message(text))) => {
+                            keep_line = false;
                             guard.messages.entry(text).or_default().push(Instant::now());
                         }
-                        Ok(Some(Event::Closed(reason))) => {
-                            guard.closed.push(reason);
+                        Ok(Some(Event::Closed { peer, reason })) => {
+                            guard.closed.push((peer, reason));
                         }
                         Ok(None) => {}
                         Err(raw) => {
@@ -202,6 +240,9 @@ fn spawn_readers(
                             }
                         }
                     }
+                }
+                if keep_line {
+                    guard.push_line(line);
                 }
             }
             let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -217,13 +258,20 @@ fn spawn_readers(
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+                guard.record_meta(&line);
                 if line.contains("ERROR") || line.contains("panicked") {
-                    guard.errors.push(line.clone());
+                    guard.error_count += 1;
+                    if guard.errors.len() < MAX_STORED_LINES {
+                        guard.errors.push(line.clone());
+                    }
                 }
                 if line.contains("WARN") || line.contains("ERROR") || line.contains("panicked") {
-                    guard.problems.push(line.clone());
+                    guard.problem_count += 1;
+                    if guard.problems.len() < MAX_STORED_LINES {
+                        guard.problems.push(line.clone());
+                    }
                 }
-                guard.lines.push(line);
+                guard.push_line(line);
             }
             let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
             guard.stderr_done = true;
@@ -304,17 +352,19 @@ impl Relay {
     async fn wait_ready(&self) -> Result<()> {
         let deadline = Instant::now() + EXPECT_TIMEOUT;
         loop {
+            if self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .relay_ready
             {
-                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard
-                    .lines
-                    .iter()
-                    .any(|l| l.contains("mesh-relay listening on"))
-                {
-                    return Ok(());
-                }
+                return Ok(());
             }
             if let Some(status) = self.child.try_wait()? {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .exit_status = Some(status);
                 drain_output(&self.state).await;
                 let tail = self.output();
                 bail!(
@@ -372,27 +422,45 @@ impl Relay {
         self.child.kill();
     }
 
-    pub fn check_health(&self) -> Result<()> {
-        if !self.killed.load(Ordering::SeqCst)
-            && let Some(status) = self.child.try_wait()?
+    pub async fn check_health(&self) -> Result<()> {
+        let exited = {
+            let stored = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .exit_status;
+            match stored {
+                Some(status) => Some(status),
+                None => {
+                    let status = self.child.try_wait()?;
+                    if let Some(s) = status {
+                        self.state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .exit_status = Some(s);
+                    }
+                    status
+                }
+            }
+        };
+        if let Some(status) = exited
+            && !self.killed.load(Ordering::SeqCst)
         {
+            drain_output(&self.state).await;
             bail!(
                 "mesh-relay ({}) exited with {status}\n{}",
                 self.dev.name(),
                 self.output()
             );
         }
-        let errors = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .errors
-            .clone();
-        if let Some(first) = errors.first() {
+        let (first, count) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.errors.first().cloned(), guard.error_count)
+        };
+        if let Some(first) = first {
             bail!(
-                "mesh-relay ({}) logged {} error line(s), first: {first}",
-                self.dev.name(),
-                errors.len()
+                "mesh-relay ({}) logged {count} error line(s), first: {first}",
+                self.dev.name()
             );
         }
         Ok(())
@@ -419,6 +487,7 @@ pub struct Flow {
 #[derive(Clone)]
 pub struct NodeArgs {
     pub name: String,
+    pub bin: Option<PathBuf>,
     pub relays: Vec<SocketAddr>,
     pub tcp_relays: Vec<SocketAddr>,
     pub connect: Option<String>,
@@ -427,9 +496,31 @@ pub struct NodeArgs {
     pub send_interval_ms: u64,
     pub fast_keepalive: bool,
     pub no_direct_upgrade: bool,
+    pub relay_only: bool,
     pub listen_v6: bool,
     pub also_connect: Vec<String>,
     pub peers: Vec<String>,
+}
+
+impl Default for NodeArgs {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            bin: None,
+            relays: Vec::new(),
+            tcp_relays: Vec::new(),
+            connect: None,
+            print_address: false,
+            message: String::new(),
+            send_interval_ms: DEFAULT_SEND_INTERVAL_MS,
+            fast_keepalive: false,
+            no_direct_upgrade: false,
+            relay_only: false,
+            listen_v6: false,
+            also_connect: Vec::new(),
+            peers: Vec::new(),
+        }
+    }
 }
 
 pub struct Node {
@@ -477,38 +568,14 @@ impl Node {
         Ok(())
     }
 
-    pub async fn public_address(dev: &Device, state: &FsPath, name: &str) -> Result<String> {
-        let bin = find_binary("MESH_NODE_BIN", "mesh-node")?;
-        let mut cmd = Command::new(&bin);
-        cmd.arg("address")
-            .arg("--state-dir")
-            .arg(state)
-            .arg("--name")
-            .arg(name)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = dev
-            .spawn_command(cmd)
-            .with_context(|| format!("spawn {} address", bin.display()))?;
-        let out = child.wait_with_output().await?;
-        if !out.status.success() {
-            bail!(
-                "mesh-node address failed with {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        let uri = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !uri.starts_with("ncmesh://") {
-            bail!("unexpected mesh-node address output: {uri:?}");
-        }
-        Ok(uri)
-    }
-
     pub async fn start(dev: &Device, state: &FsPath, args: NodeArgs) -> Result<Self> {
-        let bin = find_binary("MESH_NODE_BIN", "mesh-node")?;
+        let bin = match &args.bin {
+            Some(path) => path.clone(),
+            None => find_binary("MESH_NODE_BIN", "mesh-node")?,
+        };
         let mut cmd = Command::new(&bin);
-        cmd.arg("run")
+        cmd.env("RUST_LOG", "info")
+            .arg("run")
             .arg("--state-dir")
             .arg(state)
             .arg("--name")
@@ -541,16 +608,19 @@ impl Node {
         if args.print_address {
             cmd.arg("--print-address");
         }
+        if args.relay_only {
+            cmd.arg("--relay-only");
+        }
         if args.no_direct_upgrade {
             cmd.arg("--no-direct-upgrade");
         }
         if args.fast_keepalive {
             cmd.arg("--direct-keepalive-ms")
-                .arg("500")
+                .arg(FAST_DIRECT_KEEPALIVE_MS.to_string())
                 .arg("--direct-dead-ms")
-                .arg("1200")
+                .arg(FAST_DIRECT_DEAD_MS.to_string())
                 .arg("--discovery-keepalive-ms")
-                .arg("700");
+                .arg(FAST_DISCOVERY_KEEPALIVE_MS.to_string());
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = dev
@@ -572,12 +642,12 @@ impl Node {
         })
     }
 
-    pub(crate) fn with_owned_state(mut self, dir: tempfile::TempDir) -> Self {
+    pub fn with_owned_state(mut self, dir: tempfile::TempDir) -> Self {
         self.owned_state = Some(dir);
         self
     }
 
-    pub async fn check_health(&self) -> Result<()> {
+    pub fn check_parse_error(&self) -> Result<()> {
         let parse_error = self
             .state
             .lock()
@@ -591,6 +661,11 @@ impl Node {
                 self.dev.name()
             );
         }
+        Ok(())
+    }
+
+    pub async fn check_health(&self) -> Result<()> {
+        self.check_parse_error()?;
         let exited = {
             let stored = self
                 .state
@@ -752,33 +827,6 @@ impl Node {
         }
     }
 
-    pub async fn settle(&self, peer_lan_ip: Ipv4Addr) -> Result<Path> {
-        let deadline = Instant::now() + EXPECT_TIMEOUT + SETTLE_WINDOW;
-        loop {
-            let latest = self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .transports
-                .last()
-                .copied();
-            if let Some((transport, at)) = latest
-                && at.elapsed() >= SETTLE_WINDOW
-            {
-                return Ok(transport.path(peer_lan_ip));
-            }
-            self.check_health().await?;
-            if Instant::now() >= deadline {
-                let tail = self.output();
-                bail!(
-                    "timed out waiting for {} to settle (last={latest:?})\n{tail}",
-                    self.dev.name()
-                );
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    }
-
     pub fn settled_path(&self, peer_lan_ip: Ipv4Addr) -> Result<Path> {
         let latest = self
             .state
@@ -793,15 +841,6 @@ impl Node {
             }
             _ => bail!("{} has not settled", self.dev.name()),
         }
-    }
-
-    pub fn saw(&self, path: Path, peer_lan_ip: Ipv4Addr) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .transports
-            .iter()
-            .any(|(t, _)| t.path(peer_lan_ip) == path)
     }
 
     pub fn transport_count(&self) -> usize {
@@ -869,16 +908,11 @@ impl Node {
     }
 
     pub fn node_id(&self) -> Result<String> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .lines
-            .iter()
-            .filter(|line| line.contains("shareable="))
-            .find_map(|line| {
-                let mut tokens = line.split_whitespace();
-                tokens.find(|token| *token == "mesh-node")?;
-                tokens.next().map(str::to_string)
-            })
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .node_id
+            .clone()
             .ok_or_else(|| anyhow!("{} did not log its node id", self.dev.name()))
     }
 
@@ -905,7 +939,20 @@ impl Node {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .closed
-            .clone()
+            .iter()
+            .map(|(_, reason)| reason.clone())
+            .collect()
+    }
+
+    pub fn closed_for(&self, peer_id: &str) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+            .iter()
+            .filter(|(peer, _)| peer == peer_id)
+            .map(|(_, reason)| reason.clone())
+            .collect()
     }
 
     pub fn problems(&self) -> Vec<String> {
@@ -917,15 +964,11 @@ impl Node {
     }
 
     pub fn shareable_uri(&self) -> Result<String> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .lines
-            .iter()
-            .find_map(|line| {
-                line.split_whitespace()
-                    .find_map(|token| token.strip_prefix("shareable="))
-            })
-            .map(str::to_string)
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shareable_uri
+            .clone()
             .ok_or_else(|| anyhow!("{} did not log its shareable address", self.dev.name()))
     }
 
@@ -947,12 +990,14 @@ impl Node {
     }
 
     pub fn assert_no_errors(&self) -> Result<()> {
-        let errors = self.errors();
-        if let Some(first) = errors.first() {
+        let (first, count) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.errors.first().cloned(), guard.error_count)
+        };
+        if let Some(first) = first {
             bail!(
-                "{} logged {} error line(s), first: {first}",
-                self.dev.name(),
-                errors.len()
+                "{} logged {count} error line(s), first: {first}",
+                self.dev.name()
             );
         }
         Ok(())
@@ -980,12 +1025,14 @@ impl Node {
     }
 
     pub fn assert_clean_logs(&self) -> Result<()> {
-        let problems = self.problems();
-        if let Some(first) = problems.first() {
+        let (first, count) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.problems.first().cloned(), guard.problem_count)
+        };
+        if let Some(first) = first {
             bail!(
-                "{} logged {} warning/error line(s), first: {first}",
-                self.dev.name(),
-                problems.len()
+                "{} logged {count} warning/error line(s), first: {first}",
+                self.dev.name()
             );
         }
         Ok(())
@@ -1129,10 +1176,23 @@ impl Node {
 
     pub async fn terminate(&self) -> Result<ExitStatus> {
         self.stopped.store(true, Ordering::SeqCst);
+        if let Some(status) = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit_status
+        {
+            drain_output(&self.state).await;
+            return Ok(status);
+        }
         self.child.signal_term()?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(status) = self.child.try_wait()? {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .exit_status = Some(status);
                 drain_output(&self.state).await;
                 return Ok(status);
             }
@@ -1165,10 +1225,6 @@ impl Node {
             Some(dir) => node.with_owned_state(dir),
             None => node,
         })
-    }
-
-    pub fn pid(&self) -> u32 {
-        self.child.pid()
     }
 
     pub fn output(&self) -> String {

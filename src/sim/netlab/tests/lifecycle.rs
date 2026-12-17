@@ -5,11 +5,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use mesh_netlab::{
-    Checks, EXPECT_TIMEOUT, Kind, Node, Pair, PairOpts, Path, Plan, SETTLE_WINDOW, World,
+    Checks, DEFAULT_SEND_INTERVAL_MS, EXPECT_TIMEOUT, Kind, Node, Pair, PairOpts, Path, Plan,
+    RESUME_LIMIT, Relay, SECOND, SETTLE_WINDOW, STEADY_MIN_RATIO, World, min_messages,
     watch_health,
 };
-
-const RESUME_LIMIT: Duration = Duration::from_secs(10);
 
 #[ctor::ctor(unsafe)]
 fn init() {
@@ -62,6 +61,7 @@ async fn check_resumed(
     checks: &mut Checks,
     what: &str,
     sides: [Side<'_>; 2],
+    relays: &[&Relay],
     since: Instant,
     want: Path,
 ) {
@@ -79,13 +79,18 @@ async fn check_resumed(
         sides[0].node.transport_count(),
         sides[1].node.transport_count(),
     ];
+    let settle_start = Instant::now();
     let end = watch_health(
         &[sides[0].node, sides[1].node],
-        &[],
+        relays,
         checks,
-        Instant::now() + SETTLE_WINDOW,
+        settle_start + SETTLE_WINDOW,
     )
     .await;
+    let interval = Duration::from_millis(DEFAULT_SEND_INTERVAL_MS);
+    let settle_window = end.duration_since(settle_start);
+    let min_steady = min_messages(settle_window, interval, STEADY_MIN_RATIO);
+    let expected_steady = settle_window.as_secs_f64() / interval.as_secs_f64();
     for (side, mark) in sides.iter().zip(marks) {
         let name = side.node.dev.name();
         let first = side.node.flow(side.hears, since, since + RESUME_LIMIT);
@@ -95,12 +100,12 @@ async fn check_resumed(
                 side.hears
             )
         });
-        let steady = side.node.flow(side.hears, end - SETTLE_WINDOW, end);
+        let steady = side.node.flow(side.hears, settle_start, end);
         checks.require(
-            steady.count >= 36 && steady.max_gap <= Duration::from_secs(1),
+            steady.count >= min_steady && steady.max_gap <= SECOND,
             || {
                 format!(
-                    "{what}: {name} heard {} of ~40 {:?} once reconnected, longest silence {:?}",
+                    "{what}: {name} heard {} of ~{expected_steady:.0} {:?} once reconnected, longest silence {:?}",
                     steady.count, side.hears, steady.max_gap
                 )
             },
@@ -231,6 +236,8 @@ async fn restart_case(case: Case) -> Result<()> {
     } else {
         b.started_at()
     };
+    let relays: [&Relay; 1] = [&world.relay];
+    let watched_relays: &[&Relay] = if case.relay_down { &[] } else { &relays };
     check_resumed(
         &mut checks,
         case.label,
@@ -248,15 +255,16 @@ async fn restart_case(case: Case) -> Result<()> {
                 restarted: restart_b,
             },
         ],
+        watched_relays,
         since,
         case.want,
     )
     .await;
-    finish(checks, &world, &a, &b)
+    finish(checks, &world, &a, &b).await
 }
 
-fn finish(mut checks: Checks, world: &World, a: &Node, b: &Node) -> Result<()> {
-    checks.check("relay", world.relay.check_health());
+async fn finish(mut checks: Checks, world: &World, a: &Node, b: &Node) -> Result<()> {
+    checks.check("relay", world.relay.check_health().await);
     report(checks, a, b)
 }
 

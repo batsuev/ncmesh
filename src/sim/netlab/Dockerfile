@@ -5,6 +5,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     iproute2 \
     uidmap \
     conntrack \
+    cmake \
+    ninja-build \
     nasm \
     libclang-dev \
     clang \

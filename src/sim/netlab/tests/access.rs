@@ -52,14 +52,8 @@ async fn third_node(label: &str, attempt: Attempt) -> Result<()> {
             relays: vec![pair.world.relay.udp()],
             tcp_relays: vec![pair.world.relay.tcp()],
             connect: Some(uri),
-            print_address: false,
             message: "from-c".to_string(),
-            send_interval_ms: 250,
-            fast_keepalive: false,
-            no_direct_upgrade: false,
-            listen_v6: false,
-            also_connect: Vec::new(),
-            peers: Vec::new(),
+            ..Default::default()
         },
     )
     .await?;
@@ -73,13 +67,16 @@ async fn third_node(label: &str, attempt: Attempt) -> Result<()> {
     )
     .await;
     let health = node_c.check_health().await;
+    // PublicAddress is rejected locally by mesh-node on startup ("first pairing requires a
+    // private address"); allow that expected exit while still checking for parse errors or panics.
     let refused = attempt == Attempt::PublicAddress
         && node_c
             .output()
             .contains("first pairing requires a private address");
+    checks.check("third node output", node_c.check_parse_error());
+    checks.check("third node", node_c.assert_no_errors());
     if !refused {
         checks.check("third node keeps running", health);
-        checks.check("third node", node_c.assert_no_errors());
     }
     if attempt == Attempt::PrivateAddress {
         checks.require(node_c.connect_count() == 1, || {

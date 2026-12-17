@@ -9,11 +9,11 @@ use patchbay::Device;
 use crate::checks::Checks;
 use crate::path::Path;
 use crate::proc::{Flow, Node, Relay};
+use crate::settings::{
+    DEFAULT_SEND_INTERVAL_MS, EXPECT_TIMEOUT, POLL_INTERVAL, SETTLE_WINDOW, STEADY_MIN_RATIO,
+    WATCH_INTERVAL,
+};
 use crate::world::{Kind, PairOpts, Site, SiteOpts, World, connect_pair_with};
-
-pub const SECOND: Duration = Duration::from_secs(1);
-pub const RECOVERY_FAST: Duration = Duration::from_secs(5);
-pub const RECOVERY_DEFAULT: Duration = Duration::from_secs(23);
 
 pub async fn watch_health(
     nodes: &[&Node],
@@ -27,7 +27,7 @@ pub async fn watch_health(
             health.check("health", node.check_health().await);
         }
         for relay in relays {
-            health.check("health", relay.check_health());
+            health.check("health", relay.check_health().await);
         }
         let now = Instant::now();
         if !health.is_clean() {
@@ -39,7 +39,7 @@ pub async fn watch_health(
         if now >= until {
             return until;
         }
-        tokio::time::sleep((until - now).min(Duration::from_millis(250))).await;
+        tokio::time::sleep((until - now).min(WATCH_INTERVAL)).await;
     }
 }
 
@@ -136,7 +136,8 @@ impl Plan {
             .message_b
             .clone()
             .unwrap_or_else(|| "from-b".to_string());
-        let interval = Duration::from_millis(opts.send_interval_ms.unwrap_or(250));
+        let interval =
+            Duration::from_millis(opts.send_interval_ms.unwrap_or(DEFAULT_SEND_INTERVAL_MS));
         let (a, b) = connect_pair_with(&self.world, &self.dev_a, &self.dev_b, opts).await?;
         Ok(Pair {
             a,
@@ -181,14 +182,46 @@ impl Pair {
         self.interval * 2 + Duration::from_millis(500)
     }
 
+    async fn wait_both_stable(&self, want_a: Path, want_b: Path) -> Result<()> {
+        let deadline = Instant::now() + EXPECT_TIMEOUT + SETTLE_WINDOW;
+        loop {
+            self.a.assert_no_downgrades(self.ip_b)?;
+            self.b.assert_no_downgrades(self.ip_a)?;
+            self.a.assert_single_session()?;
+            self.b.assert_single_session()?;
+            self.a.check_health().await?;
+            self.b.check_health().await?;
+            self.world.relay.check_health().await?;
+            let mark = (self.a.transport_count(), self.b.transport_count());
+            if self.a.settled_path(self.ip_b).ok() == Some(want_a)
+                && self.b.settled_path(self.ip_a).ok() == Some(want_b)
+                && mark == (self.a.transport_count(), self.b.transport_count())
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "pair did not hold {want_a} / {want_b} together for {SETTLE_WINDOW:?}: a={:?} b={:?}",
+                    self.a.transports(),
+                    self.b.transports()
+                );
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
     async fn check_settled(&self, checks: &mut Checks, what: &str, want_a: Path, want_b: Path) {
-        let (res_a, res_b) = tokio::join!(
-            self.a.wait_stable(want_a, self.ip_b),
-            self.b.wait_stable(want_b, self.ip_a)
+        let stable = self.wait_both_stable(want_a, want_b).await;
+        let held = stable.is_ok();
+        checks.check(&format!("{what}paths"), stable);
+        checks.check(
+            &format!("{what}peer-a downgrades"),
+            self.a.assert_no_downgrades(self.ip_b),
         );
-        let held = res_a.is_ok() && res_b.is_ok();
-        checks.check(&format!("{what}peer-a path"), res_a);
-        checks.check(&format!("{what}peer-b path"), res_b);
+        checks.check(
+            &format!("{what}peer-b downgrades"),
+            self.b.assert_no_downgrades(self.ip_a),
+        );
         checks.check(
             &format!("{what}peer-a churn"),
             self.a.assert_no_churn(self.ip_b),
@@ -197,6 +230,7 @@ impl Pair {
             &format!("{what}peer-b churn"),
             self.b.assert_no_churn(self.ip_a),
         );
+        self.check_sessions(checks, &format!("{what}sessions"));
         if want_a != Path::RelayTcp {
             checks.check(what, self.a.assert_no_tcp_relay());
         }
@@ -209,9 +243,9 @@ impl Pair {
             self.check_flows(
                 checks,
                 &format!("{what}traffic while holding {want_a} / {want_b}"),
-                now - crate::proc::SETTLE_WINDOW,
+                now - SETTLE_WINDOW,
                 now,
-                0.9,
+                STEADY_MIN_RATIO,
                 self.gap_limit(),
             );
         }
@@ -221,7 +255,7 @@ impl Pair {
     pub async fn check_health(&self, checks: &mut Checks) {
         checks.check("health", self.a.check_health().await);
         checks.check("health", self.b.check_health().await);
-        checks.check("health", self.world.relay.check_health());
+        checks.check("health", self.world.relay.check_health().await);
     }
 
     pub async fn hold(&self, want_a: Path, want_b: Path) -> Result<()> {
@@ -238,10 +272,8 @@ impl Pair {
         self.check_settled(checks, "before the disturbance, ", want_a, want_b)
             .await;
         let (res_a, res_b) = tokio::join!(
-            self.a
-                .wait_path_within(want_a, self.ip_b, crate::proc::EXPECT_TIMEOUT),
-            self.b
-                .wait_path_within(want_b, self.ip_a, crate::proc::EXPECT_TIMEOUT)
+            self.a.wait_path_within(want_a, self.ip_b, EXPECT_TIMEOUT),
+            self.b.wait_path_within(want_b, self.ip_a, EXPECT_TIMEOUT)
         );
         if let Err(err) = res_a.and(res_b) {
             bail!(
@@ -253,11 +285,11 @@ impl Pair {
     }
 
     pub async fn settle_both(&self) -> Result<(Path, Path)> {
-        let deadline = Instant::now() + crate::proc::EXPECT_TIMEOUT + crate::proc::SETTLE_WINDOW;
+        let deadline = Instant::now() + EXPECT_TIMEOUT + SETTLE_WINDOW;
         loop {
             self.a.check_health().await?;
             self.b.check_health().await?;
-            self.world.relay.check_health()?;
+            self.world.relay.check_health().await?;
             let mark = (self.a.transport_count(), self.b.transport_count());
             if let (Ok(path_a), Ok(path_b)) = (
                 self.a.settled_path(self.ip_b),
@@ -273,12 +305,12 @@ impl Pair {
                     self.b.transports()
                 );
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
 
     pub async fn reach(&self, want: Path) -> Result<()> {
-        self.reach_within(want, crate::proc::EXPECT_TIMEOUT).await
+        self.reach_within(want, EXPECT_TIMEOUT).await
     }
 
     pub async fn reach_within(&self, want: Path, timeout: Duration) -> Result<()> {
@@ -361,7 +393,7 @@ impl Pair {
             &format!("{what}, traffic"),
             start,
             end,
-            0.9,
+            STEADY_MIN_RATIO,
             self.gap_limit(),
         );
         for (node, from, peer_ip) in [(&self.a, from_a, self.ip_b), (&self.b, from_b, self.ip_a)] {

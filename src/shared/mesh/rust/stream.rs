@@ -2368,7 +2368,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(8), async {
             sender
                 .connect_address(
-                    h.create_invite(Duration::from_secs(60), true, false)
+                    h.private_address(false)
                         .await
                         .unwrap()
                         .with_direct_addrs([h.local_addr()]),

@@ -2,17 +2,17 @@
 
 ncmesh provides a post-quantum peer-to-peer secure channel. Each peer has a
 self-certifying 48-byte identity. Peers can communicate over direct UDP or use
-up to four relays over UDP or TCP. An ID can be public. To pair, one peer activates
-a private address containing its verification and encapsulation keys and
-shares it through a confidential, authenticated channel. The caller derives
+up to four relays over UDP or TCP. An ID can be public. To pair, one peer
+takes its private address, which contains its verification and encapsulation
+keys, and shares it through a confidential, authenticated channel. The caller derives
 the target ID from its verification key and sends its own two keys in an
 encrypted introduction. Both peers save the contact after authentication.
 A `.contact` file contains both keys and must stay private. The public
 `identity.pub` contains only the verification key.
 
 The private address stays the same for a given identity. Treat every copy
-as sensitive. A single-use activation ends on successful pairing or expiry.
-Reactivating the address makes earlier copies usable again.
+as sensitive. Anyone who has it can pair at any time, and only a new identity
+revokes it. An ID alone does not allow pairing.
 
 The [protobuf schemas](https://github.com/norma-core/ncmesh/tree/main/protobufs/mesh) define the network messages.
 Generated Gremlin C readers borrow byte fields from the original packet. TCP
@@ -26,7 +26,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.1.0"
+ncmesh = "0.1.1"
 ```
 
 ```rust
@@ -37,7 +37,7 @@ use ncmesh::stream::MeshStreamMux;
 The `ncmesh` crate builds the C11 core against AWS-LC. Each endpoint derives a
 signing and decryption keys in separate domains from `.crypto_seed`. The [durable store](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/store.rs)
 persists peers and sequence state, and the [address module](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/address.rs)
-handles `ncmesh://` URIs and single-use invites.
+handles `ncmesh://` URIs and private addresses.
 
 [MeshService](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/service.rs) manages discovery, peer connections and path
 selection. Paired peers reconnect by ID using their saved keys. [MeshStreamMux](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/stream.rs) provides reliable, ordered byte
@@ -348,12 +348,11 @@ three complementary models.
 - `proofs/enroll.spthy` gives the network every node ID and even the
   verification keys at provisioning. It checks that observing a probe or
   knowing an ID cannot authorize a new peer. It models cookie return
-  routability, signing subkey isolation, the ID hash check, and one
-  activation of a single-use contact. The target consumes it after checking
-  the caller's signature and key confirmation. The stored pin must match
+  routability, signing subkey isolation, the ID hash check, and a permanent
+  contact that several callers can use. The target saves a caller after
+  checking its signature and key confirmation. The stored pin must match
   both keys in the sealed introduction. Separate traces cover
   successful pairing and reconnecting by ID with a saved two-key pin.
-  Reactivating the same contact lies outside this model.
 - `proofs/handshake.spthy` checks the four-flight session using pinned
   keys. The first flight carries a signed header. The responder makes a
   fresh encapsulation to the initiator's pinned key. The model checks mutual

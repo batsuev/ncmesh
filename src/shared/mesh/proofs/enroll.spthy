@@ -8,7 +8,7 @@ begin
   2. Cookie-gated one-way encrypted contact delivery. The caller
      already has the target keys. NodeId hashes only the signing key.
   3. Admission via a private contact or a previously paired peer,
-     promoted to durable pin (and single-use invite burned) ONLY after the
+     promoted to durable pin ONLY after the
      ML-DSA-65-authenticated signed handshake proves private-key possession.
   4. Direct session establishment with a previously saved two-key pin.
 */
@@ -27,12 +27,6 @@ restriction Equality:
 restriction Distinct:
   "All x #i. Neq(x, x) @i ==> F"
 
-restriction RejectBurnedInvitePush:
-  "All idB inv #i #j.
-     InviteCheckedActive(idB, inv) @i
-   & InviteBurnedAny(idB, inv) @j
-     ==> #i < #j"
-
 // ---------------------- Root `.crypto_seed` & isolated subkey derivation
 
 // Give the network the verification key at setup, even though no protocol
@@ -48,7 +42,7 @@ rule Provision_Node_From_Root_Seed:
   --[ NodeCreated(id, vk_mesh, ~root)
     , BoundAt(id, $p), ContactKey(id,kem_pk(~dk)) ]->
   [ !NodeMeshKey(id, ~root, sk_mesh, vk_mesh)
-  , CanActivate(id), !NodeDecrypt(id,~dk), !NodeEncrypt(id,kem_pk(~dk))
+  , CanIssue(id), !NodeDecrypt(id,~dk), !NodeEncrypt(id,kem_pk(~dk))
   , !NodeNormfsKey(id, sk_normfs)
   , !NodeCookie(id, $p, ~ckey, ~boot)
   , Out(<id, vk_mesh, pk(sk_normfs), ~boot>) ]
@@ -65,16 +59,16 @@ rule Reveal_Sibling_Normfs_Subkey:
   --[ RevealNormfsKey(id) ]->
   [ Out(sk_normfs) ]
 
-// Model a single activation of a persistent address. There is no separate
-// token on the wire. The local slot tracks single-use consumption only.
-rule Activate_Private_Contact:
-  [ CanActivate(idB), !NodeMeshKey(idB,rootB,skB,vkB), !NodeEncrypt(idB,ekB), Fr(~slot) ]
+// The private address is permanent. Any number of callers can receive it.
+// The slot names the address in the lemmas and never appears on the wire.
+rule Issue_Private_Contact:
+  [ CanIssue(idB), !NodeMeshKey(idB,rootB,skB,vkB), !NodeEncrypt(idB,ekB), Fr(~slot) ]
   --[ InviteIssued(idB,~slot) ]->
-  [ !IssuedInvite(~slot,idB,ekB), InviteUnburned(~slot),
-    ContactForCaller(idB,~slot,vkB,ekB) ]
+  [ !IssuedInvite(~slot,idB,ekB),
+    !ContactForCaller(idB,~slot,vkB,ekB) ]
 
 rule Share_Invite_With_Honest_Caller:
-  [ ContactForCaller(idB,slot,vkB,ekB), !NodeMeshKey(idA,rootA,skA,vkA) ]
+  [ !ContactForCaller(idB,slot,vkB,ekB), !NodeMeshKey(idA,rootA,skA,vkA) ]
   --[ Neq(idA,idB), InviteSharedWith(idB,idA,slot) ]->
   [ CallerHasInvite(idA,idB,vkB,slot,ekB) ]
 
@@ -140,7 +134,7 @@ rule Target_Accept_Sealed_Introduction:
   , !IssuedInvite(slot,idB,ekB), !NodeDecrypt(idB,dkB)
   , In(<$p_cli,$p_b,<'enroll_push',en,idS,ctag,ct,box,tag>>) ]
   --[ Eq(h(<'mesh_user_id_v1',vkS>),idS), Neq(idS,idB)
-    , InviteCheckedActive(idB,slot), VerifiedContact(idB,idS,slot)
+    , VerifiedContact(idB,idS,slot)
     , PinOffered(idB,idS,vkS,ekS), TargetAcceptedPush(idB,$p_cli,idS,vkS,en) ]->
   [ ProvisionalInvitePeer(idB,idS,vkS,slot,ekS) ]
 
@@ -215,17 +209,14 @@ rule Caller_Session_M3_And_Commit_Pin:
     , CallerCommittedPin(idA, idB, vkB, sid, root) ]->
   [ Out(<sig3, finA>) ]
 
-// Consume InviteUnburned only after the signature and Finished checks.
-rule Target_Session_M3_Commit_Invite_And_Burn:
+// Save the caller only after the signature and Finished checks.
+rule Target_Session_M3_Commit_Invite:
   [ TargetWaitM3Invite(idB, idS, vkS, ek, ~slot_id, sid, root)
-  , InviteUnburned(~slot_id)
   , In(<sig3, finA>) ]
   --[ Eq(verify(sig3, <'init_confirm_r2', sid>, vkS), true)
     , Eq(finA, mac(<'finA_r2', sid>, root))
     , TargetCommittedInvitePin(idB, idS, vkS, ~slot_id, sid, root)
-    , TargetConfirmed(idB,idS,vkS,sid,root), PinStored(idB,idS,vkS,ek)
-    , InviteBurnedAny(idB, ~slot_id)
-    , InviteBurned(idB, ~slot_id, idS) ]->
+    , TargetConfirmed(idB,idS,vkS,sid,root), PinStored(idB,idS,vkS,ek) ]->
   [ !DurablePin(idB,idS,vkS,ek) ]
 
 rule Target_Session_M3_Confirm_Saved_Pin:
@@ -325,11 +316,14 @@ lemma stored_pin_matches_sealed_contact:
     ==> (Ex #i. PinOffered(idB,idA,vk,ek) @i & i < j)
       & idA = h(<'mesh_user_id_v1',vk>)"
 
-lemma single_use_invite_consumed_at_most_once:
-  "All idB inv idS1 idS2 #i #j.
-     InviteBurned(idB, inv, idS1) @i
-   & InviteBurned(idB, inv, idS2) @j
-     ==> #i = #j"
+lemma permanent_contact_pairs_two_callers:
+  exists-trace
+  "Ex idB idS1 idS2 vk1 vk2 inv sid1 sid2 root1 root2 #i #j.
+     TargetCommittedInvitePin(idB, idS1, vk1, inv, sid1, root1) @i
+   & TargetCommittedInvitePin(idB, idS2, vk2, inv, sid2, root2) @j
+   & i < j & not (idS1 = idS2)
+   & not (Ex id #r. RevealMeshKey(id) @r)
+   & not (Ex b v #r. RevealInvite(b, v) @r)"
 
 lemma subkey_isolation_from_normfs_signature_leak:
   "All idA idB vkB rootB sid root #i #j #k.

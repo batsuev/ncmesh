@@ -122,7 +122,7 @@ wait_for_log_pattern() {
         fi
         sleep 0.1
     done
-    # Do not dump peer logs containing invites or identities on a timeout.
+    # Do not dump peer logs containing private addresses or identities on a timeout.
     "$ENGINE" exec "$ctr" awk '/^(CONNECTED|MIGRATED|MESSAGE|CLOSED|PATH) / {n[$1]++} END {for(k in n) print k,n[k]}' "$file" >&2 || true
     fail "timed out waiting for pattern '${pattern}' in ${ctr}:${file}"
 }
@@ -269,13 +269,13 @@ pass "Phase 0: Verified strict private-subnet isolation & kernel nftables 100% U
 # Phase 1: Tier 0 Same-LAN Private IP Upgrade (`10.42.1.10 <-> 10.42.1.11`)
 # ==============================================================================
 "$ENGINE" exec -d msim-peer-a1 bash -c \
-    'mesh-node run --observe-paths --state-dir /state/p1 --name lan-station --relay 172.28.0.11:47620 --print-invite --send-message tier0-from-a1 --send-interval-ms 150 > /state/p1.log 2>&1'
+    'mesh-node run --observe-paths --state-dir /state/p1 --name lan-station --relay 172.28.0.11:47620 --print-address --send-message tier0-from-a1 --send-interval-ms 150 > /state/p1.log 2>&1'
 
-wait_for_log_pattern msim-peer-a1 /state/p1.log '^INVITE ncmesh://' 80
-P1_INVITE="$("$ENGINE" exec msim-peer-a1 awk '/^INVITE / {print $2; exit}' /state/p1.log | tr -d '\r')"
+wait_for_log_pattern msim-peer-a1 /state/p1.log '^ADDRESS ncmesh://' 80
+P1_ADDRESS="$("$ENGINE" exec msim-peer-a1 awk '/^ADDRESS / {print $2; exit}' /state/p1.log | tr -d '\r')"
 
 "$ENGINE" exec -d msim-peer-a2 bash -c \
-    "mesh-node run --observe-paths --state-dir /state/p1 --relay 172.28.0.11:47620 --connect '${P1_INVITE}' --send-message tier0-from-a2 --send-interval-ms 150 > /state/p1.log 2>&1"
+    "mesh-node run --observe-paths --state-dir /state/p1 --relay 172.28.0.11:47620 --connect '${P1_ADDRESS}' --send-message tier0-from-a2 --send-interval-ms 150 > /state/p1.log 2>&1"
 
 wait_for_log_pattern msim-peer-a1 /state/p1.log 'MESSAGE .*tier0-from-a2' 80
 wait_for_log_pattern msim-peer-a2 /state/p1.log 'Direct\(10\.42\.1\.10:' 80
@@ -290,9 +290,9 @@ pass "Phase 1: Tier 0 same-LAN private IP upgrade (10.42.1.10 <-> 10.42.1.11 via
 # Phase 2: Tier 1 Cross-WAN Simultaneous Kernel NAT Hole-Punching + Mid-Session NAT Cut Fallback
 # ==============================================================================
 "$ENGINE" exec -d msim-peer-a1 bash -c \
-    'mesh-node run --observe-paths --state-dir /state/p2 --name wan-station --relay 172.28.0.11:47620 --print-invite --direct-keepalive-ms 500 --direct-dead-ms 1200 --discovery-keepalive-ms 700 --send-message tier1-from-a1 --send-interval-ms 250 > /state/p2.log 2>&1'
-wait_for_log_pattern msim-peer-a1 /state/p2.log '^INVITE ncmesh://' 80
-P2_SHARE="$("$ENGINE" exec msim-peer-a1 awk '/^INVITE / {print $2; exit}' /state/p2.log | tr -d '\r')"
+    'mesh-node run --observe-paths --state-dir /state/p2 --name wan-station --relay 172.28.0.11:47620 --print-address --direct-keepalive-ms 500 --direct-dead-ms 1200 --discovery-keepalive-ms 700 --send-message tier1-from-a1 --send-interval-ms 250 > /state/p2.log 2>&1'
+wait_for_log_pattern msim-peer-a1 /state/p2.log '^ADDRESS ncmesh://' 80
+P2_SHARE="$("$ENGINE" exec msim-peer-a1 awk '/^ADDRESS / {print $2; exit}' /state/p2.log | tr -d '\r')"
 P2_SHARE="${P2_SHARE%%[@?#]*}"
 
 
@@ -330,9 +330,9 @@ pass "Phase 2b: Mid-session kernel NAT blackout detected; delivery resumed over 
 # Phase 3: Strict Symmetric LTE CGNAT (`masquerade fully-random`) + Multi-Relay RTT Migration
 # ==============================================================================
 "$ENGINE" exec -d msim-peer-lte bash -c \
-    'mesh-node run --observe-paths --state-dir /state/p3 --name lte-station --relay 172.28.0.11:47620 --relay 172.28.0.10:47620 --print-invite --discovery-keepalive-ms 600 --send-message lte-cgnat-payload --send-interval-ms 200 > /state/p3.log 2>&1'
-wait_for_log_pattern msim-peer-lte /state/p3.log '^INVITE ncmesh://' 80
-P3_SHARE="$("$ENGINE" exec msim-peer-lte awk '/^INVITE / {print $2; exit}' /state/p3.log | tr -d '\r')"
+    'mesh-node run --observe-paths --state-dir /state/p3 --name lte-station --relay 172.28.0.11:47620 --relay 172.28.0.10:47620 --print-address --discovery-keepalive-ms 600 --send-message lte-cgnat-payload --send-interval-ms 200 > /state/p3.log 2>&1'
+wait_for_log_pattern msim-peer-lte /state/p3.log '^ADDRESS ncmesh://' 80
+P3_SHARE="$("$ENGINE" exec msim-peer-lte awk '/^ADDRESS / {print $2; exit}' /state/p3.log | tr -d '\r')"
 P3_SHARE="${P3_SHARE%%[@?#]*}"
 
 # Traveler starts knowing ONLY relay-slow (172.28.0.11:47620) and uses a contact without relay hints.
@@ -355,14 +355,14 @@ pass "Phase 3: Private contact paired over the slow relay under symmetric LTE CG
 # Phase 4: 100% UDP-Blocked Corporate Firewall -> Tier-3 TCP (:443) <-> Tier-2 LTE CGNAT UDP
 # ==============================================================================
 "$ENGINE" exec -d msim-peer-lte bash -c \
-    'mesh-node run --observe-paths --state-dir /state/p4 --name lte-edge --relay 172.28.0.10:47620 --print-invite --send-message from-lte-udp --send-interval-ms 150 --exit-after-messages 4 > /state/p4.log 2>&1'
+    'mesh-node run --observe-paths --state-dir /state/p4 --name lte-edge --relay 172.28.0.10:47620 --print-address --send-message from-lte-udp --send-interval-ms 150 --exit-after-messages 4 > /state/p4.log 2>&1'
 
-wait_for_log_pattern msim-peer-lte /state/p4.log '^INVITE ncmesh://' 80
-P4_INVITE="$("$ENGINE" exec msim-peer-lte awk '/^INVITE / {print $2; exit}' /state/p4.log | tr -d '\r')"
+wait_for_log_pattern msim-peer-lte /state/p4.log '^ADDRESS ncmesh://' 80
+P4_ADDRESS="$("$ENGINE" exec msim-peer-lte awk '/^ADDRESS / {print $2; exit}' /state/p4.log | tr -d '\r')"
 
 # Corporate cockpit passes BOTH --relay (UDP, 100% dropped by router-corp!) and --tcp-relay (:443).
 "$ENGINE" exec -d msim-peer-corp bash -c \
-    "mesh-node run --observe-paths --state-dir /state/p4 --relay 172.28.0.10:47620 --tcp-relay 172.28.0.10:443 --connect '${P4_INVITE}' --send-message from-corp-tcp443 --send-interval-ms 150 --exit-after-messages 4 > /state/p4.log 2>&1"
+    "mesh-node run --observe-paths --state-dir /state/p4 --relay 172.28.0.10:47620 --tcp-relay 172.28.0.10:443 --connect '${P4_ADDRESS}' --send-message from-corp-tcp443 --send-interval-ms 150 --exit-after-messages 4 > /state/p4.log 2>&1"
 
 wait_for_log_pattern msim-peer-corp /state/p4.log 'CONNECTED .*RelayedTcp \{ relay: 172\.28\.0\.10:443' 60
 wait_for_log_pattern msim-peer-corp /state/p4.log 'MESSAGE .*from-lte-udp' 60
@@ -376,9 +376,9 @@ pass "Phase 4: 100% UDP-blocked corporate client enrolled & bridged Tier-3 TCP (
 # Phase 5: Lossy/Jittery WAN (10% packet loss, 15±5ms jitter) + Open-Relay Bandwidth/PPS Cap
 # ==============================================================================
 "$ENGINE" exec -d msim-peer-lte bash -c \
-    'mesh-node run --observe-paths --state-dir /state/p5 --name lossy-lte --relay 172.28.0.12:47620 --print-invite --no-direct-upgrade --send-message survived-10pct-loss-lte --send-interval-ms 180 --exit-after-messages 3 > /state/p5.log 2>&1'
-wait_for_log_pattern msim-peer-lte /state/p5.log '^INVITE ncmesh://' 80
-P5_SHARE="$("$ENGINE" exec msim-peer-lte awk '/^INVITE / {print $2; exit}' /state/p5.log | tr -d '\r')"
+    'mesh-node run --observe-paths --state-dir /state/p5 --name lossy-lte --relay 172.28.0.12:47620 --print-address --no-direct-upgrade --send-message survived-10pct-loss-lte --send-interval-ms 180 --exit-after-messages 3 > /state/p5.log 2>&1'
+wait_for_log_pattern msim-peer-lte /state/p5.log '^ADDRESS ncmesh://' 80
+P5_SHARE="$("$ENGINE" exec msim-peer-lte awk '/^ADDRESS / {print $2; exit}' /state/p5.log | tr -d '\r')"
 P5_SHARE="${P5_SHARE%%[@?#]*}"
 
 

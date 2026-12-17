@@ -14,7 +14,7 @@ class Streams(unittest.IsolatedAsyncioTestCase):
         self.root = Path(directory.name)
         self.client = await self.start("client")
         self.host = await self.start("server", allowed_peers=[self.client.mesh_id])
-        self.contact = await self.host.create_invite()
+        self.contact = await self.host.private_address()
 
     async def start(self, name, **options):
         client = await MeshClient.start(self.root / name, listen="127.0.0.1:0", **options)

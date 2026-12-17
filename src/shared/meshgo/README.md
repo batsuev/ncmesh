@@ -45,10 +45,10 @@ import ncmesh "github.com/norma-core/ncmesh/src/shared/meshgo"
 ## Admission and persistence
 
 For first pairing, have one endpoint call
-`CreateInvite(ttl, singleUse, includeEndpoints)`. Send the returned URI
+`PrivateAddress(includeEndpoints)`. Send the returned URI
 through a trusted private channel. The other endpoint passes it to
-`Dial` or `Connect`. The two keys are the only credential. Reactivating
-the same identity allows old copies to work again. Keep them out of logs.
+`Dial` or `Connect`. The two keys are the only credential. The URI is
+permanent and anyone who has it can pair at any time. Keep it out of logs.
 
 For preconfigured peers, use `ContactKeys()` as the private
 `PeerConfig.PublicKey` on each side. The default limit is 128 peers.

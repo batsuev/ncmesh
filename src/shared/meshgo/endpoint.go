@@ -21,7 +21,7 @@ const (
 )
 
 // Config describes one peer. Newly authenticated peers are saved unless
-// DisablePeerPersistence is set. Use IgnoreSavedPeers for a strict allow list.
+// DisablePeerPersistence is set. Anyone with PrivateAddress can pair.
 type Config struct {
 	StateDir string // Required. One writer per directory.
 	SeedDir  string // Optional root seed directory, shared with the Rust service.
@@ -54,7 +54,6 @@ type Endpoint struct {
 	names             targets
 	dnsWake           chan struct{}
 	answers           map[string][]netip.Addr
-	activeInvite      *invite
 	events            chan Event
 	unsent            []unsentEvents
 	local             credentials
@@ -91,9 +90,7 @@ type peer struct {
 	// Enrollment state, discarded once a session is established.
 	contact            *contact
 	sealed, introNonce []byte
-	partialInvite      *invite
 	intro              [introParts][]byte
-	invite             *invite
 	outbound           []byte
 	nonce              []byte
 	lastEnroll         time.Time
@@ -220,7 +217,6 @@ func (e *Endpoint) Close() error {
 		p.ek = nil
 		p.failStreams(net.ErrClosed)
 	}
-	e.activeInvite = nil
 	e.signal()
 	e.mu.Unlock()
 	e.wg.Wait()
@@ -472,7 +468,6 @@ func (e *Endpoint) run() {
 				return
 			}
 			e.flushEvents()
-			e.expireInvite(now)
 			if now.Sub(e.refill) >= time.Second {
 				e.budget = 64
 				e.refill = now

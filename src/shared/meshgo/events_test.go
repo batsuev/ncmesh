@@ -73,10 +73,7 @@ func TestFullEventQueueKeepsSessionChanges(t *testing.T) {
 	defer cancel()
 	hub, first, second := testPeer(t, Config{}), testPeer(t, Config{}), testPeer(t, Config{})
 	fillEvents(hub)
-	address, err := hub.CreateInvite(time.Minute, false, true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	address := hub.PrivateAddress(true)
 	connected := func(p *Endpoint, want bool) func() bool {
 		return func() bool { s, ok := hub.PeerStatus(p.ID()); return ok && s.Connected == want }
 	}

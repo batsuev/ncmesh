@@ -137,9 +137,7 @@ async function runBench() {
       autoUpgradeDirect: false,
     });
     await stationDirect.startEchoListener(2);
-    const invDirect = await stationDirect.createInvite({
-      ttlSecs: 120,
-      singleUse: true,
+    const invDirect = await stationDirect.privateAddress({
       includeRelays: true,
     });
     const directUri = invDirect.uri;
@@ -185,9 +183,7 @@ async function runBench() {
       autoUpgradeDirect: false,
     });
     await stationRelay.startEchoListener(2);
-    const invRelay = await stationRelay.createInvite({
-      ttlSecs: 120,
-      singleUse: true,
+    const invRelay = await stationRelay.privateAddress({
       includeRelays: true,
     });
     const relayUri = invRelay.uri;

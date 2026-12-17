@@ -9,7 +9,7 @@ export interface ParsedMeshAddress {
   relays: string[];
   tcpRelays: string[];
   directAddrs: string[];
-  hasInvite: boolean;
+  hasKeys: boolean;
 }
 
 export interface DerivedMeshIdentity extends ParsedMeshAddress {
@@ -54,9 +54,7 @@ export interface MeshClientInfo {
   shareableUri: string;
 }
 
-export interface CreateInviteOptions {
-  ttlSecs?: number;
-  singleUse?: boolean;
+export interface PrivateAddressOptions {
   includeRelays?: boolean;
 }
 
@@ -112,8 +110,8 @@ export declare class MeshClient {
   readonly nodeId: string;
   readonly shareableUri: string;
   readonly isClosed: boolean;
-  /** Activate the private two-key address. Earlier copies become valid again. */
-  createInvite(options?: CreateInviteOptions): Promise<ParsedMeshAddress>;
+  /** Return the permanent private address. Anyone who has it can pair at any time. */
+  privateAddress(options?: PrivateAddressOptions): Promise<ParsedMeshAddress>;
   openStationTunnel(uri: string, options?: OpenStationTunnelOptions): Promise<MeshTunnelInfo>;
   closeTunnel(target: string | number): Promise<{ closed: boolean }>;
   peerStatuses(): Promise<MeshPeerStatus[]>;

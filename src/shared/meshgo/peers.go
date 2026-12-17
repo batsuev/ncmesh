@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
@@ -152,21 +151,11 @@ func (p *peer) apply(d destination, relayOnly bool) {
 }
 
 // Admission is provisional until the peer proves possession of its signing
-// key and confirms the session. A captured enrollment push cannot consume an invite.
+// key and confirms the session. A captured enrollment push cannot save a peer.
 func (e *Endpoint) commitPeer(p *peer) bool {
-	if inv := p.invite; inv != nil {
-		if e.activeInvite != inv || !time.Now().Before(inv.until) {
-			return false
-		}
-		if inv.once {
-			e.activeInvite = nil
-		}
-		p.invite = nil
-	}
 	clear(p.outbound)
 	p.outbound = nil
 	p.contact = nil
-	p.partialInvite = nil
 	p.intro = [introParts][]byte{}
 	p.sealed = nil
 	p.pinned = true

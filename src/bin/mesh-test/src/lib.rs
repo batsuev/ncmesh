@@ -1059,7 +1059,7 @@ async fn check_store_and_enrollment() -> Result<()> {
         drop(reopened);
     }
 
-    // --- P1-1: Overlapping single-use invite enrollment race admits at most ONE peer ---
+    // --- P1-1: Overlapping introductions with one private address admit both peers ---
     {
         let inviter_dir = TempDir::new()?;
         let mut cfg_inv =
@@ -1070,9 +1070,7 @@ async fn check_store_and_enrollment() -> Result<()> {
         let inv_pk = *h_inv.local_public_key();
         let inv_addr_sock = h_inv.local_addr();
 
-        let single_inv = h_inv
-            .create_invite(Duration::from_secs(60), true, false)
-            .await?;
+        let single_inv = h_inv.private_address(false).await?;
         let inv_secret = single_inv
             .invite
             .clone()
@@ -1086,7 +1084,7 @@ async fn check_store_and_enrollment() -> Result<()> {
         let sock_r2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
 
         // Deterministically complete sealed introductions for BOTH racers BEFORE either
-        // finishes R2 so both hold live provisional slots referencing the same invite ID!
+        // finishes R2 so both hold live provisional slots.
         ensure!(
             raw_enroll_push_over_udp(
                 &sock_r1,
@@ -1109,7 +1107,7 @@ async fn check_store_and_enrollment() -> Result<()> {
                 0xa2
             )
             .await?,
-            "P1-1: racer 2 overlapping enrollment push should reach provisional state before burn"
+            "P1-1: racer 2 overlapping enrollment push should reach provisional state"
         );
 
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1121,29 +1119,29 @@ async fn check_store_and_enrollment() -> Result<()> {
         })
         .await
         .context("both introductions must be provisional before R2")?;
-        // Drive racer 1 through 4-flight R2 -> succeeds and burns the single-use invite!
+        // Drive racer 1 through 4-flight R2 -> succeeds.
         let r1_ok = drive_raw_hub_handshake(&sock_r1, inv_addr_sock, &seed_r1, pk_r1, &inv_pk, 1)
             .await?
             .is_some();
         ensure!(r1_ok, "P1-1: racer 1 R2 handshake should succeed");
 
-        // Now drive racer 2 (already enrolled provisionally!) through R2 -> must be rejected/closed!
-        let _ = drive_raw_hub_handshake(&sock_r2, inv_addr_sock, &seed_r2, pk_r2, &inv_pk, 1).await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // The address stays valid, so racer 2 completes as well.
+        let r2_ok = drive_raw_hub_handshake(&sock_r2, inv_addr_sock, &seed_r2, pk_r2, &inv_pk, 1)
+            .await?
+            .is_some();
+        ensure!(r2_ok, "P1-1: racer 2 R2 handshake should succeed");
 
-        let st1 = h_inv.peer_status(pk_r1.node_id()).await;
-        let st2 = h_inv.peer_status(pk_r2.node_id()).await;
+        let mut status = Vec::new();
+        for id in [pk_r1.node_id(), pk_r2.node_id()] {
+            wait_for_connected(&h_inv, id, Duration::from_secs(5)).await?;
+            status.push(h_inv.peer_status(id).await);
+        }
         let saved = DurableStore::inspect_saved_peers(inviter_dir.path())?;
         ensure!(
-            st1.as_ref().is_some_and(|s| s.connected)
-                && st2.is_none()
-                && saved
-                    .iter()
-                    .any(|p| p.public_key.node_id() == pk_r1.node_id())
-                && !saved
-                    .iter()
-                    .any(|p| p.public_key.node_id() == pk_r2.node_id()),
-            "P1-1: overlapping single-use invite admitted second peer! st1={st1:?}, st2={st2:?}, saved_len={}",
+            [pk_r1, pk_r2]
+                .iter()
+                .all(|pk| saved.iter().any(|p| p.public_key.node_id() == pk.node_id())),
+            "P1-1: both peers must be saved, status={status:?}, saved_len={}",
             saved.len()
         );
 
@@ -1181,9 +1179,7 @@ async fn check_store_and_enrollment() -> Result<()> {
         let (h_b, mut ev_b, j_b) = MeshService::start(cfg_b).await?;
 
         // A valid encrypted introduction alone must never replace a pinned route.
-        let route_share = h_b
-            .create_invite(Duration::from_secs(30), true, false)
-            .await?;
+        let route_share = h_b.private_address(false).await?;
         let attacker_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let _ = raw_enroll_push_over_udp(
             &attacker_sock,
@@ -1281,7 +1277,7 @@ async fn check_peer_routes_and_rekey() -> Result<()> {
         cfg_hub.discovery_keepalive_interval = Duration::from_millis(150);
         let (h_hub, _ev_hub, j_hub) = MeshService::start(cfg_hub).await?;
         let hub_direct_uri = h_hub
-            .create_invite(Duration::from_secs(60), false, false)
+            .private_address(false)
             .await?
             .with_direct_addrs([h_hub.local_addr()])
             .to_uri();
@@ -1428,9 +1424,7 @@ async fn check_provisional_capacity() -> Result<()> {
         let (h_cap, mut ev_cap, j_cap) = MeshService::start(cfg_cap).await?;
         let cap_id = h_cap.local_node_id();
         let cap_addr = h_cap.local_addr();
-        let cap_contact = h_cap
-            .create_invite(Duration::from_secs(60), false, false)
-            .await?;
+        let cap_contact = h_cap.private_address(false).await?;
 
         // Fill 2/2 slots with interrupted provisional enrollment enrollments (never send R2).
         for (byte, stale_pk) in [0xc1u8, 0xc2u8].into_iter().zip(stale_keys) {
@@ -2245,8 +2239,8 @@ async fn bind_raw_relay_circuit(
 }
 
 /// 7. Dynamic decentralized enrollment public-key exchange, `.crypto_seed` isolated
-///    subkey derivation, shareable `ncmesh://` addresses (optional relay list & single-use
-///    invites), open-relay `FORWARD` rate-limit enforcement, RTT-based best-relay
+///    subkey derivation, shareable `ncmesh://` addresses (optional relay list & private
+///    addresses), open-relay `FORWARD` rate-limit enforcement, RTT-based best-relay
 ///    migration, and dead-direct-path seamless fallback back to relay.
 async fn scenario_decentralized_discovery() -> Result<()> {
     use std::sync::Arc;
@@ -2281,7 +2275,7 @@ async fn scenario_decentralized_discovery() -> Result<()> {
     };
 
     // --- Part B: Zero-peer presence broadcast, out-of-list relay in `ncmesh://` invite,
-    //             dynamic 1,952 B ML-DSA-65 key exchange, and single-use invite burn ---
+    //             dynamic 1,952 B ML-DSA-65 key exchange, and a reusable private address ---
     let relay_public = RelayServer::bind(RelayConfig {
         listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
         rate_limits: RelayRateLimits::from_mbps_and_pps(50, 5_000, 100, 10_000),
@@ -2343,18 +2337,16 @@ async fn scenario_decentralized_discovery() -> Result<()> {
         bare_station_addr.to_uri()
     );
 
-    // Single-use invite embedding Station's out-of-list `relay_private_addr`.
-    let invite_addr = h_station
-        .create_invite(Duration::from_secs(60), true, true)
-        .await?;
+    // Private address embedding Station's out-of-list `relay_private_addr`.
+    let invite_addr = h_station.private_address(true).await?;
     let invite_uri = invite_addr.to_uri();
-    let parsed_invite = MeshAddress::parse(&invite_uri)?;
+    let parsed_address = MeshAddress::parse(&invite_uri)?;
     ensure!(
         invite_uri.starts_with("ncmesh://")
-            && parsed_invite.node_id == station_id
-            && parsed_invite.relays == vec![relay_private_addr]
-            && parsed_invite.invite.is_some(),
-        "invalid invite scheme or missing invite fields"
+            && parsed_address.node_id == station_id
+            && parsed_address.relays == vec![relay_private_addr]
+            && parsed_address.invite.is_some(),
+        "invalid private address"
     );
 
     // Cockpit starts with no pinned contacts and knows only `relay_public_addr` initially.
@@ -2367,7 +2359,7 @@ async fn scenario_decentralized_discovery() -> Result<()> {
     let (h_cockpit, mut ev_cockpit, j_cockpit) = MeshService::start(cfg_cockpit).await?;
     let cockpit_id = h_cockpit.local_node_id();
 
-    let dialed_id = h_cockpit.connect_address(parsed_invite.clone()).await?;
+    let dialed_id = h_cockpit.connect_address(parsed_address.clone()).await?;
     ensure!(dialed_id == station_id);
 
     let _ = wait_for_direct(&h_cockpit, station_id, Duration::from_secs(8)).await?;
@@ -2406,31 +2398,22 @@ async fn scenario_decentralized_discovery() -> Result<()> {
         "Cockpit did not persist Station's public key and out-of-list relay hint"
     );
 
-    // Single-use invite must now be BURNED: a 3rd node reusing `parsed_invite` is rejected!
-    let intruder_dir = TempDir::new()?;
-    let mut cfg_intruder =
-        MeshServiceConfig::new(intruder_dir.path(), "127.0.0.1:0".parse().unwrap());
-    cfg_intruder.relays = vec![relay_private_addr];
-    cfg_intruder.peer_addresses = vec![parsed_invite];
-    cfg_intruder.tick_interval = Duration::from_millis(25);
-    cfg_intruder.discovery_fast_interval = Duration::from_millis(100);
-    let (h_intruder, _ev_intruder, j_intruder) = MeshService::start(cfg_intruder).await?;
-    let intruder_id = h_intruder.local_node_id();
-    ensure!(
-        wait_for_connected(&h_intruder, station_id, Duration::from_millis(900))
-            .await
-            .is_err(),
-        "burned single-use invite unexpectedly allowed a second peer to enroll!"
-    );
-    ensure!(
-        h_station.peer_status(intruder_id).await.is_none(),
-        "Station unexpectedly installed intruder from burned invite"
-    );
+    // The address is permanent: a third node pairs with the same copy.
+    let third_dir = TempDir::new()?;
+    let mut cfg_third = MeshServiceConfig::new(third_dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_third.relays = vec![relay_private_addr];
+    cfg_third.peer_addresses = vec![parsed_address];
+    cfg_third.tick_interval = Duration::from_millis(25);
+    cfg_third.discovery_fast_interval = Duration::from_millis(100);
+    let (h_third, _ev_third, j_third) = MeshService::start(cfg_third).await?;
+    let third_id = h_third.local_node_id();
+    wait_for_connected(&h_third, station_id, Duration::from_secs(8)).await?;
+    wait_for_connected(&h_station, third_id, Duration::from_secs(8)).await?;
 
-    h_intruder.shutdown().await;
+    h_third.shutdown().await;
     h_cockpit.shutdown().await;
     h_station.shutdown().await;
-    let _ = j_intruder.await;
+    let _ = j_third.await;
     let _ = j_cockpit.await;
     let _ = j_station.await;
     let _ = pub_stop_tx.send(());
@@ -2496,9 +2479,7 @@ async fn scenario_decentralized_discovery() -> Result<()> {
     let hub_id = h_hub.local_node_id();
 
     // Private contact with NO relays embedded!
-    let pairing = h_hub
-        .create_invite(Duration::from_secs(60), false, false)
-        .await?;
+    let pairing = h_hub.private_address(false).await?;
     let bare_open_uri = pairing.to_uri();
     ensure!(!bare_open_uri.contains('@') && !bare_open_uri.contains("relay="));
 

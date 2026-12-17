@@ -43,7 +43,7 @@ test('tunnel sockets accept only bound loopback addresses', () => {
   }
 });
 
-test('deterministic address derivation from seed & public key, and invite hygiene', () => {
+test('deterministic address derivation from seed & public key, and private address hygiene', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-napi-seed-'));
   try {
     const derived1 = deriveAddressFromSeedDir({
@@ -56,7 +56,7 @@ test('deterministic address derivation from seed & public key, and invite hygien
     assert.equal(derived1.nodeId.length, 64);
     assert.ok(derived1.uri.startsWith(`ncmesh://${derived1.nodeId}`));
     assert.equal(derived1.label, `dogzilla#${derived1.shortPrefix}`);
-    assert.equal(derived1.hasInvite, false);
+    assert.equal(derived1.hasKeys, false);
     assert.ok(derived1.overlayIpv6.startsWith('fd00:'));
 
     const derivedFromPk = deriveAddressFromPublicKey({
@@ -109,21 +109,19 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
     await station.startEchoListener(1); // PORT_NORMFS
     await station.startEchoListener(2); // PORT_WEB
 
-    const invite = await station.createInvite({
-      ttlSecs: 120,
-      singleUse: true,
+    const address = await station.privateAddress({
       includeRelays: true,
     });
-    assert.equal(invite.hasInvite, true);
-    const privateShare = invite.uri.slice('ncmesh://'.length).split(/[@?#]/)[0];
+    assert.equal(address.hasKeys, true);
+    const privateShare = address.uri.slice('ncmesh://'.length).split(/[@?#]/)[0];
     assert.equal(privateShare.length, 4196);
-    assert.equal(parseAddress(invite.uri).nodeId, station.nodeId);
-    assert.equal(parseAddress(invite.cleanUri).hasInvite, false);
-    assert.ok(!invite.cleanUri.includes(privateShare));
-    assert.deepEqual(invite.relays, [relay.listenAddr.replace('127.0.0.1:', 'localhost:')]);
+    assert.equal(parseAddress(address.uri).nodeId, station.nodeId);
+    assert.equal(parseAddress(address.cleanUri).hasKeys, false);
+    assert.ok(!address.cleanUri.includes(privateShare));
+    assert.deepEqual(address.relays, [relay.listenAddr.replace('127.0.0.1:', 'localhost:')]);
     assert.throws(() => parseAddress(`ncmesh://${privateShare}?relay=bad`), (err) => !String(err).includes(privateShare));
     // Use the advertised DNS relay without forwarding any LAN candidates.
-    const relayOnlyUri = `ncmesh://${privateShare}?relay=${invite.relays[0]}#rover-beta`;
+    const relayOnlyUri = `ncmesh://${privateShare}?relay=${address.relays[0]}#rover-beta`;
 
     cockpit = await MeshClient.start({
       stateDir: path.join(tmpDir, 'cockpit-mesh'),
@@ -139,7 +137,7 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
     });
     assert.equal(tunnel.nodeId, station.nodeId);
     assert.equal(tunnel.label, `rover-beta#${station.info.shortPrefix}`);
-    assert.equal(parseAddress(tunnel.cleanUri).hasInvite, false);
+    assert.equal(parseAddress(tunnel.cleanUri).hasKeys, false);
     assert.ok(tunnel.wsUrl.startsWith('ws://127.0.0.1:'));
     assert.ok(tunnel.wsUrl.endsWith('/api'));
     assert.ok(tunnel.normfsListenAddr !== null);

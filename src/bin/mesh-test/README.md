@@ -23,5 +23,5 @@ cargo build --release -p mesh-relay -p mesh-node -p mesh-test
 | `three-node-restart` | 3-peer full triangle mesh via `mesh-relay`, initiator shutdown (`CLOSE`), and durable restart continuity against elevated responder `floor` |
 | `security-regressions` | `2^50` node AEAD verify horizon (`F1`), relay `node_id` squatting cap + multi-candidate failover (`F2`), suspend-aware `CLOCK_BOOTTIME` hard session expiry (`F4`), and `+64` batched durable `seq` leases (`F6`) |
 | `tier3-tcp-fallback` | Simulated UDP-blocked firewall automatic failover to Tier-3 `RelayedTcp` (`TCP_NODELAY`) + asymmetric `TCP <-> mesh-relay <-> UDP` bridging of 8 KiB messages and `CLOSE` |
-| `decentralized-discovery` | Peer enrollment with a single-use invite and persistence of newly discovered peers and relay hints |
+| `decentralized-discovery` | Peer enrollment with a reusable private address and persistence of newly discovered peers and relay hints |
 | `subprocess-e2e` | Spawns real `mesh-relay` and `mesh-node` OS processes, runs `keygen`, connects via relay, upgrades to direct UDP, exchanges messages, and exits cleanly |

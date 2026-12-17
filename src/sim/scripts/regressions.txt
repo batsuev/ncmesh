@@ -28,11 +28,12 @@
 9 enrollment ncmesh service::tests::sealed_enrollment_retries_after_inconsistent_fragments
 9 enrollment meshgo-tests TestPrivateContactFormat
 9 enrollment meshgo-tests TestDenied
-9 enrollment meshgo-tests TestWrongContactDoesNotConsumeActivation
+9 enrollment meshgo-tests TestWrongContactDoesNotPair
+9 enrollment meshgo-tests TestIntroductionKeepsDialedKey
 9 enrollment relay_node three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux
 9 enrollment ncmesh service::tests::simultaneous_sealed_introductions_keep_the_dial_through_expiry
 9 enrollment ncmesh service::tests::failed_peer_save_restores_the_dial_and_reuses_its_connector
-9 enrollment meshgo-tests TestInviteAndReopen
+9 enrollment meshgo-tests TestPrivateAddressAndReopen
 
 10 shutdown meshgo-tests TestStreamWindowProgress
 10 shutdown ncmesh stream::tests::graceful_shutdown_delivers_tail_before_mux_stops

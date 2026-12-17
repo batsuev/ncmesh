@@ -68,10 +68,7 @@ func TestLossyPath(t *testing.T) {
 	}
 	defer listener.Close()
 	context.AfterFunc(ctx, func() { listener.Close() })
-	share, err := b.CreateInvite(time.Minute, true, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	share := b.PrivateAddress(false)
 	out, err := a.Dial(ctx, share, 17, proxy.LocalAddr().String())
 	if err != nil {
 		t.Fatal(err)

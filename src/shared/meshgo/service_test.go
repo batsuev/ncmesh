@@ -100,36 +100,27 @@ func TestDNS(t *testing.T) {
 	}
 }
 
-func TestInviteAndReopen(t *testing.T) {
+func TestPrivateAddressAndReopen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	dirA, dirB := t.TempDir(), t.TempDir()
 	a := testPeer(t, Config{StateDir: dirA})
 	b := testPeer(t, Config{StateDir: dirB})
-	invite, err := b.CreateInvite(time.Minute, true, true)
-	if err != nil {
+	address := b.PrivateAddress(true)
+	if _, err := a.Connect(ctx, address); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = a.Connect(ctx, invite); err != nil {
-		t.Fatal(err)
-	}
+	// The address keeps working for more peers.
 	third := testPeer(t, Config{})
-	expired, err := b.CreateInvite(time.Nanosecond, false, true)
-	if err != nil {
+	if _, err := third.Connect(ctx, address); err != nil {
 		t.Fatal(err)
 	}
-	for _, uri := range []string{invite, expired} {
-		short, stop := context.WithTimeout(ctx, 150*time.Millisecond)
-		_, err = third.Connect(short, uri)
-		stop()
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("unexpected invite result: %v", err)
-		}
+	// A public ID alone never pairs.
+	fourth := testPeer(t, Config{})
+	if _, err := fourth.Connect(ctx, b.ShareableAddress(true)); !errors.Is(err, errContactRequired) {
+		t.Fatalf("paired with a public ID: %v", err)
 	}
-	if len(third.AllStatuses()) != 0 {
-		t.Fatal("abandoned dial pinned a peer")
-	}
-	if err = a.ClosePeer(b.ID(), 42); err != nil {
+	if err := a.ClosePeer(b.ID(), 42); err != nil {
 		t.Fatal(err)
 	}
 	if event(t, ctx, b, PeerClosed).Reason != 42 {
@@ -507,14 +498,54 @@ func TestMalformedPackets(t *testing.T) {
 	}
 }
 
-func TestWrongContactDoesNotConsumeActivation(t *testing.T) {
+// An address holder can seal an introduction naming any sender. It must not
+// replace the key of a peer that is still being dialed.
+func TestIntroductionKeepsDialedKey(t *testing.T) {
 	a := testPeer(t, Config{})
-	b := testPeer(t, Config{})
-	invite, err := b.CreateInvite(time.Minute, true, true)
+	b := testPeer(t, Config{DisableAutoConnect: true})
+	other, err := mlkem.GenerateKey768()
 	if err != nil {
 		t.Fatal(err)
 	}
-	dest, err := parseDestination(invite, nil)
+	target, err := parseDestination(b.PrivateAddress(false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	introduce := func(ek *mlkem.EncapsulationKey768) {
+		nonce := random(16)
+		keys := append(bytes.Clone(a.local.public), ek.Bytes()...)
+		box := target.contact.seal(nonce, a.ID(), b.ID(), keys)
+		for i := range introParts {
+			push := &w.EnrollPush{Sender: a.local.id[:], Nonce: nonce, Part: firstSealed + w.SealedPart(i),
+				Chunk: box[i*introPartSize : (i+1)*introPartSize]}
+			push.Tag = sealedTag(target.secret, push, b.ID())
+			b.receiveSealed(route{}, push)
+		}
+	}
+	real := a.local.dk.EncapsulationKey()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	introduce(real)
+	p := b.peers[a.ID()]
+	if p == nil || p.pinned || !bytes.Equal(p.ek.Bytes(), real.Bytes()) {
+		t.Fatal("introduction was not accepted")
+	}
+	introduce(other.EncapsulationKey())
+	if !bytes.Equal(p.ek.Bytes(), real.Bytes()) {
+		t.Fatal("a later introduction replaced the key")
+	}
+	p.ek, p.contact = nil, &contact{p.key, real}
+	introduce(other.EncapsulationKey())
+	if p.ek != nil {
+		t.Fatal("an introduction replaced the dialed contact")
+	}
+}
+
+func TestWrongContactDoesNotPair(t *testing.T) {
+	a := testPeer(t, Config{})
+	b := testPeer(t, Config{})
+	address := b.PrivateAddress(true)
+	dest, err := parseDestination(address, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,12 +566,12 @@ func TestWrongContactDoesNotConsumeActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(b.AllStatuses()) != 0 {
-		t.Fatal("invalid invitation created an authorized peer")
+		t.Fatal("invalid address created an authorized peer")
 	}
 	retry, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
-	if _, err = a.Connect(retry, invite); err != nil {
-		t.Fatal("invalid attempt consumed valid invite", err)
+	if _, err = a.Connect(retry, address); err != nil {
+		t.Fatal("invalid attempt blocked the valid address", err)
 	}
 }
 

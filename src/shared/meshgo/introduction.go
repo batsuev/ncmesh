@@ -6,7 +6,6 @@ import (
 	"crypto/mlkem"
 	"encoding/base64"
 	"errors"
-	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
@@ -143,20 +142,11 @@ func (e *Endpoint) receiveSealed(r route, v *w.EnrollPush) {
 	if !hmac.Equal(v.Tag, sealedTag(e.local.auth, v, e.ID())) {
 		return
 	}
-	var matched *invite
-	known := e.peers[ID(v.Sender)]
-	if known == nil || !known.pinned || known.ek == nil {
-		matched = e.activeInvite
-		if matched == nil || !time.Now().Before(matched.until) {
-			return
-		}
-	}
 	p := e.peerFor(ID(v.Sender), false)
 	if p == nil {
 		return
 	}
-	if p.partialInvite != matched || !bytes.Equal(p.introNonce, v.Nonce) {
-		p.partialInvite = matched
+	if !bytes.Equal(p.introNonce, v.Nonce) {
 		p.introNonce = v.Nonce
 		p.intro = [introParts][]byte{}
 	}
@@ -168,14 +158,16 @@ func (e *Endpoint) receiveSealed(r route, v *w.EnrollPush) {
 	}
 	key := e.local.open(v.Nonce, p.id, e.ID(), bytes.Join(p.intro[:], nil))
 	p.intro = [introParts][]byte{}
-	p.partialInvite = nil
 	if key == nil {
 		return
 	}
-	if !p.pinned && p.current == nil {
-		p.invite = matched
+	// Anyone with our address can name another sender. Never replace a key
+	// that came from a contact or an earlier introduction.
+	known := p.ek
+	if p.contact != nil {
+		known = p.contact.ek
 	}
-	if p.pinned && p.ek != nil && !bytes.Equal(p.ek.Bytes(), key.ek.Bytes()) {
+	if known != nil && !bytes.Equal(known.Bytes(), key.ek.Bytes()) {
 		return
 	}
 	p.key, p.ek = key.verify, key.ek

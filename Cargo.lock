@@ -1141,7 +1141,7 @@ checksum = "f52b00d39961fc5b2736ea853c9cc86238e165017a493d1d5c8eac6bdc4cc273"
 
 [[package]]
 name = "mesh-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aws-lc-sys",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-napi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ncmesh",
  "serde",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-relay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-test"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-sys",
  "cc",
@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ncmesh",
  "pyo3",

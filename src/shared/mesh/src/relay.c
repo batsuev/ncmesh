@@ -312,14 +312,14 @@ static uint32_t mesh_relay_write_forward(const mesh_relay *relay,
     wire_Forward m = {.ttl = hop_ttl,
                       .circuit = PB_BYTES(circuit_id, 16),
                       .inner = PB_BYTES(inner, inner_len)};
-    const uint32_t tcp_mask = relay && relay->trace_tcp != 0;
     /* Build a fresh report before charging the sender for the encoded size.
      * Never copy the client's claimed prefix into a local delivery. */
     if (relay && hop_ttl == MESH_RELAY_MAX_HOPS - 1 &&
         !mesh_is_zero(relay->trace_id, MESH_RELAY_SHORT_ID_SIZE) &&
         mesh_relay_trace_record(inner, inner_len)) {
         m.via = PB_BYTES(relay->trace_id, MESH_RELAY_SHORT_ID_SIZE);
-        m.tcp_mask = tcp_mask;
+        m.client_transport = (wire_ClientTransport)relay->trace_transport;
+        m.tcp_mask = m.client_transport == wire_ClientTransport_CLIENT_TRANSPORT_TCP;
     }
     return packet_write_Forward(&m, out, cap);
 }
@@ -489,7 +489,7 @@ void mesh_relay_init(mesh_relay *r, const uint8_t *boot_id, uint32_t work_cap,
     r->slot_byte_cap = 0;
     r->slot_byte_per_ms = 0;
     mesh_ry_zero_range(r->trace_id, 0, MESH_RELAY_SHORT_ID_SIZE);
-    r->trace_tcp = 0;
+    r->trace_transport = 0;
 }
 
 void mesh_relay_set_limits(mesh_relay *r, uint32_t slot_pkt_cap,

@@ -390,8 +390,9 @@ async function message(peer) {
   await peer.connect(await other.privateAddress());
   await peer.send(other.id, new Uint8Array(8192));
   const result = await received;
+  const [status] = await other.peers();
   await other.close();
-  return result;
+  return [...result, status.relayHops[0]?.incoming];
 }
 async function run() {
   const peer = await MeshPeer.open({ relays, lookup, storage });
@@ -419,7 +420,7 @@ run().catch((e) => ({ error: String(e?.stack ?? e) }))
 test('a page is a full peer and keeps its identity across a reload', { skip, timeout: 90_000 }, async (t) => {
   const relay = await startRelay(t);
   const { native, address } = await openNative(t, relay);
-  let reply;
+  let reply, clientTransport;
   const { self, ...result } = await runPage(t, {
     page: PAGE,
     files: BUILT,
@@ -429,6 +430,8 @@ test('a page is a full peer and keeps its identity across a reload', { skip, tim
       const socket = connectTunnel(tunnel.webListenAddr);
       socket.end('hello page');
       reply = (await readAll(socket)).toString();
+      const [status] = await native.peerStatuses();
+      clientTransport = status.relayHops[0]?.incoming;
     },
   });
   assert.deepEqual(result, {
@@ -437,7 +440,8 @@ test('a page is a full peer and keeps its identity across a reload', { skip, tim
     sameIdentity: true,
     again: 60_000,
     heard: 'hello page',
-    message: [true, 8192],
+    message: [true, 8192, 'webrtc'],
   });
   assert.equal(reply, 'hello native');
+  assert.equal(clientTransport, 'webrtc');
 });

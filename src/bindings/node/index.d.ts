@@ -86,7 +86,7 @@ export interface MeshPeerStatus {
   floor: number;
   transport: string;
   /** Reported by the relays in peer-to-local order. Empty on direct or unreported routes. */
-  relayHops: { id: string; incoming: "udp" | "tcp" }[];
+  relayHops: { id: string; incoming: "udp" | "tcp" | "webrtc" | "unknown" }[];
   rttMs: number | null;
   lossBp: number | null;
 }

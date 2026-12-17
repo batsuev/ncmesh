@@ -136,8 +136,8 @@ impl Endpoint {
                     status
                         .relay_trace
                         .iter()
-                        .flat_map(|t| t.hops())
-                        .map(|h| (h.id_hex(), if h.tcp { "tcp" } else { "udp" }))
+                        .flat_map(|t| t.links())
+                        .map(|h| (h.id_hex(), h.incoming.as_str()))
                         .collect::<Vec<_>>(),
                     status.rtt_ms,
                     status.loss_bp,

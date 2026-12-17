@@ -794,10 +794,10 @@ unsafe extern "C" fn napi_peer_statuses_json(
                 relay_hops: s
                     .relay_trace
                     .iter()
-                    .flat_map(|t| t.hops())
+                    .flat_map(|t| t.links())
                     .map(|h| RelayHopOut {
                         id: h.id_hex(),
-                        incoming: if h.tcp { "tcp" } else { "udp" },
+                        incoming: h.incoming.as_str(),
                     })
                     .collect(),
                 rtt_ms: s.rtt_ms,

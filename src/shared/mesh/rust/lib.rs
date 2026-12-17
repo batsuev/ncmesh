@@ -13,7 +13,7 @@ pub mod protobuf;
 pub mod quality;
 mod rt;
 mod trace;
-pub use trace::{RelayHop, RelayTrace};
+pub use trace::{RelayHop, RelayLink, RelayTrace, RelayTransport};
 pub mod service;
 mod settings;
 #[cfg_attr(target_family = "wasm", path = "browser/store.rs")]
@@ -1516,9 +1516,10 @@ impl RelayState {
 
     /// Set the ingress reported by subsequent local deliveries. The relay
     /// sees the incoming socket type before the C lookup selects the exit.
-    pub fn set_trace_hop(&mut self, hop: RelayHop) {
+    pub fn set_trace_hop(&mut self, hop: impl Into<RelayLink>) {
+        let hop = hop.into();
         self.relay.trace_id = hop.id;
-        self.relay.trace_tcp = u8::from(hop.tcp);
+        self.relay.trace_transport = hop.incoming as u8;
     }
 
     /// Processes one relay datagram arriving on `client_path`.

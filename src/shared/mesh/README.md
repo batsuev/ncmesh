@@ -26,7 +26,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.1.4"
+ncmesh = "0.1.5"
 ```
 
 ```rust
@@ -124,11 +124,15 @@ the latest measured RTT in milliseconds and smoothed probe loss in basis
 points when measured. Loss counts missed round trips, including timeouts.
 An unsampled path has no loss estimate.
 
-For a relayed path, `relay_trace.hops()` lists the short relay IDs in order
-from the peer towards this endpoint. Each hop records its incoming UDP or
-TCP link. The local transport supplies the last link and nearest relay
-address. The return route can differ. The Go, Python and Node bindings
-expose this list as `RelayHops`, `relay_hops` and `relayHops`.
+For a relayed path, `relay_trace.links()` lists the short relay IDs in order
+from the peer towards this endpoint. Use `relay_trace.client_transport()`
+for the link from the peer into the first relay. It can be WebRTC, UDP or
+TCP. An older report with no TCP bit cannot distinguish WebRTC from UDP
+and yields `Unknown`. Each later link records the UDP or TCP trunk.
+The local transport supplies the last link and nearest relay address.
+The return route can differ. Go exposes `RelayHops[i].Incoming`, Python
+`relay_hops[i][1]` and Node and browser clients `relayHops[i].incoming`.
+Values are `webrtc`, `udp`, `tcp` and `unknown`.
 
 A relay advertises support in the high bit of the cookie generation. The
 client echoes the generation and requests reports in its own Bind. That

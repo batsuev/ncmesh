@@ -2258,9 +2258,10 @@ typedef struct {
     uint32_t slot_pkt_per_ms;
     uint32_t slot_byte_cap;
     uint32_t slot_byte_per_ms;
-    /* Optional single-hop report. Zero ID disables it. */
+    /* Optional single-hop report. Zero ID disables it. The listener sets
+     * trace_transport to the ClientTransport value from relay.proto. */
     uint8_t trace_id[MESH_RELAY_SHORT_ID_SIZE];
-    uint8_t trace_tcp;
+    uint8_t trace_transport;
 } mesh_relay;
 
 /*@ predicate mesh_relay_valid{L}(mesh_relay *r) =

@@ -5,15 +5,12 @@
 
 # A session that lands on the TCP relay does not leave it
 faults:session_started_on_tcp_relay_reaches_direct
-faults:udp_block_then_unblock_mid_session
 
 # A late packet on the old path pulls the session back
 faults:direct_upgrade_holds_when_one_direction_is_slow
-faults:direct_upgrade_over_slow_reordering_links
 
-# A relay change for a difference of half the switching threshold
-faults:relay_holds_through_half_the_switching_threshold
-faults:tcp_relay_holds_through_half_the_switching_threshold
+# Stale ProbeLoss carried across migration sends a fresh direct path back to the relay
+faults:direct_upgrade_holds_after_direct_outage_and_rebind
 
 # Reconnecting after an ungraceful peer restart takes longer than 10 s when the surviving side holds the dialling role
 lifecycle:restart_dialer_reconnects

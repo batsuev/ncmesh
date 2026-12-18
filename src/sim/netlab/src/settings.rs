@@ -25,6 +25,13 @@ pub const LOSS_MOVE: Duration = Duration::from_secs(60);
 /// 25-60% and needs ~22-35 clean samples at 6 s each (132-210 s) to fall below
 /// ~6% so direct wins over the 40 ms relay.
 pub const LOSS_RETURN: Duration = Duration::from_secs(240);
+/// Handshake + first message budget over a 10% bidirectional-loss relay: leaves
+/// room for one `MESH_ATTEMPT_MS` (10 s) or `discovery_keepalive_interval` (10 s)
+/// retry across a 14-fragment PQ handshake.
+pub const LOSSY_HANDSHAKE_LIMIT: Duration = Duration::from_secs(25);
+/// Outage soak on relay while direct is cut: WAN is sampled every 6 s, so 20 s
+/// guarantees >= 3 timed-out direct probes (+88 ms `ProbeLoss` penalty).
+pub const STALE_LOSS_SOAK: Duration = Duration::from_secs(20);
 pub const RESUME_LIMIT: Duration = Duration::from_secs(10);
 /// Minimum age before a same-transport `CONNECTED` without an intervening
 /// `CLOSED` counts as a scheduled rekey (`MESH_SESSION_SOFT_MS = 120 s`).

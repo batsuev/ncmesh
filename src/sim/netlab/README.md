@@ -51,9 +51,9 @@ A test that fails on every run for a known reason in `mesh` stays in the default
 
 | Reason | Tests |
 |---|---|
-| a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct`, `udp_block_then_unblock_mid_session` |
-| a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow`, `direct_upgrade_over_slow_reordering_links` |
-| a relay change for a difference of half the switching threshold | `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` |
+| a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct` |
+| a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow` |
+| stale ProbeLoss carried across migration sends a fresh direct path back to the relay | `direct_upgrade_holds_after_direct_outage_and_rebind` |
 | reconnecting after an ungraceful peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_relayed_dialer_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects`, `restart_dialer_with_relay_down_uses_known_address` |
 | datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100` |
 
@@ -65,9 +65,10 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 
 | Reason | Tests |
 |---|---|
-| with both relays offered a session can start on the TCP relay and stay there | `both_relays_offered_pair_goes_direct` |
-| a late packet on the old path pulls the session back | `relay_rtt_migration`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct`, `light_loss_stays_direct`, `heavy_loss_on_direct_moves_to_relay_and_back`, `full_mesh_of_eight_nodes`, `restart_both_reconnects`, `graceful_restart_reconnects` |
-| stale hole-punch loss carried across migration sends a fresh direct path back to the relay | `address_renewal_behind_nat_keeps_session` |
+| with both relays offered a session can start on the TCP relay and stay there | `both_relays_offered_pair_goes_direct`, `udp_block_then_unblock_mid_session` |
+| a late packet on the old path pulls the session back | `direct_upgrade_over_slow_reordering_links`, `relay_rtt_migration`, `cross_region_pair_direct`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct`, `light_loss_stays_direct`, `heavy_loss_on_direct_moves_to_relay_and_back`, `full_mesh_of_eight_nodes`, `restart_both_reconnects`, `graceful_restart_reconnects` |
+| stale hole-punch loss carried across migration sends a fresh direct path back to the relay | `address_renewal_behind_nat_keeps_session`, `roam_between_two_interfaces`, `roam_to_other_network` |
+| unsmoothed RTT samples can trigger a relay change on host jitter | `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` |
 | datagrams are not sized to an unreported MTU below 1200 B | `large_messages_pmtu_blackhole_1100` |
 
 ## Continuous Integration
@@ -128,11 +129,12 @@ After a fault, traffic is measured in both directions from the arrival times of 
 
 | Bound | Value | Derived from |
 |---|---|---|
-| `RECOVERY_FAST` | 5 s | `--direct-keepalive-ms 500` + `--direct-dead-ms 1200`, with margin (relay failover and full UDP-block fallback allow `2 × RECOVERY_FAST` = 10 s for alternate relay/TCP recovery) |
-| `RECOVERY_DEFAULT` | 23 s | kept from the timers this suite was written for; the current defaults (2 s ping, 1 s failover) are well inside it |
-| `DIRECT_RETURN` | 45 s | kept likewise; a return to direct needs two 3 s sampling rounds |
+| `RECOVERY_FAST` | 5 s | `--direct-keepalive-ms 500` + `--direct-dead-ms 1200`, with margin (relay failover and full UDP-block fallback allow `RECOVERY_DEFAULT` = 8 s for alternate relay/TCP recovery) |
+| `RECOVERY_DEFAULT` | 8 s | below `Liveness::peer_timeout()` (10 s) so failover cannot pass by timing out and reconnecting |
+| `DIRECT_RETURN` | 90 s | one-relay return to direct after an outage: WAN is sampled every 6 s, so two timed-out samples need ~11 clean samples (~66 s) to decay |
+| `DIRECT_RETURN_TWO_RELAYS` | 180 s | two-relay return to direct (UDP + TCP relays): WAN gets a turn every 12 s (~130–160 s decay) |
 
-Path choice is measured, so a test only expects a path when the lab makes it better by at least twice the switching threshold (8 ms and 15% of the round trip plus 1 ms per 0.2% of probe loss). `LOSS_MOVE` (60 s) and `LOSS_RETURN` (150 s) follow from the loss average, which moves by one sixteenth per 3 s sample.
+Path choice is measured, so a test only expects a path when the lab makes it better by at least twice the switching threshold (8 ms and 15% of the round trip plus 1 ms per 0.2% of probe loss). `LOSS_MOVE` (60 s) and `LOSS_RETURN` (240 s) follow from the loss average, which moves by one sixteenth per sample. `LOSSY_HANDSHAKE_LIMIT` (25 s) leaves room for one `MESH_ATTEMPT_MS` / `discovery_keepalive_interval` (10 s) retry over a 10% loss relay.
 
 A session is closed after 10 s of silence (`--peer-timeout-ms`), so a fault that silences a pair for longer ends in `CLOSED` and a reconnect, which the checks below report.
 

@@ -51,7 +51,7 @@ A test that fails on every run for a known reason in `mesh` stays in the default
 
 | Reason | Tests |
 |---|---|
-| a session that moved to a relay when UDP was blocked does not return to direct | `udp_block_then_unblock_mid_session` |
+| on some runs, when UDP is blocked for one side the other side lands on the TCP relay too | `udp_block_then_unblock_mid_session` |
 | reconnecting after a peer restart takes longer than 10 s | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_both_reconnects`, `restart_relayed_dialer_reconnects`, `graceful_restart_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects` |
 | the rekey 120 s into a session is reported as a new connection; the return to direct after 30% loss can take that long | `heavy_loss_on_direct_moves_to_relay_and_back` |
 | sessions land on the TCP relay and paths flap in a full mesh | `full_mesh_of_eight_nodes` |

@@ -755,6 +755,26 @@ impl PathMeasurements {
         loss.score_ms(sample.rtt_ms.unwrap_or(PATH_SAMPLE_TIMEOUT_MS) as u32)
     }
 
+    /// Records that `path` went silent and the session had to leave it. Few
+    /// samples may have been lost on it by then, but it is an outage.
+    fn went_silent(&mut self, path: &EncodedPath) {
+        if let Some((_, lost)) = self.answered.iter_mut().find(|(p, _)| p == path) {
+            *lost = (*lost).max(Liveness::outage_samples());
+        }
+    }
+
+    /// Records that the session moved to `path`, which proves that it
+    /// answers. If its last samples were lost, it was down and is back, so
+    /// it starts clean. The other side may have noticed first and led here.
+    fn moved_to(&mut self, path: &EncodedPath) {
+        if let Some((_, lost)) = self.answered.iter_mut().find(|(p, _)| p == path)
+            && std::mem::take(lost) > 0
+            && let Some((_, loss, _)) = self.loss.iter_mut().find(|(p, _, _)| p == path)
+        {
+            *loss = ProbeLoss::default();
+        }
+    }
+
     // Only completed pairs can win. Charge each missing echo to its own
     // path once, even when the other path answered on time.
     fn expire_round(&mut self, now: u64) {
@@ -3371,6 +3391,9 @@ impl MeshService {
         }
         if started {
             let peer = &mut self.peers[idx];
+            if let Some(active) = self.hub.route(idx).ok().flatten() {
+                peer.measurements.went_silent(&active);
+            }
             peer.last_failover_ms = now;
             peer.failover_attempts = peer.failover_attempts.wrapping_add(1);
         }
@@ -4090,6 +4113,9 @@ impl MeshService {
                     tracker.round = None;
                     tracker.confirming = None;
                     tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
+                    if let Some(route) = self.hub.route(idx).ok().flatten() {
+                        self.peers[idx].measurements.moved_to(&route);
+                    }
                     if let Some(transport) = self.classify_transport(idx) {
                         info!(
                             "mesh peer {} migrated route ({:?})",
@@ -5430,6 +5456,22 @@ mod tests {
             tracker.observe(&sample(direct, None));
         }
         assert!(tracker.observe(&sample(direct, Some(2))) > 2);
+        // So is one loss on a path that the session had to leave as silent.
+        tracker.observe(&sample(relay, None));
+        tracker.went_silent(&relay);
+        assert_eq!(tracker.observe(&sample(relay, Some(40))), 40);
+        // And one on a path the session then moves to: the other side found
+        // it working again. A path that answered last keeps its record.
+        tracker.observe(&sample(relay, None));
+        tracker.moved_to(&relay);
+        assert_eq!(tracker.observe(&sample(relay, Some(40))), 40);
+        let before = tracker.observe(&sample(direct, Some(2)));
+        tracker.moved_to(&direct);
+        let after = tracker.observe(&sample(direct, Some(2)));
+        assert!(
+            before > 2 && after > 2 && after <= before,
+            "{before} {after}"
+        );
     }
 
     #[test]

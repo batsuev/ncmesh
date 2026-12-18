@@ -48,7 +48,7 @@ One gap remains. A node behind a UDP-blocking network prints an address that nam
 
 ## Known Failures And Quarantine
 
-A test that fails on every run for a known reason in `mesh` stays in the default run and is listed in `src/sim/netlab/expected-failures.txt`. CI compares the failed tests against that list in both directions: any unexpected failure fails CI, and any listed test that starts passing also fails CI so it is promoted immediately:
+A test that fails on every run for a known reason in `mesh` stays in the default run and fails CI until the underlying bug is fixed:
 
 | Reason | Tests |
 |---|---|
@@ -79,7 +79,7 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 
 ## Continuous Integration
 
-`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--expected-failures <file>] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs gated against `expected-failures.txt`, and runs the quarantined tests and parallel trial as non-blocking jobs.
+`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--ignored] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs (failing on any failing test), and runs the quarantined tests and parallel trial as non-blocking jobs.
 
 ## Linux Host Requirements
 

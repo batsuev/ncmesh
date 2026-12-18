@@ -275,7 +275,6 @@ async fn roam(label: &str, opts: PairOpts, recovery: Duration) -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: old-path pull-back and stale hole-punch loss after roaming to a new network"]
 async fn roam_to_other_network() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -297,7 +296,6 @@ async fn roam_fast_keepalive() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: old-path pull-back and stale hole-punch loss after roaming to a slower interface"]
 async fn roam_between_two_interfaces() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -581,7 +579,6 @@ async fn tcp_relay_holds_between_equal_relays() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: unsmoothed RTT samples can trigger a relay change on host jitter"]
 async fn relay_holds_through_half_the_switching_threshold() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -596,7 +593,6 @@ async fn relay_holds_through_half_the_switching_threshold() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: unsmoothed RTT samples can trigger a relay change on host jitter"]
 async fn tcp_relay_holds_through_half_the_switching_threshold() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -727,7 +723,7 @@ async fn tcp_relay_failover() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: offering both relays can start on TCP relay or pull back during initial direct upgrade"]
+#[ignore = "quarantined: intermittent, the side whose UDP works can land on the TCP relay too"]
 async fn udp_block_then_unblock_mid_session() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -1118,7 +1114,6 @@ async fn direct_upgrade_holds_after_direct_outage_and_rebind() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: stale hole-punch loss carried across migration sends a fresh direct path back to the relay"]
 async fn address_renewal_behind_nat_keeps_session() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -1187,7 +1182,6 @@ async fn slow_relay_pair(label: &str, link: LinkCondition) -> Result<(Pair, Rela
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn direct_upgrade_over_slow_reordering_links() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -1251,7 +1245,6 @@ async fn direct_upgrade_holds_when_one_direction_is_slow() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn light_loss_stays_direct() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -1298,7 +1291,7 @@ async fn light_loss_stays_direct() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
+#[ignore = "quarantined: intermittent, the move to the relay under 30% loss can take over 60 s"]
 async fn heavy_loss_on_direct_moves_to_relay_and_back() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());

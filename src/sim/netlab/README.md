@@ -47,15 +47,9 @@ One gap remains. A node behind a UDP-blocking network prints an address that nam
 
 ## Known Failures And Quarantine
 
-A test that fails on every run for a known reason in `mesh` stays in the default run and is listed in `src/sim/netlab/expected-failures.txt`. CI compares the failed tests against that list in both directions: any unexpected failure fails CI, and any listed test that starts passing also fails CI so it is promoted immediately:
+A test that fails on every run for a known reason in `mesh` stays in the default run and is listed in `src/sim/netlab/expected-failures.txt`. CI compares the failed tests against that list in both directions: any unexpected failure fails CI, and any listed test that starts passing also fails CI so it is promoted immediately.
 
-| Reason | Tests |
-|---|---|
-| a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct` |
-| a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow` |
-| stale ProbeLoss carried across migration sends a fresh direct path back to the relay | `direct_upgrade_holds_after_direct_outage_and_rebind` |
-| reconnecting after an ungraceful peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_relayed_dialer_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects`, `restart_dialer_with_relay_down_uses_known_address` |
-| datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100` |
+The list is empty at present.
 
 A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
 
@@ -65,11 +59,9 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 
 | Reason | Tests |
 |---|---|
-| with both relays offered a session can start on the TCP relay and stay there | `both_relays_offered_pair_goes_direct`, `udp_block_then_unblock_mid_session` |
-| a late packet on the old path pulls the session back | `direct_upgrade_over_slow_reordering_links`, `relay_rtt_migration`, `cross_region_pair_direct`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct`, `light_loss_stays_direct`, `heavy_loss_on_direct_moves_to_relay_and_back`, `full_mesh_of_eight_nodes`, `restart_both_reconnects`, `graceful_restart_reconnects` |
-| stale hole-punch loss carried across migration sends a fresh direct path back to the relay | `address_renewal_behind_nat_keeps_session`, `roam_between_two_interfaces`, `roam_to_other_network` |
-| unsmoothed RTT samples can trigger a relay change on host jitter | `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` |
-| datagrams are not sized to an unreported MTU below 1200 B | `large_messages_pmtu_blackhole_1100` |
+| intermittent, the move to the relay under 30% loss can take over 60 s | `heavy_loss_on_direct_moves_to_relay_and_back` |
+| intermittent, the side whose UDP works can land on the TCP relay too | `udp_block_then_unblock_mid_session` |
+| intermittent, one node can stay unconnected for about 50 s after start, cause not traced | `full_mesh_of_eight_nodes` |
 
 ## Continuous Integration
 

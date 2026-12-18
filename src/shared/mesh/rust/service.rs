@@ -672,8 +672,9 @@ struct PathMeasurements {
     round: Option<PathRound>,
     confirming: Option<(EncodedPath, EncodedPath)>,
     loss: Vec<(EncodedPath, ProbeLoss, Option<u64>)>,
-    /// Paths that have answered a sample. Bounded like `loss`.
-    answered: Vec<EncodedPath>,
+    /// Paths that have answered a sample, each with the samples lost in a
+    /// row since its last answer. Bounded like `loss`.
+    answered: Vec<(EncodedPath, u32)>,
 }
 
 impl PathMeasurements {
@@ -734,9 +735,21 @@ impl PathMeasurements {
         // Samples lost before a path first worked, such as before a hole
         // punch, say nothing about its loss now. Counting them would send a
         // session back to the relay right after it moved to the new path.
-        if sample.rtt_ms.is_some() && !self.answered.contains(&sample.path) {
-            self.answered.push(sample.path);
-            *loss = ProbeLoss::default();
+        // The same holds for a path that was down for a while and is back,
+        // such as after an address change: an outage is not packet loss.
+        let known = self.answered.iter_mut().find(|(p, _)| *p == sample.path);
+        match (known, sample.rtt_ms.is_some()) {
+            (Some((_, lost)), true) => {
+                if std::mem::take(lost) >= Liveness::outage_samples() {
+                    *loss = ProbeLoss::default();
+                }
+            }
+            (Some((_, lost)), false) => *lost = lost.saturating_add(1),
+            (None, true) => {
+                self.answered.push((sample.path, 0));
+                *loss = ProbeLoss::default();
+            }
+            (None, false) => {}
         }
         loss.observe(sample.rtt_ms.is_some());
         loss.score_ms(sample.rtt_ms.unwrap_or(PATH_SAMPLE_TIMEOUT_MS) as u32)
@@ -3436,7 +3449,7 @@ impl MeshService {
             .retain(|(path, _, _)| *path == active || alternatives.contains(path));
         tracker
             .answered
-            .retain(|path| *path == active || alternatives.contains(path));
+            .retain(|(path, _)| *path == active || alternatives.contains(path));
         let Some(alternate) = tracker.next_alternate(active, &alternatives, direct_count) else {
             return;
         };
@@ -5355,6 +5368,16 @@ mod tests {
             "{lost} {after}"
         );
         assert_eq!(tracker.answered.len(), 2);
+        // Enough losses in a row are an outage. Once the path is back it
+        // starts clean; fewer than that stay counted as loss.
+        for _ in 0..Liveness::outage_samples() {
+            tracker.observe(&sample(direct, None));
+        }
+        assert_eq!(tracker.observe(&sample(direct, Some(2))), 2);
+        for _ in 1..Liveness::outage_samples() {
+            tracker.observe(&sample(direct, None));
+        }
+        assert!(tracker.observe(&sample(direct, Some(2))) > 2);
     }
 
     #[test]

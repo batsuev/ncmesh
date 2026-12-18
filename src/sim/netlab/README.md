@@ -54,7 +54,6 @@ A test that fails on every run for a known reason in `mesh` stays in the default
 | a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct`, `udp_block_then_unblock_mid_session` |
 | a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow` |
 | reconnecting after a peer restart takes longer than 10 s | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_both_reconnects`, `restart_relayed_dialer_reconnects`, `graceful_restart_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects` |
-| a relayed session does not survive an address change | `nat_rebinding_keeps_relayed_session`, `address_renewal_behind_nat_keeps_session` |
 | path choice under loss is not stable | `heavy_loss_on_direct_moves_to_relay_and_back`, `light_loss_stays_direct` |
 | sessions land on the TCP relay and paths flap in a full mesh | `full_mesh_of_eight_nodes` |
 

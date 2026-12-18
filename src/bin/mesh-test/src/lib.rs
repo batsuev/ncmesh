@@ -1236,14 +1236,21 @@ async fn check_peer_routes_and_rekey() -> Result<()> {
         let (spy_stop_tx, mut spy_stop_rx) = oneshot::channel::<()>();
         let spy_task = tokio::spawn(async move {
             let mut rstate = RelayState::new(64, 8, 512, 100, 1).unwrap();
-            let mut buf = [0u8; UDP_CAP];
+            let mut raw = [0u8; ncmesh::cover::UDP_DATAGRAM_CAP];
             let mut out = [0u8; UDP_CAP];
             let start = Instant::now();
             loop {
                 tokio::select! {
                     _ = &mut spy_stop_rx => break,
-                    res = spy_sock.recv_from(&mut buf) => {
+                    res = spy_sock.recv_from(&mut raw) => {
                         let Ok((n, from)) = res else { break; };
+                        // A peer sends under a QUIC short header. A plain reply
+                        // from here is read as one from an older relay.
+                        let buf = match ncmesh::cover::classify(&raw[..n]) {
+                            ncmesh::cover::Datagram::Inner(p) | ncmesh::cover::Datagram::Plain(p) => p,
+                            _ => continue,
+                        };
+                        let n = buf.len();
                         if let Some(bind)=ncmesh::protobuf::Bind::read(&buf[..n])
                            && let Ok(peer)=bind.peer.try_into() {
                             queried_clone.lock().unwrap().push(NodeId(peer));
@@ -1657,8 +1664,11 @@ async fn check_responder_and_relay_limits() -> Result<()> {
                 .await
         });
 
-        let c1 = tokio::net::TcpStream::connect(tcp_addr).await?;
-        let c2 = tokio::net::TcpStream::connect(tcp_addr).await?;
+        // A client counts as connected once its TLS handshake is done.
+        let mut c1 = tokio::net::TcpStream::connect(tcp_addr).await?;
+        ncmesh::cover::tls_connect(&mut c1, "").await?;
+        let mut c2 = tokio::net::TcpStream::connect(tcp_addr).await?;
+        ncmesh::cover::tls_connect(&mut c2, "").await?;
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         // 3rd concurrent TCP connection from the same IP (`per_ip = 2`) must be dropped immediately!
@@ -1675,7 +1685,8 @@ async fn check_responder_and_relay_limits() -> Result<()> {
         // Dropping `c1` frees 1 per-IP slot so a fresh connection stays open.
         drop(c1);
         tokio::time::sleep(Duration::from_millis(40)).await;
-        let _c4 = tokio::net::TcpStream::connect(tcp_addr).await?;
+        let mut c4 = tokio::net::TcpStream::connect(tcp_addr).await?;
+        ncmesh::cover::tls_connect(&mut c4, "").await?;
         tokio::time::sleep(Duration::from_millis(40)).await;
         ensure!(
             stats.snapshot().active_tcp_conns == 2,

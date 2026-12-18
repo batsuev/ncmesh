@@ -117,3 +117,19 @@ impl WebRtc {
         Duration::from_secs(1)
     }
 }
+
+/// The QUIC and TLS shape of relay traffic (`ncmesh::cover`).
+pub(crate) struct Cover;
+
+impl Cover {
+    /// Addresses a UDP socket remembers the last form and activity of.
+    /// Forgetting one costs at most a greeting.
+    pub(crate) const fn flows() -> usize {
+        65_536
+    }
+
+    /// Time a TCP client has to finish its TLS handshake.
+    pub(crate) const fn handshake_timeout() -> Duration {
+        Duration::from_secs(5)
+    }
+}

@@ -165,3 +165,45 @@ pub(crate) const fn udp_retry_delay() -> Duration {
 pub(crate) fn accept_retry_delay(previous: Duration) -> Duration {
     (previous * 2).clamp(Duration::from_millis(50), Duration::from_secs(1))
 }
+
+/// The QUIC and TLS shape given to mesh traffic. Keep in step with Go's `cover.go`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct Cover;
+
+#[cfg(not(target_family = "wasm"))]
+impl Cover {
+    /// The server name in a ClientHello.
+    pub(crate) const fn server_name() -> &'static str {
+        "mesh.normacore.dev"
+    }
+
+    /// A flow that carried nothing for this long opens with a new greeting.
+    /// Filters and NATs forget an idle UDP flow after about 30 seconds.
+    pub(crate) const fn flow_idle() -> Duration {
+        Duration::from_secs(25)
+    }
+
+    /// Addresses a peer remembers the last form and activity of.
+    pub(crate) const fn peer_flows() -> usize {
+        1024
+    }
+
+    /// Greetings and replies built in one second, 1,200 bytes each.
+    pub(crate) const fn greetings_per_second() -> u32 {
+        256
+    }
+
+    /// The largest ClientHello or ServerHello record read.
+    pub(crate) const fn tls_hello_max() -> usize {
+        2048
+    }
+
+    /// Bounds for the record that stands for a server's encrypted flight.
+    pub(crate) const fn tls_flight_min() -> usize {
+        2400
+    }
+
+    pub(crate) const fn tls_flight_max() -> usize {
+        4096
+    }
+}

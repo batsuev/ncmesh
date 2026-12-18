@@ -5,6 +5,8 @@ pub mod address;
 #[cfg(target_family = "wasm")]
 pub mod browser;
 pub mod chunk;
+#[cfg(not(target_family = "wasm"))]
+pub mod cover;
 pub mod dns;
 mod introduction;
 #[cfg(any(test, target_family = "wasm"))]

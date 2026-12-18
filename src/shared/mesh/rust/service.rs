@@ -18,6 +18,8 @@ use crate::address::{DEFAULT_RELAY_HOSTS, DEFAULT_TCP_RELAY_HOSTS, InviteSecret,
 use crate::chunk::{
     DEFAULT_REASSEMBLY_SLOTS, MAX_MESSAGE_SIZE, MessageReassembler, record_wire_meta,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::cover::{self, Cover, read_tls_frame, write_tls_frame};
 use crate::introduction::{self, Contact, Sealed};
 use crate::settings::{self, Liveness, TcpRelay};
 use crate::store::DurableStore;
@@ -29,8 +31,6 @@ use crate::{
     relay_bind_request_reports, relay_forward_unwrap, relay_forward_wrap, relay_hello_encode,
     relay_peers_decode, relay_peers_nonce, sys,
 };
-#[cfg(not(target_family = "wasm"))]
-use crate::{read_relay_tcp_frame, write_relay_tcp_frame};
 
 #[cfg(target_family = "wasm")]
 mod browser;
@@ -1064,8 +1064,15 @@ fn spawn_tcp_relay_connector(
             if out_rx.is_closed() {
                 return;
             }
-            let connect_res =
-                rt::timeout(TcpRelay::connect_timeout(), TcpStream::connect(relay_addr)).await;
+            // A relay is reached like an HTTPS server: connect, then a TLS
+            // handshake, both inside the connect timeout.
+            let connect_res = rt::timeout(TcpRelay::connect_timeout(), async {
+                let mut stream = TcpStream::connect(relay_addr).await?;
+                let _ = stream.set_nodelay(true);
+                cover::tls_connect(&mut stream, settings::Cover::server_name()).await?;
+                Ok::<_, std::io::Error>(stream)
+            })
+            .await;
             let stream = match connect_res {
                 Ok(Ok(s)) => s,
                 _ => {
@@ -1104,7 +1111,7 @@ fn spawn_tcp_relay_connector(
                 let mut reader = BufReader::with_capacity(TcpRelay::buffer_size(), raw_reader);
                 let mut buf = [0; UDP_CAP];
                 while let Ok(Ok(Some(len))) =
-                    rt::timeout(read_timeout, read_relay_tcp_frame(&mut reader, &mut buf)).await
+                    rt::timeout(read_timeout, read_tls_frame(&mut reader, &mut buf)).await
                 {
                     health.received(&buf[..len]);
                     if in_tx
@@ -1151,13 +1158,13 @@ fn spawn_tcp_relay_connector(
                     };
                     let batch = async {
                         health.sending(&first);
-                        write_relay_tcp_frame(&mut writer, &first).await?;
+                        write_tls_frame(&mut writer, &first).await?;
                         for _ in 1..TcpRelay::write_batch() {
                             let Ok(more) = out_rx.try_recv() else {
                                 break;
                             };
                             health.sending(&more);
-                            write_relay_tcp_frame(&mut writer, &more).await?;
+                            write_tls_frame(&mut writer, &more).await?;
                         }
                         writer.flush().await
                     };
@@ -1465,6 +1472,8 @@ pub struct MeshService {
     config: MeshServiceConfig,
     store: Arc<DurableStore>,
     socket: Arc<UdpSocket>,
+    #[cfg(not(target_family = "wasm"))]
+    cover: std::sync::Mutex<Cover>,
     local_addr: SocketAddr,
     local_pk: PublicKey,
     socket_id: [u8; 16],
@@ -1789,6 +1798,8 @@ impl MeshService {
             config,
             store,
             socket: Arc::new(socket),
+            #[cfg(not(target_family = "wasm"))]
+            cover: std::sync::Mutex::new(Cover::new(false, settings::Cover::peer_flows())),
             local_addr,
             local_pk,
             socket_id,
@@ -2210,6 +2221,22 @@ impl MeshService {
                 SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
             }
             (_, d) => d,
+        };
+        // Every datagram leaves in a QUIC short header, after a greeting
+        // when the flow is new. An older peer is answered without either.
+        #[cfg(not(target_family = "wasm"))]
+        let mut wire = [0u8; cover::UDP_DATAGRAM_CAP];
+        #[cfg(not(target_family = "wasm"))]
+        let bytes = {
+            let out = self
+                .cover
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .outgoing(dst, bytes, self.now_ms(), &mut wire);
+            if let Some(greeting) = out.greeting {
+                let _ = self.socket.send_to(&greeting[..], target).await;
+            }
+            &wire[..out.len]
         };
         if let Err(err) = self.socket.send_to(bytes, target).await {
             debug!("UDP send_to {target} failed: {err}");
@@ -4241,7 +4268,10 @@ impl MeshService {
 
     async fn run_loop(mut self) {
         let _ = &self.seed;
+        #[cfg(target_family = "wasm")]
         let mut rx_buf = [0u8; UDP_CAP + 1];
+        #[cfg(not(target_family = "wasm"))]
+        let mut rx_buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];
         let mut ticker = rt::interval(self.config.tick_interval);
 
         let now = self.now_ms();
@@ -4300,10 +4330,20 @@ impl MeshService {
                         warn!("UDP receive failed: {err}");
                         udp_retry = Some(rt::TimerInstant::now() + settings::udp_retry_delay());
                     }
-                    if let Ok((len, from)) = res
-                        && len <= UDP_CAP
+                    #[cfg(target_family = "wasm")]
+                    let received = res.ok().map(|(len, from)| (&rx_buf[..len], from));
+                    #[cfg(not(target_family = "wasm"))]
+                    let received = res.ok().and_then(|(len, from)| {
+                        let now = self.now_ms();
+                        let mut cover = self.cover.lock().unwrap_or_else(|e| e.into_inner());
+                        match cover.incoming(from, &rx_buf[..len], now) {
+                            cover::Incoming::Packet(pkt) => Some((pkt, from)),
+                            _ => None,
+                        }
+                    });
+                    if let Some((pkt, from)) = received
+                        && pkt.len() <= UDP_CAP
                     {
-                        let pkt = &rx_buf[..len];
                         if let Some(kind) = RelayDatagramKind::classify(pkt) {
                             self.handle_relay_packet(from, None, pkt, kind).await;
                         } else if !self.config.relay_only

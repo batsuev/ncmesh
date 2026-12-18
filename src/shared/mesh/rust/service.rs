@@ -901,7 +901,17 @@ impl PeerRuntime {
             && self.keepalive_unanswered >= Liveness::min_pings()
             && self.unanswered_since_ms.is_some_and(|since| {
                 now.saturating_sub(since) >= Liveness::redial().as_millis() as u64
+                    || self.enrolled_since(since).is_some()
             })
+    }
+
+    /// The path a peer enrolled from at or after `since`. A connected peer
+    /// that does so while it is silent has restarted, and this is where it
+    /// is now.
+    fn enrolled_since(&self, since: u64) -> Option<EncodedPath> {
+        self.enroll_bootstrap_path
+            .filter(|(_, at)| *at >= since)
+            .map(|(path, _)| path)
     }
 
     /// Measure from the first unanswered ping. After a suspend the clock can
@@ -3165,7 +3175,11 @@ impl MeshService {
                         if self.peers[existing_idx].peer_pk != peer_pk {
                             return;
                         }
-                        if !self.hub.link_is_connected(existing_idx).unwrap_or(false) {
+                        // Also from a peer that is connected but silent: it
+                        // restarted and says where it is now.
+                        if !self.hub.link_is_connected(existing_idx).unwrap_or(false)
+                            || self.peers[existing_idx].unanswered_since_ms.is_some()
+                        {
                             self.peers[existing_idx].enroll_bootstrap_path = Some((*in_path, now));
                         }
                         true
@@ -3438,7 +3452,16 @@ impl MeshService {
                 self.encode_path_with_transport(relay.addr, cid.as_bytes(), relay.is_tcp)
                     .ok()
             });
-        let Some(path) = relay.or_else(|| self.hub.route(idx).ok().flatten()) else {
+        // A peer that enrolled again while silent restarted for certain,
+        // and that says where it is now, with or without a relay.
+        let peer = &self.peers[idx];
+        let enrolled = peer
+            .unanswered_since_ms
+            .and_then(|since| peer.enrolled_since(since));
+        let Some(path) = enrolled
+            .or(relay)
+            .or_else(|| self.hub.route(idx).ok().flatten())
+        else {
             return;
         };
         let pid = self.peers[idx].peer_id;
@@ -4698,6 +4721,15 @@ mod tests {
         }
         assert!(!peer.redial_due(3_000 + wait - 1));
         assert!(peer.redial_due(3_000 + wait));
+        // A peer that enrolls again while it is silent has restarted: no
+        // need to wait. An enrollment from before the silence says nothing.
+        let from: SocketAddr = "203.0.113.4:41305".parse().unwrap();
+        let path = EncodedPath::from_sockets(&[1; 16], 1, from, from, &[]).unwrap();
+        peer.enroll_bootstrap_path = Some((path, 2_999));
+        assert!(!peer.redial_due(3_000 + wait - 1));
+        peer.enroll_bootstrap_path = Some((path, 3_000 + wait / 2));
+        assert!(peer.redial_due(3_000 + wait / 2));
+        assert_eq!(peer.enrolled_since(3_000), Some(path));
         // Only once, until the peer is heard again.
         peer.redialed = true;
         assert!(!peer.redial_due(3_000 + 2 * wait));

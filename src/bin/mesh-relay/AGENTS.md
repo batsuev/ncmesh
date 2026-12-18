@@ -27,8 +27,9 @@
 - A UDP listener takes each packet out of its QUIC cover before `handle_datagram` and
   puts the cover back in `send_to_peer` (`ncmesh::cover`). Answer a greeting without
   per-client crypto state, at a bounded rate, with a reply no larger than the request.
-  A TCP client that does not open with a ClientHello is an older peer: serve it plain
-  frames. A client counts as connected after its handshake, inside a timeout.
+  Drop a plain datagram before it touches the flow table. Close a TCP client that does
+  not open with a ClientHello. A client counts as connected after its handshake, inside
+  a timeout.
 - Run DTLS and SCTP only in the `src/webrtc.rs` worker. WebRTC clients choose the ICE
   password, so STUN proves nothing about the source. Keep the admission rate and the
   send allowance until SCTP opens, pin one address before SCTP sends its cookie, and never

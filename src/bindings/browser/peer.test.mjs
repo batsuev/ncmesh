@@ -30,6 +30,11 @@ class MemoryStorage {
 
 const options = { timeout: 60_000 };
 
+// A relay's UDP port takes mesh packets only under a QUIC short header: one
+// byte, then an 8-byte connection ID. A greeting is not required.
+const SHORT_HEADER = Buffer.from([0x41, 0x6d, 0x65, 0x73, 0x68, 0x74, 0x65, 0x73, 0x74]);
+const covered = (d) => (d[0] & 0xc0) === 0x40 && (d[0] & 7) !== 0 && (d[0] & 7) !== 2;
+
 /** A page-side peer that reaches the relay over UDP. */
 async function openPeer(t, relay, { storage = new MemoryStorage(), channels = [] } = {}) {
   const connect = async (url) => {
@@ -44,7 +49,7 @@ async function openPeer(t, relay, { storage = new MemoryStorage(), channels = []
       send(datagram) {
         if (this.closed) return false;
         // The datagram is a view of WebAssembly memory.
-        socket.send(Buffer.from(datagram));
+        socket.send(Buffer.concat([SHORT_HEADER, Buffer.from(datagram)]));
         return true;
       },
       close() {
@@ -54,7 +59,9 @@ async function openPeer(t, relay, { storage = new MemoryStorage(), channels = []
         this.onclose?.();
       },
     };
-    socket.on('message', (d) => channel.ondatagram?.(new Uint8Array(d)));
+    socket.on('message', (d) => {
+      if (covered(d)) channel.ondatagram?.(new Uint8Array(d.subarray(SHORT_HEADER.length)));
+    });
     socket.on('error', () => {});
     channels.push(channel);
     return channel;

@@ -28,8 +28,8 @@ import (
 // looks like its Finished. Each mesh frame then travels in one
 // application-data record.
 //
-// A peer never sends a plain mesh packet. It still reads one, and answers
-// under cover. Keep the bytes in step
+// Nothing sends or reads a plain mesh packet: a datagram without the cover
+// is dropped. Keep the bytes in step
 // with src/shared/mesh/rust/cover.rs.
 const (
 	coverCID       = 8
@@ -159,7 +159,7 @@ func (c *cover) touch(addr netip.AddrPort, now time.Time) (flow *coverFlow, idle
 // reply to send when it is a greeting.
 func (c *cover) incoming(src netip.AddrPort, b []byte, now time.Time) (inner, reply []byte) {
 	kind, inner := uncover(b)
-	if kind == coverInvalid {
+	if kind == coverInvalid || kind == coverPlain {
 		return nil, nil
 	}
 	c.mu.Lock()

@@ -8,7 +8,8 @@ use ncmesh::{
     extract_single_chunk_message, random_bytes, relay_bind_encode, relay_challenge_check,
     relay_forward_unwrap, relay_forward_wrap, relay_hello_encode, relay_peers_decode,
 };
-use tokio::net::UdpSocket;
+// Bare sockets here speak the QUIC cover, as every peer does.
+use ncmesh::cover::Socket as UdpSocket;
 use tokio::sync::oneshot;
 
 async fn bind_client_to_relay(

@@ -555,7 +555,7 @@ fn find_sibling_binary(name: &str) -> Option<PathBuf> {
 }
 
 async fn pick_free_udp_port() -> io::Result<u16> {
-    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let s = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
     Ok(s.local_addr()?.port())
 }
 
@@ -917,9 +917,9 @@ async fn check_relay_and_suspend() -> Result<()> {
     // Attacker squats `id_resp` into relay slots 0 and 1 from two IPv4 UDP sockets
     // (which blackhole all forwarded packets), and verifies the 3rd squat from
     // `127.0.0.1` is rejected by `mesh-relay` even with `per_ip = 16`!
-    let squatter1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-    let squatter2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-    let squatter3 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let squatter1 = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
+    let squatter2 = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
+    let squatter3 = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
     ensure!(
         squat_node_id(&squatter1, relay_v4, &id_resp, 1).await?,
         "squatter 1 bind unexpectedly failed"
@@ -1080,8 +1080,8 @@ async fn check_store_and_enrollment() -> Result<()> {
         let pk_r1 = seed_r1.public_key()?;
         let seed_r2 = SigningSeed::generate()?;
         let pk_r2 = seed_r2.public_key()?;
-        let sock_r1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        let sock_r2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let sock_r1 = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
+        let sock_r2 = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
 
         // Deterministically complete sealed introductions for BOTH racers BEFORE either
         // finishes R2 so both hold live provisional slots.
@@ -1180,7 +1180,7 @@ async fn check_store_and_enrollment() -> Result<()> {
 
         // A valid encrypted introduction alone must never replace a pinned route.
         let route_share = h_b.private_address(false).await?;
-        let attacker_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let attacker_sock = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
         let _ = raw_enroll_push_over_udp(
             &attacker_sock,
             h_b.local_addr(),
@@ -1231,26 +1231,19 @@ async fn check_peer_routes_and_rekey() -> Result<()> {
 
         let queried_targets: Arc<Mutex<Vec<NodeId>>> = Arc::new(Mutex::new(Vec::new()));
         let queried_clone = Arc::clone(&queried_targets);
-        let spy_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let spy_sock = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
         let spy_relay_addr = spy_sock.local_addr()?;
         let (spy_stop_tx, mut spy_stop_rx) = oneshot::channel::<()>();
         let spy_task = tokio::spawn(async move {
             let mut rstate = RelayState::new(64, 8, 512, 100, 1).unwrap();
-            let mut raw = [0u8; ncmesh::cover::UDP_DATAGRAM_CAP];
+            let mut buf = [0u8; UDP_CAP];
             let mut out = [0u8; UDP_CAP];
             let start = Instant::now();
             loop {
                 tokio::select! {
                     _ = &mut spy_stop_rx => break,
-                    res = spy_sock.recv_from(&mut raw) => {
+                    res = spy_sock.recv_from(&mut buf) => {
                         let Ok((n, from)) = res else { break; };
-                        // A peer sends under a QUIC short header. A plain reply
-                        // from here is read as one from an older relay.
-                        let buf = match ncmesh::cover::classify(&raw[..n]) {
-                            ncmesh::cover::Datagram::Inner(p) | ncmesh::cover::Datagram::Plain(p) => p,
-                            _ => continue,
-                        };
-                        let n = buf.len();
                         if let Some(bind)=ncmesh::protobuf::Bind::read(&buf[..n])
                            && let Ok(peer)=bind.peer.try_into() {
                             queried_clone.lock().unwrap().push(NodeId(peer));
@@ -1365,14 +1358,14 @@ async fn check_peer_routes_and_rekey() -> Result<()> {
         let (h_svc, _ev_svc, j_svc) = MeshService::start(cfg_svc).await?;
         let svc_addr = h_svc.local_addr();
 
-        let raw_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let raw_sock = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
         let mut hub_a = drive_raw_hub_handshake(&raw_sock, svc_addr, &raw_seed, raw_pk, &svc_pk, 1)
             .await?
             .ok_or_else(|| anyhow!("P1-4: initial raw Hub R2 handshake failed"))?;
         let _ = wait_for_connected(&h_svc, raw_pk.node_id(), Duration::from_secs(3)).await?;
 
         // Bind a dummy UDP listener representing an attacker relay injected under Session #1.
-        let retired_relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let retired_relay_sock = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
         let retired_relay_addr = retired_relay_sock.local_addr()?;
 
         // Craft an `Hints` control frame advertising `retired_relay_addr` and seal it
@@ -1435,7 +1428,7 @@ async fn check_provisional_capacity() -> Result<()> {
 
         // Fill 2/2 slots with interrupted provisional enrollment enrollments (never send R2).
         for (byte, stale_pk) in [0xc1u8, 0xc2u8].into_iter().zip(stale_keys) {
-            let stale_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let stale_sock = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
             ensure!(
                 raw_enroll_push_over_udp(
                     &stale_sock,
@@ -1457,7 +1450,7 @@ async fn check_provisional_capacity() -> Result<()> {
             }
         })
         .await?;
-        let blocked_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let blocked_sock = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
         raw_enroll_push_over_udp(
             &blocked_sock,
             cap_addr,
@@ -1472,8 +1465,7 @@ async fn check_provisional_capacity() -> Result<()> {
         enroll_probe_encode(&[0xc4; 16], &blocked_pk.node_id(), &cap_id, &mut probe);
         blocked_sock.send_to(&probe, cap_addr).await?;
         let mut reply = [0; UDP_CAP];
-        tokio::time::timeout(Duration::from_secs(2), recv_mesh(&blocked_sock, &mut reply))
-            .await??;
+        tokio::time::timeout(Duration::from_secs(2), blocked_sock.recv_from(&mut reply)).await??;
         ensure!(
             h_cap.peer_status(blocked_pk.node_id()).await.is_none(),
             "P1-6: third peer exceeded capacity"
@@ -1516,25 +1508,6 @@ async fn wait_for_activation(
         }
     }
     bail!("event channel closed before session activation")
-}
-
-/// Receives the next mesh packet on a raw socket. A peer answers under a
-/// QUIC short header, after a greeting. A relay answers a plain sender plainly.
-async fn recv_mesh(
-    sock: &tokio::net::UdpSocket,
-    buf: &mut [u8],
-) -> std::io::Result<(usize, SocketAddr)> {
-    let mut raw = [0u8; ncmesh::cover::UDP_DATAGRAM_CAP];
-    loop {
-        let (n, from) = sock.recv_from(&mut raw).await?;
-        let packet = match ncmesh::cover::classify(&raw[..n]) {
-            ncmesh::cover::Datagram::Inner(p) | ncmesh::cover::Datagram::Plain(p) => p,
-            _ => continue,
-        };
-        let len = packet.len().min(buf.len());
-        buf[..len].copy_from_slice(&packet[..len]);
-        return Ok((len, from));
-    }
 }
 
 async fn check_responder_and_relay_limits() -> Result<()> {
@@ -1594,7 +1567,7 @@ async fn check_responder_and_relay_limits() -> Result<()> {
         let flood_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flood_stop_bg = std::sync::Arc::clone(&flood_stop);
         let flood_task = tokio::spawn(async move {
-            let fsock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let fsock = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
             let spoof_probe = ncmesh::protobuf::Probe {
                 nonce: &[0x5a; 32],
                 commitment: &[0xa5; 48],
@@ -1765,7 +1738,7 @@ async fn check_state_and_connector_limits() -> Result<()> {
         let (h_svc, _ev_svc, j_svc) = MeshService::start(cfg_svc).await?;
         let svc_addr = h_svc.local_addr();
 
-        let raw_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let raw_sock = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
         let mut hub_a = drive_raw_hub_handshake(&raw_sock, svc_addr, &raw_seed, raw_pk, &svc_pk, 1)
             .await?
             .ok_or_else(|| anyhow!("Review #5′: initial raw Hub R2 handshake failed"))?;
@@ -1842,7 +1815,7 @@ async fn check_state_and_connector_limits() -> Result<()> {
 }
 
 async fn raw_enroll_push_over_udp(
-    sock: &tokio::net::UdpSocket,
+    sock: &ncmesh::cover::Socket,
     target_addr: SocketAddr,
     target_id: &NodeId,
     sender_pk: &PublicKey,
@@ -1856,7 +1829,7 @@ async fn raw_enroll_push_over_udp(
     sock.send_to(&probe, target_addr).await?;
 
     let mut cookie = [0u8; UDP_CAP];
-    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), recv_mesh(sock, &mut cookie))
+    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut cookie))
         .await
         .context("raw_enroll cookie timeout")??;
     if clen != ENROLL_HELLO_SIZE {
@@ -1874,7 +1847,7 @@ async fn raw_enroll_push_over_udp(
 }
 
 async fn drive_raw_hub_handshake(
-    sock: &tokio::net::UdpSocket,
+    sock: &ncmesh::cover::Socket,
     peer_addr: SocketAddr,
     local_seed: &SigningSeed,
     local_pk: PublicKey,
@@ -1904,7 +1877,7 @@ async fn drive_raw_hub_handshake(
             sock.send_to(&tx[..n], peer_addr).await?;
         }
         if let Ok(Ok((n, _))) =
-            tokio::time::timeout(Duration::from_millis(40), recv_mesh(sock, &mut rx)).await
+            tokio::time::timeout(Duration::from_millis(40), sock.recv_from(&mut rx)).await
             && let Ok(out) = hub.receive(&rx[..n], &path, &mut pt, &mut rep, now_ms)
         {
             if out.reply_len > 0 {
@@ -1926,7 +1899,7 @@ async fn drive_raw_hub_handshake(
 
 async fn rekey_raw_hub(
     hub: &mut Hub,
-    sock: &tokio::net::UdpSocket,
+    sock: &ncmesh::cover::Socket,
     peer_addr: SocketAddr,
     seq: u64,
     base_ms: u64,
@@ -1948,7 +1921,7 @@ async fn rekey_raw_hub(
             sock.send_to(&tx[..n], peer_addr).await?;
         }
         if let Ok(Ok((n, _))) =
-            tokio::time::timeout(Duration::from_millis(40), recv_mesh(sock, &mut rx)).await
+            tokio::time::timeout(Duration::from_millis(40), sock.recv_from(&mut rx)).await
             && let Ok(out) = hub.receive(&rx[..n], &path, &mut pt, &mut rep, now_ms)
         {
             if out.reply_len > 0 {
@@ -1969,7 +1942,7 @@ async fn rekey_raw_hub(
 }
 
 async fn squat_node_id(
-    sock: &tokio::net::UdpSocket,
+    sock: &ncmesh::cover::Socket,
     relay_addr: SocketAddr,
     target_id: &NodeId,
     seed_byte: u8,
@@ -1980,7 +1953,7 @@ async fn squat_node_id(
     sock.send_to(&hello, relay_addr).await?;
 
     let mut rx = [0u8; UDP_CAP];
-    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), recv_mesh(sock, &mut rx))
+    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rx))
         .await
         .context("squatter challenge timeout")??;
     relay_challenge_check(&rx[..clen], target_id, &nonce)
@@ -1991,7 +1964,7 @@ async fn squat_node_id(
         .map_err(|e| anyhow!("bind encode failed: {e}"))?;
     sock.send_to(&bind, relay_addr).await?;
 
-    match tokio::time::timeout(Duration::from_millis(150), recv_mesh(sock, &mut rx)).await {
+    match tokio::time::timeout(Duration::from_millis(150), sock.recv_from(&mut rx)).await {
         Ok(Ok((plen, _))) => Ok(relay_peers_decode(&rx[..plen], &nonce).is_ok()),
         _ => Ok(false),
     }
@@ -2009,7 +1982,7 @@ async fn squat_node_id(
 ///      encrypted messages across the asymmetric `TCP <-> Relay <-> UDP` bridge, and
 ///      Node A cleanly sends `CLOSE(reason=42)` over TCP to Node B over UDP.
 async fn scenario_tier3_tcp_fallback() -> Result<()> {
-    let blackhole_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let blackhole_udp = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
     let dead_udp_addr = blackhole_udp.local_addr()?;
 
     let relay_srv = RelayServer::bind(RelayConfig {
@@ -2253,7 +2226,7 @@ async fn spawn_udp_proxy(
 }
 
 async fn bind_raw_relay_circuit(
-    sock: &tokio::net::UdpSocket,
+    sock: &ncmesh::cover::Socket,
     relay_addr: SocketAddr,
     local_id: &NodeId,
     nonce_byte: u8,
@@ -2264,7 +2237,7 @@ async fn bind_raw_relay_circuit(
     sock.send_to(&hello, relay_addr).await?;
 
     let mut rx = [0u8; UDP_CAP];
-    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), recv_mesh(sock, &mut rx))
+    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rx))
         .await
         .context("raw relay challenge timeout")??;
     relay_challenge_check(&rx[..clen], local_id, &nonce)
@@ -2275,7 +2248,7 @@ async fn bind_raw_relay_circuit(
         .map_err(|e| anyhow!("bind encode failed: {e}"))?;
     sock.send_to(&bind, relay_addr).await?;
 
-    let (plen, _) = tokio::time::timeout(Duration::from_secs(2), recv_mesh(sock, &mut rx))
+    let (plen, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rx))
         .await
         .context("raw relay peers timeout")??;
     let peers =
@@ -2620,8 +2593,8 @@ async fn scenario_decentralized_discovery() -> Result<()> {
             .await
     });
 
-    let sock_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-    let sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let sock_a = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
+    let sock_b = ncmesh::cover::Socket::bind("127.0.0.1:0").await?;
     let raw_id_a = NodeId([0x31; 48]);
     let raw_id_b = NodeId([0x32; 48]);
     let _cid_a = bind_raw_relay_circuit(&sock_a, limited_addr, &raw_id_a, 0x11).await?;

@@ -32,8 +32,8 @@ for `make` targets, toolchains, and Frama-C/Tamarin proofs:
   sync 1,200 B `MESH_UDP_CAP`, relay overhead, and `rwnd` across C, Rust, and Go.
 - Cover: native peers and relays always send UDP in a QUIC shape and TCP in a TLS 1.3
   shape (`rust/cover.rs`, `meshgo/cover.go`). Keep the two files byte for byte in step.
-  A peer never sends a plain packet and never dials a relay plainly. Only a relay
-  answers a plain sender plainly, so peers older than the cover can still use it.
+  Nothing sends or reads a plain packet or a plain TCP frame: drop both before any
+  other work. Bare sockets in tests use `ncmesh::cover::Socket`.
 
 ## Engineering Principles
 

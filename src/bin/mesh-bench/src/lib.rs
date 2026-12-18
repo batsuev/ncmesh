@@ -10,11 +10,16 @@ use ncmesh::chunk::{MessageReassembler, record_wire_meta};
 use ncmesh::{
     EncodedPath, Hub, LinkEvent, RECORD_MAX_PLAINTEXT, RELAY_BIND_SIZE, RELAY_HELLO_SIZE,
     RelayDatagramKind, RelayState, SigningSeed, UDP_CAP, extract_single_chunk_message,
-    read_relay_tcp_frame, relay_bind_encode, relay_challenge_check, relay_forward_unwrap,
-    relay_forward_wrap, relay_hello_encode, relay_peers_decode, write_relay_tcp_frame,
+    relay_bind_encode, relay_challenge_check, relay_forward_unwrap, relay_forward_wrap,
+    relay_hello_encode, relay_peers_decode,
 };
 use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
-use tokio::net::{TcpStream, UdpSocket};
+// Bare sockets here speak the QUIC and TLS cover, as every peer does.
+use ncmesh::cover::{
+    Socket as UdpSocket, read_tls_frame as read_relay_tcp_frame, tls_connect,
+    write_tls_frame as write_relay_tcp_frame,
+};
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 use crate::stream_normfs_bench::{
@@ -1153,7 +1158,8 @@ async fn bench_mesh_tcp_relay_live(
             .await
     });
 
-    let tcp_a = TcpStream::connect(r_tcp_addr).await?;
+    let mut tcp_a = TcpStream::connect(r_tcp_addr).await?;
+    tls_connect(&mut tcp_a, "").await?;
     tcp_a.set_nodelay(true)?;
     let addr_a = tcp_a.local_addr()?;
     let (raw_ra, raw_wa) = tcp_a.into_split();
@@ -1180,7 +1186,8 @@ async fn bench_mesh_tcp_relay_live(
     let idx_b = hub_b.add_peer(&seed_b, &pk_a, 1)?;
 
     let (mut ep_b, addr_b, r_b_addr, peers_b) = if both_tcp {
-        let tcp_b = TcpStream::connect(r_tcp_addr).await?;
+        let mut tcp_b = TcpStream::connect(r_tcp_addr).await?;
+        tls_connect(&mut tcp_b, "").await?;
         tcp_b.set_nodelay(true)?;
         let addr_b = tcp_b.local_addr()?;
         let (raw_rb, raw_wb) = tcp_b.into_split();

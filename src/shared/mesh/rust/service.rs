@@ -1795,7 +1795,7 @@ impl MeshService {
             store,
             socket: Arc::new(socket),
             #[cfg(not(target_family = "wasm"))]
-            cover: std::sync::Mutex::new(Cover::new(settings::Cover::peer_flows(), false)),
+            cover: std::sync::Mutex::new(Cover::new(settings::Cover::peer_flows())),
             local_addr,
             local_pk,
             socket_id,

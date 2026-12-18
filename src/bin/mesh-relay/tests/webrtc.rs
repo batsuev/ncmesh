@@ -18,6 +18,8 @@ use str0m::config::Fingerprint;
 use str0m::ice::IceCreds;
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
+// A native peer speaks the QUIC cover on the mesh UDP port.
+use ncmesh::cover::Socket as Native;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -204,7 +206,7 @@ fn nonce() -> [u8; 16] {
     nonce
 }
 
-async fn udp_receive(socket: &UdpSocket) -> Vec<u8> {
+async fn udp_receive(socket: &Native) -> Vec<u8> {
     let mut buf = [0u8; UDP_CAP];
     let (len, _) = timeout(WAIT, socket.recv_from(&mut buf))
         .await
@@ -213,7 +215,7 @@ async fn udp_receive(socket: &UdpSocket) -> Vec<u8> {
     buf[..len].to_vec()
 }
 
-async fn udp_bind(socket: &UdpSocket, relay: SocketAddr, me: &NodeId, peer: &NodeId) -> RelayPeers {
+async fn udp_bind(socket: &Native, relay: SocketAddr, me: &NodeId, peer: &NodeId) -> RelayPeers {
     let nonce = nonce();
     let mut hello = [0u8; RELAY_HELLO_SIZE];
     relay_hello_encode(me, &nonce, &mut hello);
@@ -250,7 +252,7 @@ fn largest_record(max: usize, number: u64) -> Vec<u8> {
 /// Check the return circuit and inner bytes independently of path reporting.
 async fn exchange(
     browser: &mut Client,
-    native: &UdpSocket,
+    native: &Native,
     native_relay: SocketAddr,
     to_native: CircuitId,
     to_browser: CircuitId,
@@ -277,7 +279,7 @@ async fn exchange(
 
 async fn check_client_transports(
     browser: &mut Client,
-    native: &UdpSocket,
+    native: &Native,
     native_relay: SocketAddr,
     to_native: CircuitId,
     to_browser: CircuitId,
@@ -321,7 +323,7 @@ async fn data_channel_and_udp_clients_exchange_full_size_packets() {
     let relay = Relay::start(RelayConfig::default()).await;
     let (browser_id, native_id) = (NodeId([1; 48]), NodeId([2; 48]));
     let mut browser = Client::open(&relay).await;
-    let native = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let native = Native::bind("127.0.0.1:0").await.unwrap();
 
     let first = browser.bind(&browser_id, &native_id).await;
     assert_eq!(first.self_addr, browser.socket.local_addr().unwrap());
@@ -363,7 +365,7 @@ async fn data_channel_clients_reach_peers_on_a_federated_relay() {
     .await;
     let (browser_id, native_id) = (NodeId([1; 48]), NodeId([2; 48]));
     let mut browser = Client::open(&entry).await;
-    let native = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let native = Native::bind("127.0.0.1:0").await.unwrap();
 
     // Presence spreads between the relays, so keep asking as a peer does.
     let (to_native, to_browser) = timeout(WAIT, async {

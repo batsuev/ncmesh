@@ -130,10 +130,13 @@ func TestCoverFlows(t *testing.T) {
 		t.Fatal("greeting after a received packet")
 	}
 
-	// A plain packet is read, but its sender is answered under cover. So is
-	// an address that never answers.
-	if got, _ := c.incoming(addr(2), plain, now); !bytes.Equal(got, plain) {
-		t.Fatal("plain packet not read")
+	// A plain packet is dropped. Neither its sender nor an address that
+	// never answers is ever sent one.
+	if got, _ := c.incoming(addr(2), plain, now); got != nil {
+		t.Fatal("plain packet read")
+	}
+	if len(c.flows) != 1 {
+		t.Fatal("a plain packet opened a flow")
 	}
 	for _, later := range []time.Duration{0, time.Second, time.Minute, time.Hour} {
 		for _, port := range []uint16{2, 3} {

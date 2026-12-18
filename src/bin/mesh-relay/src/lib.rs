@@ -209,7 +209,7 @@ struct SocketCover {
 impl SocketCover {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(cover::Cover::new(settings::Cover::flows(), true)),
+            state: Mutex::new(cover::Cover::new(settings::Cover::flows())),
             started: std::time::Instant::now(),
         })
     }
@@ -476,16 +476,15 @@ impl TcpPerIpLimiter {
 async fn write_tcp_packets(
     writer: tokio::net::tcp::OwnedWriteHalf,
     out_rx: &mut mpsc::Receiver<Box<[u8]>>,
-    tls: bool,
 ) -> io::Result<()> {
     use tokio::io::{AsyncWriteExt, BufWriter};
     let mut writer = BufWriter::with_capacity(32 * 1024, writer);
     while let Some(first) = out_rx.recv().await {
         tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
-            cover::write_frame(&mut writer, &first, tls).await?;
+            cover::write_tls_frame(&mut writer, &first).await?;
             for _ in 0..31 {
                 let Ok(more) = out_rx.try_recv() else { break };
-                cover::write_frame(&mut writer, &more, tls).await?;
+                cover::write_tls_frame(&mut writer, &more).await?;
             }
             writer.flush().await
         })
@@ -503,23 +502,22 @@ async fn tcp_client_worker(
     permit: tokio::sync::OwnedSemaphorePermit,
     ev_tx: mpsc::Sender<InboundEvent>,
 ) {
-    use tokio::io::{AsyncReadExt, BufReader};
+    use tokio::io::BufReader;
 
     let _ip_permit = ip_permit;
     let _permit = permit;
     let peer_canon = canonicalize_socket_addr(peer_addr);
     let _ = stream.set_nodelay(true);
-    // A client opens like a TLS client. An older one sends frames at once.
+    // A client opens like a TLS client, inside a timeout. Anything else is
+    // dropped.
     let accepted = tokio::time::timeout(
         settings::Cover::handshake_timeout(),
         cover::tls_accept(&mut stream),
     )
     .await;
-    let (tls, start) = match accepted {
-        Ok(Ok(cover::Accepted::Tls)) => (true, Vec::new()),
-        Ok(Ok(cover::Accepted::Plain(start))) => (false, start),
-        _ => return,
-    };
+    if !matches!(accepted, Ok(Ok(()))) {
+        return;
+    }
     let (raw_reader, raw_writer) = stream.into_split();
 
     let (out_tx, mut out_rx) = mpsc::channel::<Box<[u8]>>(TCP_CLIENT_TX_QUEUE);
@@ -538,12 +536,11 @@ async fn tcp_client_worker(
     }
 
     let read_packets = async {
-        let mut reader =
-            io::Cursor::new(start).chain(BufReader::with_capacity(32 * 1024, raw_reader));
+        let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
         let mut buf = [0u8; UDP_CAP];
         while let Ok(Ok(Some(len))) = tokio::time::timeout(
             RELAY_TCP_IDLE_TIMEOUT,
-            cover::read_frame(&mut reader, &mut buf, tls),
+            cover::read_tls_frame(&mut reader, &mut buf),
         )
         .await
         {
@@ -563,7 +560,7 @@ async fn tcp_client_worker(
     };
     tokio::select! {
         _ = read_packets => {},
-        _ = write_tcp_packets(raw_writer, &mut out_rx, tls) => {},
+        _ = write_tcp_packets(raw_writer, &mut out_rx) => {},
     }
     let _ = ev_tx
         .send(InboundEvent::TcpDisconnected {
@@ -632,7 +629,7 @@ fn spawn_outbound_tcp_trunk(
             };
             let shutdown_all = tokio::select! {
                 closed = read_packets => closed,
-                result = write_tcp_packets(raw_writer, &mut out_rx, true) => result.is_ok(),
+                result = write_tcp_packets(raw_writer, &mut out_rx) => result.is_ok(),
             };
             if shutdown_all {
                 return;
@@ -1990,10 +1987,7 @@ mod tests {
         let (otx, mut orx) = mpsc::channel(10);
         let task = spawn_outbound_tcp_trunk(l.local_addr().unwrap(), rx, otx);
         let (mut client, _) = l.accept().await.unwrap();
-        assert!(matches!(
-            cover::tls_accept(&mut client).await.unwrap(),
-            cover::Accepted::Tls
-        ));
+        cover::tls_accept(&mut client).await.unwrap();
         tx.send(vec![1; 5].into_boxed_slice()).await.unwrap();
         let mut buf = [0; UDP_CAP];
         assert_eq!(

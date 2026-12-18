@@ -11,9 +11,8 @@
 //! looks like its encrypted flight, the client what looks like its Finished.
 //! Each mesh frame then travels in one application-data record.
 //!
-//! A peer never sends a plain mesh packet. Only a relay still answers a plain
-//! sender plainly, so peers older than the cover keep reaching each other
-//! through it. Keep the bytes in step
+//! Nothing sends or reads a plain mesh packet: a datagram or a TCP stream
+//! without the cover is dropped. Keep the bytes in step
 //! with `src/shared/meshgo/cover.go`.
 
 use std::collections::{HashMap, VecDeque, hash_map::RandomState};
@@ -52,7 +51,7 @@ pub const fn server_name() -> &'static str {
 /// What a received datagram is.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Datagram<'a> {
-    /// A mesh packet with no cover, from an older peer.
+    /// A mesh packet with no cover. Nothing sends one.
     Plain(&'a [u8]),
     /// A mesh packet taken out of a short header.
     Inner(&'a [u8]),
@@ -95,6 +94,47 @@ fn short_header(cid: u64, inner: &[u8], out: &mut [u8; UDP_DATAGRAM_CAP]) -> usi
     UDP_OVERHEAD + n
 }
 
+/// A bare UDP socket that speaks the cover, for tools and tests that talk to
+/// a peer or relay without a `MeshService`. It sends each mesh packet under
+/// a short header, with no greeting, and receives only covered packets.
+pub struct Socket {
+    inner: tokio::net::UdpSocket,
+}
+
+impl Socket {
+    pub async fn bind<A: tokio::net::ToSocketAddrs>(addr: A) -> io::Result<Self> {
+        Ok(Self {
+            inner: tokio::net::UdpSocket::bind(addr).await?,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    /// Sends one mesh packet and returns its length.
+    pub async fn send_to(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
+        let mut out = [0u8; UDP_DATAGRAM_CAP];
+        let n = short_header(0x6d65_7368_7465_7374, packet, &mut out);
+        self.inner.send_to(&out[..n], target).await?;
+        Ok(packet.len())
+    }
+
+    /// Receives the next mesh packet into `buf`. Greetings and anything
+    /// without the cover are skipped.
+    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let mut raw = [0u8; UDP_DATAGRAM_CAP];
+        loop {
+            let (n, from) = self.inner.recv_from(&mut raw).await?;
+            if let Datagram::Inner(packet) = classify(&raw[..n]) {
+                let len = packet.len().min(buf.len());
+                buf[..len].copy_from_slice(&packet[..len]);
+                return Ok((len, from));
+            }
+        }
+    }
+}
+
 /// A bounded table that forgets its oldest address first.
 struct Recent<V> {
     map: HashMap<SocketAddr, V>,
@@ -129,7 +169,6 @@ impl<V> Recent<V> {
 
 struct Flow {
     last_ms: u64,
-    plain: bool,
     /// The connection ID the other side named as its own in a greeting.
     cid: Option<u64>,
     /// When a greeting or a reply last went to this address.
@@ -154,27 +193,20 @@ pub enum Incoming<'a> {
     Ignore,
 }
 
-/// Per-socket cover state: which addresses a flow is open with, and which of
-/// them speak without cover.
+/// Per-socket cover state: which addresses a flow is open with.
 pub struct Cover {
     hasher: RandomState,
     flows: Recent<Flow>,
-    plain: usize,
-    serves_plain: bool,
     budget_start_ms: u64,
     budget_used: u32,
 }
 
 impl Cover {
-    /// `flows` bounds the addresses remembered. `serves_plain` is for a
-    /// relay: it answers a sender of plain packets plainly. A peer never
-    /// sends a plain packet.
-    pub fn new(flows: usize, serves_plain: bool) -> Self {
+    /// `flows` bounds the addresses remembered.
+    pub fn new(flows: usize) -> Self {
         Self {
             hasher: RandomState::new(),
             flows: Recent::new(flows),
-            plain: 0,
-            serves_plain,
             budget_start_ms: 0,
             budget_used: 0,
         }
@@ -193,35 +225,20 @@ impl Cover {
         true
     }
 
-    fn touch(&mut self, addr: SocketAddr, now_ms: u64, plain: Option<bool>) -> Option<u64> {
+    /// Records activity and returns how long the flow was idle, or `None`
+    /// for a new flow.
+    fn touch(&mut self, addr: SocketAddr, now_ms: u64) -> Option<u64> {
         if let Some(flow) = self.flows.map.get_mut(&addr) {
             let idle = now_ms.saturating_sub(flow.last_ms);
             flow.last_ms = now_ms;
-            if let Some(plain) = plain
-                && flow.plain != plain
-            {
-                flow.plain = plain;
-                if plain {
-                    self.plain += 1;
-                } else {
-                    self.plain -= 1;
-                }
-            }
             return Some(idle);
         }
-        let plain = plain.unwrap_or(false);
-        self.plain += usize::from(plain);
         let flow = Flow {
             last_ms: now_ms,
-            plain,
             cid: None,
             greeted_ms: None,
         };
-        if let Some(old) = self.flows.insert(addr, flow)
-            && old.plain
-        {
-            self.plain -= 1;
-        }
+        self.flows.insert(addr, flow);
         None
     }
 
@@ -240,16 +257,12 @@ impl Cover {
     pub fn incoming<'a>(&mut self, src: SocketAddr, buf: &'a [u8], now_ms: u64) -> Incoming<'a> {
         let src = canonicalize_socket_addr(src);
         match classify(buf) {
-            Datagram::Plain(packet) => {
-                self.touch(src, now_ms, Some(self.serves_plain));
-                Incoming::Packet(packet)
-            }
             Datagram::Inner(packet) => {
-                self.touch(src, now_ms, Some(false));
+                self.touch(src, now_ms);
                 Incoming::Packet(packet)
             }
             Datagram::Greeting => {
-                self.touch(src, now_ms, Some(false));
+                self.touch(src, now_ms);
                 // Later packets to this address carry the ID it chose.
                 if let Some(cid) = source_cid(buf)
                     && let Some(flow) = self.flows.map.get_mut(&src)
@@ -268,7 +281,8 @@ impl Cover {
                 }
                 Incoming::Ignore
             }
-            Datagram::Invalid => Incoming::Ignore,
+            // Nothing sends a mesh packet without the cover.
+            Datagram::Plain(_) | Datagram::Invalid => Incoming::Ignore,
         }
     }
 
@@ -281,15 +295,7 @@ impl Cover {
         out: &mut [u8; UDP_DATAGRAM_CAP],
     ) -> Outgoing {
         let dst = canonicalize_socket_addr(dst);
-        let idle = self.touch(dst, now_ms, None);
-        if self.plain != 0 && self.flows.map.get(&dst).is_some_and(|flow| flow.plain) {
-            let n = inner.len().min(UDP_CAP);
-            out[..n].copy_from_slice(&inner[..n]);
-            return Outgoing {
-                greeting: None,
-                len: n,
-            };
-        }
+        let idle = self.touch(dst, now_ms);
         let chosen = self.flows.map.get(&dst).and_then(|flow| flow.cid);
         let cid = chosen.unwrap_or_else(|| self.hasher.hash_one(dst));
         let stale = idle.is_none_or(|idle| idle >= Limits::flow_idle().as_millis() as u64);
@@ -647,29 +653,16 @@ where
     stream.flush().await
 }
 
-/// What the first bytes of an accepted TCP connection turned out to be.
-pub enum Accepted {
-    /// A TLS client. The handshake is done.
-    Tls,
-    /// A plain mesh client. These bytes were read and belong to its first frame.
-    Plain(Vec<u8>),
-}
-
-/// Answers a TLS 1.3 client on an accepted connection, or reports that the
-/// client speaks plain mesh frames. A mesh frame is at least 5 bytes long and
-/// cannot start with `16 03 01`.
-pub async fn tls_accept<S>(stream: &mut S) -> io::Result<Accepted>
+/// Answers a TLS 1.3 client on an accepted connection. Anything that does
+/// not open with a ClientHello is an error.
+pub async fn tls_accept<S>(stream: &mut S) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut start = [0u8; 3];
-    stream.read_exact(&mut start[..1]).await?;
-    if start[0] != TLS_HANDSHAKE {
-        return Ok(Accepted::Plain(start[..1].to_vec()));
-    }
-    stream.read_exact(&mut start[1..]).await?;
-    if start[1..] != [3, 1] {
-        return Ok(Accepted::Plain(start.to_vec()));
+    stream.read_exact(&mut start).await?;
+    if start != [TLS_HANDSHAKE, 3, 1] {
+        return Err(invalid("not a ClientHello"));
     }
     let mut len = [0u8; 2];
     stream.read_exact(&mut len).await?;
@@ -702,7 +695,7 @@ where
 
     read_record(stream, TLS_CIPHER_CHANGE, 1).await?;
     read_record(stream, TLS_DATA, Limits::tls_flight_max()).await?;
-    Ok(Accepted::Tls)
+    Ok(())
 }
 
 /// Writes one relay frame (`5..=1200` B) as an application-data record that
@@ -754,34 +747,6 @@ where
     }
     reader.read_exact(&mut buf[..len]).await?;
     Ok(Some(len))
-}
-
-/// Writes one relay frame, in a TLS record or with only its length prefix.
-pub async fn write_frame<W>(writer: &mut W, frame: &[u8], tls: bool) -> io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    if tls {
-        write_tls_frame(writer, frame).await
-    } else {
-        crate::write_relay_tcp_frame(writer, frame).await
-    }
-}
-
-/// Reads one relay frame, from a TLS record or behind only its length prefix.
-pub async fn read_frame<R>(
-    reader: &mut R,
-    buf: &mut [u8; UDP_CAP],
-    tls: bool,
-) -> io::Result<Option<usize>>
-where
-    R: AsyncRead + Unpin,
-{
-    if tls {
-        read_tls_frame(reader, buf).await
-    } else {
-        crate::read_relay_tcp_frame(reader, buf).await
-    }
 }
 
 /// Connects to a TCP relay and opens the way a TLS 1.3 client does. Run it
@@ -941,7 +906,7 @@ mod tests {
 
     #[test]
     fn a_flow_opens_with_a_greeting_and_repeats_it_after_a_pause() {
-        let mut cover = Cover::new(8, false);
+        let mut cover = Cover::new(8);
         let mut out = [0u8; UDP_DATAGRAM_CAP];
         let first = cover.outgoing(addr(1), b"hello", 0, &mut out);
         assert!(first.greeting.is_some());
@@ -981,58 +946,36 @@ mod tests {
     }
 
     #[test]
-    fn a_relay_answers_an_address_in_the_form_it_last_used() {
-        let mut cover = Cover::new(8, true);
+    fn a_plain_packet_is_neither_read_nor_sent() {
+        let mut cover = Cover::new(8);
         let mut out = [0u8; UDP_DATAGRAM_CAP];
         let plain = [0x12, 3, 1, 2, 3];
-        assert!(matches!(cover.incoming(addr(1), &plain, 0), Incoming::Packet(p) if p == plain));
-        let sent = cover.outgoing(addr(1), &plain, 1, &mut out);
-        assert!(sent.greeting.is_none());
-        assert_eq!(out[..sent.len], plain);
-        // Another address is unaffected.
-        let other = cover.outgoing(addr(2), &plain, 1, &mut out);
-        assert_eq!(classify(&out[..other.len]), Datagram::Inner(&plain));
-
-        let n = short_header(1, &plain, &mut out);
-        let seen = out;
         assert!(matches!(
-            cover.incoming(addr(1), &seen[..n], 2),
-            Incoming::Packet(_)
+            cover.incoming(addr(1), &plain, 0),
+            Incoming::Ignore
         ));
-        let sent = cover.outgoing(addr(1), &plain, 3, &mut out);
-        assert_eq!(classify(&out[..sent.len]), Datagram::Inner(&plain));
-        assert_eq!(cover.plain, 0);
-    }
-
-    #[test]
-    fn a_peer_never_sends_a_plain_packet() {
-        let mut cover = Cover::new(8, false);
-        let mut out = [0u8; UDP_DATAGRAM_CAP];
-        let plain = [0x12, 3, 1, 2, 3];
-        // A plain packet is read, but its sender is answered under cover.
-        assert!(matches!(cover.incoming(addr(1), &plain, 0), Incoming::Packet(p) if p == plain));
-        let sent = cover.outgoing(addr(1), &plain, 1, &mut out);
-        assert_eq!(classify(&out[..sent.len]), Datagram::Inner(&plain));
-        // So is an address that never answers.
-        for now in [0, 1_000, 60_000, 3_600_000] {
-            let sent = cover.outgoing(addr(2), &plain, now, &mut out);
-            assert_eq!(classify(&out[..sent.len]), Datagram::Inner(&plain));
+        // Neither its sender nor a silent address is ever sent one.
+        for port in [1, 2] {
+            for now in [0, 1_000, 60_000, 3_600_000] {
+                let sent = cover.outgoing(addr(port), &plain, now, &mut out);
+                assert_eq!(classify(&out[..sent.len]), Datagram::Inner(&plain));
+            }
         }
-        assert_eq!(cover.plain, 0);
     }
 
     #[test]
     fn the_flow_table_and_the_greeting_rate_are_bounded() {
-        let mut cover = Cover::new(4, true);
+        let mut cover = Cover::new(4);
         let mut out = [0u8; UDP_DATAGRAM_CAP];
+        let n = short_header(1, b"hello", &mut out);
+        let seen = out;
         for port in 1..=100 {
-            cover.incoming(addr(port), &[0x12, 3, 1, 2, 3], 0);
+            cover.incoming(addr(port), &seen[..n], 0);
         }
         assert_eq!(cover.flows.map.len(), 4);
         assert_eq!(cover.flows.order.len(), 4);
-        assert_eq!(cover.plain, 4);
 
-        let mut cover = Cover::new(4096, true);
+        let mut cover = Cover::new(4096);
         let limit = Limits::greetings_per_second() as usize;
         let sent = (0..2 * limit)
             .filter(|&i| {
@@ -1058,7 +1001,7 @@ mod tests {
         assert!(sent.greeting.is_none());
         assert_eq!(out[1..UDP_OVERHEAD], request[7 + CID_LEN..7 + 2 * CID_LEN]);
         // A reply is not answered, and neither is a greeting that crossed ours.
-        let mut peer = Cover::new(4, false);
+        let mut peer = Cover::new(4);
         assert!(
             peer.outgoing(addr(1), b"hello", 0, &mut out)
                 .greeting
@@ -1085,10 +1028,7 @@ mod tests {
     async fn a_tls_client_and_server_exchange_frames() {
         let (mut client, mut server) = tokio::io::duplex(16 * 1024);
         let accept = tokio::spawn(async move {
-            assert!(matches!(
-                tls_accept(&mut server).await.unwrap(),
-                Accepted::Tls
-            ));
+            tls_accept(&mut server).await.unwrap();
             server
         });
         tls_connect(&mut client, "relay.example").await.unwrap();
@@ -1134,14 +1074,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_plain_client_keeps_its_first_bytes() {
+    async fn a_plain_client_is_refused() {
         for start in [vec![0x2a, 1, 2, 3, 4, 5], vec![0x16, 0x12, 3, 9, 9, 9]] {
             let (mut client, mut server) = tokio::io::duplex(1024);
             client.write_all(&start).await.unwrap();
-            let Accepted::Plain(read) = tls_accept(&mut server).await.unwrap() else {
-                panic!("a plain client was taken for TLS");
-            };
-            assert_eq!(read[..], start[..read.len()]);
+            assert!(tls_accept(&mut server).await.is_err());
         }
     }
 

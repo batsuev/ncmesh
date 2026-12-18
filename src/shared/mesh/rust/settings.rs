@@ -53,6 +53,12 @@ impl Liveness {
         Duration::from_secs(10)
     }
 
+    /// How long pings go unanswered before a silent peer is offered a new
+    /// handshake. Longer than a failover takes, shorter than the timeout.
+    pub(crate) const fn redial() -> Duration {
+        Duration::from_secs(3)
+    }
+
     /// Retry quickly so that ordinary packet loss cannot end a session.
     pub(crate) const fn retry_ms() -> u64 {
         250

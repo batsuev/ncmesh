@@ -866,6 +866,8 @@ struct PeerRuntime {
     failover_attempts: usize,
     /// Sent on every known path in the latest failover. The first answer wins.
     failover_nonce: Option<[u8; 16]>,
+    /// Whether a new handshake was offered since the peer was last heard.
+    redialed: bool,
     last_hints_sent_ms: u64,
     last_hints_update_ms: u64,
     redial_after_ms: u64,
@@ -880,12 +882,26 @@ impl PeerRuntime {
         self.last_failover_ms = 0;
         self.failover_attempts = 0;
         self.failover_nonce = None;
+        self.redialed = false;
     }
 
     fn pinged(&mut self, now: u64) {
         self.last_keepalive_probe_ms = now;
         self.keepalive_unanswered = self.keepalive_unanswered.saturating_add(1);
         self.unanswered_since_ms.get_or_insert(now);
+    }
+
+    /// Whether to offer a silent peer a new handshake, once. A peer that
+    /// restarted has no session: it cannot read the pings, and when it is
+    /// side B it cannot dial either, so this side would wait out the whole
+    /// timeout. Failover gets its turn first, so that a peer that only
+    /// changed paths is not given a new session.
+    fn redial_due(&self, now: u64) -> bool {
+        !self.redialed
+            && self.keepalive_unanswered >= Liveness::min_pings()
+            && self.unanswered_since_ms.is_some_and(|since| {
+                now.saturating_sub(since) >= Liveness::redial().as_millis() as u64
+            })
     }
 
     /// Measure from the first unanswered ping. After a suspend the clock can
@@ -1783,6 +1799,7 @@ impl MeshService {
                 last_failover_ms: 0,
                 failover_attempts: 0,
                 failover_nonce: None,
+                redialed: false,
                 last_hints_sent_ms: 0,
                 last_hints_update_ms: 0,
                 redial_after_ms: 0,
@@ -1865,6 +1882,7 @@ impl MeshService {
                     last_failover_ms: 0,
                     failover_attempts: 0,
                     failover_nonce: None,
+                    redialed: false,
                     last_hints_sent_ms: 0,
                     last_hints_update_ms: 0,
                     redial_after_ms: 0,
@@ -2559,7 +2577,10 @@ impl MeshService {
                 && self
                     .active_relay_endpoint(idx)
                     .is_some_and(|(ep, cid)| !p.has_direct_for_circuit(ep, cid));
-            if upgrading || !self.hub.link_is_connected(idx).unwrap_or(false) {
+            // A silent peer may have restarted and registered anew: its old
+            // circuits then lead nowhere.
+            let silent = p.keepalive_unanswered >= Liveness::min_pings();
+            if upgrading || silent || !self.hub.link_is_connected(idx).unwrap_or(false) {
                 retries.insert(p.peer_id);
             }
             targets.insert(p.peer_id);
@@ -2924,6 +2945,7 @@ impl MeshService {
             last_failover_ms: 0,
             failover_attempts: 0,
             failover_nonce: None,
+            redialed: false,
             last_hints_sent_ms: 0,
             last_hints_update_ms: 0,
             redial_after_ms: 0,
@@ -3400,6 +3422,42 @@ impl MeshService {
         started
     }
 
+    /// Starts a handshake with a peer that stays silent, over a relay when
+    /// one is known: after a restart its direct port is another. The
+    /// session in use stays until the new one is complete.
+    async fn redial_silent_peer(&mut self, idx: usize, now: u64) {
+        self.peers[idx].redialed = true;
+        self.peers[idx].prune_stale_candidates(now);
+        // The circuit a relay reported last: a restarted peer has a new one.
+        let relay = self.peers[idx]
+            .candidates
+            .iter()
+            .max_by_key(|c| (c.last_seen_ms, !c.relay.is_tcp))
+            .map(|c| (c.relay, c.circuit_id))
+            .and_then(|(relay, cid)| {
+                self.encode_path_with_transport(relay.addr, cid.as_bytes(), relay.is_tcp)
+                    .ok()
+            });
+        let Some(path) = relay.or_else(|| self.hub.route(idx).ok().flatten()) else {
+            return;
+        };
+        let pid = self.peers[idx].peer_id;
+        match self.store.reserve_next_seq_async(pid).await {
+            Ok(seq) => {
+                if let Err(err) = self.hub.connect(idx, seq, &path, now) {
+                    debug!(
+                        "redial of silent peer {} rejected: {err}",
+                        self.peers[idx].name
+                    );
+                }
+            }
+            Err(err) => warn!(
+                "failed to persist handshake seq for {}: {err}",
+                self.peers[idx].name
+            ),
+        }
+    }
+
     async fn send_path_sample(
         &mut self,
         idx: usize,
@@ -3597,6 +3655,13 @@ impl MeshService {
                 info!("mesh peer {} stopped responding", self.peers[idx].name);
                 self.close_session(idx, 0, now).await.ok();
                 continue;
+            }
+
+            if self.config.auto_connect
+                && self.peers[idx].redial_due(now)
+                && self.hub.link_is_a(idx).unwrap_or(false)
+            {
+                self.redial_silent_peer(idx, now).await;
             }
 
             let supports_rtt = self.peers[idx].measurements.supported;
@@ -4605,6 +4670,39 @@ mod tests {
         );
         assert!(svc.outbound_enrolls.is_empty());
         assert!(svc.peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_silent_peer_is_offered_one_new_handshake_before_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let public_key = SigningSeed::generate().unwrap().public_key().unwrap();
+        let id = public_key.node_id();
+        cfg.peers.push(PeerConfig {
+            public_key,
+            name: None,
+            direct_addr: None,
+        });
+        let (_, _, svc) = MeshService::prepare(cfg).await.unwrap();
+        let mut peer = svc.peers.into_iter().find(|p| p.peer_id == id).unwrap();
+        let wait = Liveness::redial().as_millis() as u64;
+        let timeout = Liveness::peer_timeout().as_millis() as u64;
+        assert!(Liveness::keepalive().as_millis() as u64 + wait < timeout);
+
+        peer.heard(1_000);
+        assert!(!peer.redial_due(1_000 + timeout));
+        // Pings start, and enough of them go unanswered for long enough.
+        for ping in 0..Liveness::min_pings() {
+            assert!(!peer.redial_due(3_000 + wait));
+            peer.pinged(3_000 + u64::from(ping) * Liveness::retry_ms());
+        }
+        assert!(!peer.redial_due(3_000 + wait - 1));
+        assert!(peer.redial_due(3_000 + wait));
+        // Only once, until the peer is heard again.
+        peer.redialed = true;
+        assert!(!peer.redial_due(3_000 + 2 * wait));
+        peer.heard(20_000);
+        assert!(!peer.redialed && !peer.redial_due(20_000 + timeout));
     }
 
     #[tokio::test]

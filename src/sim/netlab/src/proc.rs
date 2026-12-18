@@ -38,15 +38,8 @@ fn find_binary(env_var: &str, name: &str) -> Result<PathBuf> {
     let exe_dir = exe
         .parent()
         .ok_or_else(|| anyhow!("test executable has no parent directory"))?;
-    let direct = exe_dir.join("..").join(name);
-    if direct.is_file() {
-        return Ok(direct);
-    }
+    let mut fallback_debug = None;
     for ancestor in exe_dir.ancestors().skip(1).take(6) {
-        let candidate = ancestor.join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
         if ancestor.file_name() == Some(OsStr::new("debug"))
             && let Some(parent) = ancestor.parent()
         {
@@ -54,7 +47,23 @@ fn find_binary(env_var: &str, name: &str) -> Result<PathBuf> {
             if release_candidate.is_file() {
                 return Ok(release_candidate);
             }
+            let debug_candidate = ancestor.join(name);
+            if debug_candidate.is_file() && fallback_debug.is_none() {
+                fallback_debug = Some(debug_candidate);
+            }
+            continue;
         }
+        let candidate = ancestor.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let direct = exe_dir.join("..").join(name);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    if let Some(debug_candidate) = fallback_debug {
+        return Ok(debug_candidate);
     }
     bail!(
         "missing binary {name} near {}; build with: cargo build --release -p mesh-node -p mesh-relay",
@@ -99,6 +108,24 @@ impl OwnedChild {
         }
     }
 
+    async fn kill_async(&self) {
+        {
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.start_kill();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let done = {
+                let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                matches!(guard.try_wait(), Ok(Some(_)) | Err(_))
+            };
+            if done {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     fn signal_term(&self) -> Result<()> {
         let guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let Some(pid) = guard.id() else {
@@ -126,10 +153,11 @@ struct ProcState {
     relay_ready: bool,
     transports: Vec<(Transport, Instant)>,
     connect_marks: Vec<usize>,
+    connect_times: Vec<Instant>,
     connects: usize,
     peer_sessions: HashMap<String, (Transport, Instant, bool)>,
-    messages: HashMap<String, Vec<Instant>>,
-    closed: Vec<(String, String)>,
+    messages: HashMap<String, Vec<(String, Instant)>>,
+    closed: Vec<(String, String, Instant)>,
     problems: Vec<String>,
     problem_count: usize,
     errors: Vec<String>,
@@ -219,6 +247,7 @@ impl ProcState {
                 self.connects += 1;
                 let mark = self.transports.len();
                 self.connect_marks.push(mark);
+                self.connect_times.push(now);
                 self.transports.push((t, now));
                 record_peer(self, line, t);
                 if let Some(peer_id) = peer {
@@ -234,19 +263,34 @@ impl ProcState {
                     *prev_t = t;
                 }
             }
-            Event::Message(text) => {
-                self.messages.entry(text).or_default().push(now);
+            Event::Message { peer, text } => {
+                self.messages.entry(text).or_default().push((peer, now));
                 return false;
             }
             Event::Closed { peer, reason } => {
                 if let Some((_, _, is_open)) = self.peer_sessions.get_mut(&peer) {
                     *is_open = false;
                 }
-                self.closed.push((peer, reason));
+                self.closed.push((peer, reason, now));
             }
         }
         true
     }
+}
+
+fn log_level(line: &str) -> Option<&str> {
+    let header = line.trim_start().strip_prefix('[')?.split_once(']')?.0;
+    header.split_whitespace().nth(1)
+}
+
+fn is_error_log(line: &str) -> bool {
+    matches!(log_level(line), Some("ERROR"))
+        || line.contains("panicked at ")
+        || line.starts_with("Error:")
+}
+
+fn is_problem_log(line: &str) -> bool {
+    matches!(log_level(line), Some("WARN" | "ERROR")) || is_error_log(line)
 }
 
 fn spawn_readers(
@@ -294,13 +338,13 @@ fn spawn_readers(
             while let Ok(Some(line)) = reader.next_line().await {
                 let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
                 guard.record_meta(&line);
-                if line.contains("ERROR") || line.contains("panicked") {
+                if is_error_log(&line) {
                     guard.error_count += 1;
                     if guard.errors.len() < MAX_STORED_LINES {
                         guard.errors.push(line.clone());
                     }
                 }
-                if line.contains("WARN") || line.contains("ERROR") || line.contains("panicked") {
+                if is_problem_log(&line) {
                     guard.problem_count += 1;
                     if guard.problems.len() < MAX_STORED_LINES {
                         guard.problems.push(line.clone());
@@ -1000,13 +1044,42 @@ impl Node {
             .connects
     }
 
+    pub fn connects_since(&self, since: Instant) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connect_times
+            .iter()
+            .filter(|&&at| at >= since)
+            .count()
+    }
+
     pub fn closed(&self) -> Vec<String> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .closed
             .iter()
-            .map(|(_, reason)| reason.clone())
+            .map(|(_, reason, _)| reason.clone())
+            .collect()
+    }
+
+    pub fn closed_events(&self) -> Vec<(String, String, Instant)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+            .clone()
+    }
+
+    pub fn closed_since(&self, since: Instant) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+            .iter()
+            .filter(|(_, _, at)| *at >= since)
+            .map(|(_, reason, _)| reason.clone())
             .collect()
     }
 
@@ -1016,8 +1089,8 @@ impl Node {
             .unwrap_or_else(|e| e.into_inner())
             .closed
             .iter()
-            .filter(|(peer, _)| peer == peer_id)
-            .map(|(_, reason)| reason.clone())
+            .filter(|(peer, _, _)| peer == peer_id)
+            .map(|(_, reason, _)| reason.clone())
             .collect()
     }
 
@@ -1041,6 +1114,11 @@ impl Node {
     pub fn kill(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.child.kill();
+    }
+
+    pub async fn kill_async(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.child.kill_async().await;
     }
 
     pub fn started_at(&self) -> Instant {
@@ -1223,18 +1301,46 @@ impl Node {
             .map_or(0, Vec::len)
     }
 
+    pub fn message_count_from(&self, peer_id: &str, text: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .messages
+            .get(text)
+            .map_or(0, |entries| {
+                entries.iter().filter(|(p, _)| p == peer_id).count()
+            })
+    }
+
     pub fn flow(&self, text: &str, from: Instant, to: Instant) -> Flow {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0;
         let mut max_gap = Duration::ZERO;
         let mut previous = from;
-        for &at in guard.messages.get(text).map_or(&[][..], Vec::as_slice) {
+        for &(_, at) in guard.messages.get(text).map_or(&[][..], Vec::as_slice) {
             if at < from || at > to {
                 continue;
             }
             count += 1;
             max_gap = max_gap.max(at.duration_since(previous));
             previous = at;
+        }
+        max_gap = max_gap.max(to.duration_since(previous));
+        Flow { count, max_gap }
+    }
+
+    pub fn flow_from(&self, peer_id: &str, text: &str, from: Instant, to: Instant) -> Flow {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0;
+        let mut max_gap = Duration::ZERO;
+        let mut previous = from;
+        for (peer, at) in guard.messages.get(text).map_or(&[][..], Vec::as_slice) {
+            if peer != peer_id || *at < from || *at > to {
+                continue;
+            }
+            count += 1;
+            max_gap = max_gap.max(at.duration_since(previous));
+            previous = *at;
         }
         max_gap = max_gap.max(to.duration_since(previous));
         Flow { count, max_gap }
@@ -1278,7 +1384,8 @@ impl Node {
     }
 
     pub async fn restart_with(mut self, edit: impl FnOnce(&mut NodeArgs)) -> Result<Node> {
-        self.child.kill();
+        self.stopped.store(true, Ordering::SeqCst);
+        self.child.kill_async().await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         let dev = self.dev.clone();
         let mut args = self.args.clone();
@@ -1380,5 +1487,24 @@ mod tests {
         );
         assert_eq!(state.connects, 4);
         assert_eq!(state.transports.len(), 4);
+    }
+
+    #[test]
+    fn log_level_matching_ignores_base64_payloads() {
+        let info_with_warn_id = "[2026-12-18T15:39:54Z INFO  mesh_node] mesh-node abc listening on 0.0.0.0:1 shareable=ncmesh://abWARNcdERRORef#peer-a";
+        assert!(!is_problem_log(info_with_warn_id));
+        assert!(!is_error_log(info_with_warn_id));
+
+        let warn_line = "[2026-12-18T15:39:54Z WARN  ncmesh::service] UDP receive failed";
+        assert!(is_problem_log(warn_line));
+        assert!(!is_error_log(warn_line));
+
+        let err_line = "[2026-12-18T15:39:54Z ERROR mesh_node] fatal";
+        assert!(is_problem_log(err_line));
+        assert!(is_error_log(err_line));
+
+        let panic_line = "thread 'main' panicked at src/main.rs:10:5:";
+        assert!(is_problem_log(panic_line));
+        assert!(is_error_log(panic_line));
     }
 }

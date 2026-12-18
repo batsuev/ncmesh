@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use std::time::Instant;
 
-use mesh_netlab::{Checks, Kind, PairOpts, Path, Plan, SETTLE_WINDOW};
+use mesh_netlab::{
+    Checks, EXPECT_TIMEOUT, Kind, POLL_INTERVAL, PairOpts, Path, Plan, SETTLE_WINDOW,
+};
 
 #[ctor::ctor(unsafe)]
 fn init() {
@@ -77,13 +79,41 @@ impl PairPaths {
     }
 }
 
-async fn run_pair(a: Kind, b: Kind) -> Result<PairPaths> {
+async fn run_pair(a: Kind, b: Kind, record_mode: bool) -> Result<PairPaths> {
     let label = format!("grid_{}_{}", a.name(), b.name());
+    let started = Instant::now();
     let pair = Plan::new(&label, a, b)
         .await?
         .connect(PairOpts::default())
         .await?;
-    let (path_a, path_b) = pair.settle_both().await?;
+    let (path_a, path_b) = if record_mode {
+        let mut settled = pair.settle_both().await?;
+        // In record mode, do not record Relay too early on a UDP-capable pair
+        // while a late direct upgrade can still arrive within EXPECT_TIMEOUT.
+        if a != Kind::UdpBlocked
+            && b != Kind::UdpBlocked
+            && (settled.0 == Path::Relay || settled.1 == Path::Relay)
+        {
+            let watch_until = started + EXPECT_TIMEOUT;
+            while Instant::now() < watch_until {
+                pair.a.check_health().await?;
+                pair.b.check_health().await?;
+                pair.world.relay.check_health().await?;
+                if pair.a.current_path(pair.ip_b) == Some(Path::Direct)
+                    || pair.b.current_path(pair.ip_a) == Some(Path::Direct)
+                {
+                    settled = pair.settle_both().await?;
+                    break;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        }
+        settled
+    } else {
+        let (want_a, want_b) = expected_pair(a, b);
+        pair.wait_both_stable(want_a, want_b).await?;
+        (want_a, want_b)
+    };
     let mut notes = Vec::new();
     let now = Instant::now();
     let mut flow = Checks::new();
@@ -211,7 +241,7 @@ async fn nat_grid() -> Result<()> {
 
     for a in Kind::ALL {
         for b in Kind::ALL {
-            let outcome = match run_pair(a, b).await {
+            let outcome = match run_pair(a, b, record_mode).await {
                 Ok(paths) => {
                     eprintln!("grid ({}, {}) -> {}", a.name(), b.name(), paths.cell());
                     Ok(paths)

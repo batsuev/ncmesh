@@ -246,10 +246,15 @@ jobs:
         env:
           SUITES: ${{ matrix.suites }}
           NETLAB_THREADS: ${{ matrix.threads }}
+          IS_QUARANTINE: ${{ matrix.quarantine }}
         run: |
           tar -xf netlab-bin.tar
           set -o pipefail
-          src/sim/netlab/ci.sh run netlab-bin $SUITES 2>&1 | tee netlab.log
+          EXTRA_ARGS=()
+          if [[ "${IS_QUARANTINE}" == "false" ]]; then
+            EXTRA_ARGS=(--expected-failures src/sim/netlab/expected-failures.txt)
+          fi
+          src/sim/netlab/ci.sh run netlab-bin "${EXTRA_ARGS[@]}" $SUITES 2>&1 | tee netlab.log
 
       - name: Publish test results
         if: always()

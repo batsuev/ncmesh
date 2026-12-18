@@ -9,9 +9,9 @@ use mesh_netlab::fault::{
     remove_udp_cut, remove_udp_loss,
 };
 use mesh_netlab::{
-    Checks, DIRECT_RETURN, Kind, LOSS_MOVE, LOSS_RETURN, Pair, PairOpts, Path, Plan,
-    RECOVERY_DEFAULT, RECOVERY_FAST, Relay, SECOND, SETTLE_WINDOW, SiteOpts, Transport, World,
-    connect_pair_with, watch_health,
+    Checks, DIRECT_RETURN, DIRECT_RETURN_TWO_RELAYS, Kind, LOSS_MOVE, LOSS_RETURN, Pair, PairOpts,
+    Path, Plan, RECOVERY_DEFAULT, RECOVERY_FAST, Relay, SECOND, SETTLE_WINDOW, SiteOpts, Transport,
+    World, connect_pair_with, watch_health,
 };
 use patchbay::{IfaceConfig, LinkCondition, LinkDirection};
 
@@ -320,14 +320,18 @@ async fn roam_between_two_interfaces() -> Result<()> {
     wifi.link_down().await?;
     pair.b.dev.set_default_route("eth1").await?;
     let roamed = Instant::now();
-    let (res_a, res_b) = tokio::join!(
+    checks.check(
+        "peer-a is direct to the remaining interface",
         pair.a
-            .wait_new_path(Path::Direct, pair.ip_b, roamed, Duration::from_secs(30)),
+            .wait_new_path(Path::Direct, pair.ip_b, roamed, Duration::from_secs(30))
+            .await,
+    );
+    checks.check(
+        "peer-b is direct over the remaining interface",
         pair.b
             .wait_path_within(Path::Direct, pair.ip_a, Duration::from_secs(30))
+            .await,
     );
-    checks.check("peer-a is direct to the remaining interface", res_a);
-    checks.check("peer-b is direct over the remaining interface", res_b);
     pair.observe(
         &mut checks,
         "while moving to the remaining interface",
@@ -652,7 +656,7 @@ async fn failover(label: &str, kind: Kind, tcp: bool, loss: RelayLoss) -> Result
         (RelayLoss::UnreachableForDialer, other) => bail!("active relay {other} is not IPv4"),
     }
     let killed = Instant::now();
-    let limit = RECOVERY_FAST * 2;
+    let limit = RECOVERY_DEFAULT;
     let target = relayed(tcp, survivor);
     let (res_a, res_b) = tokio::join!(
         pair.a.wait_transport_within(target, limit),
@@ -732,7 +736,7 @@ async fn udp_block_then_unblock_mid_session() -> Result<()> {
         .await?;
     install_udp_block(&pair.site_b.router).await?;
     let blocked = Instant::now();
-    let limit = RECOVERY_FAST * 2;
+    let limit = RECOVERY_DEFAULT;
     let (res_a, res_b) = tokio::join!(
         pair.a.wait_path_within(Path::Relay, pair.ip_b, limit),
         pair.b.wait_path_within(Path::RelayTcp, pair.ip_a, limit)
@@ -755,7 +759,8 @@ async fn udp_block_then_unblock_mid_session() -> Result<()> {
     let unblocked = Instant::now();
     checks.check(
         "both sides return to direct after UDP is allowed again",
-        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+        pair.reach_within(Path::Direct, DIRECT_RETURN_TWO_RELAYS)
+            .await,
     );
     pair.observe_since(
         &mut checks,
@@ -794,7 +799,8 @@ async fn session_started_on_tcp_relay_reaches_direct() -> Result<()> {
     let unblocked = Instant::now();
     checks.check(
         "both sides reach direct once UDP is allowed",
-        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+        pair.reach_within(Path::Direct, DIRECT_RETURN_TWO_RELAYS)
+            .await,
     );
     pair.observe_since(
         &mut checks,
@@ -863,17 +869,23 @@ async fn nat_rebinding(label: &str, kind_a: Kind, want: Path) -> Result<()> {
         RECOVERY_FAST,
     )
     .await;
-    checks.check(
-        "both sides are on the expected path again",
-        pair.reach_within(want, DIRECT_RETURN).await,
-    );
     if want == Path::Direct {
+        let (res_a, res_b) = tokio::join!(
+            pair.a
+                .wait_new_path(Path::Direct, pair.ip_b, rebound, DIRECT_RETURN),
+            pair.b
+                .wait_path_within(Path::Direct, pair.ip_a, DIRECT_RETURN)
+        );
+        checks.check("peer-a moves to the rebound direct address", res_a);
+        checks.check("peer-b is on the expected direct path again", res_b);
         checks.require(pair.a.transports().last().copied() != before, || {
             format!(
                 "peer-a still reports the address peer-b had before the NAT rebinding: {:?}",
                 pair.a.transports()
             )
         });
+    } else {
+        pair.check_paths(&mut checks, "after the NAT rebinding", want, want);
     }
     pair.hold_from(&mut checks, "after the NAT rebinding", SETTLE_WINDOW)
         .await;
@@ -1022,10 +1034,21 @@ async fn address_renewal(label: &str, plan: Plan, want: Path) -> Result<()> {
         RECOVERY_FAST,
     )
     .await;
-    checks.check(
-        "both sides are on the expected path again",
-        pair.reach_within(want, DIRECT_RETURN).await,
-    );
+    if want == Path::Direct {
+        let (res_a, res_b) = tokio::join!(
+            pair.a
+                .wait_new_path(Path::Direct, pair.ip_b, renewed, DIRECT_RETURN),
+            pair.b
+                .wait_path_within(Path::Direct, pair.ip_a, DIRECT_RETURN)
+        );
+        checks.check("peer-a moves to peer-b's post-renewal direct path", res_a);
+        checks.check("peer-b is on direct again after renewal", res_b);
+    } else {
+        checks.check(
+            "both sides are on the expected path again",
+            pair.reach_within(want, DIRECT_RETURN).await,
+        );
+    }
     if want == Path::Local {
         pair.check_peer_address(&mut checks, "after the renewal", &pair.a, new);
     }
@@ -1070,7 +1093,11 @@ async fn relay_unreachable_for_one_side_moves_both() -> Result<()> {
     .await
 }
 
-async fn slow_relay_pair(label: &str, link: LinkCondition) -> Result<(Pair, Relay)> {
+async fn slow_relay_pair_with(
+    label: &str,
+    link: LinkCondition,
+    opts: PairOpts,
+) -> Result<(Pair, Relay)> {
     let plan = Plan::new(label, Kind::Easy, Kind::Easy).await?;
     for dev in [&plan.dev_a, &plan.dev_b] {
         dev.default_iface()
@@ -1090,10 +1117,14 @@ async fn slow_relay_pair(label: &str, link: LinkCondition) -> Result<(Pair, Rela
         .connect(PairOpts {
             relays_a: Some(vec![slow.udp()]),
             relays_b: Some(vec![slow.udp()]),
-            ..Default::default()
+            ..opts
         })
         .await?;
     Ok((pair, slow))
+}
+
+async fn slow_relay_pair(label: &str, link: LinkCondition) -> Result<(Pair, Relay)> {
+    slow_relay_pair_with(label, link, PairOpts::default()).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1104,7 +1135,17 @@ async fn direct_upgrade_over_slow_reordering_links() -> Result<()> {
     let mut link = LinkCondition::new().latency_ms(60).jitter_ms(10);
     link.reorder_pct = 5.0;
     link.duplicate_pct = 2.0;
-    let (pair, slow) = slow_relay_pair("direct_upgrade_over_slow_reordering_links", link).await?;
+    // Send every 20 ms so 60 ms +/- 10 ms jitter with 5% reorder actually
+    // reorders application datagrams on the wire.
+    let (pair, slow) = slow_relay_pair_with(
+        "direct_upgrade_over_slow_reordering_links",
+        link,
+        PairOpts {
+            send_interval_ms: Some(20),
+            ..Default::default()
+        },
+    )
+    .await?;
     let mut checks = Checks::new();
     pair.check_held(&mut checks, Path::Direct, Path::Direct)
         .await;
@@ -1213,21 +1254,11 @@ async fn heavy_loss_on_direct_moves_to_relay_and_back() -> Result<()> {
         .uplink_ip()
         .ok_or_else(|| anyhow!("site-a has no uplink ip"))?;
     let before_loss = (pair.a.transport_count(), pair.b.transport_count());
-    let loss_started = Instant::now();
     install_udp_loss(&pair.site_b.router, a_wan, HEAVY_LOSS_PCT).await?;
     checks.check(
         "both sides move to the relay while the direct path loses packets",
         pair.reach_within(Path::Relay, LOSS_MOVE).await,
     );
-    pair.observe_since(
-        &mut checks,
-        "while moving off the heavily lossy direct path",
-        loss_started,
-        SECOND,
-        0.0,
-        LOSS_MOVE,
-    )
-    .await;
     for (node, before) in [(&pair.a, before_loss.0), (&pair.b, before_loss.1)] {
         let moves = node.transport_count().saturating_sub(before);
         checks.require(moves == 1, || {

@@ -262,21 +262,30 @@ async fn no_direct_upgrade_same_lan_dials_local() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
     }
-    expect(
-        Plan::same_lan(
-            "no_direct_upgrade_same_lan_dials_local",
-            Kind::Easy,
-            SiteOpts::default(),
-        )
-        .await?,
-        PairOpts {
-            no_direct_upgrade: true,
-            ..Default::default()
-        },
-        Path::Local,
-        Path::Local,
+    let pair = Plan::same_lan(
+        "no_direct_upgrade_same_lan_dials_local",
+        Kind::Easy,
+        SiteOpts::default(),
     )
-    .await
+    .await?
+    .connect(PairOpts {
+        no_direct_upgrade: true,
+        ..Default::default()
+    })
+    .await?;
+    let mut checks = Checks::new();
+    pair.check_held(&mut checks, Path::Local, Path::Local).await;
+    for (node, peer_ip) in [(&pair.a, pair.ip_b), (&pair.b, pair.ip_a)] {
+        let seen = node.transports();
+        let first = seen.first().map(|t| t.path(peer_ip));
+        checks.require(first == Some(Path::Local), || {
+            format!(
+                "{} did not dial locally on the first attempt with --no-direct-upgrade: {seen:?}",
+                node.dev.name()
+            )
+        });
+    }
+    pair.finish(checks).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -718,15 +727,23 @@ impl Trio {
         }
     }
 
-    fn check_flow(&self, checks: &mut Checks, node: &Node, text: &str, from: Instant, to: Instant) {
-        let flow = node.flow(text, from, to);
+    fn check_flow(
+        &self,
+        checks: &mut Checks,
+        node: &Node,
+        sender_id: &str,
+        text: &str,
+        from: Instant,
+        to: Instant,
+    ) {
+        let flow = node.flow_from(sender_id, text, from, to);
         let interval = Duration::from_millis(DEFAULT_SEND_INTERVAL_MS);
         let window = to.duration_since(from);
         let expected = window.as_secs_f64() / interval.as_secs_f64();
         let min_count = min_messages(window, interval, STEADY_MIN_RATIO);
         checks.require(flow.count >= min_count && flow.max_gap <= SECOND, || {
             format!(
-                "{} received {} of ~{expected:.0} {text:?} messages, longest silence {:?}",
+                "{} received {} of ~{expected:.0} {text:?} messages from {sender_id}, longest silence {:?}",
                 node.dev.name(),
                 flow.count,
                 flow.max_gap
@@ -763,8 +780,13 @@ async fn three_nodes_through_one_listener() -> Result<()> {
     let trio = Trio::start("three_nodes_through_one_listener").await?;
     let mut checks = Checks::new();
     trio.check_settled(&mut checks).await;
+    let hub_id = trio.hub.node_id()?;
+    let easy_id = trio.easy.node_id()?;
+    let hard_id = trio.hard.node_id()?;
     let moves_easy = trio.easy.transport_count();
     let moves_hard = trio.hard.transport_count();
+    let hub_easy_before = trio.hub_history(&mut checks, &trio.easy);
+    let hub_hard_before = trio.hub_history(&mut checks, &trio.hard);
     let start = Instant::now();
     let end = watch_health(
         &[&trio.hub, &trio.easy, &trio.hard],
@@ -773,13 +795,24 @@ async fn three_nodes_through_one_listener() -> Result<()> {
         start + Duration::from_secs(10),
     )
     .await;
-    for (node, text) in [
-        (&trio.hub, "from-easy"),
-        (&trio.hub, "from-hard"),
-        (&trio.easy, "from-hub"),
-        (&trio.hard, "from-hub"),
+    for (node, sender_id, text) in [
+        (&trio.hub, easy_id.as_str(), "from-easy"),
+        (&trio.hub, hard_id.as_str(), "from-hard"),
+        (&trio.easy, hub_id.as_str(), "from-hub"),
+        (&trio.hard, hub_id.as_str(), "from-hub"),
     ] {
-        trio.check_flow(&mut checks, node, text, start, end);
+        trio.check_flow(&mut checks, node, sender_id, text, start, end);
+    }
+    for (name, peer, before) in [
+        ("peer-easy", &trio.easy, hub_easy_before),
+        ("peer-hard", &trio.hard, hub_hard_before),
+    ] {
+        let after = trio.hub_history(&mut checks, peer);
+        checks.require(after == before, || {
+            format!(
+                "hub changed its path to {name} during the 10s flow window: before={before:?} after={after:?}"
+            )
+        });
     }
     for (node, before, want) in [
         (&trio.easy, moves_easy, Path::Direct),
@@ -823,12 +856,13 @@ async fn losing_one_peer_does_not_disturb_the_other() -> Result<()> {
     let trio = Trio::start("losing_one_peer_does_not_disturb_the_other").await?;
     let mut checks = Checks::new();
     trio.check_settled(&mut checks).await;
+    let hub_id = trio.hub.node_id()?;
     let easy_id = trio.easy.node_id()?;
     let hard_id = trio.hard.node_id()?;
     let moves = trio.easy.transport_count();
     let hub_before = trio.hub_history(&mut checks, &trio.easy);
     let sessions = trio.hub.connect_count();
-    trio.hard.kill();
+    trio.hard.kill_async().await;
     let start = Instant::now();
     let end = watch_health(
         &[&trio.hub, &trio.easy],
@@ -837,8 +871,8 @@ async fn losing_one_peer_does_not_disturb_the_other() -> Result<()> {
         start + Duration::from_secs(25),
     )
     .await;
-    trio.check_flow(&mut checks, &trio.hub, "from-easy", start, end);
-    trio.check_flow(&mut checks, &trio.easy, "from-hub", start, end);
+    trio.check_flow(&mut checks, &trio.hub, &easy_id, "from-easy", start, end);
+    trio.check_flow(&mut checks, &trio.easy, &hub_id, "from-hub", start, end);
     let hard_closed = trio.hub.closed_for(&hard_id);
     checks.require(hard_closed.len() == 1, || {
         format!(

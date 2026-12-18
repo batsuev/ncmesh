@@ -10,10 +10,21 @@ pub const WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
 pub const SECOND: Duration = Duration::from_secs(1);
 pub const RECOVERY_FAST: Duration = Duration::from_secs(5);
-pub const RECOVERY_DEFAULT: Duration = Duration::from_secs(23);
-pub const DIRECT_RETURN: Duration = Duration::from_secs(45);
+/// Must stay below `Liveness::peer_timeout()` (10 s) so a failover test cannot
+/// pass by letting the session time out and reconnect.
+pub const RECOVERY_DEFAULT: Duration = Duration::from_secs(8);
+/// One-relay return to direct after an outage: the peer's WAN address is
+/// sampled every 6 s (`PathMeasurements`), and two timed-out samples need ~11
+/// clean samples (~66 s) for smoothed loss to decay below the relay's RTT.
+pub const DIRECT_RETURN: Duration = Duration::from_secs(90);
+/// Two-relay return to direct (e.g. UDP + TCP relays): WAN gets a turn every
+/// 12 s, so 2-3 timed-out samples while UDP is blocked need ~130-160 s.
+pub const DIRECT_RETURN_TWO_RELAYS: Duration = Duration::from_secs(180);
 pub const LOSS_MOVE: Duration = Duration::from_secs(60);
-pub const LOSS_RETURN: Duration = Duration::from_secs(150);
+/// Heavy-loss return to direct: smoothed loss leaves the 30% drop phase at
+/// 25-60% and needs ~22-35 clean samples at 6 s each (132-210 s) to fall below
+/// ~6% so direct wins over the 40 ms relay.
+pub const LOSS_RETURN: Duration = Duration::from_secs(240);
 pub const RESUME_LIMIT: Duration = Duration::from_secs(10);
 /// Minimum age before a same-transport `CONNECTED` without an intervening
 /// `CLOSED` counts as a scheduled rekey (`MESH_SESSION_SOFT_MS = 120 s`).

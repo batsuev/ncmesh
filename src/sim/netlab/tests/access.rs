@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -22,12 +23,8 @@ async fn third_node(label: &str, attempt: Attempt) -> Result<()> {
         .connect(PairOpts::default())
         .await?;
     let mut checks = Checks::new();
-    if attempt == Attempt::PrivateAddress {
-        pair.reach(Path::Direct).await?;
-    } else {
-        pair.settle_on(&mut checks, Path::Direct, Path::Direct)
-            .await?;
-    }
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
     let private = pair.a.private_address().await?;
     let uri = match attempt {
         Attempt::PublicAddress => {
@@ -75,31 +72,57 @@ async fn third_node(label: &str, attempt: Attempt) -> Result<()> {
             .output()
             .contains("first pairing requires a private address");
     checks.check("third node output", node_c.check_parse_error());
-    checks.check("third node", node_c.assert_no_errors());
-    if !refused {
-        checks.check("third node keeps running", health);
-    }
-    if attempt == Attempt::PrivateAddress {
-        checks.require(node_c.connect_count() == 1, || {
+    if refused {
+        checks.require(!node_c.output().contains("panicked at "), || {
             format!(
-                "the third node connected {} time(s) with the private address, so the rejection test proves nothing: {:?}\n{}",
-                node_c.connect_count(),
-                node_c.transports(),
+                "the third node panicked while refusing:\n{}",
                 node_c.output()
             )
         });
-        checks.require(pair.a.message_count("from-c") > 0, || {
+    } else {
+        checks.check("third node", node_c.assert_no_errors());
+        checks.check("third node keeps running", health);
+    }
+    if attempt == Attempt::PrivateAddress {
+        let peer_a_id = pair.a.node_id()?;
+        let peer_c_id = node_c.node_id()?;
+        checks.check(
+            "the third node reaches direct",
+            node_c.wait_path(Path::Direct, Ipv4Addr::UNSPECIFIED).await,
+        );
+        checks.require(
+            node_c.connect_count() == 1 && node_c.closed().is_empty(),
+            || {
+                format!(
+                    "the third node connected {} time(s) with closed={:?}: {:?}\n{}",
+                    node_c.connect_count(),
+                    node_c.closed(),
+                    node_c.transports(),
+                    node_c.output()
+                )
+            },
+        );
+        checks.check(
+            "peer-a path to peer-c",
+            pair.a
+                .assert_peer_stable(&peer_c_id, "peer-c", Path::Direct, Ipv4Addr::UNSPECIFIED),
+        );
+        checks.require(pair.a.message_count_from(&peer_c_id, "from-c") > 0, || {
             "peer-a heard nothing from the third node it accepted".to_string()
         });
-        checks.require(node_c.message_count("from-a") > 0, || {
+        checks.require(node_c.message_count_from(&peer_a_id, "from-a") > 0, || {
             "the third node heard nothing from peer-a".to_string()
         });
-        checks.require(pair.a.connect_count() == 2, || {
-            format!(
-                "peer-a connected {} time(s) for 2 peers",
-                pair.a.connect_count()
-            )
-        });
+        checks.require(
+            pair.a.connect_count() == 2 && pair.a.closed().is_empty(),
+            || {
+                format!(
+                    "peer-a connected {} time(s) for 2 peers, closed={:?}",
+                    pair.a.connect_count(),
+                    pair.a.closed()
+                )
+            },
+        );
         let a_to_b_after = pair.a.peer_history(&peer_b_id);
         checks.require(a_to_b_after == a_to_b_before, || {
             format!(

@@ -47,12 +47,12 @@ One gap remains. A node behind a UDP-blocking network prints an address that nam
 
 ## Known Failures And Quarantine
 
-A test that fails on every run for a known reason in `mesh` stays in the default run and keeps failing until the reason is fixed:
+A test that fails on every run for a known reason in `mesh` stays in the default run and is listed in `src/sim/netlab/expected-failures.txt`. CI compares the failed tests against that list in both directions: any unexpected failure fails CI, and any listed test that starts passing also fails CI so it is promoted immediately:
 
 | Reason | Tests |
 |---|---|
 | a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct`, `udp_block_then_unblock_mid_session` |
-| a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow` |
+| a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow`, `direct_upgrade_over_slow_reordering_links` |
 | a relay change for a difference of half the switching threshold | `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` |
 | reconnecting after an ungraceful peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_relayed_dialer_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects`, `restart_dialer_with_relay_down_uses_known_address` |
 | datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100` |
@@ -72,7 +72,7 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 
 ## Continuous Integration
 
-`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the suites as parallel jobs that must pass, and runs the quarantined tests as one more job that reports without blocking.
+`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--expected-failures <file>] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs gated against `expected-failures.txt`, and runs the quarantined tests and parallel trial as non-blocking jobs.
 
 ## Linux Host Requirements
 

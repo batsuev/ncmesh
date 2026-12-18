@@ -94,6 +94,12 @@ impl TcpRelay {
 }
 
 impl TcpRelay {
+    /// How long a dial over a TCP relay waits for the UDP relays to answer
+    /// about the same peer. An answer takes two round trips to the relay.
+    pub(crate) fn dial_grace() -> Duration {
+        Duration::from_secs(1)
+    }
+
     pub(crate) const fn queue_capacity() -> usize {
         64
     }

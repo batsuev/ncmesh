@@ -582,6 +582,48 @@ struct DiscoveredCandidate {
     failures: u32,
 }
 
+/// Holds a first dial over a TCP relay until the UDP relays have answered
+/// about the same peer. A UDP lookup can run just before the other side
+/// registers, and a session that starts on TCP would stay there.
+#[derive(Default)]
+struct TcpDialWait {
+    /// When a TCP relay first offered the peer while no UDP relay had.
+    offer_ms: Option<u64>,
+    /// Whether a UDP relay has answered since that offer.
+    udp_answered: bool,
+}
+
+impl TcpDialWait {
+    /// Records a relay's answer. Returns true when a TCP relay is the first to
+    /// offer the peer, so the UDP relays should be asked again. `has_udp` says
+    /// whether a UDP relay already offers it.
+    fn answered(
+        &mut self,
+        relay: RelayEndpointKey,
+        offered: bool,
+        has_udp: bool,
+        now: u64,
+    ) -> bool {
+        if !relay.is_tcp {
+            self.udp_answered = true;
+            return false;
+        }
+        if !offered || has_udp || self.offer_ms.is_some() {
+            return false;
+        }
+        self.offer_ms = Some(now);
+        self.udp_answered = false;
+        true
+    }
+
+    fn waits(&self, now: u64) -> bool {
+        !self.udp_answered
+            && self.offer_ms.is_some_and(|at| {
+                now.saturating_sub(at) < settings::TcpRelay::dial_grace().as_millis() as u64
+            })
+    }
+}
+
 struct OutboundEnroll {
     sealed: Option<Box<Sealed>>,
     target_id: NodeId,
@@ -591,6 +633,7 @@ struct OutboundEnroll {
     extra_relays: Vec<SocketAddr>,
     extra_tcp_relays: Vec<SocketAddr>,
     candidates: Vec<DiscoveredCandidate>,
+    tcp_wait: TcpDialWait,
     nonce: [u8; sys::MESH_ENROLL_NONCE_SIZE],
 
     last_probe_ms: u64,
@@ -757,6 +800,7 @@ struct PeerRuntime {
     requeue_outbound_on_expiry: bool,
     pending_outbound_invite: Option<InviteSecret>,
     enroll_bootstrap_path: Option<(EncodedPath, u64)>,
+    tcp_wait: TcpDialWait,
     static_direct: Option<SocketAddr>,
     lan_candidates: Vec<SocketAddr>,
     extra_relays: Vec<SocketAddr>,
@@ -818,7 +862,14 @@ impl PeerRuntime {
         self.last_hints_update_ms = 0;
         self.trace = None;
         self.enroll_bootstrap_path = None;
+        self.tcp_wait = TcpDialWait::default();
         self.redial_after_ms = now.saturating_add(CLOSE_REDIAL_MS);
+    }
+
+    fn relay_answered(&mut self, relay: RelayEndpointKey, offered: bool, now: u64) -> bool {
+        self.prune_stale_candidates(now);
+        let has_udp = self.candidates.iter().any(|c| !c.relay.is_tcp);
+        self.tcp_wait.answered(relay, offered, has_udp, now)
     }
 
     fn prune_stale_candidates(&mut self, now: u64) {
@@ -1664,6 +1715,7 @@ impl MeshService {
                 pending_attempt_relay: None,
                 reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
                 attempt_counter: 0,
+                tcp_wait: TcpDialWait::default(),
                 direct_attempt: 0,
                 trace: None,
                 confirmed_tcp_generation: 0,
@@ -1745,6 +1797,7 @@ impl MeshService {
                     pending_attempt_relay: None,
                     reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
                     attempt_counter: 0,
+                    tcp_wait: TcpDialWait::default(),
                     direct_attempt: 0,
                     trace: None,
                     confirmed_tcp_generation: 0,
@@ -2129,6 +2182,7 @@ impl MeshService {
                     extra_relays: Vec::new(),
                     extra_tcp_relays: Vec::new(),
                     candidates: Vec::new(),
+                    tcp_wait: TcpDialWait::default(),
                     nonce,
 
                     last_probe_ms: 0,
@@ -2600,6 +2654,15 @@ impl MeshService {
         }
     }
 
+    /// Makes the UDP relay lookups for `peer` due at the next discovery pass.
+    fn ask_udp_relays_again(&mut self, peer: NodeId) {
+        for ((relay, target), schedule) in &mut self.discovery_retries {
+            if !relay.is_tcp && *target == peer {
+                schedule.last_ms = None;
+            }
+        }
+    }
+
     async fn maybe_refresh_discovery(&mut self, now: u64) {
         if !self.config.relay_only && now.saturating_sub(self.last_lan_scan_ms) >= HINTS_REFRESH_MS
         {
@@ -2713,6 +2776,7 @@ impl MeshService {
                         extra_relays: removed.extra_relays,
                         extra_tcp_relays: removed.extra_tcp_relays,
                         candidates: removed.candidates,
+                        tcp_wait: TcpDialWait::default(),
                         nonce,
 
                         last_probe_ms: 0,
@@ -2790,6 +2854,7 @@ impl MeshService {
             pending_attempt_relay: None,
             reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
             attempt_counter: 0,
+            tcp_wait: TcpDialWait::default(),
             direct_attempt: 0,
             trace: None,
             confirmed_tcp_generation: 0,
@@ -2848,6 +2913,13 @@ impl MeshService {
             }
             routes.sort_by_key(|(tier, rtt, _, _, _)| (*tier, *rtt));
             let pick = enroll.attempt_step % routes.len();
+            // This turn stays with the TCP relay until the UDP relays answer.
+            if routes[pick].0 == 2
+                && relay_rtts.keys().any(|relay| !relay.is_tcp)
+                && enroll.tcp_wait.waits(now)
+            {
+                continue;
+            }
             enroll.attempt_step = enroll.attempt_step.wrapping_add(1);
             enroll.last_probe_ms = now;
 
@@ -3121,6 +3193,14 @@ impl MeshService {
                 })
                 .collect();
             ranked_relays.sort_by_key(|(score, _, _)| *score);
+            // Only when a UDP relay answers this node at all: a network that
+            // blocks UDP dials over TCP at once.
+            if ranked_relays.first().is_some_and(|(score, _, _)| score.1)
+                && relay_rtts.keys().any(|relay| !relay.is_tcp)
+                && p.tcp_wait.waits(now)
+            {
+                return None;
+            }
 
             let named = self
                 .peer_hosts
@@ -3629,6 +3709,20 @@ impl MeshService {
                         s.idle_retry = false;
                     }
                     self.pending_queries.remove(&key);
+                    let offered = !peers_msg.candidates.is_empty();
+                    let first_tcp_offer =
+                        if let Some(&idx) = self.peer_by_id.get(&peers_msg.peer_id) {
+                            self.peers[idx].relay_answered(relay_ep, offered, now)
+                        } else if let Some(e) = self.outbound_enrolls.get_mut(&peers_msg.peer_id) {
+                            let has_udp = e.candidates.iter().any(|c| !c.relay.is_tcp);
+                            e.tcp_wait.answered(relay_ep, offered, has_udp, now)
+                        } else {
+                            false
+                        };
+                    if first_tcp_offer {
+                        self.ask_udp_relays_again(peers_msg.peer_id);
+                        self.send_relay_hellos(now).await;
+                    }
                     if peers_msg.peer_id != NodeId::ZERO && !peers_msg.candidates.is_empty() {
                         if let Some(&peer_idx) = self.peer_by_id.get(&peers_msg.peer_id) {
                             let relay_only = self.config.relay_only;
@@ -4444,6 +4538,122 @@ mod tests {
         );
         assert!(svc.outbound_enrolls.is_empty());
         assert!(svc.peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tcp_relay_dial_waits_for_the_udp_relays_to_answer() {
+        let relay: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let (udp, tcp) = (
+            RelayEndpointKey {
+                addr: relay,
+                is_tcp: false,
+            },
+            RelayEndpointKey {
+                addr: relay,
+                is_tcp: true,
+            },
+        );
+        let none = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let grace = settings::TcpRelay::dial_grace().as_millis() as u64;
+        // (a UDP relay answers this node, the UDP answer arrives, dial time)
+        for (udp_works, answer, dial_at) in [
+            (true, Some(true), 140),
+            (true, Some(false), 140),
+            (true, None, 140),
+            (true, None, 140 + grace),
+            (false, None, 140),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+            cfg.relays.push(relay);
+            cfg.tcp_relays.push(relay);
+            let public_key = SigningSeed::generate().unwrap().public_key().unwrap();
+            let id = public_key.node_id();
+            cfg.peers.push(PeerConfig {
+                public_key,
+                name: None,
+                direct_addr: None,
+            });
+            let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+            let idx = svc.peer_by_id[&id];
+            if udp_works {
+                svc.relay_rtt_ms.insert(udp, 20);
+            }
+            svc.discovery_retries.entry((udp, id)).or_default().last_ms = Some(100);
+
+            // The UDP lookup ran before the other side registered.
+            assert!(!svc.peers[idx].relay_answered(udp, false, 100));
+            assert!(svc.peers[idx].relay_answered(tcp, true, 140));
+            svc.ask_udp_relays_again(id);
+            assert_eq!(svc.discovery_retries[&(udp, id)].last_ms, None);
+            svc.peers[idx].upsert_candidate(tcp, CircuitId([7; 16]), none, 140);
+            // A second offer does not start the wait again.
+            assert!(!svc.peers[idx].relay_answered(tcp, true, 141));
+
+            if let Some(offered) = answer {
+                assert!(!svc.peers[idx].relay_answered(udp, offered, 180));
+                if offered {
+                    svc.peers[idx].upsert_candidate(udp, CircuitId([8; 16]), none, 180);
+                }
+            }
+            let path = svc.select_connect_path(idx, dial_at);
+            let over_tcp = path.map(|p| p.decode().unwrap().socket_id == svc.tcp_socket_id);
+            let want = match (udp_works, answer) {
+                (true, Some(true)) => Some(false),
+                (true, None) if dial_at < 140 + grace => None,
+                _ => Some(true),
+            };
+            assert_eq!(over_tcp, want, "{udp_works} {answer:?} {dial_at}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_contact_over_a_tcp_relay_waits_for_the_udp_relays() {
+        let relay: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let key = |is_tcp| RelayEndpointKey {
+            addr: relay,
+            is_tcp,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.relays.push(relay);
+        cfg.tcp_relays.push(relay);
+        let contact = test_contact();
+        let id = contact.node_id;
+        cfg.peer_addresses = vec![contact.with_direct_addrs(["127.0.0.1:9".parse().unwrap()])];
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        svc.relay_rtt_ms.insert(key(false), 20);
+
+        let enroll = svc.outbound_enrolls.get_mut(&id).unwrap();
+        assert!(enroll.tcp_wait.answered(key(true), true, false, 140));
+        enroll.candidates.push(DiscoveredCandidate {
+            relay: key(true),
+            circuit_id: CircuitId([7; 16]),
+            direct_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            last_seen_ms: 140,
+            failures: 0,
+        });
+        // (the turn, the time, whether the attempt is made)
+        let grace = settings::TcpRelay::dial_grace().as_millis() as u64;
+        for (turn, now, made) in [
+            (1, 141, false),        // the TCP relay's turn waits
+            (0, 142, true),         // the direct address does not
+            (1, 140 + grace, true), // nor does TCP once the wait is over
+        ] {
+            let enroll = svc.outbound_enrolls.get_mut(&id).unwrap();
+            (enroll.attempt_step, enroll.last_probe_ms) = (turn, 0);
+            svc.drive_outbound_enrolls(now).await;
+            let step = svc.outbound_enrolls[&id].attempt_step;
+            assert_eq!(step == turn + 1, made, "{turn} {now}");
+        }
+        // A UDP relay that answers without the peer ends the wait.
+        let enroll = svc.outbound_enrolls.get_mut(&id).unwrap();
+        enroll.tcp_wait = TcpDialWait::default();
+        assert!(enroll.tcp_wait.answered(key(true), true, false, 140));
+        assert!(!enroll.tcp_wait.answered(key(false), false, false, 150));
+        (enroll.attempt_step, enroll.last_probe_ms) = (1, 0);
+        svc.drive_outbound_enrolls(151).await;
+        assert_eq!(svc.outbound_enrolls[&id].attempt_step, 2);
     }
 
     #[test]

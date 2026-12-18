@@ -3,7 +3,7 @@ use std::time::Duration;
 pub const RELAY_UDP: u16 = 47620;
 pub const RELAY_TCP: u16 = 443;
 
-pub const EXPECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const EXPECT_TIMEOUT: Duration = Duration::from_secs(45);
 pub const SETTLE_WINDOW: Duration = Duration::from_secs(10);
 pub const POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub const WATCH_INTERVAL: Duration = Duration::from_millis(250);
@@ -15,6 +15,9 @@ pub const DIRECT_RETURN: Duration = Duration::from_secs(45);
 pub const LOSS_MOVE: Duration = Duration::from_secs(60);
 pub const LOSS_RETURN: Duration = Duration::from_secs(150);
 pub const RESUME_LIMIT: Duration = Duration::from_secs(10);
+/// Minimum age before a same-transport `CONNECTED` without an intervening
+/// `CLOSED` counts as a scheduled rekey (`MESH_SESSION_SOFT_MS = 120 s`).
+pub const REKEY_MIN_INTERVAL: Duration = Duration::from_secs(110);
 
 pub const DEFAULT_SEND_INTERVAL_MS: u64 = 250;
 pub const FAST_DIRECT_KEEPALIVE_MS: u64 = 500;

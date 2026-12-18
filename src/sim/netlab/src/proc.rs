@@ -17,8 +17,8 @@ use tokio::process::{Child, Command};
 use crate::path::{Event, Path, Transport, parse_line};
 use crate::settings::{
     DEFAULT_SEND_INTERVAL_MS, EXPECT_TIMEOUT, FAST_DIRECT_DEAD_MS, FAST_DIRECT_KEEPALIVE_MS,
-    FAST_DISCOVERY_KEEPALIVE_MS, MAX_STORED_LINES, POLL_INTERVAL, RELAY_TCP, RELAY_UDP,
-    SETTLE_WINDOW, TAIL_LINES,
+    FAST_DISCOVERY_KEEPALIVE_MS, MAX_STORED_LINES, POLL_INTERVAL, REKEY_MIN_INTERVAL, RELAY_TCP,
+    RELAY_UDP, SETTLE_WINDOW, TAIL_LINES,
 };
 
 fn find_binary(env_var: &str, name: &str) -> Result<PathBuf> {
@@ -127,6 +127,7 @@ struct ProcState {
     transports: Vec<(Transport, Instant)>,
     connect_marks: Vec<usize>,
     connects: usize,
+    peer_sessions: HashMap<String, (Transport, Instant, bool)>,
     messages: HashMap<String, Vec<Instant>>,
     closed: Vec<(String, String)>,
     problems: Vec<String>,
@@ -183,16 +184,68 @@ impl ProcState {
     }
 }
 
-fn record_peer(state: &mut ProcState, line: &str, transport: Transport) {
-    let Some(peer) = line
-        .split_whitespace()
+fn extract_peer(line: &str) -> Option<&str> {
+    line.split_whitespace()
         .find_map(|token| token.strip_prefix("peer="))
-    else {
+}
+
+fn record_peer(state: &mut ProcState, line: &str, transport: Transport) {
+    let Some(peer) = extract_peer(line) else {
         return;
     };
     match state.peers.iter_mut().find(|(id, _)| id == peer) {
         Some((_, seen)) => seen.push(transport),
         None => state.peers.push((peer.to_string(), vec![transport])),
+    }
+}
+
+impl ProcState {
+    fn record_event(&mut self, line: &str, event: Event, now: Instant) -> bool {
+        match event {
+            Event::Address(uri) => {
+                self.address = Some(uri);
+            }
+            Event::Connected(t) => {
+                let peer = extract_peer(line).map(str::to_string);
+                if let Some(peer_id) = peer.as_deref()
+                    && let Some((prev_t, prev_at, is_open)) = self.peer_sessions.get_mut(peer_id)
+                    && *is_open
+                    && *prev_t == t
+                    && now.duration_since(*prev_at) >= REKEY_MIN_INTERVAL
+                {
+                    *prev_at = now;
+                    return true;
+                }
+                self.connects += 1;
+                let mark = self.transports.len();
+                self.connect_marks.push(mark);
+                self.transports.push((t, now));
+                record_peer(self, line, t);
+                if let Some(peer_id) = peer {
+                    self.peer_sessions.insert(peer_id, (t, now, true));
+                }
+            }
+            Event::Migrated(t) => {
+                self.transports.push((t, now));
+                record_peer(self, line, t);
+                if let Some(peer_id) = extract_peer(line)
+                    && let Some((prev_t, _, _)) = self.peer_sessions.get_mut(peer_id)
+                {
+                    *prev_t = t;
+                }
+            }
+            Event::Message(text) => {
+                self.messages.entry(text).or_default().push(now);
+                return false;
+            }
+            Event::Closed { peer, reason } => {
+                if let Some((_, _, is_open)) = self.peer_sessions.get_mut(&peer) {
+                    *is_open = false;
+                }
+                self.closed.push((peer, reason));
+            }
+        }
+        true
     }
 }
 
@@ -212,26 +265,8 @@ fn spawn_readers(
                 let mut keep_line = true;
                 if parse_stdout {
                     match parse_line(&line) {
-                        Ok(Some(Event::Address(uri))) => {
-                            guard.address = Some(uri);
-                        }
-                        Ok(Some(Event::Connected(t))) => {
-                            guard.connects += 1;
-                            let mark = guard.transports.len();
-                            guard.connect_marks.push(mark);
-                            guard.transports.push((t, Instant::now()));
-                            record_peer(&mut guard, &line, t);
-                        }
-                        Ok(Some(Event::Migrated(t))) => {
-                            guard.transports.push((t, Instant::now()));
-                            record_peer(&mut guard, &line, t);
-                        }
-                        Ok(Some(Event::Message(text))) => {
-                            keep_line = false;
-                            guard.messages.entry(text).or_default().push(Instant::now());
-                        }
-                        Ok(Some(Event::Closed { peer, reason })) => {
-                            guard.closed.push((peer, reason));
+                        Ok(Some(event)) => {
+                            keep_line = guard.record_event(&line, event, Instant::now());
                         }
                         Ok(None) => {}
                         Err(raw) => {
@@ -1260,5 +1295,90 @@ impl Node {
 
     pub fn output(&self) -> String {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).tail()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use super::*;
+
+    fn direct(port: u16) -> Transport {
+        Transport::Direct(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 4)),
+            port,
+        ))
+    }
+
+    fn relay() -> Transport {
+        Transport::Relayed(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+            RELAY_UDP,
+        ))
+    }
+
+    #[test]
+    fn scheduled_rekey_on_same_transport_is_not_a_reconnect() {
+        let mut state = ProcState::default();
+        let t0 = Instant::now();
+        let line = "CONNECTED peer=abc transport=Direct(203.0.113.4:5000)";
+        state.record_event(line, Event::Connected(direct(5000)), t0);
+        assert_eq!(state.connects, 1);
+        assert_eq!(state.transports.len(), 1);
+
+        // Healthy scheduled rekey at 120 s on the exact same transport.
+        state.record_event(
+            line,
+            Event::Connected(direct(5000)),
+            t0 + Duration::from_secs(120),
+        );
+        assert_eq!(state.connects, 1);
+        assert_eq!(state.transports.len(), 1);
+        assert_eq!(state.peers.len(), 1);
+        assert_eq!(state.peers[0].1.len(), 1);
+    }
+
+    #[test]
+    fn early_closed_or_moved_connected_still_counts_as_reconnect() {
+        let mut state = ProcState::default();
+        let t0 = Instant::now();
+        let line = "CONNECTED peer=abc transport=Direct(203.0.113.4:5000)";
+        state.record_event(line, Event::Connected(direct(5000)), t0);
+
+        // Too early for a scheduled rekey (< REKEY_MIN_INTERVAL).
+        state.record_event(
+            line,
+            Event::Connected(direct(5000)),
+            t0 + Duration::from_secs(30),
+        );
+        assert_eq!(state.connects, 2);
+        assert_eq!(state.transports.len(), 2);
+
+        // Transport changed across CONNECTED.
+        state.record_event(
+            "CONNECTED peer=abc transport=Relayed { relay: 192.0.2.2:47620, circuit_id: 0 }",
+            Event::Connected(relay()),
+            t0 + Duration::from_secs(180),
+        );
+        assert_eq!(state.connects, 3);
+        assert_eq!(state.transports.len(), 3);
+
+        // Intervening CLOSED always makes the next CONNECTED a reconnect.
+        state.record_event(
+            "CLOSED peer=abc reason=0",
+            Event::Closed {
+                peer: "abc".to_string(),
+                reason: "0".to_string(),
+            },
+            t0 + Duration::from_secs(185),
+        );
+        state.record_event(
+            "CONNECTED peer=abc transport=Relayed { relay: 192.0.2.2:47620, circuit_id: 0 }",
+            Event::Connected(relay()),
+            t0 + Duration::from_secs(350),
+        );
+        assert_eq!(state.connects, 4);
+        assert_eq!(state.transports.len(), 4);
     }
 }

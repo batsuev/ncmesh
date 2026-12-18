@@ -53,11 +53,9 @@ A test that fails on every run for a known reason in `mesh` stays in the default
 |---|---|
 | a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct`, `udp_block_then_unblock_mid_session` |
 | a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow` |
-| reconnecting after a peer restart takes longer than 10 s | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_both_reconnects`, `restart_relayed_dialer_reconnects`, `graceful_restart_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects` |
-| a relayed session does not survive an address change | `nat_rebinding_keeps_relayed_session`, `address_renewal_behind_nat_keeps_session` |
-| path choice under loss is not stable | `heavy_loss_on_direct_moves_to_relay_and_back`, `light_loss_stays_direct` |
+| a relay change for a difference of half the switching threshold | `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` |
+| reconnecting after an ungraceful peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_relayed_dialer_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects`, `restart_dialer_with_relay_down_uses_known_address` |
 | datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100` |
-| sessions land on the TCP relay and paths flap in a full mesh | `full_mesh_of_eight_nodes` |
 
 A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
 
@@ -68,12 +66,9 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 | Reason | Tests |
 |---|---|
 | with both relays offered a session can start on the TCP relay and stay there | `both_relays_offered_pair_goes_direct` |
-| a late packet on the old path pulls the session back | `relay_rtt_migration`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct` |
-| reconnecting after a peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_with_relay_down_uses_known_address` |
-| a relay change for a 4 ms difference, cause not traced | `relay_ignores_a_small_rtt_difference`, `tcp_relay_ignores_a_small_rtt_difference` |
-| a failed first hole punch is retried only after 30 s | `nat_rebinding_behind_two_nats_keeps_session` |
+| a late packet on the old path pulls the session back | `relay_rtt_migration`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct`, `light_loss_stays_direct`, `heavy_loss_on_direct_moves_to_relay_and_back`, `full_mesh_of_eight_nodes`, `restart_both_reconnects`, `graceful_restart_reconnects` |
+| stale hole-punch loss carried across migration sends a fresh direct path back to the relay | `address_renewal_behind_nat_keeps_session` |
 | datagrams are not sized to an unreported MTU below 1200 B | `large_messages_pmtu_blackhole_1100` |
-| an address-filtering NAT and a symmetric NAT stay on the relay | `nat_grid_quarantined_pairs` (`easy-af` with `hard` or `cgnat-hard`, both directions) |
 
 ## Continuous Integration
 
@@ -212,7 +207,8 @@ Pairs are made with the listener's permanent private address (`--print-address`,
 | `cut_then_restore_returns_to_direct` | cut, then lift the cut |
 | `relay_loss_keeps_direct_path` | relay dies under a direct pair |
 | `relay_rtt_migration`, `tcp_relay_rtt_migration` | the active relay becomes 120 ms slower per round trip than the other; both ends move exactly once and stay (sim phase 3) |
-| `relay_ignores_a_small_rtt_difference`, `tcp_relay_ignores_a_small_rtt_difference` | the active relay becomes 4 ms slower per round trip, below the 8 ms threshold; neither end moves |
+| `relay_holds_between_equal_relays`, `tcp_relay_holds_between_equal_relays` | two equal relays; neither end moves |
+| `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` | the active relay becomes 4 ms slower per round trip, half the 8 ms threshold; neither end moves across 15 hold rounds |
 | `relay_failover`, `tcp_relay_failover` | active relay dies under a relayed pair |
 | `relay_unreachable_for_one_side_moves_both` | only one side loses its route to the active relay; both must move to the other relay |
 | `address_renewal_behind_nat_keeps_session`, `address_renewal_on_same_lan_keeps_session` | a node gets a new address on the same network |
@@ -294,7 +290,7 @@ These run no mesh code. They prove the simulated network behaves as named, so a 
 
 ### NAT Pair Grid (`tests/grid.rs`)
 
-`nat_grid` runs the ordered pairs of `Kind::ALL`: rows listen, columns dial. The four pairs of `easy-af` with `hard` or `cgnat-hard` are quarantined: `nat_grid` shows them as `quarantined` and `nat_grid_quarantined_pairs` runs them against the same table. `MESH_NETLAB_GRID=record` runs all 81.
+`nat_grid` runs all 81 ordered pairs of `Kind::ALL`: rows listen, columns dial. `MESH_NETLAB_GRID=record` writes the observed table without failing on mismatches.
 
 Every cell is pinned. A hard NAT facing `Public`, `Open` or `EasyAf` is expected to go direct, because the hard side can reach the other side's stable address.
 

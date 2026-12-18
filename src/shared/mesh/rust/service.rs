@@ -672,6 +672,8 @@ struct PathMeasurements {
     round: Option<PathRound>,
     confirming: Option<(EncodedPath, EncodedPath)>,
     loss: Vec<(EncodedPath, ProbeLoss, Option<u64>)>,
+    /// Paths that have answered a sample. Bounded like `loss`.
+    answered: Vec<EncodedPath>,
 }
 
 impl PathMeasurements {
@@ -729,6 +731,13 @@ impl PathMeasurements {
         };
         let (_, loss, rtt) = &mut self.loss[index];
         *rtt = sample.rtt_ms;
+        // Samples lost before a path first worked, such as before a hole
+        // punch, say nothing about its loss now. Counting them would send a
+        // session back to the relay right after it moved to the new path.
+        if sample.rtt_ms.is_some() && !self.answered.contains(&sample.path) {
+            self.answered.push(sample.path);
+            *loss = ProbeLoss::default();
+        }
         loss.observe(sample.rtt_ms.is_some());
         loss.score_ms(sample.rtt_ms.unwrap_or(PATH_SAMPLE_TIMEOUT_MS) as u32)
     }
@@ -3425,6 +3434,9 @@ impl MeshService {
         tracker
             .loss
             .retain(|(path, _, _)| *path == active || alternatives.contains(path));
+        tracker
+            .answered
+            .retain(|path| *path == active || alternatives.contains(path));
         let Some(alternate) = tracker.next_alternate(active, &alternatives, direct_count) else {
             return;
         };
@@ -5310,6 +5322,39 @@ mod tests {
             None
         );
         assert!(tracker.round.as_ref().unwrap().active.rtt_ms.is_none());
+    }
+
+    #[test]
+    fn samples_lost_before_a_path_first_answers_are_not_held_against_it() {
+        let local = SocketAddr::from(([127, 0, 0, 1], 1111));
+        let peer = SocketAddr::from(([127, 0, 0, 1], 2222));
+        let direct = EncodedPath::from_sockets(&[1; 16], 1, local, peer, &[]).unwrap();
+        let relay = EncodedPath::from_sockets(&[1; 16], 1, local, peer, &[2; 16]).unwrap();
+        let sample = |path, rtt_ms| PathSample {
+            path,
+            nonce: [0; 16],
+            sent_ms: 0,
+            rtt_ms,
+        };
+        let mut tracker = PathMeasurements::default();
+        // The hole is not punched yet: three samples on the direct path are lost.
+        for _ in 0..3 {
+            assert!(tracker.observe(&sample(direct, None)) > PATH_SAMPLE_TIMEOUT_MS as u32);
+            assert_eq!(tracker.observe(&sample(relay, Some(40))), 40);
+        }
+        // Its first answer is scored by its round trip alone, so it wins
+        // against the relay and does not lose to it afterwards.
+        let first = tracker.observe(&sample(direct, Some(2)));
+        assert_eq!(first, 2);
+        assert!(crate::quality::wins(40, first) && !crate::quality::wins(first, 40));
+        // A loss after that counts, and an answer no longer clears it.
+        let lost = tracker.observe(&sample(direct, None));
+        let after = tracker.observe(&sample(direct, Some(2)));
+        assert!(
+            lost > PATH_SAMPLE_TIMEOUT_MS as u32 && after > 2,
+            "{lost} {after}"
+        );
+        assert_eq!(tracker.answered.len(), 2);
     }
 
     #[test]

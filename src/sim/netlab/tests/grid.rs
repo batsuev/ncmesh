@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use std::time::Instant;
 
-use mesh_netlab::{Checks, Kind, PairOpts, Path, Plan, SETTLE_WINDOW};
+use mesh_netlab::{
+    Checks, EXPECT_TIMEOUT, Kind, POLL_INTERVAL, PairOpts, Path, Plan, SETTLE_WINDOW,
+};
 
 #[ctor::ctor(unsafe)]
 fn init() {
@@ -40,11 +42,6 @@ fn expected_pair(a: Kind, b: Kind) -> (Path, Path) {
         return (Path::Direct, Path::Direct);
     }
     (Path::Relay, Path::Relay)
-}
-
-fn quarantined(a: Kind, b: Kind) -> bool {
-    let is_hard = |k: Kind| matches!(k, Kind::Hard | Kind::CgnatHard);
-    (a == Kind::EasyAf && is_hard(b)) || (is_hard(a) && b == Kind::EasyAf)
 }
 
 #[derive(Debug, Clone)]
@@ -82,13 +79,41 @@ impl PairPaths {
     }
 }
 
-async fn run_pair(a: Kind, b: Kind) -> Result<PairPaths> {
+async fn run_pair(a: Kind, b: Kind, record_mode: bool) -> Result<PairPaths> {
     let label = format!("grid_{}_{}", a.name(), b.name());
+    let started = Instant::now();
     let pair = Plan::new(&label, a, b)
         .await?
         .connect(PairOpts::default())
         .await?;
-    let (path_a, path_b) = pair.settle_both().await?;
+    let (path_a, path_b) = if record_mode {
+        let mut settled = pair.settle_both().await?;
+        // In record mode, do not record Relay too early on a UDP-capable pair
+        // while a late direct upgrade can still arrive within EXPECT_TIMEOUT.
+        if a != Kind::UdpBlocked
+            && b != Kind::UdpBlocked
+            && (settled.0 == Path::Relay || settled.1 == Path::Relay)
+        {
+            let watch_until = started + EXPECT_TIMEOUT;
+            while Instant::now() < watch_until {
+                pair.a.check_health().await?;
+                pair.b.check_health().await?;
+                pair.world.relay.check_health().await?;
+                if pair.a.current_path(pair.ip_b) == Some(Path::Direct)
+                    || pair.b.current_path(pair.ip_a) == Some(Path::Direct)
+                {
+                    settled = pair.settle_both().await?;
+                    break;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        }
+        settled
+    } else {
+        let (want_a, want_b) = expected_pair(a, b);
+        pair.wait_both_stable(want_a, want_b).await?;
+        (want_a, want_b)
+    };
     let mut notes = Vec::new();
     let now = Instant::now();
     let mut flow = Checks::new();
@@ -146,7 +171,7 @@ async fn run_pair(a: Kind, b: Kind) -> Result<PairPaths> {
     })
 }
 
-fn grid_output_path(file: &str) -> PathBuf {
+fn grid_output_path() -> PathBuf {
     let base = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -155,13 +180,13 @@ fn grid_output_path(file: &str) -> PathBuf {
             .join("..")
             .join("target"),
     };
-    base.join("mesh-netlab").join(file)
+    base.join("mesh-netlab").join("grid.md")
 }
 
 type PairOutcome = Result<PairPaths, String>;
 type GridResults = HashMap<(Kind, Kind), PairOutcome>;
 
-fn render_markdown(results: &GridResults, skipped: &str) -> String {
+fn render_markdown(results: &GridResults) -> String {
     let mut md = String::new();
     md.push_str("Rows listen, columns dial. Each cell is listener path / dialer path.\n\n");
     md.push_str("| listens \\ dials |");
@@ -180,7 +205,7 @@ fn render_markdown(results: &GridResults, skipped: &str) -> String {
             let cell = match results.get(&(row, col)) {
                 Some(Ok(paths)) => paths.cell(),
                 Some(Err(_)) => "error".to_string(),
-                None => skipped.to_string(),
+                None => "-".to_string(),
             };
             let _ = write!(md, " {cell} |");
         }
@@ -207,47 +232,16 @@ fn render_markdown(results: &GridResults, skipped: &str) -> String {
 
 #[tokio::test(flavor = "current_thread")]
 async fn nat_grid() -> Result<()> {
-    let record_mode = std::env::var("MESH_NETLAB_GRID").as_deref() == Ok("record");
-    run_grid("nat_grid", "grid.md", "quarantined", record_mode, |a, b| {
-        record_mode || !quarantined(a, b)
-    })
-    .await
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: an address-filtering NAT and a symmetric NAT stay on the relay"]
-async fn nat_grid_quarantined_pairs() -> Result<()> {
-    run_grid(
-        "nat_grid_quarantined_pairs",
-        "grid-quarantined.md",
-        "-",
-        false,
-        quarantined,
-    )
-    .await
-}
-
-async fn run_grid(
-    name: &str,
-    file: &str,
-    skipped: &str,
-    record_mode: bool,
-    selected: impl Fn(Kind, Kind) -> bool,
-) -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
     }
+    let record_mode = std::env::var("MESH_NETLAB_GRID").as_deref() == Ok("record");
     let mut results: GridResults = HashMap::new();
     let mut mismatches = Vec::new();
-    let mut ran = 0;
 
     for a in Kind::ALL {
         for b in Kind::ALL {
-            if !selected(a, b) {
-                continue;
-            }
-            ran += 1;
-            let outcome = match run_pair(a, b).await {
+            let outcome = match run_pair(a, b, record_mode).await {
                 Ok(paths) => {
                     eprintln!("grid ({}, {}) -> {}", a.name(), b.name(), paths.cell());
                     Ok(paths)
@@ -308,8 +302,8 @@ async fn run_grid(
         }
     }
 
-    let md = render_markdown(&results, skipped);
-    let out_path = grid_output_path(file);
+    let md = render_markdown(&results);
+    let out_path = grid_output_path();
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -324,10 +318,10 @@ async fn run_grid(
             .collect();
         pairs.dedup();
         bail!(
-            "{name}: {} problem(s) in {} of {} pairs:\n{}",
+            "nat_grid: {} problem(s) in {} of {} pairs:\n{}",
             mismatches.len(),
             pairs.len(),
-            ran,
+            Kind::ALL.len() * Kind::ALL.len(),
             mismatches.join("\n")
         );
     }

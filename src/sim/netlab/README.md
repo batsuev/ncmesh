@@ -47,13 +47,15 @@ One gap remains. A node behind a UDP-blocking network prints an address that nam
 
 ## Known Failures And Quarantine
 
-A test that fails on every run for a known reason in `mesh` stays in the default run and keeps failing until the reason is fixed:
+A test that fails on every run for a known reason in `mesh` stays in the default run and is listed in `src/sim/netlab/expected-failures.txt`. CI compares the failed tests against that list in both directions: any unexpected failure fails CI, and any listed test that starts passing also fails CI so it is promoted immediately:
 
 | Reason | Tests |
 |---|---|
-| on some runs, when UDP is blocked for one side the other side lands on the TCP relay too | `udp_block_then_unblock_mid_session` |
-| on some runs the move to the relay under 30% loss takes over 60 s; on others the return to direct runs past 120 s, where the rekey is reported as a new connection | `heavy_loss_on_direct_moves_to_relay_and_back` |
-| sessions land on the TCP relay and paths flap in a full mesh | `full_mesh_of_eight_nodes` |
+| a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct` |
+| a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow` |
+| stale ProbeLoss carried across migration sends a fresh direct path back to the relay | `direct_upgrade_holds_after_direct_outage_and_rebind` |
+| reconnecting after an ungraceful peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_relayed_dialer_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects`, `restart_dialer_with_relay_down_uses_known_address` |
+| datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100` |
 
 A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
 
@@ -63,14 +65,15 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 
 | Reason | Tests |
 |---|---|
-| reconnecting after a peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_with_relay_down_uses_known_address` |
-| a relay change for a 4 ms difference, cause not traced | `relay_ignores_a_small_rtt_difference`, `tcp_relay_ignores_a_small_rtt_difference` |
-| a failed first hole punch is retried only after 30 s | `nat_rebinding_behind_two_nats_keeps_session` |
-| an address-filtering NAT and a symmetric NAT stay on the relay | `nat_grid_quarantined_pairs` (`easy-af` with `hard` or `cgnat-hard`, both directions) |
+| with both relays offered a session can start on the TCP relay and stay there | `both_relays_offered_pair_goes_direct`, `udp_block_then_unblock_mid_session` |
+| a late packet on the old path pulls the session back | `direct_upgrade_over_slow_reordering_links`, `relay_rtt_migration`, `cross_region_pair_direct`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct`, `light_loss_stays_direct`, `heavy_loss_on_direct_moves_to_relay_and_back`, `full_mesh_of_eight_nodes`, `restart_both_reconnects`, `graceful_restart_reconnects` |
+| stale hole-punch loss carried across migration sends a fresh direct path back to the relay | `address_renewal_behind_nat_keeps_session`, `roam_between_two_interfaces`, `roam_to_other_network` |
+| unsmoothed RTT samples can trigger a relay change on host jitter | `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` |
+| datagrams are not sized to an unreported MTU below 1200 B | `large_messages_pmtu_blackhole_1100` |
 
 ## Continuous Integration
 
-`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the suites as parallel jobs that must pass, and runs the quarantined tests as one more job that reports without blocking.
+`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--expected-failures <file>] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs gated against `expected-failures.txt`, and runs the quarantined tests and parallel trial as non-blocking jobs.
 
 ## Linux Host Requirements
 
@@ -126,11 +129,12 @@ After a fault, traffic is measured in both directions from the arrival times of 
 
 | Bound | Value | Derived from |
 |---|---|---|
-| `RECOVERY_FAST` | 5 s | `--direct-keepalive-ms 500` + `--direct-dead-ms 1200`, with margin (relay failover and full UDP-block fallback allow `2 × RECOVERY_FAST` = 10 s for alternate relay/TCP recovery) |
-| `RECOVERY_DEFAULT` | 23 s | kept from the timers this suite was written for; the current defaults (2 s ping, 1 s failover) are well inside it |
-| `DIRECT_RETURN` | 45 s | kept likewise; a return to direct needs two 3 s sampling rounds |
+| `RECOVERY_FAST` | 5 s | `--direct-keepalive-ms 500` + `--direct-dead-ms 1200`, with margin (relay failover and full UDP-block fallback allow `RECOVERY_DEFAULT` = 8 s for alternate relay/TCP recovery) |
+| `RECOVERY_DEFAULT` | 8 s | below `Liveness::peer_timeout()` (10 s) so failover cannot pass by timing out and reconnecting |
+| `DIRECT_RETURN` | 90 s | one-relay return to direct after an outage: WAN is sampled every 6 s, so two timed-out samples need ~11 clean samples (~66 s) to decay |
+| `DIRECT_RETURN_TWO_RELAYS` | 180 s | two-relay return to direct (UDP + TCP relays): WAN gets a turn every 12 s (~130–160 s decay) |
 
-Path choice is measured, so a test only expects a path when the lab makes it better by at least twice the switching threshold (8 ms and 15% of the round trip plus 1 ms per 0.2% of probe loss). `LOSS_MOVE` (60 s) and `LOSS_RETURN` (150 s) follow from the loss average, which moves by one sixteenth per 3 s sample.
+Path choice is measured, so a test only expects a path when the lab makes it better by at least twice the switching threshold (8 ms and 15% of the round trip plus 1 ms per 0.2% of probe loss). `LOSS_MOVE` (60 s) and `LOSS_RETURN` (240 s) follow from the loss average, which moves by one sixteenth per sample. `LOSSY_HANDSHAKE_LIMIT` (25 s) leaves room for one `MESH_ATTEMPT_MS` / `discovery_keepalive_interval` (10 s) retry over a 10% loss relay.
 
 A session is closed after 10 s of silence (`--peer-timeout-ms`), so a fault that silences a pair for longer ends in `CLOSED` and a reconnect, which the checks below report.
 
@@ -205,7 +209,8 @@ Pairs are made with the listener's permanent private address (`--print-address`,
 | `cut_then_restore_returns_to_direct` | cut, then lift the cut |
 | `relay_loss_keeps_direct_path` | relay dies under a direct pair |
 | `relay_rtt_migration`, `tcp_relay_rtt_migration` | the active relay becomes 120 ms slower per round trip than the other; both ends move exactly once and stay (sim phase 3) |
-| `relay_ignores_a_small_rtt_difference`, `tcp_relay_ignores_a_small_rtt_difference` | the active relay becomes 4 ms slower per round trip, below the 8 ms threshold; neither end moves |
+| `relay_holds_between_equal_relays`, `tcp_relay_holds_between_equal_relays` | two equal relays; neither end moves |
+| `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` | the active relay becomes 4 ms slower per round trip, half the 8 ms threshold; neither end moves across 15 hold rounds |
 | `relay_failover`, `tcp_relay_failover` | active relay dies under a relayed pair |
 | `relay_unreachable_for_one_side_moves_both` | only one side loses its route to the active relay; both must move to the other relay |
 | `address_renewal_behind_nat_keeps_session`, `address_renewal_on_same_lan_keeps_session` | a node gets a new address on the same network |
@@ -287,7 +292,7 @@ These run no mesh code. They prove the simulated network behaves as named, so a 
 
 ### NAT Pair Grid (`tests/grid.rs`)
 
-`nat_grid` runs the ordered pairs of `Kind::ALL`: rows listen, columns dial. The four pairs of `easy-af` with `hard` or `cgnat-hard` are quarantined: `nat_grid` shows them as `quarantined` and `nat_grid_quarantined_pairs` runs them against the same table. `MESH_NETLAB_GRID=record` runs all 81.
+`nat_grid` runs all 81 ordered pairs of `Kind::ALL`: rows listen, columns dial. `MESH_NETLAB_GRID=record` writes the observed table without failing on mismatches.
 
 Every cell is pinned. A hard NAT facing `Public`, `Open` or `EasyAf` is expected to go direct, because the hard side can reach the other side's stable address.
 

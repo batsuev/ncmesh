@@ -59,7 +59,7 @@ pub enum Event {
     Address(String),
     Connected(Transport),
     Migrated(Transport),
-    Message(String),
+    Message { peer: String, text: String },
     Closed { peer: String, reason: String },
 }
 
@@ -104,10 +104,30 @@ fn parse_quoted(raw: &str) -> Option<String> {
         if c == '\\' {
             match chars.next()? {
                 '"' => out.push('"'),
+                '\'' => out.push('\''),
                 '\\' => out.push('\\'),
+                '0' => out.push('\0'),
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
+                'u' => {
+                    if chars.next()? != '{' {
+                        return None;
+                    }
+                    let mut hex = String::new();
+                    loop {
+                        match chars.next()? {
+                            '}' => break,
+                            h if h.is_ascii_hexdigit() && hex.len() < 6 => hex.push(h),
+                            _ => return None,
+                        }
+                    }
+                    if hex.is_empty() {
+                        return None;
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
                 other => {
                     out.push('\\');
                     out.push(other);
@@ -147,9 +167,17 @@ pub fn parse_line(line: &str) -> Result<Option<Event>, String> {
         return Ok(Some(Event::Migrated(transport)));
     }
     if let Some(rest) = trimmed.strip_prefix("MESSAGE ") {
-        let (_, text_str) = rest.split_once("text=").ok_or_else(|| line.to_string())?;
+        let (head, text_str) = rest.split_once("text=").ok_or_else(|| line.to_string())?;
+        let peer = head
+            .split_whitespace()
+            .find_map(|token| token.strip_prefix("peer="))
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| line.to_string())?;
         let text = parse_quoted(text_str).ok_or_else(|| line.to_string())?;
-        return Ok(Some(Event::Message(text)));
+        return Ok(Some(Event::Message {
+            peer: peer.to_string(),
+            text,
+        }));
     }
     if let Some(rest) = trimmed.strip_prefix("CLOSED ") {
         let peer = rest
@@ -200,8 +228,20 @@ mod tests {
         );
         assert_eq!(
             parse_line("MESSAGE peer=ab len=4 text=\"ping\""),
-            Ok(Some(Event::Message("ping".into())))
+            Ok(Some(Event::Message {
+                peer: "ab".into(),
+                text: "ping".into(),
+            }))
         );
+        assert_eq!(
+            parse_line("MESSAGE peer=ab len=7 text=\"hi\\u{1f600}\\n\""),
+            Ok(Some(Event::Message {
+                peer: "ab".into(),
+                text: "hi😀\n".into(),
+            }))
+        );
+        assert!(parse_line("MESSAGE len=4 text=\"ping\"").is_err());
+        assert!(parse_line("MESSAGE peer=ab len=4 text=\"\\u{xyz}\"").is_err());
         assert_eq!(
             parse_line("ADDRESS ncmesh://x?relay=y"),
             Ok(Some(Event::Address("ncmesh://x?relay=y".into())))

@@ -17,7 +17,7 @@ async fn assert_unrecognised(label: &str, line: &str, expected_substring: &str) 
     let dev = site.add_peer(&world, "peer").await?;
     let dir = tempfile::tempdir()?;
     let fake = dir.path().join("fake-mesh-node");
-    std::fs::write(&fake, format!("#!/bin/sh\necho '{line}'\nsleep 30\n"))?;
+    std::fs::write(&fake, format!("#!/bin/sh\necho '{line}'\nexec sleep 30\n"))?;
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
     let node = Node::start(
         &dev,

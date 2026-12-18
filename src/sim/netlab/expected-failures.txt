@@ -1,0 +1,25 @@
+# Deterministic known failures in ncmesh for the default netlab run.
+# One `<suite>:<test>` entry per line.
+# `ci.sh run --expected-failures ...` fails CI if any other test fails OR if
+# any test listed here passes (so fixed bugs are promoted immediately).
+
+# A session that lands on the TCP relay does not leave it
+faults:session_started_on_tcp_relay_reaches_direct
+
+# A late packet on the old path pulls the session back
+faults:direct_upgrade_holds_when_one_direction_is_slow
+
+# Stale ProbeLoss carried across migration sends a fresh direct path back to the relay
+faults:direct_upgrade_holds_after_direct_outage_and_rebind
+
+# Reconnecting after an ungraceful peer restart takes longer than 10 s when the surviving side holds the dialling role
+lifecycle:restart_dialer_reconnects
+lifecycle:restart_listener_reconnects
+lifecycle:restart_relayed_dialer_reconnects
+lifecycle:restart_of_contact_paired_node_reconnects
+lifecycle:restart_with_public_address_reconnects_from_stored_keys
+lifecycle:restart_tcp_relayed_each_side_reconnects
+lifecycle:restart_dialer_with_relay_down_uses_known_address
+
+# Datagrams are not sized to a reported MTU below 1200 B
+connectivity:large_messages_reported_mtu_1100

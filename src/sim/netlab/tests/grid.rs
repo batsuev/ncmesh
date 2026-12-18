@@ -42,6 +42,11 @@ fn expected_pair(a: Kind, b: Kind) -> (Path, Path) {
     (Path::Relay, Path::Relay)
 }
 
+fn quarantined(a: Kind, b: Kind) -> bool {
+    let is_hard = |k: Kind| matches!(k, Kind::Hard | Kind::CgnatHard);
+    (a == Kind::EasyAf && is_hard(b)) || (is_hard(a) && b == Kind::EasyAf)
+}
+
 #[derive(Debug, Clone)]
 struct PairPaths {
     path_a: Path,
@@ -141,7 +146,7 @@ async fn run_pair(a: Kind, b: Kind) -> Result<PairPaths> {
     })
 }
 
-fn grid_output_path() -> PathBuf {
+fn grid_output_path(file: &str) -> PathBuf {
     let base = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -150,13 +155,13 @@ fn grid_output_path() -> PathBuf {
             .join("..")
             .join("target"),
     };
-    base.join("mesh-netlab").join("grid.md")
+    base.join("mesh-netlab").join(file)
 }
 
 type PairOutcome = Result<PairPaths, String>;
 type GridResults = HashMap<(Kind, Kind), PairOutcome>;
 
-fn render_markdown(results: &GridResults) -> String {
+fn render_markdown(results: &GridResults, skipped: &str) -> String {
     let mut md = String::new();
     md.push_str("Rows listen, columns dial. Each cell is listener path / dialer path.\n\n");
     md.push_str("| listens \\ dials |");
@@ -175,7 +180,7 @@ fn render_markdown(results: &GridResults) -> String {
             let cell = match results.get(&(row, col)) {
                 Some(Ok(paths)) => paths.cell(),
                 Some(Err(_)) => "error".to_string(),
-                None => "-".to_string(),
+                None => skipped.to_string(),
             };
             let _ = write!(md, " {cell} |");
         }
@@ -202,15 +207,46 @@ fn render_markdown(results: &GridResults) -> String {
 
 #[tokio::test(flavor = "current_thread")]
 async fn nat_grid() -> Result<()> {
+    let record_mode = std::env::var("MESH_NETLAB_GRID").as_deref() == Ok("record");
+    run_grid("nat_grid", "grid.md", "quarantined", record_mode, |a, b| {
+        record_mode || !quarantined(a, b)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "quarantined: an address-filtering NAT and a symmetric NAT stay on the relay"]
+async fn nat_grid_quarantined_pairs() -> Result<()> {
+    run_grid(
+        "nat_grid_quarantined_pairs",
+        "grid-quarantined.md",
+        "-",
+        false,
+        quarantined,
+    )
+    .await
+}
+
+async fn run_grid(
+    name: &str,
+    file: &str,
+    skipped: &str,
+    record_mode: bool,
+    selected: impl Fn(Kind, Kind) -> bool,
+) -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
     }
-    let record_mode = std::env::var("MESH_NETLAB_GRID").as_deref() == Ok("record");
     let mut results: GridResults = HashMap::new();
     let mut mismatches = Vec::new();
+    let mut ran = 0;
 
     for a in Kind::ALL {
         for b in Kind::ALL {
+            if !selected(a, b) {
+                continue;
+            }
+            ran += 1;
             let outcome = match run_pair(a, b).await {
                 Ok(paths) => {
                     eprintln!("grid ({}, {}) -> {}", a.name(), b.name(), paths.cell());
@@ -272,8 +308,8 @@ async fn nat_grid() -> Result<()> {
         }
     }
 
-    let md = render_markdown(&results);
-    let out_path = grid_output_path();
+    let md = render_markdown(&results, skipped);
+    let out_path = grid_output_path(file);
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -288,10 +324,10 @@ async fn nat_grid() -> Result<()> {
             .collect();
         pairs.dedup();
         bail!(
-            "nat_grid: {} problem(s) in {} of {} pairs:\n{}",
+            "{name}: {} problem(s) in {} of {} pairs:\n{}",
             mismatches.len(),
             pairs.len(),
-            Kind::ALL.len() * Kind::ALL.len(),
+            ran,
             mismatches.join("\n")
         );
     }

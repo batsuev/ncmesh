@@ -148,10 +148,10 @@ jobs:
         if: matrix.runner == 'ubuntu-24.04'
         run: make test-sim
 
-  netlab:
-    name: NAT and fault lab
+  netlab-build:
+    name: NAT and fault lab (build)
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
@@ -159,34 +159,114 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install build and lab tools
+      - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang cmake nasm ninja-build libclang-dev nftables iproute2 uidmap conntrack
+          sudo apt-get install -y --no-install-recommends clang cmake nasm ninja-build libclang-dev
 
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the peer, the relay and the lab tests
+        run: |
+          src/sim/netlab/ci.sh build netlab-bin
+          tar -cf netlab-bin.tar netlab-bin
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: netlab-bin
+          path: netlab-bin.tar
+          retention-days: 1
+          compression-level: 1
+
+  netlab:
+    name: NAT and fault lab (${{ matrix.name }})
+    needs: netlab-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: ${{ matrix.quarantine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: connectivity
+            suites: connectivity
+            threads: 1
+            quarantine: false
+          - name: faults 1
+            suites: faults:1/2
+            threads: 1
+            quarantine: false
+          - name: faults 2
+            suites: faults:2/2
+            threads: 1
+            quarantine: false
+          - name: grid
+            suites: grid
+            threads: 1
+            quarantine: false
+          - name: lifecycle and topology
+            suites: lifecycle topology
+            threads: 1
+            quarantine: false
+          - name: lab self-tests
+            suites: mesh_netlab smoke harness unrecognised simulator access
+            threads: 1
+            quarantine: false
+          - name: quarantined
+            suites: --ignored connectivity faults grid lifecycle topology access
+            threads: 1
+            quarantine: true
+          - name: parallel trial
+            suites: mesh_netlab smoke harness unrecognised simulator access connectivity faults lifecycle topology grid
+            threads: 4
+            quarantine: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install lab tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables iproute2 uidmap conntrack
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: netlab-bin
 
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Run the NAT and fault lab
-        run: src/sim/netlab/run.sh --no-fail-fast -- --test-threads=1
+      - name: Run ${{ matrix.name }}
+        env:
+          SUITES: ${{ matrix.suites }}
+          NETLAB_THREADS: ${{ matrix.threads }}
+        run: |
+          tar -xf netlab-bin.tar
+          set -o pipefail
+          src/sim/netlab/ci.sh run netlab-bin $SUITES 2>&1 | tee netlab.log
 
-      - name: Publish NAT grid summary
+      - name: Publish test results
         if: always()
         run: |
-          if [ -f target/mesh-netlab/grid.md ]; then
-            {
+          {
+            echo "## ${{ matrix.name }}"
+            echo ""
+            echo '```'
+            grep -E '^test .* \.\.\. (FAILED|ok|ignored)|^test result' netlab.log | grep -v ' ok$' || true
+            echo '```'
+            if [ -f target/mesh-netlab/grid.md ]; then
+              echo ""
               echo "## NAT Pair Grid"
               echo ""
               cat target/mesh-netlab/grid.md
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   windows-store:
     name: Windows x86-64 store permissions

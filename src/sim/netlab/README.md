@@ -31,6 +31,33 @@ src/sim/netlab/run.sh --test grid
 
 Override the binaries under test with `MESH_NODE_BIN` and `MESH_RELAY_BIN` if needed (by default they are located next to the release target directory; build them with `cargo build --release --locked -p mesh-node -p mesh-relay`).
 
+## Quarantined Tests
+
+A test that fails for a known reason in `mesh` carries `#[ignore = "quarantined: <reason>"]`. It keeps its full assertions and is left out of the default run, so the default run only fails on something new. Run the quarantined tests with `-- --ignored`:
+
+```bash
+src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
+```
+
+Remove the attribute when the reason is fixed; a quarantined test that passes is the signal.
+
+| Reason | Tests |
+|---|---|
+| a session that lands on the TCP relay does not leave it | `direct_upgrade_over_slow_reordering_links`, `udp_block_then_unblock_mid_session`, `roam_to_other_network`, `roam_between_two_interfaces`, `cross_region_pair_relayed` |
+| a late packet on the old path pulls the session back | `relay_rtt_migration`, `light_loss_stays_direct`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct` |
+| both of the above in a full mesh | `full_mesh_of_eight_nodes` |
+| reconnecting after a peer restart takes longer than 10 s | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_both_reconnects`, `restart_relayed_dialer_reconnects`, `restart_dialer_with_relay_down_uses_known_address`, `graceful_restart_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_dialer_reconnects` |
+| a relayed session does not survive an address change | `nat_rebinding_keeps_relayed_session`, `address_renewal_behind_nat_keeps_session` |
+| intermittent, a relay change for a 4 ms difference, cause not traced | `relay_ignores_a_small_rtt_difference`, `tcp_relay_ignores_a_small_rtt_difference` |
+| intermittent, a failed first hole punch is retried only after 30 s | `nat_rebinding_behind_two_nats_keeps_session` |
+| path choice under heavy loss is not stable | `heavy_loss_on_direct_moves_to_relay_and_back` |
+| datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100`, `large_messages_pmtu_blackhole_1100` |
+| an address-filtering NAT and a symmetric NAT stay on the relay | `nat_grid_quarantined_pairs` (`easy-af` with `hard` or `cgnat-hard`, both directions) |
+
+## Continuous Integration
+
+`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the suites as parallel jobs that must pass, and runs the quarantined tests as one more job that reports without blocking.
+
 ## Linux Host Requirements
 
 - Build prerequisites: `nasm`, `libclang-dev`, `linux-libc-dev`
@@ -243,7 +270,7 @@ These run no mesh code. They prove the simulated network behaves as named, so a 
 
 ### NAT Pair Grid (`tests/grid.rs`)
 
-`nat_grid` runs all 81 ordered pairs of `Kind::ALL`: rows listen, columns dial.
+`nat_grid` runs the ordered pairs of `Kind::ALL`: rows listen, columns dial. The four pairs of `easy-af` with `hard` or `cgnat-hard` are quarantined: `nat_grid` shows them as `quarantined` and `nat_grid_quarantined_pairs` runs them against the same table. `MESH_NETLAB_GRID=record` runs all 81.
 
 Every cell is pinned. A hard NAT facing `Public`, `Open` or `EasyAf` is expected to go direct, because the hard side can reach the other side's stable address.
 

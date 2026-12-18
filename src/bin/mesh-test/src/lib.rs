@@ -1472,7 +1472,8 @@ async fn check_provisional_capacity() -> Result<()> {
         enroll_probe_encode(&[0xc4; 16], &blocked_pk.node_id(), &cap_id, &mut probe);
         blocked_sock.send_to(&probe, cap_addr).await?;
         let mut reply = [0; UDP_CAP];
-        tokio::time::timeout(Duration::from_secs(2), blocked_sock.recv_from(&mut reply)).await??;
+        tokio::time::timeout(Duration::from_secs(2), recv_mesh(&blocked_sock, &mut reply))
+            .await??;
         ensure!(
             h_cap.peer_status(blocked_pk.node_id()).await.is_none(),
             "P1-6: third peer exceeded capacity"
@@ -1515,6 +1516,25 @@ async fn wait_for_activation(
         }
     }
     bail!("event channel closed before session activation")
+}
+
+/// Receives the next mesh packet on a raw socket. A peer answers under a
+/// QUIC short header, after a greeting. A relay answers a plain sender plainly.
+async fn recv_mesh(
+    sock: &tokio::net::UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    let mut raw = [0u8; ncmesh::cover::UDP_DATAGRAM_CAP];
+    loop {
+        let (n, from) = sock.recv_from(&mut raw).await?;
+        let packet = match ncmesh::cover::classify(&raw[..n]) {
+            ncmesh::cover::Datagram::Inner(p) | ncmesh::cover::Datagram::Plain(p) => p,
+            _ => continue,
+        };
+        let len = packet.len().min(buf.len());
+        buf[..len].copy_from_slice(&packet[..len]);
+        return Ok((len, from));
+    }
 }
 
 async fn check_responder_and_relay_limits() -> Result<()> {
@@ -1836,7 +1856,7 @@ async fn raw_enroll_push_over_udp(
     sock.send_to(&probe, target_addr).await?;
 
     let mut cookie = [0u8; UDP_CAP];
-    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut cookie))
+    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), recv_mesh(sock, &mut cookie))
         .await
         .context("raw_enroll cookie timeout")??;
     if clen != ENROLL_HELLO_SIZE {
@@ -1884,7 +1904,7 @@ async fn drive_raw_hub_handshake(
             sock.send_to(&tx[..n], peer_addr).await?;
         }
         if let Ok(Ok((n, _))) =
-            tokio::time::timeout(Duration::from_millis(40), sock.recv_from(&mut rx)).await
+            tokio::time::timeout(Duration::from_millis(40), recv_mesh(sock, &mut rx)).await
             && let Ok(out) = hub.receive(&rx[..n], &path, &mut pt, &mut rep, now_ms)
         {
             if out.reply_len > 0 {
@@ -1928,7 +1948,7 @@ async fn rekey_raw_hub(
             sock.send_to(&tx[..n], peer_addr).await?;
         }
         if let Ok(Ok((n, _))) =
-            tokio::time::timeout(Duration::from_millis(40), sock.recv_from(&mut rx)).await
+            tokio::time::timeout(Duration::from_millis(40), recv_mesh(sock, &mut rx)).await
             && let Ok(out) = hub.receive(&rx[..n], &path, &mut pt, &mut rep, now_ms)
         {
             if out.reply_len > 0 {
@@ -1960,7 +1980,7 @@ async fn squat_node_id(
     sock.send_to(&hello, relay_addr).await?;
 
     let mut rx = [0u8; UDP_CAP];
-    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rx))
+    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), recv_mesh(sock, &mut rx))
         .await
         .context("squatter challenge timeout")??;
     relay_challenge_check(&rx[..clen], target_id, &nonce)
@@ -1971,7 +1991,7 @@ async fn squat_node_id(
         .map_err(|e| anyhow!("bind encode failed: {e}"))?;
     sock.send_to(&bind, relay_addr).await?;
 
-    match tokio::time::timeout(Duration::from_millis(150), sock.recv_from(&mut rx)).await {
+    match tokio::time::timeout(Duration::from_millis(150), recv_mesh(sock, &mut rx)).await {
         Ok(Ok((plen, _))) => Ok(relay_peers_decode(&rx[..plen], &nonce).is_ok()),
         _ => Ok(false),
     }
@@ -2244,7 +2264,7 @@ async fn bind_raw_relay_circuit(
     sock.send_to(&hello, relay_addr).await?;
 
     let mut rx = [0u8; UDP_CAP];
-    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rx))
+    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), recv_mesh(sock, &mut rx))
         .await
         .context("raw relay challenge timeout")??;
     relay_challenge_check(&rx[..clen], local_id, &nonce)
@@ -2255,7 +2275,7 @@ async fn bind_raw_relay_circuit(
         .map_err(|e| anyhow!("bind encode failed: {e}"))?;
     sock.send_to(&bind, relay_addr).await?;
 
-    let (plen, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rx))
+    let (plen, _) = tokio::time::timeout(Duration::from_secs(2), recv_mesh(sock, &mut rx))
         .await
         .context("raw relay peers timeout")??;
     let peers =

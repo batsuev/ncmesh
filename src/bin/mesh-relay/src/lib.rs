@@ -209,7 +209,7 @@ struct SocketCover {
 impl SocketCover {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(cover::Cover::new(settings::Cover::flows())),
+            state: Mutex::new(cover::Cover::new(settings::Cover::flows(), true)),
             started: std::time::Instant::now(),
         })
     }
@@ -245,9 +245,6 @@ impl BoundUdpSocket {
             .outgoing(dst_remote, payload, shape.now_ms(), &mut wire);
         if let Some(greeting) = out.greeting {
             let _ = self.socket.send_to(&greeting[..], target).await;
-        }
-        if out.also_plain {
-            let _ = self.socket.send_to(payload, target).await;
         }
         self.socket.send_to(&wire[..out.len], target).await
     }
@@ -586,21 +583,16 @@ fn spawn_outbound_tcp_trunk(
 
     let peer_canon = canonicalize_socket_addr(peer_addr);
     tokio::spawn(async move {
-        let mut dial = cover::Dial::default();
         loop {
             if out_rx.is_closed() {
                 return;
             }
             // A trunk opens like a TLS client too, inside the connect timeout.
-            // A relay older than the cover is dialed plainly next.
-            let tls = dial.tls();
-            let connected = std::sync::atomic::AtomicBool::new(false);
             let dialed = tokio::time::timeout(
                 TCP_TRUNK_CONNECT_TIMEOUT,
-                cover::connect(peer_addr, cover::server_name(), tls, &connected),
+                cover::connect(peer_addr, cover::server_name()),
             )
             .await;
-            dial.finished(connected.into_inner(), matches!(dialed, Ok(Ok(_))));
             let stream = match dialed {
                 Ok(Ok(s)) => s,
                 _ => {
@@ -620,7 +612,7 @@ fn spawn_outbound_tcp_trunk(
                 let mut rx_buf = [0u8; UDP_CAP];
                 while let Ok(Ok(Some(len))) = tokio::time::timeout(
                     RELAY_TCP_IDLE_TIMEOUT,
-                    cover::read_frame(&mut reader, &mut rx_buf, tls),
+                    cover::read_tls_frame(&mut reader, &mut rx_buf),
                 )
                 .await
                 {
@@ -640,7 +632,7 @@ fn spawn_outbound_tcp_trunk(
             };
             let shutdown_all = tokio::select! {
                 closed = read_packets => closed,
-                result = write_tcp_packets(raw_writer, &mut out_rx, tls) => result.is_ok(),
+                result = write_tcp_packets(raw_writer, &mut out_rx, true) => result.is_ok(),
             };
             if shutdown_all {
                 return;

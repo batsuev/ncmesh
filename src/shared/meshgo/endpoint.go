@@ -560,15 +560,11 @@ func (e *Endpoint) transmit(r route, raw []byte) bool {
 		return false
 	}
 	// Every datagram leaves under a QUIC short header, after a greeting when
-	// the flow is new. An older peer is answered without either.
-	greeting, covered, alsoPlain := e.cover.outgoing(r.addr, raw, time.Now())
+	// the flow is new.
+	greeting, raw := e.cover.outgoing(r.addr, raw, time.Now())
 	if greeting != nil {
 		e.socket.WriteToUDPAddrPort(greeting, r.addr)
 	}
-	if alsoPlain {
-		e.socket.WriteToUDPAddrPort(raw, r.addr)
-	}
-	raw = covered
 	_, err := e.socket.WriteToUDPAddrPort(raw, r.addr)
 	return err == nil
 }

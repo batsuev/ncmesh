@@ -28,10 +28,8 @@ import (
 // looks like its Finished. Each mesh frame then travels in one
 // application-data record.
 //
-// Plain mesh packets are still read, and an address that sends them is
-// answered the same way. An address that never answers the cover gets the
-// plain packet as well, and a relay that fails the TLS handshake is dialed
-// plainly next. So peers and relays older than the cover keep working. Keep the bytes in step
+// A peer never sends a plain mesh packet. It still reads one, and answers
+// under cover. Keep the bytes in step
 // with src/shared/mesh/rust/cover.rs.
 const (
 	coverCID       = 8
@@ -45,13 +43,12 @@ const (
 )
 
 // Limits of the cover. Keep in step with Rust's settings::Cover.
-func (Timers) coverServerName() string        { return "mesh.normacore.dev" }
-func (Timers) coverFlowIdle() time.Duration   { return 25 * time.Second }
-func (Timers) coverPlainAfter() time.Duration { return time.Second }
-func (Timers) coverFlows() int                { return 1024 }
-func (Timers) coverGreetingsPerSecond() int   { return 256 }
-func (Timers) coverHelloMax() int             { return 2048 }
-func (Timers) coverFlightMax() int            { return 4096 }
+func (Timers) coverServerName() string      { return "mesh.normacore.dev" }
+func (Timers) coverFlowIdle() time.Duration { return 25 * time.Second }
+func (Timers) coverFlows() int              { return 1024 }
+func (Timers) coverGreetingsPerSecond() int { return 256 }
+func (Timers) coverHelloMax() int           { return 2048 }
+func (Timers) coverFlightMax() int          { return 4096 }
 
 var quicV1Salt = []byte{
 	0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
@@ -106,8 +103,7 @@ func shortHeader(cid uint64, inner []byte) []byte {
 }
 
 type coverFlow struct {
-	last, opened time.Time
-	plain, heard bool
+	last time.Time
 	// greeted is when a greeting or a reply last went to this address.
 	greeted time.Time
 }
@@ -153,7 +149,7 @@ func (c *cover) touch(addr netip.AddrPort, now time.Time) (flow *coverFlow, idle
 		delete(c.flows, c.order[0])
 		c.order = append(c.order[:0], c.order[1:]...)
 	}
-	flow = &coverFlow{last: now, opened: now}
+	flow = &coverFlow{last: now}
 	c.flows[addr] = flow
 	c.order = append(c.order, addr)
 	return flow, 0, false
@@ -168,8 +164,6 @@ func (c *cover) incoming(src netip.AddrPort, b []byte, now time.Time) (inner, re
 	}
 	c.mu.Lock()
 	flow, _, _ := c.touch(src, now)
-	flow.plain = kind == coverPlain
-	flow.heard = true
 	// Answer like a server, unless this side opened the flow too. That also
 	// keeps a reply from being answered.
 	answer := kind == coverGreeting && len(b) >= greetingLen &&
@@ -185,30 +179,23 @@ func (c *cover) incoming(src netip.AddrPort, b []byte, now time.Time) (inner, re
 }
 
 // outgoing returns the datagrams that carry one mesh packet to dst: a
-// greeting when the flow is new or was idle, then the packet. alsoPlain asks
-// for the packet as it is too: the address has not answered the cover, so
-// it may be a peer or relay older than the cover.
-func (c *cover) outgoing(dst netip.AddrPort, inner []byte, now time.Time) (greeting, packet []byte, alsoPlain bool) {
+// greeting when the flow is new or was idle, then the packet.
+func (c *cover) outgoing(dst netip.AddrPort, inner []byte, now time.Time) (greeting, packet []byte) {
 	if len(inner) == 0 {
-		return nil, nil, false
+		return nil, nil
 	}
 	c.mu.Lock()
 	flow, idle, known := c.touch(dst, now)
-	if flow.plain {
-		c.mu.Unlock()
-		return nil, inner, false
-	}
 	greet := (!known || idle >= c.timers.coverFlowIdle()) && c.spend(now)
 	if greet {
 		flow.greeted = now
 	}
-	alsoPlain = !flow.heard && now.Sub(flow.opened) >= c.timers.coverPlainAfter()
 	c.mu.Unlock()
 	cid := maphash.Comparable(c.seed, dst)
 	if greet {
 		greeting = quicGreeting(binary.BigEndian.AppendUint64(nil, cid), c.timers.coverServerName())
 	}
-	return greeting, shortHeader(cid, inner), alsoPlain
+	return greeting, shortHeader(cid, inner)
 }
 
 // block appends body behind a big-endian length of width bytes.

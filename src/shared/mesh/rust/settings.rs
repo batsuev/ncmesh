@@ -183,13 +183,6 @@ impl Cover {
         Duration::from_secs(25)
     }
 
-    /// An address that has not answered the cover for this long gets each
-    /// packet in the plain form too. Peers and relays older than the cover
-    /// read only that form.
-    pub(crate) const fn plain_after() -> Duration {
-        Duration::from_secs(1)
-    }
-
     /// Addresses a peer remembers the last form and activity of.
     pub(crate) const fn peer_flows() -> usize {
         1024

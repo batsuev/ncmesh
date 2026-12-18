@@ -956,7 +956,7 @@ unsafe extern "C" fn napi_start_local_relay_json(
                     let mut out_buf = [0u8; UDP_CAP];
                     let mut wire = [0u8; cover::UDP_DATAGRAM_CAP];
                     // Peers reach this relay under a QUIC shape, like any other.
-                    let mut shape = cover::Cover::new(settings::local_relay_flows());
+                    let mut shape = cover::Cover::new(settings::local_relay_flows(), true);
                     loop {
                         let (n, peer) = match sock.recv_from(&mut raw).await {
                             Ok(got) => got,
@@ -990,9 +990,6 @@ unsafe extern "C" fn napi_start_local_relay_json(
                             );
                             if let Some(greeting) = out.greeting {
                                 let _ = sock.send_to(&greeting[..], dec.remote).await;
-                            }
-                            if out.also_plain {
-                                let _ = sock.send_to(&out_buf[..out_len], dec.remote).await;
                             }
                             let _ = sock.send_to(&wire[..out.len], dec.remote).await;
                         }

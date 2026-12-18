@@ -114,45 +114,34 @@ func TestCoverFlows(t *testing.T) {
 	plain := []byte{0x12, 3, 1, 2, 3}
 
 	// A flow opens with a greeting and repeats it after a pause.
-	greeting, packet, _ := c.outgoing(addr(1), plain, now)
+	greeting, packet := c.outgoing(addr(1), plain, now)
 	if kind, inner := uncover(packet); greeting == nil || kind != coverInner || !bytes.Equal(inner, plain) {
 		t.Fatal("first packet")
 	}
-	if greeting, _, _ = c.outgoing(addr(1), plain, now.Add(idle-1)); greeting != nil {
+	if greeting, _ = c.outgoing(addr(1), plain, now.Add(idle-1)); greeting != nil {
 		t.Fatal("greeting on a live flow")
 	}
-	if greeting, _, _ = c.outgoing(addr(1), plain, now.Add(2*idle)); greeting == nil {
+	if greeting, _ = c.outgoing(addr(1), plain, now.Add(2*idle)); greeting == nil {
 		t.Fatal("no greeting after a pause")
 	}
 	// A packet from the other side keeps the flow open too.
 	c.incoming(addr(1), shortHeader(1, plain), now.Add(3*idle-1))
-	if greeting, _, _ = c.outgoing(addr(1), plain, now.Add(4*idle-2)); greeting != nil {
+	if greeting, _ = c.outgoing(addr(1), plain, now.Add(4*idle-2)); greeting != nil {
 		t.Fatal("greeting after a received packet")
 	}
 
-	// An address is answered in the form it last used.
+	// A plain packet is read, but its sender is answered under cover. So is
+	// an address that never answers.
 	if got, _ := c.incoming(addr(2), plain, now); !bytes.Equal(got, plain) {
 		t.Fatal("plain packet not read")
 	}
-	if greeting, packet, _ = c.outgoing(addr(2), plain, now); greeting != nil || !bytes.Equal(packet, plain) {
-		t.Fatal("plain sender answered with cover")
-	}
-	c.incoming(addr(2), shortHeader(1, plain), now)
-	if _, packet, _ = c.outgoing(addr(2), plain, now); bytes.Equal(packet, plain) {
-		t.Fatal("cover sender answered plain")
-	}
-
-	// A silent address gets the plain packet too, until it answers.
-	wait := timers.coverPlainAfter()
-	if _, _, also := c.outgoing(addr(3), plain, now); also {
-		t.Fatal("plain copy on a new flow")
-	}
-	if _, _, also := c.outgoing(addr(3), plain, now.Add(wait)); !also {
-		t.Fatal("no plain copy for a silent address")
-	}
-	c.incoming(addr(3), shortHeader(1, plain), now.Add(wait))
-	if _, _, also := c.outgoing(addr(3), plain, now.Add(100*wait)); also {
-		t.Fatal("plain copy after an answer")
+	for _, later := range []time.Duration{0, time.Second, time.Minute, time.Hour} {
+		for _, port := range []uint16{2, 3} {
+			_, packet = c.outgoing(addr(port), plain, now.Add(later))
+			if kind, inner := uncover(packet); kind != coverInner || !bytes.Equal(inner, plain) {
+				t.Fatal("a plain packet was sent")
+			}
+		}
 	}
 
 	// A greeting is answered like a server answers it, once.
@@ -172,9 +161,9 @@ func TestCoverFlows(t *testing.T) {
 
 	// The table and the greeting rate are bounded.
 	sent := 0
-	later := now.Add(time.Hour)
+	later := now.Add(2 * time.Hour)
 	for port := range 2 * timers.coverFlows() {
-		if greeting, _, _ = c.outgoing(addr(uint16(port)), plain, later); greeting != nil {
+		if greeting, _ = c.outgoing(addr(uint16(port)), plain, later); greeting != nil {
 			sent++
 		}
 	}

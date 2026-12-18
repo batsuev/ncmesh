@@ -113,8 +113,8 @@ Peers reach the relay in the shape of HTTPS: QUIC on UDP and TLS 1.3 on TCP.
 Use port `443` for both to match. Each UDP datagram carries 9 more bytes for
 the QUIC header, so allow UDP payloads of 1,209 bytes. The relay still serves
 peers older than this change, which send plain packets, on the same ports.
-A new peer also works with an older relay, but without the HTTPS shape and
-about a second slower to connect, so upgrade relays first.
+A newer peer never sends plain packets, so it cannot use an older relay or
+reach an older peer. Upgrade relays first, then peers.
 
 ## WebRTC for browsers
 

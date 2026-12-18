@@ -11,10 +11,9 @@
 //! looks like its encrypted flight, the client what looks like its Finished.
 //! Each mesh frame then travels in one application-data record.
 //!
-//! Plain mesh packets are still read, and an address that sends them is
-//! answered the same way. An address that never answers the cover gets the
-//! plain packet as well, and a relay that fails the TLS handshake is dialed
-//! plainly next. So peers and relays older than the cover keep working. Keep the bytes in step
+//! A peer never sends a plain mesh packet. Only a relay still answers a plain
+//! sender plainly, so peers older than the cover keep reaching each other
+//! through it. Keep the bytes in step
 //! with `src/shared/meshgo/cover.go`.
 
 use std::collections::{HashMap, VecDeque, hash_map::RandomState};
@@ -133,10 +132,6 @@ struct Flow {
     plain: bool,
     /// The connection ID the other side named as its own in a greeting.
     cid: Option<u64>,
-    /// When the first packet was sent or received.
-    opened_ms: u64,
-    /// Whether anything has arrived from this address.
-    heard: bool,
     /// When a greeting or a reply last went to this address.
     greeted_ms: Option<u64>,
 }
@@ -147,9 +142,6 @@ pub struct Outgoing {
     pub greeting: Option<Box<[u8; GREETING_LEN]>>,
     /// Bytes of the datagram written to the caller's buffer.
     pub len: usize,
-    /// Send the mesh packet as it is too. The address has not answered the
-    /// cover, so it may be a peer or relay older than the cover.
-    pub also_plain: bool,
 }
 
 /// What a received datagram asks for.
@@ -168,17 +160,21 @@ pub struct Cover {
     hasher: RandomState,
     flows: Recent<Flow>,
     plain: usize,
+    serves_plain: bool,
     budget_start_ms: u64,
     budget_used: u32,
 }
 
 impl Cover {
-    /// `flows` bounds the addresses remembered.
-    pub fn new(flows: usize) -> Self {
+    /// `flows` bounds the addresses remembered. `serves_plain` is for a
+    /// relay: it answers a sender of plain packets plainly. A peer never
+    /// sends a plain packet.
+    pub fn new(flows: usize, serves_plain: bool) -> Self {
         Self {
             hasher: RandomState::new(),
             flows: Recent::new(flows),
             plain: 0,
+            serves_plain,
             budget_start_ms: 0,
             budget_used: 0,
         }
@@ -198,11 +194,9 @@ impl Cover {
     }
 
     fn touch(&mut self, addr: SocketAddr, now_ms: u64, plain: Option<bool>) -> Option<u64> {
-        let heard = plain.is_some();
         if let Some(flow) = self.flows.map.get_mut(&addr) {
             let idle = now_ms.saturating_sub(flow.last_ms);
             flow.last_ms = now_ms;
-            flow.heard |= plain.is_some();
             if let Some(plain) = plain
                 && flow.plain != plain
             {
@@ -221,8 +215,6 @@ impl Cover {
             last_ms: now_ms,
             plain,
             cid: None,
-            opened_ms: now_ms,
-            heard,
             greeted_ms: None,
         };
         if let Some(old) = self.flows.insert(addr, flow)
@@ -249,7 +241,7 @@ impl Cover {
         let src = canonicalize_socket_addr(src);
         match classify(buf) {
             Datagram::Plain(packet) => {
-                self.touch(src, now_ms, Some(true));
+                self.touch(src, now_ms, Some(self.serves_plain));
                 Incoming::Packet(packet)
             }
             Datagram::Inner(packet) => {
@@ -296,15 +288,9 @@ impl Cover {
             return Outgoing {
                 greeting: None,
                 len: n,
-                also_plain: false,
             };
         }
-        let flow = self.flows.map.get(&dst);
-        let chosen = flow.and_then(|flow| flow.cid);
-        let also_plain = flow.is_some_and(|flow| {
-            !flow.heard
-                && now_ms.saturating_sub(flow.opened_ms) >= Limits::plain_after().as_millis() as u64
-        });
+        let chosen = self.flows.map.get(&dst).and_then(|flow| flow.cid);
         let cid = chosen.unwrap_or_else(|| self.hasher.hash_one(dst));
         let stale = idle.is_none_or(|idle| idle >= Limits::flow_idle().as_millis() as u64);
         let greeting = if stale && self.spend(now_ms) {
@@ -316,7 +302,6 @@ impl Cover {
         Outgoing {
             greeting,
             len: short_header(cid, inner, out),
-            also_plain,
         }
     }
 }
@@ -799,66 +784,18 @@ where
     }
 }
 
-/// Which form to dial a TCP relay in. A relay older than the cover fails the
-/// TLS handshake, so the next dial after that is plain. Any other outcome
-/// goes back to TLS.
-#[derive(Default)]
-pub struct Dial {
-    plain: bool,
-}
-
-impl Dial {
-    /// Whether the dial about to start opens with a TLS handshake.
-    pub fn tls(&self) -> bool {
-        !self.plain
-    }
-
-    /// Records how a dial ended: `connected` when TCP connected, `ready`
-    /// when the relay then accepted the form.
-    pub fn finished(&mut self, connected: bool, ready: bool) {
-        self.plain = connected && !ready && !self.plain;
-    }
-}
-
-/// Connects to a TCP relay in the form `dial` selects. Returns the stream
-/// and whether it carries TLS records. Run it inside a timeout, then report
-/// the outcome to [`Dial::finished`] with `connected`.
-pub async fn connect(
-    addr: SocketAddr,
-    name: &str,
-    tls: bool,
-    connected: &std::sync::atomic::AtomicBool,
-) -> io::Result<tokio::net::TcpStream> {
+/// Connects to a TCP relay and opens the way a TLS 1.3 client does. Run it
+/// inside a timeout.
+pub async fn connect(addr: SocketAddr, name: &str) -> io::Result<tokio::net::TcpStream> {
     let mut stream = tokio::net::TcpStream::connect(addr).await?;
-    connected.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = stream.set_nodelay(true);
-    if tls {
-        tls_connect(&mut stream, name).await?;
-    }
+    tls_connect(&mut stream, name).await?;
     Ok(stream)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_failed_handshake_is_followed_by_one_plain_dial() {
-        let mut dial = Dial::default();
-        assert!(dial.tls());
-        // The relay was unreachable: keep trying TLS.
-        dial.finished(false, false);
-        assert!(dial.tls());
-        // It connected but did not answer the ClientHello: try plain once.
-        dial.finished(true, false);
-        assert!(!dial.tls());
-        // A plain connection that ends, or fails, goes back to TLS.
-        dial.finished(true, true);
-        assert!(dial.tls());
-        dial.finished(true, false);
-        dial.finished(true, false);
-        assert!(dial.tls());
-    }
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len() / 2)
@@ -1004,7 +941,7 @@ mod tests {
 
     #[test]
     fn a_flow_opens_with_a_greeting_and_repeats_it_after_a_pause() {
-        let mut cover = Cover::new(8);
+        let mut cover = Cover::new(8, false);
         let mut out = [0u8; UDP_DATAGRAM_CAP];
         let first = cover.outgoing(addr(1), b"hello", 0, &mut out);
         assert!(first.greeting.is_some());
@@ -1044,8 +981,8 @@ mod tests {
     }
 
     #[test]
-    fn an_address_is_answered_in_the_form_it_last_used() {
-        let mut cover = Cover::new(8);
+    fn a_relay_answers_an_address_in_the_form_it_last_used() {
+        let mut cover = Cover::new(8, true);
         let mut out = [0u8; UDP_DATAGRAM_CAP];
         let plain = [0x12, 3, 1, 2, 3];
         assert!(matches!(cover.incoming(addr(1), &plain, 0), Incoming::Packet(p) if p == plain));
@@ -1068,40 +1005,25 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_address_gets_the_plain_packet_too() {
-        let mut cover = Cover::new(8);
+    fn a_peer_never_sends_a_plain_packet() {
+        let mut cover = Cover::new(8, false);
         let mut out = [0u8; UDP_DATAGRAM_CAP];
-        let wait = Limits::plain_after().as_millis() as u64;
-        assert!(!cover.outgoing(addr(1), b"hello", 0, &mut out).also_plain);
-        assert!(
-            !cover
-                .outgoing(addr(1), b"hello", wait - 1, &mut out)
-                .also_plain
-        );
-        let late = cover.outgoing(addr(1), b"hello", wait, &mut out);
-        assert!(late.also_plain);
-        assert_eq!(classify(&out[..late.len]), Datagram::Inner(b"hello"));
-        // Any answer ends it, for good.
-        let n = short_header(1, b"reply", &mut out);
-        let seen = out;
-        cover.incoming(addr(1), &seen[..n], wait + 1);
-        assert!(
-            !cover
-                .outgoing(addr(1), b"hello", 100 * wait, &mut out)
-                .also_plain
-        );
-        // An address that spoke first never gets both forms.
-        cover.incoming(addr(2), &seen[..n], 0);
-        assert!(
-            !cover
-                .outgoing(addr(2), b"hello", 100 * wait, &mut out)
-                .also_plain
-        );
+        let plain = [0x12, 3, 1, 2, 3];
+        // A plain packet is read, but its sender is answered under cover.
+        assert!(matches!(cover.incoming(addr(1), &plain, 0), Incoming::Packet(p) if p == plain));
+        let sent = cover.outgoing(addr(1), &plain, 1, &mut out);
+        assert_eq!(classify(&out[..sent.len]), Datagram::Inner(&plain));
+        // So is an address that never answers.
+        for now in [0, 1_000, 60_000, 3_600_000] {
+            let sent = cover.outgoing(addr(2), &plain, now, &mut out);
+            assert_eq!(classify(&out[..sent.len]), Datagram::Inner(&plain));
+        }
+        assert_eq!(cover.plain, 0);
     }
 
     #[test]
     fn the_flow_table_and_the_greeting_rate_are_bounded() {
-        let mut cover = Cover::new(4);
+        let mut cover = Cover::new(4, true);
         let mut out = [0u8; UDP_DATAGRAM_CAP];
         for port in 1..=100 {
             cover.incoming(addr(port), &[0x12, 3, 1, 2, 3], 0);
@@ -1110,7 +1032,7 @@ mod tests {
         assert_eq!(cover.flows.order.len(), 4);
         assert_eq!(cover.plain, 4);
 
-        let mut cover = Cover::new(4096);
+        let mut cover = Cover::new(4096, true);
         let limit = Limits::greetings_per_second() as usize;
         let sent = (0..2 * limit)
             .filter(|&i| {
@@ -1136,7 +1058,7 @@ mod tests {
         assert!(sent.greeting.is_none());
         assert_eq!(out[1..UDP_OVERHEAD], request[7 + CID_LEN..7 + 2 * CID_LEN]);
         // A reply is not answered, and neither is a greeting that crossed ours.
-        let mut peer = Cover::new(4);
+        let mut peer = Cover::new(4, false);
         assert!(
             peer.outgoing(addr(1), b"hello", 0, &mut out)
                 .greeting

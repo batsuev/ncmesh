@@ -1058,22 +1058,17 @@ fn spawn_tcp_relay_connector(
     let read_timeout = TcpRelay::read_timeout(keepalive);
     rt::spawn(async move {
         let mut reconnecting = false;
-        let mut dial = cover::Dial::default();
         loop {
             if out_rx.is_closed() {
                 return;
             }
             // A relay is reached like an HTTPS server: connect, then a TLS
-            // handshake, both inside the connect timeout. A relay older than
-            // the cover fails the handshake and is dialed plainly next.
-            let tls = dial.tls();
-            let connected = std::sync::atomic::AtomicBool::new(false);
+            // handshake, both inside the connect timeout.
             let connect_res = rt::timeout(
                 TcpRelay::connect_timeout(),
-                cover::connect(relay_addr, settings::Cover::server_name(), tls, &connected),
+                cover::connect(relay_addr, settings::Cover::server_name()),
             )
             .await;
-            dial.finished(connected.into_inner(), matches!(connect_res, Ok(Ok(_))));
             let stream = match connect_res {
                 Ok(Ok(s)) => s,
                 _ => {
@@ -1112,7 +1107,7 @@ fn spawn_tcp_relay_connector(
                 let mut reader = BufReader::with_capacity(TcpRelay::buffer_size(), raw_reader);
                 let mut buf = [0; UDP_CAP];
                 while let Ok(Ok(Some(len))) =
-                    rt::timeout(read_timeout, cover::read_frame(&mut reader, &mut buf, tls)).await
+                    rt::timeout(read_timeout, cover::read_tls_frame(&mut reader, &mut buf)).await
                 {
                     health.received(&buf[..len]);
                     if in_tx
@@ -1159,13 +1154,13 @@ fn spawn_tcp_relay_connector(
                     };
                     let batch = async {
                         health.sending(&first);
-                        cover::write_frame(&mut writer, &first, tls).await?;
+                        cover::write_tls_frame(&mut writer, &first).await?;
                         for _ in 1..TcpRelay::write_batch() {
                             let Ok(more) = out_rx.try_recv() else {
                                 break;
                             };
                             health.sending(&more);
-                            cover::write_frame(&mut writer, &more, tls).await?;
+                            cover::write_tls_frame(&mut writer, &more).await?;
                         }
                         writer.flush().await
                     };
@@ -1800,7 +1795,7 @@ impl MeshService {
             store,
             socket: Arc::new(socket),
             #[cfg(not(target_family = "wasm"))]
-            cover: std::sync::Mutex::new(Cover::new(settings::Cover::peer_flows())),
+            cover: std::sync::Mutex::new(Cover::new(settings::Cover::peer_flows(), false)),
             local_addr,
             local_pk,
             socket_id,
@@ -2224,7 +2219,7 @@ impl MeshService {
             (_, d) => d,
         };
         // Every datagram leaves in a QUIC short header, after a greeting
-        // when the flow is new. An older peer is answered without either.
+        // when the flow is new.
         #[cfg(not(target_family = "wasm"))]
         let mut wire = [0u8; cover::UDP_DATAGRAM_CAP];
         #[cfg(not(target_family = "wasm"))]
@@ -2236,9 +2231,6 @@ impl MeshService {
                 .outgoing(dst, bytes, self.now_ms(), &mut wire);
             if let Some(greeting) = out.greeting {
                 let _ = self.socket.send_to(&greeting[..], target).await;
-            }
-            if out.also_plain {
-                let _ = self.socket.send_to(bytes, target).await;
             }
             &wire[..out.len]
         };

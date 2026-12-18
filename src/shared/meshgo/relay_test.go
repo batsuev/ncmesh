@@ -59,7 +59,7 @@ func TestSilentTCPRelay(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				e.pump(context.Background(), r, client, true)
+				e.pump(context.Background(), r, client)
 			}()
 			reader := bufio.NewReader(remote)
 			readHello := func() [16]byte {

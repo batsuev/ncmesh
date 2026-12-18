@@ -184,7 +184,7 @@ Where a test replaces a phase of the six-phase lab in `src/sim/run_sim.sh`, the 
 | `large_messages_small_mtu_direct`, `_relay`, `_tcp_relay` | 8000-byte messages over a 1280 MTU path |
 | `large_messages_pmtu_blackhole_1280` | the same through a 1280 MTU hop that never reports its MTU |
 | `large_messages_reported_mtu_1100` | a 1100 MTU hop that does report its MTU |
-| `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU. Mesh sends a large packet in two datagrams until a probe shows that a full one arrives |
+| `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU. Mesh sends a large packet in two datagrams once probes show that full ones do not arrive |
 | `steady_traffic_has_no_gaps` | 40 s of undisturbed traffic, both directions |
 | `simultaneous_dial_makes_one_session` | both nodes are provisioned with each other's contact files (`--peer`) and dial each other simultaneously, ending with one session |
 | `both_relays_offered_pair_goes_direct` | an ordinary pair given the UDP and the TCP relay, as a deployment would be, goes direct and never uses the TCP relay |

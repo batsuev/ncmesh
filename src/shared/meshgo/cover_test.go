@@ -250,109 +250,220 @@ func TestCoverPathSize(t *testing.T) {
 		return inner
 	}
 
+	// carry takes datagrams from a (port 1) to b (port 2) over a path that
+	// drops those longer than limit, and the answers back.
+	carry := func(a, b *cover, sent [][]byte, limit int, at time.Duration) {
+		for _, datagram := range sent {
+			if len(datagram) > limit {
+				continue
+			}
+			if _, answer := b.incoming(addr(1), datagram, now.Add(at)); answer != nil {
+				a.incoming(addr(2), answer, now.Add(at))
+			}
+		}
+	}
+	packet := large(mtu)
+	wait, retry, again := timers.coverProbeWait(), timers.coverProbeRetry(), timers.coverProbeAgain()
+	// narrowPair returns two ends of a path that carries only the base
+	// size, once a has found that out. A new path is taken at its word
+	// after one pair of probes.
+	narrowPair := func() (a, b *cover) {
+		a, b = newCover(timers), newCover(timers)
+		sent := send(a, 2, packet, 0)
+		if len(sent) != 3 || len(sent[0]) != coverDatagram || len(sent[1]) != coverDatagram || len(sent[2]) != coverProbeLen {
+			t.Fatalf("first large packet: %d datagrams", len(sent))
+		}
+		carry(a, b, sent, coverBase, 1)
+		return a, b
+	}
+
 	// A small packet goes whole and brings no probe.
 	a, b := newCover(timers), newCover(timers)
 	small := large(coverBase - coverOverhead)
 	if sent := send(a, 2, small, 0); len(sent) != 1 || !bytes.Equal(read(b, 1, sent[0], 0), small) {
 		t.Fatal("small packet")
 	}
-	// A large one goes in two parts until a probe is answered.
+	// A large one goes whole too, and its probes are answered.
+	sent := send(a, 2, packet, 0)
+	if len(sent) != 3 || !bytes.Equal(read(b, 1, sent[0], 0), packet) {
+		t.Fatal("large packet on a new path")
+	}
+	carry(a, b, sent[1:], coverDatagram, 1)
+	if len(send(a, 2, packet, again)) != 1 {
+		t.Fatal("probed too early")
+	}
+	if len(send(a, 2, []byte{0x0a, 1}, 10*again)) != 1 {
+		t.Fatal("a small packet brought a probe")
+	}
+	if len(send(a, 2, packet, 10*again)) != 3 {
+		t.Fatal("a full path is not probed again")
+	}
+
+	// On a narrow path a large packet goes in two parts.
 	for _, n := range []int{coverBase - coverOverhead + 1, 1001, mtu} {
-		a, b := newCover(timers), newCover(timers)
+		a, b := narrowPair()
 		packet := large(n)
-		sent := send(a, 2, packet, 0)
-		if len(sent) != 3 || len(sent[0]) > coverBase || len(sent[1]) > coverBase || len(sent[2]) != coverDatagram {
+		sent := send(a, 2, packet, retry)
+		if len(sent) != 2 || len(sent[0]) > coverBase || len(sent[1]) > coverBase {
 			t.Fatalf("%d: %d datagrams", n, len(sent))
 		}
-		if read(b, 1, sent[0], 1) != nil || !bytes.Equal(read(b, 1, sent[1], 1), packet) || len(b.halves) != 0 {
+		if read(b, 1, sent[0], retry) != nil || !bytes.Equal(read(b, 1, sent[1], retry), packet) || len(b.halves) != 0 {
 			t.Fatal("parts in order")
 		}
-		again := send(a, 2, packet, 2)
-		if len(again) != 2 || read(b, 1, again[1], 3) != nil || !bytes.Equal(read(b, 1, again[0], 3), packet) {
+		// The other side takes the path for narrow in its direction too.
+		if back := send(b, 1, packet, retry); len(back) < 2 || len(back[0]) > coverBase {
+			t.Fatal("the other side still sends whole")
+		}
+		sent = send(a, 2, packet, retry+1)
+		if read(b, 1, sent[1], retry+1) != nil || !bytes.Equal(read(b, 1, sent[0], retry+1), packet) {
 			t.Fatal("parts out of order")
 		}
-		// A probe cut short on the way shows nothing.
-		if _, answer := b.incoming(addr(1), sent[2][:coverBase], now); answer != nil {
-			t.Fatal("answered a short probe")
+		// The path is probed again, and an answer that reports a full
+		// datagram ends the splitting.
+		sent = send(a, 2, packet, retry+wait)
+		if len(sent) != 4 {
+			t.Fatalf("%d datagrams, want two parts and two probes", len(sent))
 		}
-		_, answer := b.incoming(addr(1), sent[2], now)
-		if len(answer) != coverProbeLen {
-			t.Fatal("no answer to a probe")
+		full, short := sent[2], sent[3]
+		// A probe cut short on the way is answered as a short one.
+		_, cut := b.incoming(addr(1), full[:coverBase], now.Add(retry+wait))
+		_, low := b.incoming(addr(1), short, now.Add(retry+wait))
+		_, answer := b.incoming(addr(1), full, now.Add(retry+wait))
+		if len(answer) != coverProbeLen || !bytes.Equal(cut, low) || bytes.Equal(answer, low) {
+			t.Fatal("answers to probes")
 		}
 		// A guessed answer, or the right one from another address, is ignored.
 		guess := bytes.Clone(answer)
-		guess[len(guess)-1] ^= 1
+		guess[coverOverhead+1] ^= 1
 		a.incoming(addr(2), guess, now)
 		a.incoming(addr(3), answer, now)
-		if len(send(a, 2, packet, 4)) != 2 {
+		a.incoming(addr(2), low, now)
+		if len(send(a, 2, packet, retry+wait+1)) != 2 {
 			t.Fatal("a wrong answer opened the path")
 		}
-		a.incoming(addr(2), answer, now)
-		whole := send(a, 2, packet, 5)
-		if len(whole) != 1 || !bytes.Equal(read(b, 1, whole[0], 5), packet) {
+		// The right one counts even when it is late.
+		a.incoming(addr(2), answer, now.Add(time.Minute))
+		whole := send(a, 2, packet, time.Minute)
+		if len(whole) != 1 || !bytes.Equal(read(b, 1, whole[0], time.Minute), packet) {
 			t.Fatal("still in parts after the answer")
 		}
 	}
 
-	// Unanswered probes back off.
+	// A path that loses packets is not taken for a narrow one: pairs with
+	// no answer back off and change nothing.
 	a, b = newCover(timers), newCover(timers)
-	packet := large(mtu)
-	wait := timers.coverProbeWait()
 	var probes []time.Duration
 	for i := range 6000 {
 		at := time.Duration(i) * 100 * time.Millisecond
-		if len(send(a, 2, packet, at)) == 3 {
+		sent := send(a, 2, packet, at)
+		if len(sent[0]) != coverDatagram {
+			t.Fatalf("in parts at %v", at)
+		}
+		if len(sent) == 3 {
 			probes = append(probes, at)
 		}
 	}
-	if len(probes) >= 20 || probes[1]-probes[0] != wait || probes[2]-probes[1] != 2*wait || probes[3]-probes[2] != 4*wait {
+	if len(probes) >= 50 || probes[1]-probes[0] != wait || probes[2]-probes[1] != 2*wait || probes[3]-probes[2] != 4*wait {
 		t.Fatalf("probes at %v", probes)
 	}
-	// Once answered, the path is probed again while large packets go, and
-	// packets go in parts again when the probes get no answer.
+	// Nor is a settled path after one low answer.
 	at := 10*time.Minute + timers.coverProbeWaitMax()
-	sent := send(a, 2, packet, at)
-	_, answer := b.incoming(addr(1), sent[2], now.Add(at))
-	a.incoming(addr(2), answer, now.Add(at))
-	if len(send(a, 2, packet, at+timers.coverProbeAgain()-1)) != 1 {
-		t.Fatal("probed too early")
-	}
-	if len(send(a, 2, []byte{0x0a, 1}, at+10*timers.coverProbeAgain())) != 1 {
-		t.Fatal("a small packet brought a probe")
-	}
-	at += timers.coverProbeAgain()
-	for range timers.coverProbeMisses() {
-		if sent = send(a, 2, packet, at); len(sent) != 2 || len(sent[1]) != coverDatagram {
-			t.Fatal("no probe on a confirmed path")
+	for round := range 20 {
+		limit := coverDatagram
+		if round%2 == 1 {
+			limit = coverBase
 		}
-		at += wait
+		sent := send(a, 2, packet, at)
+		if len(sent[0]) != coverDatagram {
+			t.Fatalf("in parts in round %d", round)
+		}
+		carry(a, b, sent[1:], limit, at+1)
+		at += again
 	}
-	if sent = send(a, 2, packet, at); len(sent) != 3 || len(sent[0]) > coverBase {
-		t.Fatal("did not go back to parts")
+	// A path in doubt is probed with small packets too.
+	sent = send(a, 2, packet, at)
+	carry(a, b, sent[2:], coverDatagram, at+1)
+	if flow := a.flows[addr(2)]; flow.low != 1 || len(send(a, 2, []byte{0x0a, 1}, at+2)) != 1 {
+		t.Fatal("one low answer")
+	}
+	if sent = send(a, 2, []byte{0x0a, 1}, at+retry); len(sent) != 3 {
+		t.Fatal("no probe with a small packet on a path in doubt")
+	}
+	carry(a, b, sent[1:2], coverDatagram, at+retry+1)
+	if a.flows[addr(2)].low != 0 || len(send(a, 2, packet, at+retry+2)) != 1 {
+		t.Fatal("a full answer did not settle the doubt")
+	}
+	// An address that large packets reach reports them, so losing the
+	// full probes alone shows nothing.
+	a, b = newCover(timers), newCover(timers)
+	at = 0
+	for round := range 20 {
+		sent := send(a, 2, packet, at)
+		if round%2 == 0 {
+			carry(a, b, sent[:1], coverDatagram, at)
+		}
+		carry(a, b, sent[1:], coverBase, at)
+		if a.flows[addr(2)].low != 0 {
+			t.Fatalf("round %d counted as low", round)
+		}
+		at += timers.coverLargeSeen()/2 - 1
+	}
+
+	// A path of a size in between keeps what fits whole.
+	a, b = newCover(timers), newCover(timers)
+	fits := large(800)
+	for i := range 40 {
+		at := time.Duration(i) * 100 * time.Millisecond
+		carry(a, b, send(a, 2, fits, at), 1072, at)
+		carry(a, b, send(a, 2, packet, at), 1072, at)
+	}
+	if got := a.flows[addr(2)].limit; got != coverOverhead+len(fits) {
+		t.Fatalf("limit %d", got)
+	}
+	if sent = send(a, 2, packet, 4*time.Second); len(send(a, 2, fits, 4*time.Second)) != 1 || len(sent) < 2 || len(sent[0]) > coverBase {
+		t.Fatal("sizes on a path in between")
+	}
+
+	// A narrow path is probed less and less often.
+	a, b = narrowPair()
+	probes = nil
+	for i := range 6000 {
+		at := retry + time.Duration(i)*100*time.Millisecond
+		sent := send(a, 2, packet, at)
+		if len(sent[0]) > coverBase {
+			t.Fatalf("whole at %v", at)
+		}
+		if len(sent) == 4 {
+			probes = append(probes, at)
+			carry(a, b, sent[2:], coverBase, at+1)
+		}
+	}
+	if n := len(probes); n >= 50 || probes[n-1]-probes[n-2] != timers.coverProbeWaitMax() {
+		t.Fatalf("probes at %v", probes)
 	}
 
 	// First parts are bounded, and bad parts are dropped.
-	a, b = newCover(timers), newCover(timers)
-	for i := range 3 * timers.coverHalves() {
-		read(b, 1, send(a, 2, packet, time.Duration(i))[0], 0)
+	a, b = narrowPair()
+	for range 3 * timers.coverHalves() {
+		read(b, 1, send(a, 2, packet, retry)[0], retry)
 	}
 	if len(b.halves) != timers.coverHalves() || len(b.halfOrder) > timers.coverHalves() {
 		t.Fatalf("halves=%d order=%d", len(b.halves), len(b.halfOrder))
 	}
-	sent = send(a, 2, packet, 0)
+	sent = send(a, 2, packet, retry)
 	third := bytes.Clone(sent[1])
 	third[coverOverhead+3] = 2
-	late := timers.coverPartWait()
-	if read(b, 1, sent[0], 0) != nil || read(b, 1, sent[0], 0) != nil ||
-		read(b, 1, sent[1][:coverOverhead+partHeader], 0) != nil || read(b, 1, third, 0) != nil ||
-		read(b, 9, sent[1], 0) != nil || read(b, 1, sent[1], late) != nil {
+	late := retry + timers.coverPartWait()
+	if read(b, 1, sent[0], retry) != nil || read(b, 1, sent[0], retry) != nil ||
+		read(b, 1, sent[1][:coverOverhead+partHeader], retry) != nil || read(b, 1, third, retry) != nil ||
+		read(b, 9, sent[1], retry) != nil || read(b, 1, sent[1], late) != nil {
 		t.Fatal("a bad part completed a packet")
 	}
 	if !bytes.Equal(read(b, 1, sent[0], late), packet) {
 		t.Fatal("the packet was not joined")
 	}
 	for _, kind := range []byte{coverProbeAck, coverProbe} {
-		if read(b, 1, shortHeader(1, []byte{kind, 1, 2, 3}), 0) != nil {
+		if inner, answer := b.incoming(addr(1), shortHeader(1, []byte{kind, 1, 2, 3}), now); inner != nil || answer != nil {
 			t.Fatal("a stray probe or answer was read as a packet")
 		}
 	}

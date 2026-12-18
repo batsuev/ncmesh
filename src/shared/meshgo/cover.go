@@ -25,12 +25,16 @@ import (
 // with its own Initial. Every mesh packet then
 // follows a QUIC short header: [first byte][8-byte connection ID][packet].
 //
-// Path size. A path may not carry a full datagram. Until a padded probe to
-// an address is answered, a packet that needs more than coverBase bytes goes
-// as two parts, each under its own short header:
-// [1][packet number, 2 bytes][0 or 1][half of the mesh packet]. A probe is
-// [3][nonce, 8 bytes][padding] in a full datagram and its answer is
-// [5][nonce]. A mesh packet never starts with 1, 3 or 5.
+// Path size. A path may not carry a full datagram. With a packet that needs
+// more than coverBase bytes goes, now and then, a pair of probes with one
+// nonce: [3][nonce, 8 bytes][padding], once in a full datagram and once in a
+// short one. Each is answered with [5][nonce][size, 2 bytes]: the size of the
+// largest datagram that came from that address lately, the probe included. A
+// path is narrower than was thought when pairs in a row report less: one that
+// only loses packets still delivers some large ones. A packet that does not
+// fit the size so found goes as two parts, each under its own short header:
+// [1][packet number, 2 bytes][0 or 1][half of the mesh packet], until an
+// answer reports a full datagram. A mesh packet never starts with 1, 3 or 5.
 //
 // TCP. The client sends a ClientHello, reads the relay's reply and sends what
 // looks like its Finished. Each mesh frame then travels in one
@@ -49,10 +53,11 @@ const (
 	coverProbeAck = 5
 	partHeader    = 4
 	coverNonce    = 8
-	// coverBase is the largest datagram sent to an address before a probe
-	// to it is answered.
-	coverBase      = coverOverhead + partHeader + mtu/2
-	coverProbeLen  = coverOverhead + 1 + coverNonce
+	// coverBase is the largest datagram sent over a path found to be narrow.
+	coverBase = coverOverhead + partHeader + mtu/2
+	// coverProbeLen is the length of a short probe and of an answer to
+	// either probe.
+	coverProbeLen  = coverOverhead + 1 + coverNonce + 2
 	tlsHandshake   = 0x16
 	tlsCipherSpec  = 0x14
 	tlsData        = 0x17
@@ -65,9 +70,11 @@ func (Timers) coverFlowIdle() time.Duration     { return 25 * time.Second }
 func (Timers) coverFlows() int                  { return 1024 }
 func (Timers) coverGreetingsPerSecond() int     { return 256 }
 func (Timers) coverProbeWait() time.Duration    { return time.Second }
-func (Timers) coverProbeWaitMax() time.Duration { return time.Minute }
+func (Timers) coverProbeWaitMax() time.Duration { return 15 * time.Second }
 func (Timers) coverProbeAgain() time.Duration   { return 5 * time.Second }
-func (Timers) coverProbeMisses() int            { return 2 }
+func (Timers) coverProbeRetry() time.Duration   { return 250 * time.Millisecond }
+func (Timers) coverNarrowPairs() int            { return 2 }
+func (Timers) coverLargeSeen() time.Duration    { return 3 * time.Second }
 func (Timers) coverPartWait() time.Duration     { return 5 * time.Second }
 func (Timers) coverHalves() int                 { return 64 }
 func (Timers) coverHelloMax() int               { return 2048 }
@@ -129,18 +136,28 @@ type coverFlow struct {
 	last time.Time
 	// greeted is when a greeting or a reply last went to this address.
 	greeted time.Time
-	// full says a full datagram is known to reach this address, and
-	// confirmed when that was last shown.
-	full      bool
-	confirmed time.Time
-	// probing says a probe waits for its answer: its nonce and when it went.
-	probing   bool
-	nonce     uint64
-	probeSent time.Time
-	// probeGap is how long to wait for that answer before the next probe.
-	probeGap time.Duration
-	// misses counts probes in a row that got no answer.
-	misses int
+	// limit is the largest datagram sent whole. A path is taken to carry a
+	// full one until probes show otherwise.
+	limit int
+	// sure says an answer has settled limit. Until one has, a single low
+	// answer is believed, and so is the other side when it sends parts.
+	sure bool
+	// nonce is that of the latest pair of probes, sent at probed. waiting
+	// says the pair still waits for an answer.
+	nonce   uint64
+	probed  time.Time
+	waiting bool
+	// low counts pairs in a row that reported less than limit, and lowTop
+	// is the most that any of them reported.
+	low    int
+	lowTop int
+	// probeGap is the wait between pairs that settle nothing, and nextProbe
+	// the earliest time for the next pair.
+	probeGap  time.Duration
+	nextProbe time.Time
+	// top is the largest datagram this address sent lately, at topAt.
+	top   int
+	topAt time.Time
 	// nextPart numbers the next packet sent in parts.
 	nextPart uint16
 }
@@ -206,7 +223,7 @@ func (c *cover) touch(addr netip.AddrPort, now time.Time) (flow *coverFlow, idle
 		delete(c.flows, c.order[0])
 		c.order = append(c.order[:0], c.order[1:]...)
 	}
-	flow = &coverFlow{last: now, probeGap: c.timers.coverProbeWait()}
+	flow = &coverFlow{last: now, limit: coverDatagram, probeGap: c.timers.coverProbeWait()}
 	c.flows[addr] = flow
 	c.order = append(c.order, addr)
 	return flow, 0, false
@@ -256,21 +273,27 @@ func (c *cover) incoming(src netip.AddrPort, b []byte, now time.Time) (inner, re
 		flow.greeted = now
 	}
 	if kind == coverInner {
+		if len(b) >= flow.top || now.Sub(flow.topAt) >= c.timers.coverLargeSeen() {
+			flow.top, flow.topAt = len(b), now
+		}
 		switch inner[0] {
 		case coverPart:
+			// The other side found the path narrow. Until this side has an
+			// answer of its own, it takes that for both directions.
+			if !flow.sure {
+				flow.limit = coverBase
+			}
 			inner = c.join(src, inner[1:], now)
 		case coverProbe:
-			// Only a full datagram shows that one arrives.
-			if len(b) == coverDatagram {
-				reply = append(bytes.Clone(b[:coverOverhead]), coverProbeAck)
-				reply = append(reply, inner[1:1+coverNonce]...)
+			// The answer is as long as a short probe.
+			if len(b) >= coverProbeLen {
+				reply = bytes.Clone(b[:coverProbeLen-2])
+				reply[coverOverhead] = coverProbeAck
+				reply = binary.BigEndian.AppendUint16(reply, uint16(flow.top))
 			}
 			inner = nil
 		case coverProbeAck:
-			if flow.probing && len(inner) == 1+coverNonce && binary.BigEndian.Uint64(inner[1:]) == flow.nonce {
-				flow.full, flow.confirmed, flow.probing = true, now, false
-				flow.probeGap, flow.misses = c.timers.coverProbeWait(), 0
-			}
+			c.probeAnswered(flow, inner[1:], now)
 			inner = nil
 		}
 	}
@@ -281,35 +304,76 @@ func (c *cover) incoming(src netip.AddrPort, b []byte, now time.Time) (inner, re
 	return inner, reply
 }
 
-// probeDue decides whether a probe goes out with a packet too large for the
-// base size, and gives up on full datagrams when probes stay unanswered.
-// Small packets never bring a probe, so an address that only sent a short
-// request is never sent a large one. The caller holds the lock.
-func (c *cover) probeDue(flow *coverFlow, now time.Time) bool {
-	if flow.full && now.Sub(flow.confirmed) < c.timers.coverProbeAgain() {
-		return false
+// probeAnswered takes the answer to a probe: the nonce and the size of the
+// largest datagram the other side saw. The caller holds the lock.
+func (c *cover) probeAnswered(flow *coverFlow, answer []byte, now time.Time) {
+	if len(answer) != coverNonce+2 || flow.probed.IsZero() || binary.BigEndian.Uint64(answer) != flow.nonce {
+		return
 	}
-	if flow.probing {
-		if now.Sub(flow.probeSent) < flow.probeGap {
+	top := min(max(int(binary.BigEndian.Uint16(answer[coverNonce:])), coverBase), coverDatagram)
+	if top == coverDatagram {
+		// Even late, after the pair was given up: a full datagram arrived.
+		flow.limit, flow.sure, flow.waiting, flow.low = top, true, false, 0
+		flow.probeGap = c.timers.coverProbeWait()
+		flow.nextProbe = now.Add(c.timers.coverProbeAgain())
+		return
+	}
+	if !flow.waiting {
+		return
+	}
+	// A better answer to the same pair may still follow and undo this.
+	flow.waiting = false
+	if top >= flow.limit {
+		// As narrow as it was: ask again later.
+		flow.low = 0
+		flow.nextProbe = c.backOff(flow)
+		return
+	}
+	if flow.low == 0 || top > flow.lowTop {
+		flow.lowTop = top
+	}
+	flow.low++
+	if flow.sure && flow.low < c.timers.coverNarrowPairs() {
+		flow.nextProbe = flow.probed.Add(c.timers.coverProbeRetry())
+		return
+	}
+	flow.limit, flow.sure, flow.low = flow.lowTop, true, 0
+	flow.nextProbe = c.backOff(flow)
+}
+
+// backOff returns when the next pair may go and doubles the wait after it.
+func (c *cover) backOff(flow *coverFlow) time.Time {
+	next := flow.probed.Add(flow.probeGap)
+	flow.probeGap = min(flow.probeGap*2, c.timers.coverProbeWaitMax())
+	return next
+}
+
+// probeDue decides whether a pair of probes goes out with a packet. The
+// caller asks for a packet too large for the base size, and for any packet
+// once the address has reported less than was thought. An address that only
+// sent a short request is so never sent a large datagram. The caller holds
+// the lock.
+func (c *cover) probeDue(flow *coverFlow, now time.Time) bool {
+	if flow.waiting {
+		if now.Sub(flow.probed) < c.timers.coverProbeWait() {
 			return false
 		}
-		flow.misses++
-		if flow.full && flow.misses >= c.timers.coverProbeMisses() {
-			flow.full = false
-		}
-		if !flow.full {
-			flow.probeGap = min(max(flow.probeGap*2, c.timers.coverProbeWait()), c.timers.coverProbeWaitMax())
-		}
+		// No answer at all: the path is lossy or dead, not narrow.
+		flow.waiting = false
+		flow.nextProbe = c.backOff(flow)
+	}
+	if now.Before(flow.nextProbe) {
+		return false
 	}
 	var nonce [coverNonce]byte
 	rand.Read(nonce[:])
-	flow.probing, flow.nonce, flow.probeSent = true, binary.BigEndian.Uint64(nonce[:]), now
+	flow.nonce, flow.probed, flow.waiting = binary.BigEndian.Uint64(nonce[:]), now, true
 	return true
 }
 
 // outgoing returns the datagrams that carry one mesh packet to dst: a
 // greeting when the flow is new or was idle, then the packet, whole or in
-// two parts, then a probe when one is due.
+// two parts, then a full and a short probe when a pair is due.
 func (c *cover) outgoing(dst netip.AddrPort, inner []byte, now time.Time) (greeting []byte, packets [][]byte) {
 	if len(inner) == 0 {
 		return nil, nil
@@ -323,14 +387,15 @@ func (c *cover) outgoing(dst netip.AddrPort, inner []byte, now time.Time) (greet
 	}
 	large := coverOverhead+len(inner) > coverBase
 	var probe []byte
-	if large && c.probeDue(flow, now) {
+	// A path in doubt is settled without waiting for a large packet.
+	if (large || flow.low > 0) && c.probeDue(flow, now) {
 		// Padding that looks like the ciphertext it stands for.
 		probe = make([]byte, coverDatagram)
 		rand.Read(probe)
 		head := binary.BigEndian.AppendUint64([]byte{coverProbe}, flow.nonce)
-		copy(probe, shortHeader(cid, head))
+		copy(probe, shortHeader(cid, append(head, probe[:2]...)))
 	}
-	split := large && !flow.full
+	split := coverOverhead+len(inner) > flow.limit
 	number := flow.nextPart
 	if split {
 		flow.nextPart++
@@ -349,7 +414,7 @@ func (c *cover) outgoing(dst netip.AddrPort, inner []byte, now time.Time) (greet
 		packets = append(packets, shortHeader(cid, inner))
 	}
 	if probe != nil {
-		packets = append(packets, probe)
+		packets = append(packets, probe, probe[:coverProbeLen])
 	}
 	return greeting, packets
 }

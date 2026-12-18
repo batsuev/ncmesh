@@ -199,14 +199,14 @@ impl Cover {
         256
     }
 
-    /// How long a probe for a full datagram waits for its answer.
+    /// How long a pair of probes waits for any answer.
     pub(crate) const fn probe_wait() -> Duration {
         Duration::from_secs(1)
     }
 
-    /// The longest wait between probes to an address that answers none.
+    /// The longest wait between pairs to an address that answers neither probe.
     pub(crate) const fn probe_wait_max() -> Duration {
-        Duration::from_secs(60)
+        Duration::from_secs(15)
     }
 
     /// How often a path that carries full datagrams is probed again while
@@ -215,9 +215,20 @@ impl Cover {
         Duration::from_secs(5)
     }
 
-    /// Unanswered probes in a row after which packets go in parts again.
-    pub(crate) const fn probe_misses() -> u32 {
+    /// The wait before the next pair when a pair was answered only as short.
+    pub(crate) const fn probe_retry() -> Duration {
+        Duration::from_millis(250)
+    }
+
+    /// Pairs in a row answered only as short that make a path narrow.
+    pub(crate) const fn narrow_pairs() -> u32 {
         2
+    }
+
+    /// How long a large datagram from an address shows that its path to
+    /// here carries them.
+    pub(crate) const fn large_seen() -> Duration {
+        Duration::from_secs(3)
     }
 
     /// How long the first part of a packet waits for the second.

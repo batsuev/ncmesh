@@ -61,12 +61,17 @@ async function openPeer(t, relay, { storage = new MemoryStorage(), channels = []
     };
     // The relay sends a large packet in two parts until its probe is answered.
     const halves = new Map();
+    let largest = 0;
     socket.on('message', (d) => {
       if (!covered(d)) return;
       const inner = d.subarray(SHORT_HEADER.length);
+      largest = Math.max(largest, d.length);
       if (inner[0] === 3) {
-        if (d.length === 1209) {
-          socket.send(Buffer.concat([d.subarray(0, 9), Buffer.from([5]), inner.subarray(1, 9)]));
+        // The answer reports the largest datagram seen.
+        if (d.length >= 20) {
+          const size = Buffer.alloc(2);
+          size.writeUInt16BE(largest);
+          socket.send(Buffer.concat([d.subarray(0, 9), Buffer.from([5]), inner.subarray(1, 9), size]));
         }
       } else if (inner[0] === 1) {
         const [number, index, data] = [inner.readUInt16BE(1), inner[3], inner.subarray(4)];

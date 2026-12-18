@@ -306,7 +306,7 @@ async fn udp_between_two_peers_is_all_quic_shaped() -> anyhow::Result<()> {
     assert!(seen.greetings >= 2, "{seen:?}");
     assert!(seen.covered > 50, "{seen:?}");
     assert_eq!(seen.plain, 0, "{seen:?}");
-    // Once a probe is answered, packets travel whole.
+    // Packets travel whole.
     assert_eq!(seen.dropped, 0, "{seen:?}");
     assert!(seen.full > 50, "{seen:?}");
     Ok(())
@@ -318,10 +318,12 @@ async fn a_path_too_narrow_for_a_full_datagram_still_carries_a_stream() -> anyho
     // the IP and UDP headers.
     for limit in [BASE_DATAGRAM, 1100 - 28] {
         let seen = direct_pair(limit).await?;
-        // Greetings and probes were lost, and every packet went in parts.
+        // Greetings and probes were lost, and what did not fit went in parts.
         assert!(seen.dropped >= 2, "{limit}: {seen:?}");
         assert_eq!(seen.greetings, 0, "{limit}: {seen:?}");
-        assert_eq!(seen.full, 0, "{limit}: {seen:?}");
+        if limit == BASE_DATAGRAM {
+            assert_eq!(seen.full, 0, "{limit}: {seen:?}");
+        }
         assert!(seen.covered > 100, "{limit}: {seen:?}");
         assert_eq!(seen.plain, 0, "{limit}: {seen:?}");
         // Probes back off, so they stay few.

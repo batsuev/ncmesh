@@ -1,0 +1,42 @@
+pub mod checks;
+#[cfg(target_os = "linux")]
+pub mod fault;
+pub mod path;
+#[cfg(target_os = "linux")]
+pub mod proc;
+#[cfg(target_os = "linux")]
+pub mod scenario;
+pub mod settings;
+#[cfg(target_os = "linux")]
+pub mod world;
+
+pub use checks::Checks;
+pub use path::{Event, Path, Transport, parse_line};
+#[cfg(target_os = "linux")]
+pub use proc::{Flow, Node, NodeArgs, Relay, Steps};
+#[cfg(target_os = "linux")]
+pub use scenario::{Pair, Plan, lan_ip, watch_health};
+pub use settings::{
+    DEFAULT_SEND_INTERVAL_MS, DIRECT_RETURN, EXPECT_TIMEOUT, LOSS_MOVE, LOSS_RETURN,
+    RECOVERY_DEFAULT, RECOVERY_FAST, REGION_DELAY_MS, RELAY_DELAY_MS, RELAY_TCP, RELAY_UDP,
+    RESUME_LIMIT, SECOND, SETTLE_WINDOW, STEADY_MIN_RATIO, min_messages,
+};
+#[cfg(target_os = "linux")]
+pub use world::{Kind, PairOpts, Regions, Site, SiteOpts, World, connect_pair, connect_pair_with};
+
+#[cfg(target_os = "linux")]
+pub fn enabled() -> bool {
+    std::env::var("MESH_NETLAB").as_deref() == Ok("1")
+}
+
+#[cfg(target_os = "linux")]
+pub fn init() {
+    if !enabled() {
+        return;
+    }
+    if let Err(err) = patchbay::init_userns() {
+        panic!(
+            "patchbay::init_userns() failed ({err}); ensure unprivileged user namespaces are enabled (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0)"
+        );
+    }
+}

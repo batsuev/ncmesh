@@ -9,6 +9,7 @@ members = [
   "src/bindings/mesh-wasm",
   "src/bindings/python",
   "src/shared/mesh",
+  "src/sim/netlab",
 ]
 
 [workspace.package]

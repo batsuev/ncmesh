@@ -994,6 +994,19 @@ impl PeerRuntime {
         {
             out.push(matched.direct_addr);
         }
+        // A TCP relay sees the peer's TCP port, which no UDP packet reaches.
+        // While one carries the session, take the address the UDP relays
+        // report, or the session never leaves it.
+        if active_relay.is_some_and(|(relay, _)| relay.is_tcp) {
+            for c in self.candidates.iter().filter(|c| !c.relay.is_tcp) {
+                if !c.direct_addr.ip().is_unspecified()
+                    && c.direct_addr.port() != 0
+                    && !out.contains(&c.direct_addr)
+                {
+                    out.push(c.direct_addr);
+                }
+            }
+        }
         if let Some(sd) = self.static_direct
             && !sd.ip().is_unspecified()
             && sd.port() != 0
@@ -4566,6 +4579,45 @@ mod tests {
         );
         assert!(svc.outbound_enrolls.is_empty());
         assert!(svc.peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_on_a_tcp_relay_tries_the_address_a_udp_relay_reports() {
+        let relay: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let key = |is_tcp| RelayEndpointKey {
+            addr: relay,
+            is_tcp,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let public_key = SigningSeed::generate().unwrap().public_key().unwrap();
+        let id = public_key.node_id();
+        cfg.peers.push(PeerConfig {
+            public_key,
+            name: None,
+            direct_addr: None,
+        });
+        let (_, _, svc) = MeshService::prepare(cfg).await.unwrap();
+        let mut peer = svc.peers.into_iter().find(|p| p.peer_id == id).unwrap();
+        // The TCP relay saw the peer's TCP port, the UDP relay its UDP port.
+        let tcp_port: SocketAddr = "203.0.113.4:50216".parse().unwrap();
+        let udp_port: SocketAddr = "203.0.113.4:38674".parse().unwrap();
+        let (tcp_cid, udp_cid) = (CircuitId([1; 16]), CircuitId([2; 16]));
+        peer.upsert_candidate(key(true), tcp_cid, tcp_port, 0);
+        assert_eq!(
+            peer.direct_upgrade_targets(Some((key(true), tcp_cid))),
+            [tcp_port]
+        );
+        peer.upsert_candidate(key(false), udp_cid, udp_port, 0);
+        assert_eq!(
+            peer.direct_upgrade_targets(Some((key(true), tcp_cid))),
+            [tcp_port, udp_port]
+        );
+        // On a UDP relay only that relay's report counts, as before.
+        assert_eq!(
+            peer.direct_upgrade_targets(Some((key(false), udp_cid))),
+            [udp_port]
+        );
     }
 
     #[tokio::test]

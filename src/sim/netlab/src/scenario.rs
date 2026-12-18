@@ -125,7 +125,17 @@ impl Plan {
         })
     }
 
-    pub async fn connect(self, opts: PairOpts) -> Result<Pair> {
+    pub async fn connect(self, mut opts: PairOpts) -> Result<Pair> {
+        if !self.site_a.udp_blocked && opts.tcp_relays_a.is_none() {
+            opts.tcp_relays_a = Some(Vec::new());
+        }
+        if !self.site_b.udp_blocked && opts.tcp_relays_b.is_none() {
+            opts.tcp_relays_b = Some(Vec::new());
+        }
+        self.connect_offering_tcp_relay(opts).await
+    }
+
+    pub async fn connect_offering_tcp_relay(self, opts: PairOpts) -> Result<Pair> {
         let ip_a = lan_ip(&self.site_a, &self.dev_a)?;
         let ip_b = lan_ip(&self.site_b, &self.dev_b)?;
         let msg_a = opts

@@ -20,6 +20,7 @@ enum Who {
     Dialer,
     Listener,
     Both,
+    Each,
 }
 
 struct Case {
@@ -221,45 +222,56 @@ async fn restart_case(case: Case) -> Result<()> {
     if case.relay_down {
         world.relay.kill();
     }
-    let restart_a = case.who != Who::Dialer;
-    let restart_b = case.who != Who::Listener;
-    let public_a = a.shareable_uri()?;
-    let public_b = b.shareable_uri()?;
-    if restart_a {
-        a = stop_and_restart(a, &case, &mut checks, &public_b).await?;
-    }
-    if restart_b {
-        b = stop_and_restart(b, &case, &mut checks, &public_a).await?;
-    }
-    let since = if restart_a {
-        a.started_at()
-    } else {
-        b.started_at()
+    let rounds: &[(bool, bool)] = match case.who {
+        Who::Dialer => &[(false, true)],
+        Who::Listener => &[(true, false)],
+        Who::Both => &[(true, true)],
+        Who::Each => &[(false, true), (true, false)],
     };
     let relays: [&Relay; 1] = [&world.relay];
     let watched_relays: &[&Relay] = if case.relay_down { &[] } else { &relays };
-    check_resumed(
-        &mut checks,
-        case.label,
-        [
-            Side {
-                node: &a,
-                peer_ip: ip_b,
-                hears: "from-b",
-                restarted: restart_a,
-            },
-            Side {
-                node: &b,
-                peer_ip: ip_a,
-                hears: "from-a",
-                restarted: restart_b,
-            },
-        ],
-        watched_relays,
-        since,
-        case.want,
-    )
-    .await;
+    for &(restart_a, restart_b) in rounds {
+        let what = match (restart_a, restart_b) {
+            (true, true) => format!("{}, both restarted", case.label),
+            (true, false) => format!("{}, listener restarted", case.label),
+            _ => format!("{}, dialer restarted", case.label),
+        };
+        let public_a = a.shareable_uri()?;
+        let public_b = b.shareable_uri()?;
+        if restart_a {
+            a = stop_and_restart(a, &case, &mut checks, &public_b).await?;
+        }
+        if restart_b {
+            b = stop_and_restart(b, &case, &mut checks, &public_a).await?;
+        }
+        let since = if restart_a {
+            a.started_at()
+        } else {
+            b.started_at()
+        };
+        check_resumed(
+            &mut checks,
+            &what,
+            [
+                Side {
+                    node: &a,
+                    peer_ip: ip_b,
+                    hears: "from-b",
+                    restarted: restart_a,
+                },
+                Side {
+                    node: &b,
+                    peer_ip: ip_a,
+                    hears: "from-a",
+                    restarted: restart_b,
+                },
+            ],
+            watched_relays,
+            since,
+            case.want,
+        )
+        .await;
+    }
     finish(checks, &world, &a, &b).await
 }
 
@@ -269,7 +281,6 @@ async fn finish(mut checks: Checks, world: &World, a: &Node, b: &Node) -> Result
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: reconnecting after a peer restart takes longer than 10 s"]
 async fn restart_dialer_reconnects() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -285,7 +296,6 @@ async fn restart_dialer_reconnects() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: reconnecting after a peer restart takes longer than 10 s"]
 async fn restart_listener_reconnects() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -301,7 +311,6 @@ async fn restart_listener_reconnects() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: reconnecting after a peer restart takes longer than 10 s"]
 async fn restart_both_reconnects() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -317,7 +326,6 @@ async fn restart_both_reconnects() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: reconnecting after a peer restart takes longer than 10 s"]
 async fn restart_relayed_dialer_reconnects() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -352,7 +360,6 @@ async fn restart_dialer_with_relay_down_uses_known_address() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: reconnecting after a peer restart takes longer than 10 s"]
 async fn graceful_restart_reconnects() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -371,7 +378,6 @@ async fn graceful_restart_reconnects() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: reconnecting after a peer restart takes longer than 10 s"]
 async fn restart_of_contact_paired_node_reconnects() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -390,7 +396,6 @@ async fn restart_of_contact_paired_node_reconnects() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: reconnecting after a peer restart takes longer than 10 s"]
 async fn restart_with_public_address_reconnects_from_stored_keys() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -409,17 +414,16 @@ async fn restart_with_public_address_reconnects_from_stored_keys() -> Result<()>
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: reconnecting after a peer restart takes longer than 10 s"]
-async fn restart_tcp_relayed_dialer_reconnects() -> Result<()> {
+async fn restart_tcp_relayed_each_side_reconnects() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
     }
     restart_case(Case::new(
-        "restart_tcp_relayed_dialer_reconnects",
+        "restart_tcp_relayed_each_side_reconnects",
         Kind::UdpBlocked,
         Kind::UdpBlocked,
         Path::RelayTcp,
-        Who::Dialer,
+        Who::Each,
     ))
     .await
 }

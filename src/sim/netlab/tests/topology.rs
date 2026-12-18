@@ -86,7 +86,6 @@ async fn cross_region_pair_direct() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a session that lands on the TCP relay does not leave it"]
 async fn cross_region_pair_relayed() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -251,7 +250,6 @@ async fn region_reroute_keeps_session() -> Result<()> {
 const MESH_SIZE: usize = 8;
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: sessions land on the TCP relay and paths flap in a full mesh"]
 async fn full_mesh_of_eight_nodes() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -259,7 +257,6 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
     let world = World::new("full_mesh_of_eight_nodes").await?;
     let backup = world.add_relay("backup", None, &[]).await?;
     let relays = vec![world.relay.udp(), backup.udp()];
-    let tcp_relays = vec![world.relay.tcp(), backup.tcp()];
     let mut nodes: Vec<Node> = Vec::new();
     let mut uris: Vec<String> = Vec::new();
     for index in 0..MESH_SIZE {
@@ -273,7 +270,6 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
             NodeArgs {
                 name: name.clone(),
                 relays: relays.clone(),
-                tcp_relays: tcp_relays.clone(),
                 connect: uris.first().cloned(),
                 print_address: true,
                 message: format!("from-{name}"),
@@ -426,12 +422,9 @@ async fn v6_plan(label: &str, preset_a: RouterPreset, preset_b: RouterPreset) ->
 
 fn v6_relays(world: &World, opts: PairOpts) -> Result<PairOpts> {
     let udp = vec![world.relay.udp_v6()?];
-    let tcp = vec![world.relay.tcp_v6()?];
     Ok(PairOpts {
         relays_a: Some(udp.clone()),
-        tcp_relays_a: Some(tcp.clone()),
         relays_b: Some(udp),
-        tcp_relays_b: Some(tcp),
         ..opts
     })
 }

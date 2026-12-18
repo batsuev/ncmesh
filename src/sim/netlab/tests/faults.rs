@@ -17,6 +17,7 @@ use patchbay::{IfaceConfig, LinkCondition, LinkDirection};
 
 const SLOW_RELAY_MS: u32 = 100;
 const SMALL_RELAY_DELAY_MS: u32 = 2;
+const ONE_WAY_DELAY_MS: u32 = 600;
 const HEAVY_LOSS_PCT: u8 = 30;
 
 #[ctor::ctor(unsafe)]
@@ -271,7 +272,6 @@ async fn roam(label: &str, opts: PairOpts, recovery: Duration) -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a session that lands on the TCP relay does not leave it"]
 async fn roam_to_other_network() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -293,7 +293,6 @@ async fn roam_fast_keepalive() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a session that lands on the TCP relay does not leave it"]
 async fn roam_between_two_interfaces() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -686,12 +685,17 @@ async fn tcp_relay_failover() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a session that lands on the TCP relay does not leave it"]
 async fn udp_block_then_unblock_mid_session() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
     }
-    let (pair, mut checks) = direct_pair("udp_block_then_unblock_mid_session", fast()).await?;
+    let pair = Plan::new("udp_block_then_unblock_mid_session", Kind::Easy, Kind::Easy)
+        .await?
+        .connect_offering_tcp_relay(fast())
+        .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
     install_udp_block(&pair.site_b.router).await?;
     let blocked = Instant::now();
     let limit = RECOVERY_FAST * 2;
@@ -731,6 +735,45 @@ async fn udp_block_then_unblock_mid_session() -> Result<()> {
     pair.hold_from(&mut checks, "after UDP is allowed again", SETTLE_WINDOW)
         .await;
     pair.check_sessions(&mut checks, "session survives a UDP block");
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn session_started_on_tcp_relay_reaches_direct() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let plan = Plan::new(
+        "session_started_on_tcp_relay_reaches_direct",
+        Kind::Easy,
+        Kind::Easy,
+    )
+    .await?;
+    install_udp_block(&plan.site_a.router).await?;
+    install_udp_block(&plan.site_b.router).await?;
+    let pair = plan.connect_offering_tcp_relay(fast()).await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::RelayTcp, Path::RelayTcp)
+        .await?;
+    remove_udp_block(&pair.site_a.router).await?;
+    remove_udp_block(&pair.site_b.router).await?;
+    let unblocked = Instant::now();
+    checks.check(
+        "both sides reach direct once UDP is allowed",
+        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+    );
+    pair.observe_since(
+        &mut checks,
+        "while leaving the TCP relay",
+        unblocked,
+        SECOND,
+        0.9,
+        SECOND,
+    )
+    .await;
+    pair.hold_from(&mut checks, "after UDP is allowed", SETTLE_WINDOW)
+        .await;
+    pair.check_sessions(&mut checks, "session survives leaving the TCP relay");
     pair.finish(checks).await
 }
 
@@ -827,7 +870,6 @@ async fn nat_rebinding_behind_two_nats_keeps_session() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a relayed session does not survive an address change"]
 async fn nat_rebinding_keeps_relayed_session() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -961,7 +1003,6 @@ async fn address_renewal(label: &str, plan: Plan, want: Path) -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a relayed session does not survive an address change"]
 async fn address_renewal_behind_nat_keeps_session() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -1014,9 +1055,7 @@ async fn slow_relay_pair(label: &str, link: LinkCondition) -> Result<(Pair, Rela
     let pair = plan
         .connect(PairOpts {
             relays_a: Some(vec![slow.udp()]),
-            tcp_relays_a: Some(vec![slow.tcp()]),
             relays_b: Some(vec![slow.udp()]),
-            tcp_relays_b: Some(vec![slow.tcp()]),
             ..Default::default()
         })
         .await?;
@@ -1024,7 +1063,6 @@ async fn slow_relay_pair(label: &str, link: LinkCondition) -> Result<(Pair, Rela
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a session that lands on the TCP relay does not leave it"]
 async fn direct_upgrade_over_slow_reordering_links() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -1041,7 +1079,43 @@ async fn direct_upgrade_over_slow_reordering_links() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
+async fn direct_upgrade_holds_when_one_direction_is_slow() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let label = "direct_upgrade_holds_when_one_direction_is_slow";
+    let plan = Plan::new(label, Kind::Easy, Kind::Easy).await?;
+    plan.dev_a
+        .default_iface()
+        .ok_or_else(|| anyhow!("peer-a has no default iface"))?
+        .set_condition(
+            LinkCondition::new().latency_ms(ONE_WAY_DELAY_MS),
+            LinkDirection::Egress,
+        )
+        .await?;
+    let slow = plan
+        .world
+        .add_relay(
+            "slow",
+            Some(LinkCondition::new().latency_ms(SLOW_RELAY_MS)),
+            &[],
+        )
+        .await?;
+    let pair = plan
+        .connect(PairOpts {
+            relays_a: Some(vec![slow.udp()]),
+            relays_b: Some(vec![slow.udp()]),
+            ..Default::default()
+        })
+        .await?;
+    let mut checks = Checks::new();
+    pair.check_held(&mut checks, Path::Direct, Path::Direct)
+        .await;
+    checks.check("slow relay", slow.check_health().await);
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn light_loss_stays_direct() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -1088,7 +1162,6 @@ async fn light_loss_stays_direct() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: path choice under heavy loss is not stable"]
 async fn heavy_loss_on_direct_moves_to_relay_and_back() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());

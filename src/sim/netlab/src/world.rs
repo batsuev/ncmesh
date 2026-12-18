@@ -210,6 +210,7 @@ impl World {
         Ok(Site {
             router,
             outer: None,
+            udp_blocked: false,
         })
     }
 
@@ -293,7 +294,11 @@ impl World {
                 crate::fault::install_pmtu_blackhole(outer).await?;
             }
         }
-        Ok(Site { router, outer })
+        Ok(Site {
+            router,
+            outer,
+            udp_blocked: kind == Kind::UdpBlocked,
+        })
     }
 
     fn plain_site(&self, builder: RouterBuilder, kind: Kind) -> Result<RouterBuilder> {
@@ -337,6 +342,7 @@ impl World {
         Ok(Site {
             router,
             outer: None,
+            udp_blocked: false,
         })
     }
 
@@ -396,6 +402,7 @@ pub struct SiteOpts {
 pub struct Site {
     pub router: Router,
     pub outer: Option<Router>,
+    pub udp_blocked: bool,
 }
 
 impl Site {

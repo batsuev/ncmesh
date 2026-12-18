@@ -511,7 +511,6 @@ async fn large_messages_pmtu_blackhole_1280() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: datagrams are not sized to a reported MTU below 1200 B"]
 async fn large_messages_reported_mtu_1100() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -556,6 +555,26 @@ async fn steady_traffic_has_no_gaps() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "quarantined: with both relays offered a session can start on the TCP relay and stay there"]
+async fn both_relays_offered_pair_goes_direct() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let pair = Plan::new(
+        "both_relays_offered_pair_goes_direct",
+        Kind::Easy,
+        Kind::Easy,
+    )
+    .await?
+    .connect_offering_tcp_relay(PairOpts::default())
+    .await?;
+    let mut checks = Checks::new();
+    pair.check_held(&mut checks, Path::Direct, Path::Direct)
+        .await;
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn simultaneous_dial_makes_one_session() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -596,7 +615,6 @@ impl Trio {
         let args = |name: &str, connect: Option<String>| NodeArgs {
             name: name.to_string(),
             relays: vec![world.relay.udp()],
-            tcp_relays: vec![world.relay.tcp()],
             print_address: connect.is_none(),
             connect,
             message: format!("from-{name}"),

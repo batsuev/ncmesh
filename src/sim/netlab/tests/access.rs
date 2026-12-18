@@ -52,7 +52,6 @@ async fn third_node(label: &str, attempt: Attempt) -> Result<()> {
         NodeArgs {
             name: "peer-c".to_string(),
             relays: vec![pair.world.relay.udp()],
-            tcp_relays: vec![pair.world.relay.tcp()],
             connect: Some(uri),
             message: "from-c".to_string(),
             ..Default::default()

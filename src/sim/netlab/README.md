@@ -31,27 +31,48 @@ src/sim/netlab/run.sh --test grid
 
 Override the binaries under test with `MESH_NODE_BIN` and `MESH_RELAY_BIN` if needed (by default they are located next to the release target directory; build them with `cargo build --release --locked -p mesh-node -p mesh-relay`).
 
-## Quarantined Tests
+## Which Relays A Node Is Given
 
-A test that fails for a known reason in `mesh` carries `#[ignore = "quarantined: <reason>"]`. It keeps its full assertions and is left out of the default run, so the default run only fails on something new. Run the quarantined tests with `-- --ignored`:
+A node on a network that blocks UDP is given the UDP and the TCP relay. Every other node is given the UDP relay only, so it cannot start on the TCP relay by chance. This is deliberate: `mesh` does not move a session off the TCP relay once UDP works, and whether a session starts there is a race between two connections, so leaving it to chance made unrelated tests fail at random.
+
+The consequence is that the check "used the TCP relay although its network does not block UDP" cannot fire in those tests. The behaviour is covered by tests that offer both relays on purpose, through `Plan::connect_offering_tcp_relay`:
+
+| Test | Covers |
+|---|---|
+| `session_started_on_tcp_relay_reaches_direct` | UDP is blocked for both sides until the session is up on the TCP relay, then allowed; the pair must reach direct |
+| `udp_block_then_unblock_mid_session` | the same after a direct session was pushed onto the TCP relay |
+| `both_relays_offered_pair_goes_direct` | both relays offered on an open network, as a deployment would; quarantined because the race decides the result |
+
+One gap remains. A node behind a UDP-blocking network prints an address that names its TCP relay, so a peer that dials that address learns the TCP relay even though it was not given one. In a pair with one such listener the dialer can still land on the TCP relay.
+
+## Known Failures And Quarantine
+
+A test that fails on every run for a known reason in `mesh` stays in the default run and keeps failing until the reason is fixed:
+
+| Reason | Tests |
+|---|---|
+| a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct`, `udp_block_then_unblock_mid_session` |
+| a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow` |
+| reconnecting after a peer restart takes longer than 10 s | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_both_reconnects`, `restart_relayed_dialer_reconnects`, `graceful_restart_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects` |
+| a relayed session does not survive an address change | `nat_rebinding_keeps_relayed_session`, `address_renewal_behind_nat_keeps_session` |
+| path choice under loss is not stable | `heavy_loss_on_direct_moves_to_relay_and_back`, `light_loss_stays_direct` |
+| datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100` |
+| sessions land on the TCP relay and paths flap in a full mesh | `full_mesh_of_eight_nodes` |
+
+A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
 
 ```bash
 src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 ```
 
-Remove the attribute when the reason is fixed; a quarantined test that passes is the signal.
-
 | Reason | Tests |
 |---|---|
-| a session that lands on the TCP relay does not leave it | `direct_upgrade_over_slow_reordering_links`, `udp_block_then_unblock_mid_session`, `roam_to_other_network`, `roam_between_two_interfaces`, `cross_region_pair_relayed` |
-| a late packet on the old path pulls the session back | `relay_rtt_migration`, `light_loss_stays_direct`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct` |
-| both of the above in a full mesh | `full_mesh_of_eight_nodes` |
-| reconnecting after a peer restart takes longer than 10 s | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_both_reconnects`, `restart_relayed_dialer_reconnects`, `restart_dialer_with_relay_down_uses_known_address`, `graceful_restart_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_dialer_reconnects` |
-| a relayed session does not survive an address change | `nat_rebinding_keeps_relayed_session`, `address_renewal_behind_nat_keeps_session` |
-| intermittent, a relay change for a 4 ms difference, cause not traced | `relay_ignores_a_small_rtt_difference`, `tcp_relay_ignores_a_small_rtt_difference` |
-| intermittent, a failed first hole punch is retried only after 30 s | `nat_rebinding_behind_two_nats_keeps_session` |
-| path choice under heavy loss is not stable | `heavy_loss_on_direct_moves_to_relay_and_back` |
-| datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100`, `large_messages_pmtu_blackhole_1100` |
+| with both relays offered a session can start on the TCP relay and stay there | `both_relays_offered_pair_goes_direct` |
+| a late packet on the old path pulls the session back | `relay_rtt_migration`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct` |
+| reconnecting after a peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_with_relay_down_uses_known_address` |
+| a relay change for a 4 ms difference, cause not traced | `relay_ignores_a_small_rtt_difference`, `tcp_relay_ignores_a_small_rtt_difference` |
+| a failed first hole punch is retried only after 30 s | `nat_rebinding_behind_two_nats_keeps_session` |
+| datagrams are not sized to an unreported MTU below 1200 B | `large_messages_pmtu_blackhole_1100` |
 | an address-filtering NAT and a symmetric NAT stay on the relay | `nat_grid_quarantined_pairs` (`easy-af` with `hard` or `cgnat-hard`, both directions) |
 
 ## Continuous Integration
@@ -169,6 +190,7 @@ Where a test replaces a phase of the six-phase lab in `src/sim/run_sim.sh`, the 
 | `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU (`#[ignore]`; run with `-- --ignored`). Mesh sends datagrams of up to 1200 bytes and does not probe the path, so this states the wanted behaviour rather than the current one |
 | `steady_traffic_has_no_gaps` | 40 s of undisturbed traffic, both directions |
 | `simultaneous_dial_makes_one_session` | both nodes are provisioned with each other's contact files (`--peer`) and dial each other simultaneously, ending with one session |
+| `both_relays_offered_pair_goes_direct` | an ordinary pair given the UDP and the TCP relay, as a deployment would be, goes direct and never uses the TCP relay (quarantined) |
 | `three_nodes_through_one_listener` | one listener, one direct and one relayed dialer; the listener's path to each named peer is checked for the expected tier, downgrades and churn |
 | `losing_one_peer_does_not_disturb_the_other` | one dialer is killed; the other dialer and the listener's path to it keep their path, session and traffic |
 
@@ -197,11 +219,13 @@ Pairs are made with the listener's permanent private address (`--print-address`,
 | `rate_capped_link_carries_traffic_below_the_cap` | 256 kbit/s of traffic over links capped at 1 Mbit/s |
 | `saturated_link_keeps_the_session` | 400 kbit/s of single-datagram messages offered over links capped at 128 kbit/s; only session survival and some delivery are required, the rest is printed |
 | `udp_block_then_unblock_mid_session` | all UDP blocked for one side mid-session (falls back to the TCP relay), then allowed again (returns to direct) |
+| `session_started_on_tcp_relay_reaches_direct` | all UDP blocked for both sides until the session is up on the TCP relay, then allowed; the pair must reach direct |
 | `one_way_udp_blackhole_falls_back` | one side stops hearing the other on the direct path while the reverse direction still works |
 | `nat_rebinding_keeps_session` | a symmetric NAT forgets its mappings while the interface stays up; the peer has a public address |
 | `nat_rebinding_behind_two_nats_keeps_session` | the same with the peer behind its own NAT |
 | `nat_rebinding_keeps_relayed_session` | the same on a relay-only pair |
 | `direct_upgrade_over_slow_reordering_links` | direct path over 60 ms links with jitter, 5% reordering and 2% duplication, with a relay about 200 ms slower per round trip |
+| `direct_upgrade_holds_when_one_direction_is_slow` | one peer sends over a 600 ms link and the relay is slower still, so direct is the better path; whichever side upgrades first, the other keeps sending through the relay for at least 600 ms, and the pair must still hold direct |
 | `light_loss_stays_direct` | 3% loss each way on both peers' own links, which the relay path shares, with a relay about 240 ms slower per round trip; the pair must not leave direct |
 | `heavy_loss_on_direct_moves_to_relay_and_back` | 30% loss on the direct path only; both ends move to the UDP relay within `LOSS_MOVE`, hold it, and return to direct within `LOSS_RETURN` after the loss ends |
 | `lossy_relay_carries_traffic` | 10% loss both ways on the relay link, delivery measured (sim phase 5) |
@@ -232,7 +256,7 @@ IPv6 tests start nodes with `--listen [::]:0` and the relay on `[::]`.
 |---|---|
 | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_both_reconnects` | a killed node restarts with its state and the pair reconnects |
 | `restart_relayed_dialer_reconnects` | the same on a relay-only pair |
-| `restart_tcp_relayed_dialer_reconnects` | the same on a pair that can only use the TCP relay |
+| `restart_tcp_relayed_each_side_reconnects` | a pair that can only use the TCP relay; the dialer is restarted, then the listener, and both rounds are checked, because only one of the two sides may start a handshake |
 | `restart_dialer_with_relay_down_uses_known_address` | restart while the relay is down, peer has a public address |
 | `graceful_restart_reconnects` | `SIGTERM`, then restart |
 | `restart_of_contact_paired_node_reconnects` | a node paired through contact files restarts and reconnects |

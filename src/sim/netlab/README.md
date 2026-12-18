@@ -53,7 +53,7 @@ A test that fails on every run for a known reason in `mesh` stays in the default
 |---|---|
 | a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct`, `udp_block_then_unblock_mid_session` |
 | reconnecting after a peer restart takes longer than 10 s | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_both_reconnects`, `restart_relayed_dialer_reconnects`, `graceful_restart_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects` |
-| path choice under loss is not stable | `heavy_loss_on_direct_moves_to_relay_and_back`, `light_loss_stays_direct` |
+| the rekey 120 s into a session is reported as a new connection; the return to direct after 30% loss can take that long | `heavy_loss_on_direct_moves_to_relay_and_back` |
 | sessions land on the TCP relay and paths flap in a full mesh | `full_mesh_of_eight_nodes` |
 
 A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:

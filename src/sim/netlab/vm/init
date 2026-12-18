@@ -1,0 +1,41 @@
+#!/bin/busybox sh
+/bin/busybox mount -t devtmpfs dev /dev
+exec </dev/null >/dev/ttyS1 2>&1
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+arg() { sed -n "s/.*mesh\.$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+for port in ttyS0 ttyS1 ttyS2; do stty -F "/dev/$port" raw -echo; done
+ip link set lo up
+addr=$(arg addr)
+if [ -n "$addr" ]; then
+  ip link set eth0 up
+  ip addr add "$addr" dev eth0
+  ip route add default via "$(arg gw)"
+fi
+mkdir -p /state /tmp
+if [ -b /dev/vda ]; then
+  mount -t ext4 /dev/vda /state || echo "Error: the state disk did not mount"
+fi
+if [ "$(arg mode)" = run ]; then
+  tr -d '\000' < /dev/vdb > /args
+  set --
+  while IFS= read -r line; do set -- "$@" "$line"; done < /args
+  (
+    RUST_LOG=info /bin/mesh-node "$@" >/dev/ttyS0 2>/dev/ttyS1 &
+    echo $! > /node.pid
+    wait $!
+    echo "mesh-node exited with status $?"
+    sync
+    poweroff -f
+  ) &
+fi
+exec 3<>/dev/ttyS2
+echo READY >&3
+while IFS= read -r line <&3; do
+  out=$(sh -c "$line" 2>&1)
+  rc=$?
+  [ -n "$out" ] && printf '%s\n' "$out" >&3
+  printf 'OK %s\n' "$rc" >&3
+done

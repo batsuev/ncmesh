@@ -217,6 +217,15 @@ jobs:
             suites: lifecycle topology
             threads: 1
             quarantine: false
+          - name: storage
+            suites: storage
+            threads: 1
+            quarantine: false
+          - name: vm
+            suites: vm_selftest machine
+            threads: 1
+            quarantine: false
+            vm: true
           - name: lab self-tests
             suites: mesh_netlab smoke harness unrecognised simulator access
             threads: 1
@@ -246,13 +255,24 @@ jobs:
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
+      - name: Prepare the guest image
+        if: ${{ matrix.vm }}
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static cpio e2fsprogs
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          tar -xf netlab-bin.tar
+          src/sim/netlab/ci.sh vm-image netlab-bin
+
       - name: Run ${{ matrix.name }}
         env:
           SUITES: ${{ matrix.suites }}
           NETLAB_THREADS: ${{ matrix.threads }}
+          MESH_NETLAB_VM: ${{ matrix.vm && '1' || '' }}
           IS_QUARANTINE: ${{ matrix.quarantine }}
         run: |
-          tar -xf netlab-bin.tar
+          [ -d netlab-bin ] || tar -xf netlab-bin.tar
           set -o pipefail
           EXTRA_ARGS=()
           if [[ "${IS_QUARANTINE}" == "false" ]]; then

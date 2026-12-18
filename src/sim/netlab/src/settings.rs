@@ -2,6 +2,27 @@ use std::time::Duration;
 
 pub const RELAY_UDP: u16 = 47620;
 pub const RELAY_TCP: u16 = 443;
+/// Production default UDP port (shared with TCP 443, exposed to QUIC-only-443 DPI).
+pub const RELAY_UDP_443: u16 = 443;
+/// Alternate non-443 TCP relay port for port-diversity fallback tests.
+pub const RELAY_TCP_ALT: u16 = 8443;
+
+/// Bounded capacity of the stateful DPI flow table per border router.
+pub const DPI_MAX_FLOWS: usize = 4096;
+/// Bounded capacity of the DPI address-pair penalty table (`udp_penalty`).
+pub const DPI_MAX_PENALTIES: usize = 1024;
+/// Maximum client TCP stream bytes reassembled per flow for TLS ClientHello inspection.
+pub const DPI_TCP_REASSEMBLY_CAP: usize = 8192;
+/// Maximum QUIC CRYPTO frame bytes reassembled per Initial packet for TLS ClientHello inspection.
+pub const DPI_QUIC_CRYPTO_CAP: usize = 4096;
+/// Idle flow eviction TTL inside the stateful DPI engine.
+pub const DPI_FLOW_IDLE_TTL: Duration = Duration::from_secs(180);
+/// Default NFQUEUE queue number used by the border DPI thread.
+pub const DPI_NFQUEUE_NUM: u16 = 5;
+/// Polling sleep when the non-blocking NFQUEUE socket returns `WouldBlock`.
+pub const DPI_QUEUE_POLL_SLEEP: Duration = Duration::from_millis(1);
+/// Short connect deadline for expected-failure filtering acceptance tests.
+pub const DPI_CONNECT_FAIL_LIMIT: Duration = Duration::from_secs(15);
 
 pub const EXPECT_TIMEOUT: Duration = Duration::from_secs(45);
 pub const SETTLE_WINDOW: Duration = Duration::from_secs(10);

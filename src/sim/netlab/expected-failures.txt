@@ -23,3 +23,18 @@ lifecycle:restart_dialer_with_relay_down_uses_known_address
 
 # Datagrams are not sized to a reported MTU below 1200 B
 connectivity:large_messages_reported_mtu_1100
+
+# Plaintext TCP relay on port 443 is dropped by a stateful TLS ClientHello filter
+filtering:tcp_relay_on_443_under_non_tls_rule
+
+# Per-flow 16 KB TCP reply budget freezes the relay socket without flow rotation or fast recovery
+filtering:tcp_relay_survives_16kb_flow_budget_without_stalls
+
+# After failing over from a 16 KB budgeted TCP relay to a slower clean relay, a fresh TCP reconnect pulls the session back onto the budgeted relay
+filtering:tcp_relay_under_16kb_budget_moves_to_clean_relay
+
+# A single UDP socket does not rebind its source port when a per-flow packet budget freezes the 5-tuple
+filtering:udp_flow_budget_recovers_by_rebinding
+
+# Continuous UDP probes refresh a sliding per-IP UDP penalty and keep TCP 443 on the same relay IP blocked
+filtering:udp_penalty_on_single_relay_recovers_after_udp_backoff

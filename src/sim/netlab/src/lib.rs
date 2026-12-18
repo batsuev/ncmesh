@@ -1,4 +1,5 @@
 pub mod checks;
+pub mod dpi;
 #[cfg(target_os = "linux")]
 pub mod fault;
 pub mod path;
@@ -17,10 +18,11 @@ pub use proc::{Flow, Node, NodeArgs, Relay, Steps};
 #[cfg(target_os = "linux")]
 pub use scenario::{Pair, Plan, lan_ip, watch_health};
 pub use settings::{
-    DEFAULT_SEND_INTERVAL_MS, DIRECT_RETURN, DIRECT_RETURN_TWO_RELAYS, EXPECT_TIMEOUT, LOSS_MOVE,
-    LOSS_RETURN, LOSSY_HANDSHAKE_LIMIT, POLL_INTERVAL, RECOVERY_DEFAULT, RECOVERY_FAST,
-    REGION_DELAY_MS, RELAY_DELAY_MS, RELAY_TCP, RELAY_UDP, RESUME_LIMIT, SECOND, SETTLE_WINDOW,
-    STALE_LOSS_SOAK, STEADY_MIN_RATIO, min_messages,
+    DEFAULT_SEND_INTERVAL_MS, DIRECT_RETURN, DIRECT_RETURN_TWO_RELAYS, DPI_CONNECT_FAIL_LIMIT,
+    EXPECT_TIMEOUT, LOSS_MOVE, LOSS_RETURN, LOSSY_HANDSHAKE_LIMIT, POLL_INTERVAL, RECOVERY_DEFAULT,
+    RECOVERY_FAST, REGION_DELAY_MS, RELAY_DELAY_MS, RELAY_TCP, RELAY_TCP_ALT, RELAY_UDP,
+    RELAY_UDP_443, RESUME_LIMIT, SECOND, SETTLE_WINDOW, STALE_LOSS_SOAK, STEADY_MIN_RATIO,
+    min_messages,
 };
 #[cfg(target_os = "linux")]
 pub use world::{Kind, PairOpts, Regions, Site, SiteOpts, World, connect_pair, connect_pair_with};

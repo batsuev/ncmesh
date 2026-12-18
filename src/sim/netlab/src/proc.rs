@@ -378,6 +378,8 @@ async fn drain_output(state: &Arc<Mutex<ProcState>>) {
 
 pub struct Relay {
     pub dev: Device,
+    udp_port: u16,
+    tcp_port: u16,
     child: OwnedChild,
     state: Arc<Mutex<ProcState>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -398,14 +400,24 @@ impl Relay {
     }
 
     pub(crate) async fn start_on(dev: Device, v6: bool, extra_args: &[&str]) -> Result<Self> {
+        Self::start_with_ports(dev, v6, RELAY_UDP, RELAY_TCP, extra_args).await
+    }
+
+    pub(crate) async fn start_with_ports(
+        dev: Device,
+        v6: bool,
+        udp_port: u16,
+        tcp_port: u16,
+        extra_args: &[&str],
+    ) -> Result<Self> {
         let any = if v6 { "[::]" } else { "0.0.0.0" };
         let bin = find_binary("MESH_RELAY_BIN", "mesh-relay")?;
         let mut cmd = Command::new(&bin);
         cmd.env("RUST_LOG", "info")
             .arg("--listen")
-            .arg(format!("{any}:{RELAY_UDP}"))
+            .arg(format!("{any}:{udp_port}"))
             .arg("--tcp-listen")
-            .arg(format!("{any}:{RELAY_TCP}"))
+            .arg(format!("{any}:{tcp_port}"))
             .arg("--stats-interval-secs")
             .arg("0")
             .args(extra_args)
@@ -419,6 +431,8 @@ impl Relay {
         let owned = OwnedChild::new(child)?;
         let relay = Self {
             dev,
+            udp_port,
+            tcp_port,
             child: owned,
             state,
             tasks,
@@ -467,7 +481,7 @@ impl Relay {
             .dev
             .ip6()
             .ok_or_else(|| anyhow!("relay device has no IPv6 address"))?;
-        Ok(SocketAddr::new(IpAddr::V6(ip), RELAY_UDP))
+        Ok(SocketAddr::new(IpAddr::V6(ip), self.udp_port))
     }
 
     pub fn tcp_v6(&self) -> Result<SocketAddr> {
@@ -475,20 +489,20 @@ impl Relay {
             .dev
             .ip6()
             .ok_or_else(|| anyhow!("relay device has no IPv6 address"))?;
-        Ok(SocketAddr::new(IpAddr::V6(ip), RELAY_TCP))
+        Ok(SocketAddr::new(IpAddr::V6(ip), self.tcp_port))
     }
 
     pub fn udp(&self) -> SocketAddr {
         SocketAddr::new(
             IpAddr::V4(self.dev.ip().expect("relay device has no IPv4 address")),
-            RELAY_UDP,
+            self.udp_port,
         )
     }
 
     pub fn tcp(&self) -> SocketAddr {
         SocketAddr::new(
             IpAddr::V4(self.dev.ip().expect("relay device has no IPv4 address")),
-            RELAY_TCP,
+            self.tcp_port,
         )
     }
 

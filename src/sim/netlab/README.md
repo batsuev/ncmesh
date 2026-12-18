@@ -41,7 +41,7 @@ The consequence is that the check "used the TCP relay although its network does 
 |---|---|
 | `session_started_on_tcp_relay_reaches_direct` | UDP is blocked for both sides until the session is up on the TCP relay, then allowed; the pair must reach direct |
 | `udp_block_then_unblock_mid_session` | the same after a direct session was pushed onto the TCP relay |
-| `both_relays_offered_pair_goes_direct` | both relays offered on an open network, as a deployment would; quarantined because the race decides the result |
+| `both_relays_offered_pair_goes_direct` | both relays offered on an open network, as a deployment would |
 
 One gap remains. A node behind a UDP-blocking network prints an address that names its TCP relay, so a peer that dials that address learns the TCP relay even though it was not given one. In a pair with one such listener the dialer can still land on the TCP relay.
 
@@ -66,7 +66,6 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 
 | Reason | Tests |
 |---|---|
-| with both relays offered a session can start on the TCP relay and stay there | `both_relays_offered_pair_goes_direct` |
 | a late packet on the old path pulls the session back | `relay_rtt_migration`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct` |
 | reconnecting after a peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_with_relay_down_uses_known_address` |
 | a relay change for a 4 ms difference, cause not traced | `relay_ignores_a_small_rtt_difference`, `tcp_relay_ignores_a_small_rtt_difference` |
@@ -188,7 +187,7 @@ Where a test replaces a phase of the six-phase lab in `src/sim/run_sim.sh`, the 
 | `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU. Mesh sends a large packet in two datagrams until a probe shows that a full one arrives |
 | `steady_traffic_has_no_gaps` | 40 s of undisturbed traffic, both directions |
 | `simultaneous_dial_makes_one_session` | both nodes are provisioned with each other's contact files (`--peer`) and dial each other simultaneously, ending with one session |
-| `both_relays_offered_pair_goes_direct` | an ordinary pair given the UDP and the TCP relay, as a deployment would be, goes direct and never uses the TCP relay (quarantined) |
+| `both_relays_offered_pair_goes_direct` | an ordinary pair given the UDP and the TCP relay, as a deployment would be, goes direct and never uses the TCP relay |
 | `three_nodes_through_one_listener` | one listener, one direct and one relayed dialer; the listener's path to each named peer is checked for the expected tier, downgrades and churn |
 | `losing_one_peer_does_not_disturb_the_other` | one dialer is killed; the other dialer and the listener's path to it keep their path, session and traffic |
 

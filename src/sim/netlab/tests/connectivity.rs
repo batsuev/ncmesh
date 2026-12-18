@@ -554,7 +554,6 @@ async fn steady_traffic_has_no_gaps() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: with both relays offered a session can start on the TCP relay and stay there"]
 async fn both_relays_offered_pair_goes_direct() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());

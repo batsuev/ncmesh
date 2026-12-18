@@ -1207,12 +1207,12 @@ impl Node {
 
     pub async fn terminate(&self) -> Result<ExitStatus> {
         self.stopped.store(true, Ordering::SeqCst);
-        if let Some(status) = self
+        let stored = self
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .exit_status
-        {
+            .exit_status;
+        if let Some(status) = stored {
             drain_output(&self.state).await;
             return Ok(status);
         }

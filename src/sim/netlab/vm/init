@@ -16,7 +16,10 @@ if [ -n "$addr" ]; then
 fi
 mkdir -p /state /tmp
 if [ -b /dev/vda ]; then
-  mount -t ext4 /dev/vda /state || echo "Error: the state disk did not mount"
+  if ! mount -t ext4 /dev/vda /state; then
+    echo "Error: the state disk did not mount"
+    poweroff -f
+  fi
 fi
 if [ "$(arg mode)" = run ]; then
   tr -d '\000' < /dev/vdb > /args

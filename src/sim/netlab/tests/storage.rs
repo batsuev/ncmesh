@@ -11,8 +11,8 @@ use mesh_netlab::{
 
 const ROLE_ATTEMPTS: usize = 16;
 const REFUSAL_WATCH: Duration = Duration::from_secs(20);
-const REKEY_HEALTHY: Duration = Duration::from_secs(115);
-const REKEY_WATCH: Duration = Duration::from_secs(200);
+const SESSION_HEALTHY: Duration = Duration::from_secs(165);
+const SESSION_GONE: Duration = Duration::from_secs(202);
 const EXPIRED_TAIL: Duration = Duration::from_secs(12);
 const FLOOR_WARNING: &str = "failed to persist sequence floor";
 
@@ -124,9 +124,11 @@ async fn statefs_is_private_to_its_device() -> Result<()> {
     fs_a.fill().await?;
     fs_a.set_read_only(true).await?;
     assert_eq!(fs_b.probe_write().await?, None);
-    let seen_from_b = StateFs::mount(&dev_b, dir_a.path(), STATE_FS_KIB).await?;
-    assert_eq!(seen_from_b.probe_write().await?, None);
-    drop(seen_from_b);
+    assert_eq!(StateFs::probe_write_from(&dev_b, dir_a.path())?, None);
+    assert_eq!(
+        StateFs::probe_write_from(&dev_a, dir_a.path())?,
+        Some(ErrorKind::ReadOnlyFilesystem)
+    );
     assert_eq!(std::fs::read_dir(dir_a.path())?.count(), 0);
     std::fs::write(dir_a.path().join("host-file"), b"x")?;
     drop(fs_a);
@@ -248,8 +250,8 @@ async fn starting_node_with_full_disk_reconnects_from_its_reserved_numbers() -> 
     } = pair;
     let fs = state_fs(&b)?;
     fs.fill().await?;
-    let since = Instant::now();
     let a = a.restart().await?;
+    let since = Instant::now();
     checks.check(label, wait_heard(&a, &msg_b, since, EXPECT_TIMEOUT).await);
     checks.check(label, wait_heard(&b, &msg_a, since, EXPECT_TIMEOUT).await);
     checks.require(
@@ -266,6 +268,7 @@ async fn full_disk_on_accepting_node_ends_the_session_at_its_limit_and_recovers(
     }
     let label = "full_disk_rekey";
     let pair = pair_with_roles(label, true).await?;
+    let connected = Instant::now();
     let mut checks = Checks::new();
     pair.settle_on(&mut checks, Path::Direct, Path::Direct)
         .await?;
@@ -274,16 +277,16 @@ async fn full_disk_on_accepting_node_ends_the_session_at_its_limit_and_recovers(
     let since = Instant::now();
     let nodes = [&pair.a, &pair.b];
     let relays = [&pair.world.relay];
-    let healthy_end = watch_health(&nodes, &relays, &mut checks, since + REKEY_HEALTHY).await;
+    let healthy_end = watch_health(&nodes, &relays, &mut checks, connected + SESSION_HEALTHY).await;
     pair.check_flows(
         &mut checks,
-        "before the rekey is due",
+        "until the session limit",
         since,
         healthy_end,
         STEADY_MIN_RATIO,
         pair.gap_limit(),
     );
-    let end = watch_health(&nodes, &relays, &mut checks, since + REKEY_WATCH).await;
+    let end = watch_health(&nodes, &relays, &mut checks, connected + SESSION_GONE).await;
     let (a_to_b, b_to_a) = pair.flows(end - EXPIRED_TAIL, end);
     checks.require(a_to_b.count == 0 && b_to_a.count == 0, || {
         format!(

@@ -5,12 +5,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use mesh_netlab::{
     Checks, EXPECT_TIMEOUT, IdleVm, Kind, Node, NodeArgs, POLL_INTERVAL, Pair, PairOpts, Path,
-    Plan, Vm, World,
+    Plan, Vm, World, disk_file_len,
 };
 
 const ROLE_ATTEMPTS: usize = 16;
 const CUT_OFFSETS_MS: [u64; 5] = [0, 50, 200, 1000, 3000];
-const KEYGEN_CUT_OFFSETS_MS: [u64; 5] = [0, 5, 20, 50, 200];
+const KEYGEN_CUT_STEP_MS: u64 = 3;
+const KEYGEN_CUTS: u64 = 20;
+const KEYGEN_FILES: [&str; 3] = [".crypto_seed", "identity.pub", "own.contact"];
+const KEYGEN_COMMAND: &str =
+    "/bin/mesh-node keygen --state-dir /state --out-contact /state/own.contact >/dev/null 2>&1 &";
+const STALE_FRAMES: Duration = Duration::from_secs(1);
+const SHORT_SUSPEND_HOLD: Duration = Duration::from_secs(5);
 const SHORT_SUSPEND: Duration = Duration::from_secs(5);
 const LONG_SUSPEND: Duration = Duration::from_secs(30);
 const EXPIRING_SUSPEND: Duration = Duration::from_secs(200);
@@ -163,6 +169,7 @@ async fn power_cut_rounds(label: &str, role_of_a: Role) -> Result<()> {
         ..
     } = pair;
     let identity = a.node_id()?;
+    a = a.restart().await?;
     for offset in CUT_OFFSETS_MS {
         let what = format!("{label}, cut {offset} ms after connecting");
         let id = match wait_connected(&a).await {
@@ -214,26 +221,23 @@ async fn power_cut_during_keygen_leaves_a_usable_state() -> Result<()> {
     }
     let world = World::new("power_cut_keygen").await?;
     let site = world.add_site("a", Kind::Easy).await?;
-    for (index, offset) in KEYGEN_CUT_OFFSETS_MS.into_iter().enumerate() {
+    let mut landed = Vec::new();
+    for index in 0..KEYGEN_CUTS {
+        let offset = index * KEYGEN_CUT_STEP_MS;
         let name = format!("peer-{index}");
         let dev = site.add_peer(&world, &name).await?;
         let dir = tempfile::tempdir()?;
-        let keygen = IdleVm::boot_running(
-            &dev,
-            dir.path(),
-            [
-                "keygen",
-                "--state-dir",
-                "/state",
-                "--out-contact",
-                "/state/own.contact",
-            ]
-            .map(str::to_string)
-            .to_vec(),
-        )
-        .await?;
+        let keygen = IdleVm::boot(&dev, dir.path(), None).await?;
+        keygen.vm.guest_ok(KEYGEN_COMMAND).await?;
         tokio::time::sleep(Duration::from_millis(offset)).await;
         keygen.power_cut().await?;
+        let mut present = 0;
+        for file in KEYGEN_FILES {
+            if disk_file_len(dir.path(), file)?.is_some_and(|len| len > 0) {
+                present += 1;
+            }
+        }
+        landed.push((offset, present));
         let node = Node::start(
             &dev,
             dir.path(),
@@ -247,13 +251,17 @@ async fn power_cut_during_keygen_leaves_a_usable_state() -> Result<()> {
             },
         )
         .await?;
-        node.private_address()
-            .await
-            .with_context(|| format!("keygen cut after {offset} ms left an unusable state"))?;
-        if node.output().contains("panicked at") {
-            bail!("node panicked on the state left by a keygen cut after {offset} ms");
+        node.private_address().await.with_context(|| {
+            format!("keygen cut after {offset} ms left {present} of 3 files and an unusable state")
+        })?;
+        let errors = node.errors();
+        if !errors.is_empty() {
+            bail!(
+                "node logged errors on the state left by a keygen cut after {offset} ms: {errors:?}"
+            );
         }
     }
+    eprintln!("keygen cuts (offset ms, files of 3 on disk): {landed:?}");
     Ok(())
 }
 
@@ -284,13 +292,27 @@ async fn suspend_shorter_than_peer_timeout_keeps_session() -> Result<()> {
     let woke = Instant::now();
     checks.check(
         label,
-        wait_heard(&pair.a, &pair.msg_b, woke, WAKE_RESUME).await,
+        wait_heard(&pair.b, &pair.msg_a, woke, WAKE_RESUME).await,
     );
     checks.check(
         label,
-        wait_heard(&pair.b, &pair.msg_a, woke, WAKE_RESUME).await,
+        wait_heard(
+            &pair.a,
+            &pair.msg_b,
+            woke + STALE_FRAMES,
+            WAKE_RESUME + STALE_FRAMES,
+        )
+        .await,
     );
+    tokio::time::sleep(SHORT_SUSPEND_HOLD).await;
     for node in [&pair.a, &pair.b] {
+        let connects = node.connects_since(since);
+        checks.require(connects == 0, || {
+            format!(
+                "{label}: {} set up {connects} new session(s) over a {SHORT_SUSPEND:?} suspend",
+                node.dev.name()
+            )
+        });
         let closed = node.closed_since(since);
         checks.require(closed.is_empty(), || {
             format!(
@@ -313,11 +335,15 @@ async fn suspend_then_reconnect(label: &str, suspend: Duration) -> Result<()> {
     });
     checks.check(
         label,
-        wait_heard(&pair.a, &pair.msg_b, woke, EXPECT_TIMEOUT).await,
+        wait_heard(&pair.b, &pair.msg_a, woke, EXPECT_TIMEOUT).await,
     );
+    checks.require(pair.b.connects_since(woke) > 0, || {
+        format!("{label}: peer-b heard peer-a after the wake without a new session")
+    });
+    let live = Instant::now();
     checks.check(
         label,
-        wait_heard(&pair.b, &pair.msg_a, woke, EXPECT_TIMEOUT).await,
+        wait_heard(&pair.a, &pair.msg_b, live, EXPECT_TIMEOUT).await,
     );
     finish(checks, &pair.a, &pair.b)
 }

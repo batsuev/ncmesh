@@ -63,7 +63,7 @@ vm_image() {
         "${work}/initrd/sys" "${work}/initrd/dev" "${work}/initrd/state" "${work}/initrd/tmp"
     local version
     version="$(apt-cache depends linux-image-virtual \
-        | grep -o 'linux-image-[0-9][^ ]*' | head -1 | sed 's/^linux-image-//')"
+        | grep -o 'linux-image-[0-9][^ ]*' | head -1 | sed 's/^linux-image-//' || true)"
     [[ -n "${version}" ]] || { echo "cannot resolve linux-image-virtual" >&2; exit 1; }
     (cd "${work}/deb" && apt-get download "linux-image-${version}")
     dpkg-deb -x "${work}/deb/linux-image-${version}"_*.deb "${work}/root"

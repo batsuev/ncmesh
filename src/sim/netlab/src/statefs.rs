@@ -94,8 +94,12 @@ impl StateFs {
     }
 
     pub async fn probe_write(&self) -> Result<Option<ErrorKind>> {
-        let probe = self.dir.join(".probe");
-        self.dev.run_sync(move || Ok(write_probe(&probe)))
+        Self::probe_write_from(&self.dev, &self.dir)
+    }
+
+    pub fn probe_write_from(dev: &Device, dir: &Path) -> Result<Option<ErrorKind>> {
+        let probe = dir.join(".probe");
+        dev.run_sync(move || Ok(write_probe(&probe)))
     }
 
     pub async fn is_mounted(&self) -> Result<bool> {

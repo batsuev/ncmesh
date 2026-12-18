@@ -319,9 +319,11 @@ pub(crate) async fn launch(spec: VmSpec<'_>) -> Result<(Vm, Child)> {
             }
             _ => {
                 let _ = child.start_kill();
+                let out = child.wait_with_output().await?;
                 bail!(
-                    "guest on {} did not come up within {VM_BOOT_TIMEOUT:?}",
-                    spec.dev.name()
+                    "guest on {} did not come up within {VM_BOOT_TIMEOUT:?}; it said: {}",
+                    spec.dev.name(),
+                    String::from_utf8_lossy(&out.stderr).trim()
                 );
             }
         }
@@ -454,17 +456,6 @@ impl IdleVm {
             state_dir,
             argv: None,
             clock,
-        })
-        .await?;
-        Ok(Self { vm, child })
-    }
-
-    pub async fn boot_running(dev: &Device, state_dir: &Path, argv: Vec<String>) -> Result<Self> {
-        let (vm, child) = launch(VmSpec {
-            dev,
-            state_dir,
-            argv: Some(argv),
-            clock: None,
         })
         .await?;
         Ok(Self { vm, child })

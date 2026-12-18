@@ -246,7 +246,9 @@ and completed M1s by association, returning the link index in `*which` (or
 outgoing datagram (decoded back into addresses and ports with
 `mesh_path_decode`), and a route change on an active session is validated with
 `PATH_CHALLENGE` / `PATH_RESPONSE` before `MESH_LINK_MIGRATED` switches the
-active route.
+active route. For `MESH_PATH_HOLD_MS` after
+a switch a record on another route starts no challenge: the peer sent it before
+it followed, and it may arrive late on the old route.
 
 ## What is implemented
 

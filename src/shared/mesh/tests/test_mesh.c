@@ -2090,6 +2090,21 @@ static void test_path_validation(void)
               tx_len == lba3 && memcmp(tx, pba3, lba3) == 0);
     }
 
+    /* 7. A has just chosen route 3. A newer record that B sent before it
+       followed arrives late on route 2: it is delivered and starts no probe
+       back to route 2. Once the hold is over, such a record does. */
+    for (int late = 0; late < 2; late++) {
+        CHECK(mesh_link_send(&lb, out, sizeof out, &n, data, sizeof data,
+                             now) == MESH_OK);
+        CHECK(mesh_hub_receive(&na, &la, 1, pool_a, 2, 2, out, n, pab2, lab2,
+                               pt, sizeof pt, &pt_len, reply, &reply_len,
+                               &event, &which, now) == MESH_OK);
+        CHECK(event == MESH_LINK_DATA && la.probing == (uint8_t)late);
+        CHECK(mesh_link_route(&la, tx, &tx_len) == MESH_OK &&
+              tx_len == lab3 && memcmp(tx, pab3, lab3) == 0);
+        now += MESH_PATH_HOLD_MS;
+    }
+
     mesh_link_wipe(&la);
     mesh_link_wipe(&lb);
     CHECK(mesh_link_route(&la, tx, &tx_len) == MESH_REJECT);

@@ -458,7 +458,6 @@ async fn rtt_migration(label: &str, kind_a: Kind, kind_b: Kind, tcp: bool) -> Re
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn relay_rtt_migration() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());

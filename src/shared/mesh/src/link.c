@@ -1649,7 +1649,10 @@ static void mesh_link_touch_active(mesh_link *l, uint64_t number,
             l->active_num = number;
         }
         /*@ assert mesh_session_valid(&l->session) && mesh_assembly_valid(&l->in); */
-    } else if (!l->probing && number >= l->active_num) {
+    } else if (!l->probing && mesh_retry_expired(&l->probe, now) &&
+               number >= l->active_num) {
+        /* Not while the hold after a route change runs: the peer sent this
+           before it followed, and it may arrive late on the old route. */
         (void)mesh_link_start_probe(l, path, path_len, now);
     }
 }
@@ -1662,7 +1665,7 @@ static void mesh_link_touch_active(mesh_link *l, uint64_t number,
     requires \separated(l, pt + (0 .. 31));
     assigns l->active_path[0 .. MESH_PATH_MAX_SIZE - 1], l->active_path_len,
             l->active_num, l->probing, l->probe_path_len,
-            l->probe_token[0 .. 31];
+            l->probe_token[0 .. 31], l->probe;
     ensures mesh_link_valid(l);
     ensures \result == 0 || \result == 1; */
 static int mesh_link_check_response(mesh_link *l, uint64_t number,
@@ -1681,6 +1684,10 @@ static int mesh_link_check_response(mesh_link *l, uint64_t number,
     }
     /*@ assert mesh_session_valid(&l->session) && mesh_assembly_valid(&l->in); */
     mesh_link_stop_probe(l);
+    /* The probe timer now holds the route: see mesh_link_touch_active. */
+    mesh_retry_start(&l->probe, now, MESH_PATH_WAIT_MS,
+                     mesh_after(now, MESH_PATH_HOLD_MS));
+    /*@ assert mesh_session_valid(&l->session) && mesh_assembly_valid(&l->in); */
     return 1;
 }
 

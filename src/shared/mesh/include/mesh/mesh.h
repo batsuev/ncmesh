@@ -1656,6 +1656,7 @@ mesh_status mesh_session_open(mesh_session *s, mesh_aggregate *aggregate,
 #define MESH_READY_WAIT_MS 250u
 #define MESH_PATH_MS 3000u        /* validation of a post-handshake route */
 #define MESH_PATH_WAIT_MS 250u    /* first wait before PATH_CHALLENGE resend */
+#define MESH_PATH_HOLD_MS 3000u   /* after a route change, no following a peer */
 #define MESH_REKEY_WAIT_MS 1000u  /* first wait before REKEY_REQUEST resend */
 #define MESH_DEFAULT_COOKIE_CAP 4096u
 #define MESH_DEFAULT_COOKIE_PER_MS 50u /* 50,000 cookie HMACs/sec (~1.5% of 1 core) */

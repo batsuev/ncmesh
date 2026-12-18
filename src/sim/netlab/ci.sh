@@ -35,7 +35,7 @@ build() {
         name="$(basename "${executable}")"
         command cp -f "${executable}" "${out}/tests/${name%-*}"
         count=$((count + 1))
-    done < <(cargo test --release --locked -p mesh-netlab --no-run 2>&1 \
+    done < <(cargo test --color never --release --locked -p mesh-netlab --no-run 2>&1 \
         | tee /dev/stderr \
         | sed -n 's/^ *Executable .*(\(.*\))$/\1/p')
     if [[ "${count}" -eq 0 ]]; then

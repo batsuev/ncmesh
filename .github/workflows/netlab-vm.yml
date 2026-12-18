@@ -76,6 +76,15 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           tar -xf netlab-bin.tar
           src/sim/netlab/ci.sh vm-image netlab-bin
+      - name: Show where the keygen cuts landed
+        if: ${{ matrix.vm }}
+        env:
+          MESH_NETLAB: "1"
+          MESH_NETLAB_VM: "1"
+        run: |
+          export MESH_NODE_BIN="$PWD/netlab-bin/mesh-node" MESH_RELAY_BIN="$PWD/netlab-bin/mesh-relay"
+          export MESH_VM_KERNEL="$PWD/netlab-bin/vm/vmlinuz" MESH_VM_INITRD="$PWD/netlab-bin/vm/initrd.img"
+          netlab-bin/tests/machine --exact power_cut_during_keygen_leaves_a_usable_state --nocapture 2>&1 | grep -E "keygen cuts|test result"
       - name: Run
         env:
           SUITES: ${{ matrix.suites }}

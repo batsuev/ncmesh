@@ -42,6 +42,8 @@ async fn third_node(label: &str, attempt: Attempt) -> Result<()> {
     let site_c = pair.world.add_site("site-c", Kind::Easy).await?;
     let dev_c = site_c.add_peer(&pair.world, "peer-c").await?;
     let dir_c = tempfile::tempdir()?;
+    let peer_b_id = pair.b.node_id()?;
+    let a_to_b_before = pair.a.peer_history(&peer_b_id);
     let moves = (pair.a.transport_count(), pair.b.transport_count());
     let start = Instant::now();
     let node_c = Node::start(
@@ -99,8 +101,26 @@ async fn third_node(label: &str, attempt: Attempt) -> Result<()> {
                 pair.a.connect_count()
             )
         });
+        let a_to_b_after = pair.a.peer_history(&peer_b_id);
+        checks.require(a_to_b_after == a_to_b_before, || {
+            format!(
+                "peer-a changed its path to peer-b while admitting peer-c: before={a_to_b_before:?} after={a_to_b_after:?}"
+            )
+        });
+        checks.require(pair.b.transport_count() == moves.1, || {
+            format!(
+                "peer-b changed path while peer-c joined: {:?}",
+                pair.b.transports()
+            )
+        });
         checks.check("peer-b session", pair.b.assert_single_session());
     } else {
+        checks.require(refused, || {
+            format!(
+                "the third node neither connected nor logged the private-address refusal:\n{}",
+                node_c.output()
+            )
+        });
         checks.require(node_c.connect_count() == 0, || {
             format!(
                 "the third node connected with only the public address: {:?}",

@@ -122,6 +122,9 @@ fn parse_quoted(raw: &str) -> Option<String> {
 
 pub fn parse_line(line: &str) -> Result<Option<Event>, String> {
     let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
     if let Some(uri) = trimmed.strip_prefix("ADDRESS ") {
         let uri = uri.trim();
         if uri.is_empty() {
@@ -164,7 +167,7 @@ pub fn parse_line(line: &str) -> Result<Option<Event>, String> {
             reason: reason.to_string(),
         }));
     }
-    Ok(None)
+    Err(line.to_string())
 }
 
 #[cfg(test)]
@@ -212,7 +215,10 @@ mod tests {
         );
         assert!(parse_line("CLOSED reason=0").is_err());
         assert!(parse_line("CLOSED peer=ab reason=").is_err());
-        assert_eq!(parse_line("some log noise"), Ok(None));
+        assert_eq!(parse_line(""), Ok(None));
+        assert_eq!(parse_line("   "), Ok(None));
+        assert!(parse_line("DISCONNECTED peer=ab").is_err());
+        assert!(parse_line("some log noise").is_err());
         assert!(Path::Local.tier() < Path::Direct.tier());
         assert!(Path::Direct.tier() < Path::Relay.tier());
         assert!(Path::Relay.tier() < Path::RelayTcp.tier());

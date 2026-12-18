@@ -178,6 +178,7 @@ async fn region_reroute_keeps_session() -> Result<()> {
     let mut checks = Checks::new();
     pair.settle_on(&mut checks, Path::Direct, Path::Direct)
         .await?;
+    let before_longer = Instant::now();
     pair.world
         .set_region_delay(&us, REGION_DELAY_MS[0] + LONGER_MS)
         .await?;
@@ -195,8 +196,22 @@ async fn region_reroute_keeps_session() -> Result<()> {
         "both sides are direct on the longer route",
         pair.reach_within(Path::Direct, DIRECT_RETURN).await,
     );
+    for (node, peer_ip) in [(&pair.a, pair.ip_b), (&pair.b, pair.ip_a)] {
+        let steps = node.steps_since(before_longer, peer_ip);
+        checks.require(
+            steps.downgrades == 0 && steps.churn == 0 && !steps.tcp_relay,
+            || {
+                format!(
+                    "{} changed path during the delay increase ({steps:?}): {:?}",
+                    node.dev.name(),
+                    node.transports()
+                )
+            },
+        );
+    }
     pair.hold_from(&mut checks, "on the longer route", SETTLE_WINDOW)
         .await;
+    let before_restore = Instant::now();
     pair.world.set_region_delay(&us, REGION_DELAY_MS[0]).await?;
     let restored = Instant::now();
     pair.observe(
@@ -212,6 +227,19 @@ async fn region_reroute_keeps_session() -> Result<()> {
         "both sides are direct on the short route",
         pair.reach_within(Path::Direct, DIRECT_RETURN).await,
     );
+    for (node, peer_ip) in [(&pair.a, pair.ip_b), (&pair.b, pair.ip_a)] {
+        let steps = node.steps_since(before_restore, peer_ip);
+        checks.require(
+            steps.downgrades == 0 && steps.churn == 0 && !steps.tcp_relay,
+            || {
+                format!(
+                    "{} changed path while restoring the short route ({steps:?}): {:?}",
+                    node.dev.name(),
+                    node.transports()
+                )
+            },
+        );
+    }
     pair.hold_from(&mut checks, "on the short route again", SETTLE_WINDOW)
         .await;
     pair.check_sessions(&mut checks, "session survives a route change");
@@ -219,12 +247,6 @@ async fn region_reroute_keeps_session() -> Result<()> {
 }
 
 const MESH_SIZE: usize = 8;
-
-fn tiers(seen: &[Transport]) -> Vec<u8> {
-    seen.iter()
-        .map(|t| t.path(Ipv4Addr::UNSPECIFIED).tier())
-        .collect()
-}
 
 #[tokio::test(flavor = "current_thread")]
 async fn full_mesh_of_eight_nodes() -> Result<()> {
@@ -290,7 +312,12 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
         })
     };
     let deadline = Instant::now() + EXPECT_TIMEOUT + EXPECT_TIMEOUT;
-    while !all_direct() && Instant::now() < deadline {
+    let mut reached_all_direct = false;
+    while Instant::now() < deadline {
+        if all_direct() {
+            reached_all_direct = true;
+            break;
+        }
         watch_health(
             &refs,
             &[&world.relay, &backup],
@@ -302,6 +329,13 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
             break;
         }
     }
+    if !reached_all_direct {
+        reached_all_direct = all_direct();
+    }
+    checks.require(reached_all_direct, || {
+        "full mesh did not reach direct on all 28 pairs before the deadline".to_string()
+    });
+    let marks: Vec<usize> = nodes.iter().map(Node::transport_count).collect();
     let start = Instant::now();
     let end = watch_health(
         &refs,
@@ -310,31 +344,26 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
         start + SETTLE_WINDOW,
     )
     .await;
-    if !checks.is_clean() {
-        return mesh_report(checks, &nodes);
-    }
     let interval = Duration::from_millis(DEFAULT_SEND_INTERVAL_MS);
     let window = end.duration_since(start);
     let expected = window.as_secs_f64() / interval.as_secs_f64();
     let min_count = min_messages(window, interval, STEADY_MIN_RATIO);
-    for (i, node) in nodes.iter().enumerate() {
+    for ((i, node), before) in nodes.iter().enumerate().zip(marks) {
+        let extra = node.transport_count().saturating_sub(before);
+        checks.require(extra == 0, || {
+            format!(
+                "n{i} changed path {extra} time(s) during the {SETTLE_WINDOW:?} direct hold: {:?}",
+                node.peer_transports()
+            )
+        });
         for (j, id) in ids.iter().enumerate() {
             if i == j {
                 continue;
             }
-            let seen = node.peer_history(id);
-            let steps = tiers(&seen);
-            let last = seen.last().map(|t| t.path(Ipv4Addr::UNSPECIFIED));
-            checks.require(last == Some(Path::Direct), || {
-                format!("n{i}'s path to n{j} is {last:?}, expected direct: {seen:?}")
-            });
-            let downgrades = steps.windows(2).filter(|s| s[1] > s[0]).count();
-            let churn = steps.windows(2).filter(|s| s[1] == s[0]).count();
-            checks.require(downgrades == 0 && churn == 0, || {
-                format!(
-                    "n{i}'s path to n{j} had {downgrades} downgrade(s) and {churn} same-tier move(s) with no network change: {seen:?}"
-                )
-            });
+            checks.check(
+                "mesh path",
+                node.assert_peer_stable(id, &format!("n{j}"), Path::Direct, Ipv4Addr::UNSPECIFIED),
+            );
             let text = format!("from-n{j}");
             let flow = node.flow(&text, start, end);
             checks.require(flow.count >= min_count && flow.max_gap <= SECOND, || {

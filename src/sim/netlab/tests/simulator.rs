@@ -6,7 +6,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use mesh_netlab::{Kind, RELAY_UDP, SiteOpts, World};
+use mesh_netlab::fault::{install_udp_loss, remove_udp_loss};
+use mesh_netlab::{Kind, REGION_DELAY_MS, RELAY_DELAY_MS, RELAY_UDP, SiteOpts, World};
 use patchbay::{Device, LinkCondition, LinkDirection, RouterPreset};
 
 const REFLECT: u16 = 3478;
@@ -420,9 +421,10 @@ async fn regions_add_latency_that_can_change() -> Result<()> {
     let target = SocketAddr::new(world.relay.udp().ip(), REFLECT);
     let same = probe_rtt(&dev_near, target)?;
     let across = probe_rtt(&dev_far, target)?;
-    world.set_region_delay(&regions.us, 108).await?;
+    let us_base = REGION_DELAY_MS[0];
+    world.set_region_delay(&regions.us, us_base + 100).await?;
     let longer = probe_rtt(&dev_far, target)?;
-    world.set_region_delay(&regions.us, 8).await?;
+    world.set_region_delay(&regions.us, us_base).await?;
     let restored = probe_rtt(&dev_far, target)?;
     eprintln!(
         "round trips: same={same:?} across={across:?} longer={longer:?} restored={restored:?}"
@@ -886,6 +888,111 @@ async fn ipv6_sites_route_filter_and_punch() -> Result<()> {
         bail!(
             "simultaneous IPv6 sends did not connect a home and a mobile device (a heard={a_heard}, mobile heard={m_heard})"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn relay_link_is_measurably_slower_than_direct() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("sim_relay_delay").await?;
+    let site_a = world.add_site("site-a", Kind::Public).await?;
+    let site_b = world.add_site("site-b", Kind::Public).await?;
+    let dev_a = site_a.add_peer(&world, "peer-a").await?;
+    let dev_b = site_b.add_peer(&world, "peer-b").await?;
+    let _reflector_b = dev_b.spawn_reflector(any(REFLECT)).await?;
+    let _reflector_r = world.relay.dev.spawn_reflector(any(REFLECT)).await?;
+    let ip_b = dev_b.ip().ok_or_else(|| anyhow!("peer-b has no ip"))?;
+    let direct = probe_rtt(&dev_a, SocketAddr::from((ip_b, REFLECT)))?;
+    let relay = probe_rtt(&dev_a, SocketAddr::new(world.relay.udp().ip(), REFLECT))?;
+    eprintln!("direct={direct:?} relay={relay:?} (RELAY_DELAY_MS={RELAY_DELAY_MS})");
+    require_rtt("direct peer-to-peer", direct, 0, 15)?;
+    require_rtt(
+        "peer-to-relay",
+        relay,
+        u64::from(RELAY_DELAY_MS).saturating_sub(4),
+        u64::from(RELAY_DELAY_MS) * 2 + 25,
+    )?;
+    if relay < direct + Duration::from_millis(u64::from(RELAY_DELAY_MS / 2)) {
+        bail!(
+            "relay RTT {relay:?} is not measurably slower than direct RTT {direct:?} (RELAY_DELAY_MS={RELAY_DELAY_MS})"
+        );
+    }
+    Ok(())
+}
+
+fn count_packets(
+    dev: Device,
+    port: u16,
+    window: Duration,
+    ready: mpsc::SyncSender<()>,
+) -> Result<usize> {
+    dev.run_sync(move || {
+        let sock = UdpSocket::bind(any(port))?;
+        sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let _ = ready.send(());
+        let deadline = Instant::now() + window;
+        let mut count = 0;
+        let mut buf = [0u8; 64];
+        while Instant::now() < deadline {
+            if sock.recv_from(&mut buf).is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    })
+}
+
+fn burst_packets(receiver: Device, sender: &Device, to: SocketAddr, n: usize) -> Result<usize> {
+    let port = to.port();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let handle =
+        std::thread::spawn(move || count_packets(receiver, port, Duration::from_secs(2), ready_tx));
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|err| anyhow!("receiver did not bind: {err}"))?;
+    let send_res = sender.run_sync(move || {
+        let sock = UdpSocket::bind(any(0))?;
+        for _ in 0..n {
+            let _ = sock.send_to(b"LOSS", to);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        Ok(())
+    });
+    let recv_res = handle
+        .join()
+        .map_err(|_| anyhow!("receiver thread panicked"))?;
+    send_res?;
+    recv_res
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn udp_loss_fault_drops_and_restores() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("sim_udp_loss").await?;
+    let site_a = world.add_site("site-a", Kind::Public).await?;
+    let site_b = world.add_site("site-b", Kind::Easy).await?;
+    let dev_a = site_a.add_peer(&world, "peer-a").await?;
+    let dev_b = site_b.add_peer(&world, "peer-b").await?;
+    let ip_a = dev_a.ip().ok_or_else(|| anyhow!("peer-a has no ip"))?;
+    let to = SocketAddr::from((ip_a, 41500));
+
+    install_udp_loss(&site_b.router, ip_a, 50).await?;
+    let under_loss = burst_packets(dev_a.clone(), &dev_b, to, 200)?;
+    remove_udp_loss(&site_b.router).await?;
+    let restored = burst_packets(dev_a, &dev_b, to, 200)?;
+    eprintln!(
+        "udp_loss_fault_drops_and_restores: under_loss={under_loss}/200 restored={restored}/200"
+    );
+    if !(30..=170).contains(&under_loss) {
+        bail!("50% nftables UDP loss delivered {under_loss}/200 packets, expected roughly 100");
+    }
+    if restored < 195 {
+        bail!("after removing UDP loss only {restored}/200 packets arrived");
     }
     Ok(())
 }

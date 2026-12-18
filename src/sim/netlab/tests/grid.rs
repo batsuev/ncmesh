@@ -110,9 +110,17 @@ async fn run_pair(a: Kind, b: Kind) -> Result<PairPaths> {
     if b != Kind::UdpBlocked && pair.b.assert_no_tcp_relay().is_err() {
         notes.push("dialer used tcp relay".to_string());
     }
-    let errors = pair.a.errors().len() + pair.b.errors().len();
-    if errors > 0 {
-        notes.push(format!("error lines {errors}"));
+    if let Err(err) = pair.a.check_health().await {
+        eprintln!("grid ({}, {}) listener: {err}", a.name(), b.name());
+        notes.push("listener failed".to_string());
+    }
+    if let Err(err) = pair.b.check_health().await {
+        eprintln!("grid ({}, {}) dialer: {err}", a.name(), b.name());
+        notes.push("dialer failed".to_string());
+    }
+    let problems = pair.a.problems().len() + pair.b.problems().len();
+    if problems > 0 {
+        notes.push(format!("warn/error lines {problems}"));
     }
     if let Err(err) = pair.world.relay.check_health().await {
         eprintln!("grid ({}, {}) relay: {err}", a.name(), b.name());

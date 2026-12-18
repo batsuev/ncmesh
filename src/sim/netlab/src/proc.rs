@@ -803,7 +803,11 @@ impl Node {
     }
 
     pub async fn wait_transport(&self, want: Transport) -> Result<()> {
-        let deadline = Instant::now() + EXPECT_TIMEOUT;
+        self.wait_transport_within(want, EXPECT_TIMEOUT).await
+    }
+
+    pub async fn wait_transport_within(&self, want: Transport, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
         loop {
             let current = self
                 .state
@@ -819,7 +823,7 @@ impl Node {
             if Instant::now() >= deadline {
                 let tail = self.output();
                 bail!(
-                    "timed out waiting for {} to reach transport {want:?} (last={current:?})\n{tail}",
+                    "timed out waiting for {} to reach transport {want:?} within {timeout:?} (last={current:?})\n{tail}",
                     self.dev.name()
                 );
             }
@@ -925,6 +929,33 @@ impl Node {
             .find(|(id, _)| id == peer_id)
             .map(|(_, seen)| seen.clone())
             .unwrap_or_default()
+    }
+
+    pub fn assert_peer_stable(
+        &self,
+        peer_id: &str,
+        peer_label: &str,
+        want: Path,
+        peer_lan_ip: Ipv4Addr,
+    ) -> Result<()> {
+        let seen = self.peer_history(peer_id);
+        let tiers: Vec<u8> = seen.iter().map(|t| t.path(peer_lan_ip).tier()).collect();
+        let last = seen.last().map(|t| t.path(peer_lan_ip));
+        if last != Some(want) {
+            bail!(
+                "{}'s path to {peer_label} is {last:?}, expected {want}: {seen:?}",
+                self.dev.name()
+            );
+        }
+        let downgrades = tiers.windows(2).filter(|s| s[1] > s[0]).count();
+        let churn = tiers.windows(2).filter(|s| s[1] == s[0]).count();
+        if downgrades > 0 || churn > 0 {
+            bail!(
+                "{}'s path to {peer_label} had {downgrades} downgrade(s) and {churn} same-tier move(s) with no network change: {seen:?}",
+                self.dev.name()
+            );
+        }
+        Ok(())
     }
 
     pub fn connect_count(&self) -> usize {

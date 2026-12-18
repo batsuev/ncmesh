@@ -66,21 +66,27 @@ async fn same_lan_cgnat_range_local() -> Result<()> {
         return Ok(());
     }
     let cidr = Ipv4Net::new(Ipv4Addr::new(100, 64, 7, 0), 24)?;
-    expect(
-        Plan::same_lan(
-            "same_lan_cgnat_range_local",
-            Kind::Easy,
-            SiteOpts {
-                downstream_cidr: Some(cidr),
-                ..Default::default()
-            },
-        )
-        .await?,
-        PairOpts::default(),
-        Path::Local,
-        Path::Local,
+    let plan = Plan::same_lan(
+        "same_lan_cgnat_range_local",
+        Kind::Easy,
+        SiteOpts {
+            downstream_cidr: Some(cidr),
+            ..Default::default()
+        },
     )
-    .await
+    .await?;
+    for dev in [&plan.dev_a, &plan.dev_b] {
+        let ip = dev
+            .ip()
+            .ok_or_else(|| anyhow!("{} has no ip", dev.name()))?;
+        if !cidr.contains(&ip) {
+            bail!(
+                "{} got address {ip} outside requested CGNAT LAN {cidr}",
+                dev.name()
+            );
+        }
+    }
+    expect(plan, PairOpts::default(), Path::Local, Path::Local).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -663,27 +669,14 @@ impl Trio {
             ("peer-easy", &self.easy, Path::Direct),
             ("peer-hard", &self.hard, Path::Relay),
         ] {
-            let seen = self.hub_history(checks, node);
-            let tiers: Vec<u8> = seen
-                .iter()
-                .map(|t| t.path(Ipv4Addr::UNSPECIFIED).tier())
-                .collect();
-            let last = seen.last().map(|t| t.path(Ipv4Addr::UNSPECIFIED));
-            checks.require(last == Some(want), || {
-                format!("hub's path to {name} is {last:?}, expected {want}: {seen:?}")
-            });
-            let downgrades = tiers.windows(2).filter(|pair| pair[1] > pair[0]).count();
-            checks.require(downgrades == 0, || {
-                format!(
-                    "hub downgraded its path to {name} {downgrades} time(s) with no network change: {seen:?}"
-                )
-            });
-            let churn = tiers.windows(2).filter(|pair| pair[1] == pair[0]).count();
-            checks.require(churn == 0, || {
-                format!(
-                    "hub migrated its path to {name} {churn} time(s) within the same tier with no network change: {seen:?}"
-                )
-            });
+            match node.node_id() {
+                Ok(id) => checks.check(
+                    "hub path",
+                    self.hub
+                        .assert_peer_stable(&id, name, want, Ipv4Addr::UNSPECIFIED),
+                ),
+                Err(err) => checks.check("node id", Err(err)),
+            }
         }
         for (what, node) in [
             ("peer-easy churn", &self.easy),

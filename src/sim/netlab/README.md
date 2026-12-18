@@ -85,7 +85,7 @@ After a fault, traffic is measured in both directions from the arrival times of 
 
 | Bound | Value | Derived from |
 |---|---|---|
-| `RECOVERY_FAST` | 5 s | `--direct-keepalive-ms 500` + `--direct-dead-ms 1200`, with margin |
+| `RECOVERY_FAST` | 5 s | `--direct-keepalive-ms 500` + `--direct-dead-ms 1200`, with margin (relay failover and full UDP-block fallback allow `2 × RECOVERY_FAST` = 10 s for alternate relay/TCP recovery) |
 | `RECOVERY_DEFAULT` | 23 s | kept from the timers this suite was written for; the current defaults (2 s ping, 1 s failover) are well inside it |
 | `DIRECT_RETURN` | 45 s | kept likewise; a return to direct needs two 3 s sampling rounds |
 
@@ -141,7 +141,7 @@ Where a test replaces a phase of the six-phase lab in `src/sim/run_sim.sh`, the 
 | `large_messages_reported_mtu_1100` | a 1100 MTU hop that does report its MTU |
 | `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU (`#[ignore]`; run with `-- --ignored`). Mesh sends datagrams of up to 1200 bytes and does not probe the path, so this states the wanted behaviour rather than the current one |
 | `steady_traffic_has_no_gaps` | 40 s of undisturbed traffic, both directions |
-| `simultaneous_dial_makes_one_session` | both nodes dial each other at once and end with one session |
+| `simultaneous_dial_makes_one_session` | both nodes are provisioned with each other's contact files (`--peer`) and dial each other simultaneously, ending with one session |
 | `three_nodes_through_one_listener` | one listener, one direct and one relayed dialer; the listener's path to each named peer is checked for the expected tier, downgrades and churn |
 | `losing_one_peer_does_not_disturb_the_other` | one dialer is killed; the other dialer and the listener's path to it keep their path, session and traffic |
 
@@ -225,6 +225,8 @@ These run no mesh code. They prove the simulated network behaves as named, so a 
 | `configured_udp_timeout_expires_mappings` | `SiteOpts::udp_timeouts` really expires a mapping, which the idle tests rely on |
 | `nat_flush_changes_hard_mapping` | flushing NAT state changes a symmetric NAT's mapping, which the rebinding test relies on |
 | `regions_add_latency_that_can_change` | regions add the stated latency and `set_region_delay` changes it |
+| `relay_link_is_measurably_slower_than_direct` | the DC link adds `RELAY_DELAY_MS` so direct peer-to-peer RTT is measurably lower than peer-to-relay RTT |
+| `udp_loss_fault_drops_and_restores` | `install_udp_loss` drops packets at the configured rate and `remove_udp_loss` restores delivery |
 | `pmtu_blackhole_drops_large_datagrams_silently` | a narrow hop drops large datagrams with and without reporting its MTU, as configured |
 | `configured_tcp_timeout_expires_connections` | `SiteOpts::tcp_timeout` really expires an idle TCP connection |
 | `rate_cap_limits_throughput` | a rate cap limits delivered bytes |
@@ -237,7 +239,7 @@ These run no mesh code. They prove the simulated network behaves as named, so a 
 
 ### Harness Self-Tests (`tests/harness.rs`, `tests/unrecognised.rs`, `tests/smoke.rs`)
 
-`unknown_transport_line_fails_the_wait_and_names_the_line` runs a fake node that prints an unknown transport and proves the wait fails naming that line.
+`unknown_transport_line_fails_the_wait_and_names_the_line` and `unknown_event_prefix_fails_the_wait_and_names_the_line` run a fake node that prints an unknown transport or an unknown stdout event prefix and prove the wait fails naming that line.
 
 ### NAT Pair Grid (`tests/grid.rs`)
 
@@ -258,7 +260,7 @@ Expected path for every pair (listener path / dialer path):
 | cgnat-hard | direct / direct | direct / direct | relay / relay | direct / direct | relay / relay | relay / relay | relay / relay | relay / relay | relay / relay-tcp |
 | double-nat | direct / direct | direct / direct | direct / direct | direct / direct | relay / relay | direct / direct | relay / relay | direct / direct | relay / relay-tcp |
 | udp-blocked | relay-tcp / relay | relay-tcp / relay | relay-tcp / relay | relay-tcp / relay | relay-tcp / relay | relay-tcp / relay | relay-tcp / relay | relay-tcp / relay | relay-tcp / relay-tcp |
- Both sides must be settled at the same moment before a cell is read. Each cell also records downgrades, same-tier churn, reconnects, a traffic gap while settled, use of the TCP relay on a network that does not block UDP, and error lines; any of them is a mismatch in asserting mode.
+ Both sides must be settled at the same moment before a cell is read. Each cell also records downgrades, same-tier churn, reconnects, a traffic gap while settled, use of the TCP relay on a network that does not block UDP, node/relay health failures, and warning/error lines; any of them is a mismatch in asserting mode.
 
 ## Not Covered
 

@@ -585,7 +585,18 @@ async fn failover(label: &str, kind: Kind, tcp: bool, loss: RelayLoss) -> Result
     let want = if tcp { Path::RelayTcp } else { Path::Relay };
     let mut checks = Checks::new();
     pair.settle_on(&mut checks, want, want).await?;
-    let active = match pair.a.transports().last().copied() {
+    let active_transport = pair.a.transports().last().copied();
+    checks.require(
+        active_transport == pair.b.transports().last().copied(),
+        || {
+            format!(
+                "the two ends settled on different relays: a={:?} b={:?}",
+                pair.a.transports(),
+                pair.b.transports()
+            )
+        },
+    );
+    let active = match active_transport {
         Some(Transport::Relayed(addr)) | Some(Transport::RelayedTcp(addr)) => addr,
         other => bail!("peer-a is not on a relay: {other:?}"),
     };
@@ -604,11 +615,18 @@ async fn failover(label: &str, kind: Kind, tcp: bool, loss: RelayLoss) -> Result
     }
     let killed = Instant::now();
     let limit = RECOVERY_FAST * 2;
+    let target = relayed(tcp, survivor);
+    let (res_a, res_b) = tokio::join!(
+        pair.a.wait_transport_within(target, limit),
+        pair.b.wait_transport_within(target, limit)
+    );
+    checks.check("peer-a moves to the surviving relay", res_a);
+    checks.check("peer-b moves to the surviving relay", res_b);
     let seen_until = watch_health(
         &[&pair.a, &pair.b],
         &[&pair.world.relay, &backup],
         &mut checks,
-        killed + Duration::from_secs(60),
+        killed + limit + Duration::from_secs(5),
     )
     .await;
     pair.check_flows(
@@ -621,22 +639,19 @@ async fn failover(label: &str, kind: Kind, tcp: bool, loss: RelayLoss) -> Result
     );
     let (to_b, to_a) = pair.flows(killed, seen_until);
     eprintln!(
-        "{label}: in 60s after the relay was lost a->b delivered {} (longest silence {:?}), b->a delivered {} (longest silence {:?})",
+        "{label}: after the relay was lost a->b delivered {} (longest silence {:?}), b->a delivered {} (longest silence {:?})",
         to_b.count, to_b.max_gap, to_a.count, to_a.max_gap
     );
     pair.hold_from(&mut checks, "on the surviving relay", SETTLE_WINDOW)
         .await;
     for node in [&pair.a, &pair.b] {
-        checks.require(
-            node.transports().last().copied() == Some(relayed(tcp, survivor)),
-            || {
-                format!(
-                    "{} is not on the surviving relay {survivor}: {:?}",
-                    node.dev.name(),
-                    node.transports()
-                )
-            },
-        );
+        checks.require(node.transports().last().copied() == Some(target), || {
+            format!(
+                "{} is not on the surviving relay {survivor}: {:?}",
+                node.dev.name(),
+                node.transports()
+            )
+        });
     }
     pair.check_sessions(&mut checks, "session survives relay failover");
     checks.check("backup relay", backup.check_health().await);
@@ -1026,12 +1041,12 @@ async fn light_loss_stays_direct() -> Result<()> {
     )
     .await?;
     let mut checks = Checks::new();
-    let (res_a, res_b) = tokio::join!(
-        pair.a.wait_stable(Path::Direct, pair.ip_b),
-        pair.b.wait_stable(Path::Direct, pair.ip_a)
+    checks.check(
+        "both sides hold direct",
+        pair.wait_both_stable(Path::Direct, Path::Direct).await,
     );
-    checks.check("peer-a path", res_a);
-    checks.check("peer-b path", res_b);
+    checks.check("peer-a churn", pair.a.assert_no_churn(pair.ip_b));
+    checks.check("peer-b churn", pair.b.assert_no_churn(pair.ip_a));
     let start = Instant::now();
     let from_a = pair.a.transport_count();
     let from_b = pair.b.transport_count();
@@ -1055,6 +1070,7 @@ async fn light_loss_stays_direct() -> Result<()> {
         });
         checks.check("tcp relay", node.assert_no_tcp_relay());
     }
+    pair.check_logs(&mut checks, "logs");
     pair.check_sessions(&mut checks, "session survives packet loss");
     checks.check("slow relay", slow.check_health().await);
     pair.finish(checks).await
@@ -1075,18 +1091,60 @@ async fn heavy_loss_on_direct_moves_to_relay_and_back() -> Result<()> {
         .router
         .uplink_ip()
         .ok_or_else(|| anyhow!("site-a has no uplink ip"))?;
+    let before_loss = (pair.a.transport_count(), pair.b.transport_count());
+    let loss_started = Instant::now();
     install_udp_loss(&pair.site_b.router, a_wan, HEAVY_LOSS_PCT).await?;
     checks.check(
         "both sides move to the relay while the direct path loses packets",
         pair.reach_within(Path::Relay, LOSS_MOVE).await,
     );
+    pair.observe_since(
+        &mut checks,
+        "while moving off the heavily lossy direct path",
+        loss_started,
+        SECOND,
+        0.0,
+        LOSS_MOVE,
+    )
+    .await;
+    for (node, before) in [(&pair.a, before_loss.0), (&pair.b, before_loss.1)] {
+        let moves = node.transport_count().saturating_sub(before);
+        checks.require(moves == 1, || {
+            format!(
+                "{} changed path {moves} time(s) under heavy direct loss, expected 1 move to relay: {:?}",
+                node.dev.name(),
+                node.transports()
+            )
+        });
+    }
     pair.hold_from(&mut checks, "on the relay", SETTLE_WINDOW)
         .await;
+    let before_restore = (pair.a.transport_count(), pair.b.transport_count());
+    let restored = Instant::now();
     remove_udp_loss(&pair.site_b.router).await?;
     checks.check(
         "both sides return to direct after the loss ends",
         pair.reach_within(Path::Direct, LOSS_RETURN).await,
     );
+    pair.observe_since(
+        &mut checks,
+        "while returning to direct after heavy loss ended",
+        restored,
+        SECOND,
+        0.9,
+        SECOND,
+    )
+    .await;
+    for (node, before) in [(&pair.a, before_restore.0), (&pair.b, before_restore.1)] {
+        let moves = node.transport_count().saturating_sub(before);
+        checks.require(moves == 1, || {
+            format!(
+                "{} changed path {moves} time(s) after loss ended, expected 1 move back to direct: {:?}",
+                node.dev.name(),
+                node.transports()
+            )
+        });
+    }
     pair.hold_from(&mut checks, "after returning to direct", SETTLE_WINDOW)
         .await;
     checks.check("tcp relay", pair.a.assert_no_tcp_relay());
@@ -1202,20 +1260,20 @@ async fn idle_pair(label: &str, kind: Kind, want: Path) -> Result<()> {
             ..Default::default()
         })
         .await?;
-    let start = Instant::now();
     pair.hold(want, want).await?;
+    let start = Instant::now();
     let mut checks = Checks::new();
     pair.observe(
         &mut checks,
         "one message every 35s through a NAT with a 30s idle timeout",
         start,
-        Duration::from_secs(78),
-        0.8,
+        Duration::from_secs(75),
+        0.95,
         Duration::from_secs(37),
     )
     .await;
-    pair.check_paths(&mut checks, "after 78s idle", want, want);
-    pair.check_undisturbed(&mut checks, "after 78s idle");
+    pair.check_paths(&mut checks, "after 75s idle", want, want);
+    pair.check_undisturbed(&mut checks, "after 75s idle");
     pair.finish(checks).await
 }
 

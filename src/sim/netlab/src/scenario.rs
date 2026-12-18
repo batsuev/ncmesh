@@ -182,7 +182,7 @@ impl Pair {
         self.interval * 2 + Duration::from_millis(500)
     }
 
-    async fn wait_both_stable(&self, want_a: Path, want_b: Path) -> Result<()> {
+    pub async fn wait_both_stable(&self, want_a: Path, want_b: Path) -> Result<()> {
         let deadline = Instant::now() + EXPECT_TIMEOUT + SETTLE_WINDOW;
         loop {
             self.a.assert_no_downgrades(self.ip_b)?;

@@ -20,9 +20,8 @@ use ncmesh::{
     EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT, RelayCandidate,
     RelayDatagramKind, RelayHop, RelayLink, RelayPeers, RelayRateLimits, RelayState,
     RelayTransport, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes,
-    read_relay_tcp_frame, relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode,
-    relay_peers_encode, relay_trunk_decode, relay_trunk_encode, relay_trunk_step,
-    write_relay_tcp_frame,
+    relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode, relay_peers_encode,
+    relay_trunk_decode, relay_trunk_encode, relay_trunk_step,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
@@ -210,7 +209,7 @@ struct SocketCover {
 impl SocketCover {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(cover::Cover::new(true, settings::Cover::flows())),
+            state: Mutex::new(cover::Cover::new(settings::Cover::flows())),
             started: std::time::Instant::now(),
         })
     }
@@ -246,6 +245,9 @@ impl BoundUdpSocket {
             .outgoing(dst_remote, payload, shape.now_ms(), &mut wire);
         if let Some(greeting) = out.greeting {
             let _ = self.socket.send_to(&greeting[..], target).await;
+        }
+        if out.also_plain {
+            let _ = self.socket.send_to(payload, target).await;
         }
         self.socket.send_to(&wire[..out.len], target).await
     }
@@ -474,32 +476,6 @@ impl TcpPerIpLimiter {
 
 // Own both halves in the connection task. Selecting between whole loops
 // avoids cancelling a partial frame whenever the other side makes progress.
-async fn write_tcp_frame<W>(writer: &mut W, frame: &[u8], tls: bool) -> io::Result<()>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    if tls {
-        cover::write_tls_frame(writer, frame).await
-    } else {
-        write_relay_tcp_frame(writer, frame).await
-    }
-}
-
-async fn read_tcp_frame<R>(
-    reader: &mut R,
-    buf: &mut [u8; UDP_CAP],
-    tls: bool,
-) -> io::Result<Option<usize>>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    if tls {
-        cover::read_tls_frame(reader, buf).await
-    } else {
-        read_relay_tcp_frame(reader, buf).await
-    }
-}
-
 async fn write_tcp_packets(
     writer: tokio::net::tcp::OwnedWriteHalf,
     out_rx: &mut mpsc::Receiver<Box<[u8]>>,
@@ -509,10 +485,10 @@ async fn write_tcp_packets(
     let mut writer = BufWriter::with_capacity(32 * 1024, writer);
     while let Some(first) = out_rx.recv().await {
         tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
-            write_tcp_frame(&mut writer, &first, tls).await?;
+            cover::write_frame(&mut writer, &first, tls).await?;
             for _ in 0..31 {
                 let Ok(more) = out_rx.try_recv() else { break };
-                write_tcp_frame(&mut writer, &more, tls).await?;
+                cover::write_frame(&mut writer, &more, tls).await?;
             }
             writer.flush().await
         })
@@ -570,7 +546,7 @@ async fn tcp_client_worker(
         let mut buf = [0u8; UDP_CAP];
         while let Ok(Ok(Some(len))) = tokio::time::timeout(
             RELAY_TCP_IDLE_TIMEOUT,
-            read_tcp_frame(&mut reader, &mut buf, tls),
+            cover::read_frame(&mut reader, &mut buf, tls),
         )
         .await
         {
@@ -610,19 +586,22 @@ fn spawn_outbound_tcp_trunk(
 
     let peer_canon = canonicalize_socket_addr(peer_addr);
     tokio::spawn(async move {
+        let mut dial = cover::Dial::default();
         loop {
             if out_rx.is_closed() {
                 return;
             }
             // A trunk opens like a TLS client too, inside the connect timeout.
-            let stream = match tokio::time::timeout(TCP_TRUNK_CONNECT_TIMEOUT, async {
-                let mut stream = TcpStream::connect(peer_addr).await?;
-                let _ = stream.set_nodelay(true);
-                cover::tls_connect(&mut stream, cover::server_name()).await?;
-                Ok::<_, io::Error>(stream)
-            })
-            .await
-            {
+            // A relay older than the cover is dialed plainly next.
+            let tls = dial.tls();
+            let connected = std::sync::atomic::AtomicBool::new(false);
+            let dialed = tokio::time::timeout(
+                TCP_TRUNK_CONNECT_TIMEOUT,
+                cover::connect(peer_addr, cover::server_name(), tls, &connected),
+            )
+            .await;
+            dial.finished(connected.into_inner(), matches!(dialed, Ok(Ok(_))));
+            let stream = match dialed {
                 Ok(Ok(s)) => s,
                 _ => {
                     tokio::time::sleep(TCP_TRUNK_RECONNECT_DELAY).await;
@@ -641,7 +620,7 @@ fn spawn_outbound_tcp_trunk(
                 let mut rx_buf = [0u8; UDP_CAP];
                 while let Ok(Ok(Some(len))) = tokio::time::timeout(
                     RELAY_TCP_IDLE_TIMEOUT,
-                    cover::read_tls_frame(&mut reader, &mut rx_buf),
+                    cover::read_frame(&mut reader, &mut rx_buf, tls),
                 )
                 .await
                 {
@@ -661,7 +640,7 @@ fn spawn_outbound_tcp_trunk(
             };
             let shutdown_all = tokio::select! {
                 closed = read_packets => closed,
-                result = write_tcp_packets(raw_writer, &mut out_rx, true) => result.is_ok(),
+                result = write_tcp_packets(raw_writer, &mut out_rx, tls) => result.is_ok(),
             };
             if shutdown_all {
                 return;

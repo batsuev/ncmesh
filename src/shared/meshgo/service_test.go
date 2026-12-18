@@ -398,7 +398,7 @@ func TestLoss(t *testing.T) {
 		var f faults
 		defer func() { result <- f }()
 		for {
-			var raw [mtu]byte
+			var raw [coverDatagram]byte
 			n, from, err := proxy.ReadFromUDPAddrPort(raw[:])
 			if err != nil {
 				return
@@ -407,10 +407,18 @@ func TestLoss(t *testing.T) {
 			if from == dst {
 				dst = b.LocalAddr()
 			}
-			v := packet(raw[:n])
+			// Forward a greeting as it is. Look inside a short header.
+			kind, inner := uncover(raw[:n])
+			if kind == coverGreeting {
+				proxy.WriteToUDPAddrPort(raw[:n], dst)
+				continue
+			}
+			v := packet(inner)
 			if v == nil {
 				continue
 			}
+			size := n
+			n = len(inner)
 			if !f.flight && v.Fragment != nil && v.Fragment.Flight == 2 {
 				f.flight = true
 				continue
@@ -421,11 +429,11 @@ func TestLoss(t *testing.T) {
 					continue
 				}
 				if !f.duplicate {
-					proxy.WriteToUDPAddrPort(raw[:n], dst)
+					proxy.WriteToUDPAddrPort(raw[:size], dst)
 					f.duplicate = true
 				}
 			}
-			proxy.WriteToUDPAddrPort(raw[:n], dst)
+			proxy.WriteToUDPAddrPort(raw[:size], dst)
 		}
 	}()
 	roundTrip(t, a, b, 1, proxy.LocalAddr().String())
@@ -741,7 +749,7 @@ func delayedUDP(t *testing.T, server string) string {
 	go func() {
 		var client netip.AddrPort
 		for {
-			var data [mtu]byte
+			var data [coverDatagram]byte
 			n, from, err := sock.ReadFromUDPAddrPort(data[:])
 			if err != nil {
 				return

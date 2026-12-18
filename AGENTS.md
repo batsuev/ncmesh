@@ -30,6 +30,11 @@ for `make` targets, toolchains, and Frama-C/Tamarin proofs:
   `src/shared/meshgo` passing `CGO_ENABLED=0`/`GOWORK=off` and run `make test-go-parity`.
 - Transport parity: direct UDP works without relays; relay-only emits no direct probes/hints;
   sync 1,200 B `MESH_UDP_CAP`, relay overhead, and `rwnd` across C, Rust, and Go.
+- Cover: native peers and relays always send UDP in a QUIC shape and TCP in a TLS 1.3
+  shape (`rust/cover.rs`, `meshgo/cover.go`). Keep the two files byte for byte in step.
+  Read plain packets too and answer them plainly. Send the plain form as well to an
+  address that never answers the cover, and dial a relay plainly after a failed TLS
+  handshake. Peers and relays older than the cover depend on all three.
 
 ## Engineering Principles
 

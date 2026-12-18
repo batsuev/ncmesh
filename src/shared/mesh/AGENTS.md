@@ -37,6 +37,10 @@
   a clock jump cannot close it. The core runs one path probe at a time, and backups
   can be dead too. So ping every known path at once, then probe the first that answers.
   When a silent peer is heard again, probe the path it used instead.
+- `rust/cover.rs` wraps every socket write and unwraps every read. The cover is a shape
+  for filters, never a trust or security boundary. A datagram is `MESH_UDP_CAP` plus the
+  short header, so size socket buffers with `cover::UDP_DATAGRAM_CAP`. Bound the flow
+  table and the greeting rate. A reply to a greeting is never larger than the greeting.
 - Record a zero window only on a sent ACK. Back off probes and bound stalled writes
   even if the peer keeps replying with a zero window.
 - Lock `.store.lock` and sync the complete seed before publishing without replacement.

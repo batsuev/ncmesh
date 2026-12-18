@@ -15,6 +15,9 @@
   probes running until a segment on the new session answers.
 - Keep the ping and `PeerTimeout` defaults in step with Rust's `Liveness`. Count any record
   on the current session as alive, on any path.
+- `cover.go` gives every UDP datagram a QUIC shape and every TCP relay connection a
+  TLS 1.3 shape, as `rust/cover.rs` does. Size UDP buffers with `coverDatagram`. Keep
+  reading plain packets and answer them plainly.
 - Bound TCP reads and writes. Reset registration on reconnect. Keep probes independent
   of discovery queries and test timeouts with `testing/synctest`.
 - Publish only a synced, complete seed without replacement. Follow the seed directory

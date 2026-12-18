@@ -3,8 +3,8 @@
 //! authenticates nothing: the mesh session inside does both.
 //!
 //! UDP. A flow opens with a real QUIC v1 Initial packet (RFC 9001), which a
-//! filter can decrypt and read a ClientHello from. A relay answers with its
-//! own Initial. Every mesh packet then follows a QUIC short header:
+//! filter can decrypt and read a ClientHello from. The other side answers
+//! with its own Initial. Every mesh packet then follows a QUIC short header:
 //! `[first byte][8-byte connection ID][mesh packet]`.
 //!
 //! TCP. The client sends a ClientHello, the relay a ServerHello and what
@@ -12,7 +12,9 @@
 //! Each mesh frame then travels in one application-data record.
 //!
 //! Plain mesh packets are still read, and an address that sends them is
-//! answered the same way, so older peers keep working. Keep the bytes in step
+//! answered the same way. An address that never answers the cover gets the
+//! plain packet as well, and a relay that fails the TLS handshake is dialed
+//! plainly next. So peers and relays older than the cover keep working. Keep the bytes in step
 //! with `src/shared/meshgo/cover.go`.
 
 use std::collections::{HashMap, VecDeque, hash_map::RandomState};
@@ -129,6 +131,14 @@ impl<V> Recent<V> {
 struct Flow {
     last_ms: u64,
     plain: bool,
+    /// The connection ID the other side named as its own in a greeting.
+    cid: Option<u64>,
+    /// When the first packet was sent or received.
+    opened_ms: u64,
+    /// Whether anything has arrived from this address.
+    heard: bool,
+    /// When a greeting or a reply last went to this address.
+    greeted_ms: Option<u64>,
 }
 
 /// What to put on the wire for one mesh packet.
@@ -137,6 +147,9 @@ pub struct Outgoing {
     pub greeting: Option<Box<[u8; GREETING_LEN]>>,
     /// Bytes of the datagram written to the caller's buffer.
     pub len: usize,
+    /// Send the mesh packet as it is too. The address has not answered the
+    /// cover, so it may be a peer or relay older than the cover.
+    pub also_plain: bool,
 }
 
 /// What a received datagram asks for.
@@ -155,19 +168,17 @@ pub struct Cover {
     hasher: RandomState,
     flows: Recent<Flow>,
     plain: usize,
-    replies: bool,
     budget_start_ms: u64,
     budget_used: u32,
 }
 
 impl Cover {
-    /// `replies` is true on a relay, which answers a greeting like a server.
-    pub fn new(replies: bool, flows: usize) -> Self {
+    /// `flows` bounds the addresses remembered.
+    pub fn new(flows: usize) -> Self {
         Self {
             hasher: RandomState::new(),
             flows: Recent::new(flows),
             plain: 0,
-            replies,
             budget_start_ms: 0,
             budget_used: 0,
         }
@@ -187,9 +198,11 @@ impl Cover {
     }
 
     fn touch(&mut self, addr: SocketAddr, now_ms: u64, plain: Option<bool>) -> Option<u64> {
+        let heard = plain.is_some();
         if let Some(flow) = self.flows.map.get_mut(&addr) {
             let idle = now_ms.saturating_sub(flow.last_ms);
             flow.last_ms = now_ms;
+            flow.heard |= plain.is_some();
             if let Some(plain) = plain
                 && flow.plain != plain
             {
@@ -207,6 +220,10 @@ impl Cover {
         let flow = Flow {
             last_ms: now_ms,
             plain,
+            cid: None,
+            opened_ms: now_ms,
+            heard,
+            greeted_ms: None,
         };
         if let Some(old) = self.flows.insert(addr, flow)
             && old.plain
@@ -214,6 +231,17 @@ impl Cover {
             self.plain -= 1;
         }
         None
+    }
+
+    fn greeted_lately(&self, addr: SocketAddr, now_ms: u64) -> bool {
+        let sent = self.flows.map.get(&addr).and_then(|flow| flow.greeted_ms);
+        sent.is_some_and(|at| now_ms.saturating_sub(at) < Limits::flow_idle().as_millis() as u64)
+    }
+
+    fn set_greeted(&mut self, addr: SocketAddr, now_ms: u64) {
+        if let Some(flow) = self.flows.map.get_mut(&addr) {
+            flow.greeted_ms = Some(now_ms);
+        }
     }
 
     /// Reads one datagram from `src`.
@@ -230,11 +258,20 @@ impl Cover {
             }
             Datagram::Greeting => {
                 self.touch(src, now_ms, Some(false));
-                if self.replies
-                    && buf.len() >= GREETING_LEN
+                // Later packets to this address carry the ID it chose.
+                if let Some(cid) = source_cid(buf)
+                    && let Some(flow) = self.flows.map.get_mut(&src)
+                {
+                    flow.cid = Some(cid);
+                }
+                // Answer like a server, unless this side opened the flow
+                // too. That also keeps a reply from being answered.
+                if buf.len() >= GREETING_LEN
+                    && !self.greeted_lately(src, now_ms)
                     && self.spend(now_ms)
                     && let Some(reply) = greeting_reply(buf)
                 {
+                    self.set_greeted(src, now_ms);
                     return Incoming::Reply(reply);
                 }
                 Incoming::Ignore
@@ -259,11 +296,19 @@ impl Cover {
             return Outgoing {
                 greeting: None,
                 len: n,
+                also_plain: false,
             };
         }
-        let cid = self.hasher.hash_one(dst);
+        let flow = self.flows.map.get(&dst);
+        let chosen = flow.and_then(|flow| flow.cid);
+        let also_plain = flow.is_some_and(|flow| {
+            !flow.heard
+                && now_ms.saturating_sub(flow.opened_ms) >= Limits::plain_after().as_millis() as u64
+        });
+        let cid = chosen.unwrap_or_else(|| self.hasher.hash_one(dst));
         let stale = idle.is_none_or(|idle| idle >= Limits::flow_idle().as_millis() as u64);
         let greeting = if stale && self.spend(now_ms) {
+            self.set_greeted(dst, now_ms);
             greeting(&cid.to_be_bytes(), Limits::server_name())
         } else {
             None
@@ -271,8 +316,20 @@ impl Cover {
         Outgoing {
             greeting,
             len: short_header(cid, inner, out),
+            also_plain,
         }
     }
+}
+
+/// The source connection ID of a long header packet, when it is 8 bytes long.
+fn source_cid(packet: &[u8]) -> Option<u64> {
+    let dcid_len = usize::from(*packet.get(5)?);
+    let at = 6 + dcid_len;
+    if usize::from(*packet.get(at)?) != CID_LEN {
+        return None;
+    }
+    let cid = packet.get(at + 1..at + 1 + CID_LEN)?;
+    Some(u64::from_be_bytes(cid.try_into().ok()?))
 }
 
 fn put16(out: &mut Vec<u8>, v: usize) {
@@ -320,7 +377,7 @@ fn client_hello(name: &str, session: &[u8], quic: Option<&[u8]>) -> Option<Vec<u
     extension(
         &mut ext,
         0x000d,
-        &[0, 16, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1, 2, 1],
+        &[0, 16, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1],
     );
     let mut share = vec![0, 0x1d];
     block(&mut share, 2, &random::<32>()?);
@@ -714,9 +771,94 @@ where
     Ok(Some(len))
 }
 
+/// Writes one relay frame, in a TLS record or with only its length prefix.
+pub async fn write_frame<W>(writer: &mut W, frame: &[u8], tls: bool) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if tls {
+        write_tls_frame(writer, frame).await
+    } else {
+        crate::write_relay_tcp_frame(writer, frame).await
+    }
+}
+
+/// Reads one relay frame, from a TLS record or behind only its length prefix.
+pub async fn read_frame<R>(
+    reader: &mut R,
+    buf: &mut [u8; UDP_CAP],
+    tls: bool,
+) -> io::Result<Option<usize>>
+where
+    R: AsyncRead + Unpin,
+{
+    if tls {
+        read_tls_frame(reader, buf).await
+    } else {
+        crate::read_relay_tcp_frame(reader, buf).await
+    }
+}
+
+/// Which form to dial a TCP relay in. A relay older than the cover fails the
+/// TLS handshake, so the next dial after that is plain. Any other outcome
+/// goes back to TLS.
+#[derive(Default)]
+pub struct Dial {
+    plain: bool,
+}
+
+impl Dial {
+    /// Whether the dial about to start opens with a TLS handshake.
+    pub fn tls(&self) -> bool {
+        !self.plain
+    }
+
+    /// Records how a dial ended: `connected` when TCP connected, `ready`
+    /// when the relay then accepted the form.
+    pub fn finished(&mut self, connected: bool, ready: bool) {
+        self.plain = connected && !ready && !self.plain;
+    }
+}
+
+/// Connects to a TCP relay in the form `dial` selects. Returns the stream
+/// and whether it carries TLS records. Run it inside a timeout, then report
+/// the outcome to [`Dial::finished`] with `connected`.
+pub async fn connect(
+    addr: SocketAddr,
+    name: &str,
+    tls: bool,
+    connected: &std::sync::atomic::AtomicBool,
+) -> io::Result<tokio::net::TcpStream> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    connected.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = stream.set_nodelay(true);
+    if tls {
+        tls_connect(&mut stream, name).await?;
+    }
+    Ok(stream)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_handshake_is_followed_by_one_plain_dial() {
+        let mut dial = Dial::default();
+        assert!(dial.tls());
+        // The relay was unreachable: keep trying TLS.
+        dial.finished(false, false);
+        assert!(dial.tls());
+        // It connected but did not answer the ClientHello: try plain once.
+        dial.finished(true, false);
+        assert!(!dial.tls());
+        // A plain connection that ends, or fails, goes back to TLS.
+        dial.finished(true, true);
+        assert!(dial.tls());
+        dial.finished(true, false);
+        dial.finished(true, false);
+        assert!(dial.tls());
+    }
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len() / 2)
@@ -862,7 +1004,7 @@ mod tests {
 
     #[test]
     fn a_flow_opens_with_a_greeting_and_repeats_it_after_a_pause() {
-        let mut cover = Cover::new(false, 8);
+        let mut cover = Cover::new(8);
         let mut out = [0u8; UDP_DATAGRAM_CAP];
         let first = cover.outgoing(addr(1), b"hello", 0, &mut out);
         assert!(first.greeting.is_some());
@@ -903,7 +1045,7 @@ mod tests {
 
     #[test]
     fn an_address_is_answered_in_the_form_it_last_used() {
-        let mut cover = Cover::new(false, 8);
+        let mut cover = Cover::new(8);
         let mut out = [0u8; UDP_DATAGRAM_CAP];
         let plain = [0x12, 3, 1, 2, 3];
         assert!(matches!(cover.incoming(addr(1), &plain, 0), Incoming::Packet(p) if p == plain));
@@ -926,8 +1068,40 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_address_gets_the_plain_packet_too() {
+        let mut cover = Cover::new(8);
+        let mut out = [0u8; UDP_DATAGRAM_CAP];
+        let wait = Limits::plain_after().as_millis() as u64;
+        assert!(!cover.outgoing(addr(1), b"hello", 0, &mut out).also_plain);
+        assert!(
+            !cover
+                .outgoing(addr(1), b"hello", wait - 1, &mut out)
+                .also_plain
+        );
+        let late = cover.outgoing(addr(1), b"hello", wait, &mut out);
+        assert!(late.also_plain);
+        assert_eq!(classify(&out[..late.len]), Datagram::Inner(b"hello"));
+        // Any answer ends it, for good.
+        let n = short_header(1, b"reply", &mut out);
+        let seen = out;
+        cover.incoming(addr(1), &seen[..n], wait + 1);
+        assert!(
+            !cover
+                .outgoing(addr(1), b"hello", 100 * wait, &mut out)
+                .also_plain
+        );
+        // An address that spoke first never gets both forms.
+        cover.incoming(addr(2), &seen[..n], 0);
+        assert!(
+            !cover
+                .outgoing(addr(2), b"hello", 100 * wait, &mut out)
+                .also_plain
+        );
+    }
+
+    #[test]
     fn the_flow_table_and_the_greeting_rate_are_bounded() {
-        let mut cover = Cover::new(true, 4);
+        let mut cover = Cover::new(4);
         let mut out = [0u8; UDP_DATAGRAM_CAP];
         for port in 1..=100 {
             cover.incoming(addr(port), &[0x12, 3, 1, 2, 3], 0);
@@ -936,7 +1110,7 @@ mod tests {
         assert_eq!(cover.flows.order.len(), 4);
         assert_eq!(cover.plain, 4);
 
-        let mut cover = Cover::new(true, 4096);
+        let mut cover = Cover::new(4096);
         let limit = Limits::greetings_per_second() as usize;
         let sent = (0..2 * limit)
             .filter(|&i| {
@@ -947,20 +1121,41 @@ mod tests {
             })
             .count();
         assert_eq!(sent, limit);
+        // The budget also covers replies. This address was not greeted.
         let request = greeting(&[9; CID_LEN], "").unwrap();
         assert!(matches!(
-            cover.incoming(addr(1), &request[..], 5),
+            cover.incoming(addr(60_000), &request[..], 5),
             Incoming::Ignore
         ));
         assert!(matches!(
-            cover.incoming(addr(1), &request[..], 1005),
+            cover.incoming(addr(60_000), &request[..], 1005),
             Incoming::Reply(_)
         ));
-        // A peer never answers a greeting.
-        let mut peer = Cover::new(false, 4);
+        // The relay then addresses that client by the ID it chose.
+        let sent = cover.outgoing(addr(60_000), b"hello", 1006, &mut out);
+        assert!(sent.greeting.is_none());
+        assert_eq!(out[1..UDP_OVERHEAD], request[7 + CID_LEN..7 + 2 * CID_LEN]);
+        // A reply is not answered, and neither is a greeting that crossed ours.
+        let mut peer = Cover::new(4);
+        assert!(
+            peer.outgoing(addr(1), b"hello", 0, &mut out)
+                .greeting
+                .is_some()
+        );
+        let reply = greeting_reply(&request[..]).unwrap();
         assert!(matches!(
-            peer.incoming(addr(1), &request[..], 0),
+            peer.incoming(addr(1), &reply[..], 1),
             Incoming::Ignore
+        ));
+        assert!(matches!(
+            peer.incoming(addr(1), &request[..], 2),
+            Incoming::Ignore
+        ));
+        // After a pause the other side opens the flow again and is answered.
+        let idle = Limits::flow_idle().as_millis() as u64;
+        assert!(matches!(
+            peer.incoming(addr(1), &request[..], idle),
+            Incoming::Reply(_)
         ));
     }
 

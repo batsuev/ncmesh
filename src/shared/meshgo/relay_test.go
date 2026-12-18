@@ -59,12 +59,12 @@ func TestSilentTCPRelay(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				e.pump(context.Background(), r, client)
+				e.pump(context.Background(), r, client, true)
 			}()
 			reader := bufio.NewReader(remote)
 			readHello := func() [16]byte {
 				t.Helper()
-				b, err := readFrame(reader)
+				b, err := readTLSFrame(reader)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -85,7 +85,7 @@ func TestSilentTCPRelay(t *testing.T) {
 				e.mu.Lock()
 				e.transmit(dataPath, []byte("test"))
 				e.mu.Unlock()
-				if b, err := readFrame(reader); err != nil || packet(b).Forward == nil {
+				if b, err := readTLSFrame(reader); err != nil || packet(b).Forward == nil {
 					t.Fatal("missing forward")
 				}
 				for range e.timers.tcpHealthProbes() {

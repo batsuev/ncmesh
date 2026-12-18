@@ -10,8 +10,6 @@ use crate::dns::{Dns, Endpoints, Hosts};
 use crate::quality::ProbeLoss;
 use crate::rt::{self, UdpSocket};
 use log::{debug, info, warn};
-#[cfg(not(target_family = "wasm"))]
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::address::{DEFAULT_RELAY_HOSTS, DEFAULT_TCP_RELAY_HOSTS, InviteSecret, MeshAddress};
@@ -19,7 +17,7 @@ use crate::chunk::{
     DEFAULT_REASSEMBLY_SLOTS, MAX_MESSAGE_SIZE, MessageReassembler, record_wire_meta,
 };
 #[cfg(not(target_family = "wasm"))]
-use crate::cover::{self, Cover, read_tls_frame, write_tls_frame};
+use crate::cover::{self, Cover};
 use crate::introduction::{self, Contact, Sealed};
 use crate::settings::{self, Liveness, TcpRelay};
 use crate::store::DurableStore;
@@ -1060,19 +1058,22 @@ fn spawn_tcp_relay_connector(
     let read_timeout = TcpRelay::read_timeout(keepalive);
     rt::spawn(async move {
         let mut reconnecting = false;
+        let mut dial = cover::Dial::default();
         loop {
             if out_rx.is_closed() {
                 return;
             }
             // A relay is reached like an HTTPS server: connect, then a TLS
-            // handshake, both inside the connect timeout.
-            let connect_res = rt::timeout(TcpRelay::connect_timeout(), async {
-                let mut stream = TcpStream::connect(relay_addr).await?;
-                let _ = stream.set_nodelay(true);
-                cover::tls_connect(&mut stream, settings::Cover::server_name()).await?;
-                Ok::<_, std::io::Error>(stream)
-            })
+            // handshake, both inside the connect timeout. A relay older than
+            // the cover fails the handshake and is dialed plainly next.
+            let tls = dial.tls();
+            let connected = std::sync::atomic::AtomicBool::new(false);
+            let connect_res = rt::timeout(
+                TcpRelay::connect_timeout(),
+                cover::connect(relay_addr, settings::Cover::server_name(), tls, &connected),
+            )
             .await;
+            dial.finished(connected.into_inner(), matches!(connect_res, Ok(Ok(_))));
             let stream = match connect_res {
                 Ok(Ok(s)) => s,
                 _ => {
@@ -1111,7 +1112,7 @@ fn spawn_tcp_relay_connector(
                 let mut reader = BufReader::with_capacity(TcpRelay::buffer_size(), raw_reader);
                 let mut buf = [0; UDP_CAP];
                 while let Ok(Ok(Some(len))) =
-                    rt::timeout(read_timeout, read_tls_frame(&mut reader, &mut buf)).await
+                    rt::timeout(read_timeout, cover::read_frame(&mut reader, &mut buf, tls)).await
                 {
                     health.received(&buf[..len]);
                     if in_tx
@@ -1158,13 +1159,13 @@ fn spawn_tcp_relay_connector(
                     };
                     let batch = async {
                         health.sending(&first);
-                        write_tls_frame(&mut writer, &first).await?;
+                        cover::write_frame(&mut writer, &first, tls).await?;
                         for _ in 1..TcpRelay::write_batch() {
                             let Ok(more) = out_rx.try_recv() else {
                                 break;
                             };
                             health.sending(&more);
-                            write_tls_frame(&mut writer, &more).await?;
+                            cover::write_frame(&mut writer, &more, tls).await?;
                         }
                         writer.flush().await
                     };
@@ -1799,7 +1800,7 @@ impl MeshService {
             store,
             socket: Arc::new(socket),
             #[cfg(not(target_family = "wasm"))]
-            cover: std::sync::Mutex::new(Cover::new(false, settings::Cover::peer_flows())),
+            cover: std::sync::Mutex::new(Cover::new(settings::Cover::peer_flows())),
             local_addr,
             local_pk,
             socket_id,
@@ -2235,6 +2236,9 @@ impl MeshService {
                 .outgoing(dst, bytes, self.now_ms(), &mut wire);
             if let Some(greeting) = out.greeting {
                 let _ = self.socket.send_to(&greeting[..], target).await;
+            }
+            if out.also_plain {
+                let _ = self.socket.send_to(bytes, target).await;
             }
             &wire[..out.len]
         };
@@ -4338,7 +4342,13 @@ impl MeshService {
                         let mut cover = self.cover.lock().unwrap_or_else(|e| e.into_inner());
                         match cover.incoming(from, &rx_buf[..len], now) {
                             cover::Incoming::Packet(pkt) => Some((pkt, from)),
-                            _ => None,
+                            cover::Incoming::Reply(reply) => {
+                                // Answer a greeting like a server. Never wait
+                                // for the socket on the receive path.
+                                let _ = sock.try_send_to(&reply[..], from);
+                                None
+                            }
+                            cover::Incoming::Ignore => None,
                         }
                     });
                     if let Some((pkt, from)) = received

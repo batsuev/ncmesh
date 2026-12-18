@@ -19,6 +19,10 @@ can pair until you change identities. Paired peers can reconnect by ID.
 Browsers can reach a relay over [WebRTC](src/bindings/browser). A page can
 run a full peer, built from the same C and Rust code as WebAssembly.
 
+On the wire, UDP traffic has the shape of QUIC and TCP traffic the shape of
+TLS 1.3, so a firewall that allows HTTPS lets it through. This shape is not
+the encryption: the mesh session inside is.
+
 Use one state directory per identity and keep its `.crypto_seed` private.
 
 ## Try it locally

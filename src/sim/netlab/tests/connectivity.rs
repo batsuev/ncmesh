@@ -519,7 +519,6 @@ async fn large_messages_reported_mtu_1100() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires PLPMTUD below 1200 B MESH_UDP_CAP"]
 async fn large_messages_pmtu_blackhole_1100() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());

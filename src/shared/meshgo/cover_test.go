@@ -114,8 +114,8 @@ func TestCoverFlows(t *testing.T) {
 	plain := []byte{0x12, 3, 1, 2, 3}
 
 	// A flow opens with a greeting and repeats it after a pause.
-	greeting, packet := c.outgoing(addr(1), plain, now)
-	if kind, inner := uncover(packet); greeting == nil || kind != coverInner || !bytes.Equal(inner, plain) {
+	greeting, packets := c.outgoing(addr(1), plain, now)
+	if kind, inner := uncover(packets[0]); greeting == nil || len(packets) != 1 || kind != coverInner || !bytes.Equal(inner, plain) {
 		t.Fatal("first packet")
 	}
 	if greeting, _ = c.outgoing(addr(1), plain, now.Add(idle-1)); greeting != nil {
@@ -140,8 +140,8 @@ func TestCoverFlows(t *testing.T) {
 	}
 	for _, later := range []time.Duration{0, time.Second, time.Minute, time.Hour} {
 		for _, port := range []uint16{2, 3} {
-			_, packet = c.outgoing(addr(port), plain, now.Add(later))
-			if kind, inner := uncover(packet); kind != coverInner || !bytes.Equal(inner, plain) {
+			_, packets = c.outgoing(addr(port), plain, now.Add(later))
+			if kind, inner := uncover(packets[0]); len(packets) != 1 || kind != coverInner || !bytes.Equal(inner, plain) {
 				t.Fatal("a plain packet was sent")
 			}
 		}
@@ -223,6 +223,137 @@ func TestTLSFrames(t *testing.T) {
 	} {
 		if _, err := readTLSFrame(bufio.NewReader(bytes.NewReader(bad))); err == nil {
 			t.Fatalf("accepted %x", bad)
+		}
+	}
+}
+
+func TestCoverPathSize(t *testing.T) {
+	var timers Timers
+	addr := func(port uint16) netip.AddrPort {
+		return netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), port)
+	}
+	large := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(i)
+		}
+		b[0] = 0x0a
+		return b
+	}
+	now := time.Now()
+	send := func(c *cover, to uint16, packet []byte, at time.Duration) [][]byte {
+		_, packets := c.outgoing(addr(to), packet, now.Add(at))
+		return packets
+	}
+	read := func(c *cover, from uint16, datagram []byte, at time.Duration) []byte {
+		inner, _ := c.incoming(addr(from), datagram, now.Add(at))
+		return inner
+	}
+
+	// A small packet goes whole and brings no probe.
+	a, b := newCover(timers), newCover(timers)
+	small := large(coverBase - coverOverhead)
+	if sent := send(a, 2, small, 0); len(sent) != 1 || !bytes.Equal(read(b, 1, sent[0], 0), small) {
+		t.Fatal("small packet")
+	}
+	// A large one goes in two parts until a probe is answered.
+	for _, n := range []int{coverBase - coverOverhead + 1, 1001, mtu} {
+		a, b := newCover(timers), newCover(timers)
+		packet := large(n)
+		sent := send(a, 2, packet, 0)
+		if len(sent) != 3 || len(sent[0]) > coverBase || len(sent[1]) > coverBase || len(sent[2]) != coverDatagram {
+			t.Fatalf("%d: %d datagrams", n, len(sent))
+		}
+		if read(b, 1, sent[0], 1) != nil || !bytes.Equal(read(b, 1, sent[1], 1), packet) || len(b.halves) != 0 {
+			t.Fatal("parts in order")
+		}
+		again := send(a, 2, packet, 2)
+		if len(again) != 2 || read(b, 1, again[1], 3) != nil || !bytes.Equal(read(b, 1, again[0], 3), packet) {
+			t.Fatal("parts out of order")
+		}
+		// A probe cut short on the way shows nothing.
+		if _, answer := b.incoming(addr(1), sent[2][:coverBase], now); answer != nil {
+			t.Fatal("answered a short probe")
+		}
+		_, answer := b.incoming(addr(1), sent[2], now)
+		if len(answer) != coverProbeLen {
+			t.Fatal("no answer to a probe")
+		}
+		// A guessed answer, or the right one from another address, is ignored.
+		guess := bytes.Clone(answer)
+		guess[len(guess)-1] ^= 1
+		a.incoming(addr(2), guess, now)
+		a.incoming(addr(3), answer, now)
+		if len(send(a, 2, packet, 4)) != 2 {
+			t.Fatal("a wrong answer opened the path")
+		}
+		a.incoming(addr(2), answer, now)
+		whole := send(a, 2, packet, 5)
+		if len(whole) != 1 || !bytes.Equal(read(b, 1, whole[0], 5), packet) {
+			t.Fatal("still in parts after the answer")
+		}
+	}
+
+	// Unanswered probes back off.
+	a, b = newCover(timers), newCover(timers)
+	packet := large(mtu)
+	wait := timers.coverProbeWait()
+	var probes []time.Duration
+	for i := range 6000 {
+		at := time.Duration(i) * 100 * time.Millisecond
+		if len(send(a, 2, packet, at)) == 3 {
+			probes = append(probes, at)
+		}
+	}
+	if len(probes) >= 20 || probes[1]-probes[0] != wait || probes[2]-probes[1] != 2*wait || probes[3]-probes[2] != 4*wait {
+		t.Fatalf("probes at %v", probes)
+	}
+	// Once answered, the path is probed again while large packets go, and
+	// packets go in parts again when the probes get no answer.
+	at := 10*time.Minute + timers.coverProbeWaitMax()
+	sent := send(a, 2, packet, at)
+	_, answer := b.incoming(addr(1), sent[2], now.Add(at))
+	a.incoming(addr(2), answer, now.Add(at))
+	if len(send(a, 2, packet, at+timers.coverProbeAgain()-1)) != 1 {
+		t.Fatal("probed too early")
+	}
+	if len(send(a, 2, []byte{0x0a, 1}, at+10*timers.coverProbeAgain())) != 1 {
+		t.Fatal("a small packet brought a probe")
+	}
+	at += timers.coverProbeAgain()
+	for range timers.coverProbeMisses() {
+		if sent = send(a, 2, packet, at); len(sent) != 2 || len(sent[1]) != coverDatagram {
+			t.Fatal("no probe on a confirmed path")
+		}
+		at += wait
+	}
+	if sent = send(a, 2, packet, at); len(sent) != 3 || len(sent[0]) > coverBase {
+		t.Fatal("did not go back to parts")
+	}
+
+	// First parts are bounded, and bad parts are dropped.
+	a, b = newCover(timers), newCover(timers)
+	for i := range 3 * timers.coverHalves() {
+		read(b, 1, send(a, 2, packet, time.Duration(i))[0], 0)
+	}
+	if len(b.halves) != timers.coverHalves() || len(b.halfOrder) > timers.coverHalves() {
+		t.Fatalf("halves=%d order=%d", len(b.halves), len(b.halfOrder))
+	}
+	sent = send(a, 2, packet, 0)
+	third := bytes.Clone(sent[1])
+	third[coverOverhead+3] = 2
+	late := timers.coverPartWait()
+	if read(b, 1, sent[0], 0) != nil || read(b, 1, sent[0], 0) != nil ||
+		read(b, 1, sent[1][:coverOverhead+partHeader], 0) != nil || read(b, 1, third, 0) != nil ||
+		read(b, 9, sent[1], 0) != nil || read(b, 1, sent[1], late) != nil {
+		t.Fatal("a bad part completed a packet")
+	}
+	if !bytes.Equal(read(b, 1, sent[0], late), packet) {
+		t.Fatal("the packet was not joined")
+	}
+	for _, kind := range []byte{coverProbeAck, coverProbe} {
+		if read(b, 1, shortHeader(1, []byte{kind, 1, 2, 3}), 0) != nil {
+			t.Fatal("a stray probe or answer was read as a packet")
 		}
 	}
 }

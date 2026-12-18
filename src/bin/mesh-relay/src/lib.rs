@@ -237,16 +237,17 @@ impl BoundUdpSocket {
         let Some(shape) = &self.cover else {
             return self.socket.send_to(payload, target).await;
         };
-        let mut wire = [0u8; cover::UDP_DATAGRAM_CAP];
+        let mut wire = [0u8; cover::OUT_CAP];
         let out = shape
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .outgoing(dst_remote, payload, shape.now_ms(), &mut wire);
-        if let Some(greeting) = out.greeting {
-            let _ = self.socket.send_to(&greeting[..], target).await;
+        let mut sent = Ok(0);
+        for datagram in out.datagrams(&wire) {
+            sent = self.socket.send_to(datagram, target).await;
         }
-        self.socket.send_to(&wire[..out.len], target).await
+        sent
     }
 
     /// Takes the mesh packet out of a received datagram and moves it to the
@@ -267,10 +268,15 @@ impl BoundUdpSocket {
             .unwrap_or_else(|e| e.into_inner())
             .incoming(peer_addr, &buf[..len], shape.now_ms());
         match seen {
-            cover::Incoming::Packet(packet) => {
+            cover::Incoming::Packet(std::borrow::Cow::Borrowed(packet)) => {
                 let (at, n) = (len - packet.len(), packet.len());
                 buf.copy_within(at..at + n, 0);
                 Some(n)
+            }
+            // A packet that arrived in two parts.
+            cover::Incoming::Packet(std::borrow::Cow::Owned(packet)) => {
+                buf[..packet.len()].copy_from_slice(&packet);
+                Some(packet.len())
             }
             cover::Incoming::Reply(reply) => {
                 let _ = self.socket.send_to(&reply[..], peer_addr).await;

@@ -397,6 +397,7 @@ func TestLoss(t *testing.T) {
 	go func() {
 		var f faults
 		defer func() { result <- f }()
+		seen := newCover(Timers{})
 		for {
 			var raw [coverDatagram]byte
 			n, from, err := proxy.ReadFromUDPAddrPort(raw[:])
@@ -407,14 +408,13 @@ func TestLoss(t *testing.T) {
 			if from == dst {
 				dst = b.LocalAddr()
 			}
-			// Forward a greeting as it is. Look inside a short header.
-			kind, inner := uncover(raw[:n])
-			if kind == coverGreeting {
-				proxy.WriteToUDPAddrPort(raw[:n], dst)
-				continue
-			}
+			// Look inside a short header, and join the two parts of a
+			// packet: losing the second part loses the packet. Greetings,
+			// first parts, probes and their answers pass as they are.
+			inner, _ := seen.incoming(from, raw[:n], time.Now())
 			v := packet(inner)
 			if v == nil {
+				proxy.WriteToUDPAddrPort(raw[:n], dst)
 				continue
 			}
 			size := n

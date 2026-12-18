@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"hash/maphash"
@@ -24,6 +25,13 @@ import (
 // with its own Initial. Every mesh packet then
 // follows a QUIC short header: [first byte][8-byte connection ID][packet].
 //
+// Path size. A path may not carry a full datagram. Until a padded probe to
+// an address is answered, a packet that needs more than coverBase bytes goes
+// as two parts, each under its own short header:
+// [1][packet number, 2 bytes][0 or 1][half of the mesh packet]. A probe is
+// [3][nonce, 8 bytes][padding] in a full datagram and its answer is
+// [5][nonce]. A mesh packet never starts with 1, 3 or 5.
+//
 // TCP. The client sends a ClientHello, reads the relay's reply and sends what
 // looks like its Finished. Each mesh frame then travels in one
 // application-data record.
@@ -32,10 +40,19 @@ import (
 // is dropped. Keep the bytes in step
 // with src/shared/mesh/rust/cover.rs.
 const (
-	coverCID       = 8
-	coverOverhead  = 1 + coverCID
-	coverDatagram  = mtu + coverOverhead
-	greetingLen    = 1200
+	coverCID      = 8
+	coverOverhead = 1 + coverCID
+	coverDatagram = mtu + coverOverhead
+	greetingLen   = 1200
+	coverPart     = 1
+	coverProbe    = 3
+	coverProbeAck = 5
+	partHeader    = 4
+	coverNonce    = 8
+	// coverBase is the largest datagram sent to an address before a probe
+	// to it is answered.
+	coverBase      = coverOverhead + partHeader + mtu/2
+	coverProbeLen  = coverOverhead + 1 + coverNonce
 	tlsHandshake   = 0x16
 	tlsCipherSpec  = 0x14
 	tlsData        = 0x17
@@ -43,12 +60,18 @@ const (
 )
 
 // Limits of the cover. Keep in step with Rust's settings::Cover.
-func (Timers) coverServerName() string      { return "mesh.normacore.dev" }
-func (Timers) coverFlowIdle() time.Duration { return 25 * time.Second }
-func (Timers) coverFlows() int              { return 1024 }
-func (Timers) coverGreetingsPerSecond() int { return 256 }
-func (Timers) coverHelloMax() int           { return 2048 }
-func (Timers) coverFlightMax() int          { return 4096 }
+func (Timers) coverServerName() string          { return "mesh.normacore.dev" }
+func (Timers) coverFlowIdle() time.Duration     { return 25 * time.Second }
+func (Timers) coverFlows() int                  { return 1024 }
+func (Timers) coverGreetingsPerSecond() int     { return 256 }
+func (Timers) coverProbeWait() time.Duration    { return time.Second }
+func (Timers) coverProbeWaitMax() time.Duration { return time.Minute }
+func (Timers) coverProbeAgain() time.Duration   { return 5 * time.Second }
+func (Timers) coverProbeMisses() int            { return 2 }
+func (Timers) coverPartWait() time.Duration     { return 5 * time.Second }
+func (Timers) coverHalves() int                 { return 64 }
+func (Timers) coverHelloMax() int               { return 2048 }
+func (Timers) coverFlightMax() int              { return 4096 }
 
 var quicV1Salt = []byte{
 	0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
@@ -106,23 +129,57 @@ type coverFlow struct {
 	last time.Time
 	// greeted is when a greeting or a reply last went to this address.
 	greeted time.Time
+	// full says a full datagram is known to reach this address, and
+	// confirmed when that was last shown.
+	full      bool
+	confirmed time.Time
+	// probing says a probe waits for its answer: its nonce and when it went.
+	probing   bool
+	nonce     uint64
+	probeSent time.Time
+	// probeGap is how long to wait for that answer before the next probe.
+	probeGap time.Duration
+	// misses counts probes in a row that got no answer.
+	misses int
+	// nextPart numbers the next packet sent in parts.
+	nextPart uint16
+}
+
+type halfKey struct {
+	addr   netip.AddrPort
+	number uint16
+}
+
+// coverHalf is the first half of a mesh packet to arrive, kept until the
+// other does.
+type coverHalf struct {
+	index byte
+	at    time.Time
+	data  []byte
 }
 
 // cover is the state of one UDP socket: which addresses a flow is open with,
 // and which of them speak without cover. The table forgets its oldest
 // address first.
 type cover struct {
-	mu          sync.Mutex
-	timers      Timers
-	seed        maphash.Seed
-	flows       map[netip.AddrPort]*coverFlow
-	order       []netip.AddrPort
+	mu     sync.Mutex
+	timers Timers
+	seed   maphash.Seed
+	flows  map[netip.AddrPort]*coverFlow
+	order  []netip.AddrPort
+	// halves holds first halves by sender and packet number. Senders are not
+	// authenticated, so it is small and apart from the flows.
+	halves      map[halfKey]coverHalf
+	halfOrder   []halfKey
 	budgetStart time.Time
 	budgetUsed  int
 }
 
 func newCover(t Timers) *cover {
-	return &cover{timers: t, seed: maphash.MakeSeed(), flows: map[netip.AddrPort]*coverFlow{}}
+	return &cover{
+		timers: t, seed: maphash.MakeSeed(),
+		flows: map[netip.AddrPort]*coverFlow{}, halves: map[halfKey]coverHalf{},
+	}
 }
 
 // spend limits greetings, which are large, to a rate per second.
@@ -149,14 +206,41 @@ func (c *cover) touch(addr netip.AddrPort, now time.Time) (flow *coverFlow, idle
 		delete(c.flows, c.order[0])
 		c.order = append(c.order[:0], c.order[1:]...)
 	}
-	flow = &coverFlow{last: now}
+	flow = &coverFlow{last: now, probeGap: c.timers.coverProbeWait()}
 	c.flows[addr] = flow
 	c.order = append(c.order, addr)
 	return flow, 0, false
 }
 
+// join takes one part of a mesh packet and returns the packet once both
+// parts are here. The caller holds the lock.
+func (c *cover) join(src netip.AddrPort, part []byte, now time.Time) []byte {
+	if len(part) <= 3 || part[2] > 1 || len(part)-3 > mtu/2 {
+		return nil
+	}
+	key := halfKey{src, binary.BigEndian.Uint16(part)}
+	index, data := part[2], part[3:]
+	if half, ok := c.halves[key]; ok && half.index != index && now.Sub(half.at) < c.timers.coverPartWait() {
+		delete(c.halves, key)
+		if index == 1 {
+			return append(half.data, data...)
+		}
+		return append(bytes.Clone(data), half.data...)
+	}
+	if _, ok := c.halves[key]; !ok {
+		// A key taken out earlier may still be in the queue, so bound the queue.
+		if len(c.halfOrder) >= c.timers.coverHalves() {
+			delete(c.halves, c.halfOrder[0])
+			c.halfOrder = append(c.halfOrder[:0], c.halfOrder[1:]...)
+		}
+		c.halfOrder = append(c.halfOrder, key)
+	}
+	c.halves[key] = coverHalf{index: index, at: now, data: bytes.Clone(data)}
+	return nil
+}
+
 // incoming reads one datagram and returns the mesh packet in it, or the
-// reply to send when it is a greeting.
+// reply to send when it is a greeting or a probe.
 func (c *cover) incoming(src netip.AddrPort, b []byte, now time.Time) (inner, reply []byte) {
 	kind, inner := uncover(b)
 	if kind == coverInvalid || kind == coverPlain {
@@ -171,6 +255,25 @@ func (c *cover) incoming(src netip.AddrPort, b []byte, now time.Time) (inner, re
 	if answer {
 		flow.greeted = now
 	}
+	if kind == coverInner {
+		switch inner[0] {
+		case coverPart:
+			inner = c.join(src, inner[1:], now)
+		case coverProbe:
+			// Only a full datagram shows that one arrives.
+			if len(b) == coverDatagram {
+				reply = append(bytes.Clone(b[:coverOverhead]), coverProbeAck)
+				reply = append(reply, inner[1:1+coverNonce]...)
+			}
+			inner = nil
+		case coverProbeAck:
+			if flow.probing && len(inner) == 1+coverNonce && binary.BigEndian.Uint64(inner[1:]) == flow.nonce {
+				flow.full, flow.confirmed, flow.probing = true, now, false
+				flow.probeGap, flow.misses = c.timers.coverProbeWait(), 0
+			}
+			inner = nil
+		}
+	}
 	c.mu.Unlock()
 	if answer {
 		reply = quicGreetingReply(b)
@@ -178,24 +281,77 @@ func (c *cover) incoming(src netip.AddrPort, b []byte, now time.Time) (inner, re
 	return inner, reply
 }
 
+// probeDue decides whether a probe goes out with a packet too large for the
+// base size, and gives up on full datagrams when probes stay unanswered.
+// Small packets never bring a probe, so an address that only sent a short
+// request is never sent a large one. The caller holds the lock.
+func (c *cover) probeDue(flow *coverFlow, now time.Time) bool {
+	if flow.full && now.Sub(flow.confirmed) < c.timers.coverProbeAgain() {
+		return false
+	}
+	if flow.probing {
+		if now.Sub(flow.probeSent) < flow.probeGap {
+			return false
+		}
+		flow.misses++
+		if flow.full && flow.misses >= c.timers.coverProbeMisses() {
+			flow.full = false
+		}
+		if !flow.full {
+			flow.probeGap = min(max(flow.probeGap*2, c.timers.coverProbeWait()), c.timers.coverProbeWaitMax())
+		}
+	}
+	var nonce [coverNonce]byte
+	rand.Read(nonce[:])
+	flow.probing, flow.nonce, flow.probeSent = true, binary.BigEndian.Uint64(nonce[:]), now
+	return true
+}
+
 // outgoing returns the datagrams that carry one mesh packet to dst: a
-// greeting when the flow is new or was idle, then the packet.
-func (c *cover) outgoing(dst netip.AddrPort, inner []byte, now time.Time) (greeting, packet []byte) {
+// greeting when the flow is new or was idle, then the packet, whole or in
+// two parts, then a probe when one is due.
+func (c *cover) outgoing(dst netip.AddrPort, inner []byte, now time.Time) (greeting []byte, packets [][]byte) {
 	if len(inner) == 0 {
 		return nil, nil
 	}
+	cid := maphash.Comparable(c.seed, dst)
 	c.mu.Lock()
 	flow, idle, known := c.touch(dst, now)
 	greet := (!known || idle >= c.timers.coverFlowIdle()) && c.spend(now)
 	if greet {
 		flow.greeted = now
 	}
+	large := coverOverhead+len(inner) > coverBase
+	var probe []byte
+	if large && c.probeDue(flow, now) {
+		// Padding that looks like the ciphertext it stands for.
+		probe = make([]byte, coverDatagram)
+		rand.Read(probe)
+		head := binary.BigEndian.AppendUint64([]byte{coverProbe}, flow.nonce)
+		copy(probe, shortHeader(cid, head))
+	}
+	split := large && !flow.full
+	number := flow.nextPart
+	if split {
+		flow.nextPart++
+	}
 	c.mu.Unlock()
-	cid := maphash.Comparable(c.seed, dst)
 	if greet {
 		greeting = quicGreeting(binary.BigEndian.AppendUint64(nil, cid), c.timers.coverServerName())
 	}
-	return greeting, shortHeader(cid, inner)
+	if split {
+		at := (len(inner) + 1) / 2
+		for index, half := range [][]byte{inner[:at], inner[at:]} {
+			part := binary.BigEndian.AppendUint16([]byte{coverPart}, number)
+			packets = append(packets, shortHeader(cid, append(append(part, byte(index)), half...)))
+		}
+	} else {
+		packets = append(packets, shortHeader(cid, inner))
+	}
+	if probe != nil {
+		packets = append(packets, probe)
+	}
+	return greeting, packets
 }
 
 // block appends body behind a big-endian length of width bytes.

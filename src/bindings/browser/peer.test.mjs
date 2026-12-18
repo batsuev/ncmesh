@@ -59,8 +59,28 @@ async function openPeer(t, relay, { storage = new MemoryStorage(), channels = []
         this.onclose?.();
       },
     };
+    // The relay sends a large packet in two parts until its probe is answered.
+    const halves = new Map();
     socket.on('message', (d) => {
-      if (covered(d)) channel.ondatagram?.(new Uint8Array(d.subarray(SHORT_HEADER.length)));
+      if (!covered(d)) return;
+      const inner = d.subarray(SHORT_HEADER.length);
+      if (inner[0] === 3) {
+        if (d.length === 1209) {
+          socket.send(Buffer.concat([d.subarray(0, 9), Buffer.from([5]), inner.subarray(1, 9)]));
+        }
+      } else if (inner[0] === 1) {
+        const [number, index, data] = [inner.readUInt16BE(1), inner[3], inner.subarray(4)];
+        const other = halves.get(number);
+        if (other === undefined || other.index === index) {
+          halves.set(number, { index, data: Buffer.from(data) });
+          return;
+        }
+        halves.delete(number);
+        const whole = index === 1 ? [other.data, data] : [data, other.data];
+        channel.ondatagram?.(new Uint8Array(Buffer.concat(whole)));
+      } else if (inner[0] !== 5) {
+        channel.ondatagram?.(new Uint8Array(inner));
+      }
     });
     socket.on('error', () => {});
     channels.push(channel);

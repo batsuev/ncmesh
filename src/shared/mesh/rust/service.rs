@@ -2273,21 +2273,23 @@ impl MeshService {
             (_, d) => d,
         };
         // Every datagram leaves in a QUIC short header, after a greeting
-        // when the flow is new.
+        // when the flow is new, and in two parts while the path is not
+        // known to carry a full one.
         #[cfg(not(target_family = "wasm"))]
-        let mut wire = [0u8; cover::UDP_DATAGRAM_CAP];
-        #[cfg(not(target_family = "wasm"))]
-        let bytes = {
+        {
+            let mut wire = [0u8; cover::OUT_CAP];
             let out = self
                 .cover
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .outgoing(dst, bytes, self.now_ms(), &mut wire);
-            if let Some(greeting) = out.greeting {
-                let _ = self.socket.send_to(&greeting[..], target).await;
+            for datagram in out.datagrams(&wire) {
+                if let Err(err) = self.socket.send_to(datagram, target).await {
+                    debug!("UDP send_to {target} failed: {err}");
+                }
             }
-            &wire[..out.len]
-        };
+        }
+        #[cfg(target_family = "wasm")]
         if let Err(err) = self.socket.send_to(bytes, target).await {
             debug!("UDP send_to {target} failed: {err}");
         }
@@ -4429,7 +4431,7 @@ impl MeshService {
                         match cover.incoming(from, &rx_buf[..len], now) {
                             cover::Incoming::Packet(pkt) => Some((pkt, from)),
                             cover::Incoming::Reply(reply) => {
-                                // Answer a greeting like a server. Never wait
+                                // Answer a greeting or a probe. Never wait
                                 // for the socket on the receive path.
                                 let _ = sock.try_send_to(&reply[..], from);
                                 None
@@ -4437,9 +4439,10 @@ impl MeshService {
                             cover::Incoming::Ignore => None,
                         }
                     });
-                    if let Some((pkt, from)) = received
+                    if let Some((pkt, from)) = &received
                         && pkt.len() <= UDP_CAP
                     {
+                        let (pkt, from) = (&pkt[..], *from);
                         if let Some(kind) = RelayDatagramKind::classify(pkt) {
                             self.handle_relay_packet(from, None, pkt, kind).await;
                         } else if !self.config.relay_only

@@ -954,7 +954,7 @@ unsafe extern "C" fn napi_start_local_relay_json(
                 let t = tokio::spawn(async move {
                     let mut raw = [0u8; cover::UDP_DATAGRAM_CAP + 1];
                     let mut out_buf = [0u8; UDP_CAP];
-                    let mut wire = [0u8; cover::UDP_DATAGRAM_CAP];
+                    let mut wire = [0u8; cover::OUT_CAP];
                     // Peers reach this relay under a QUIC shape, like any other.
                     let mut shape = cover::Cover::new(settings::local_relay_flows());
                     loop {
@@ -988,10 +988,9 @@ unsafe extern "C" fn napi_start_local_relay_json(
                                 clock.now_ms(),
                                 &mut wire,
                             );
-                            if let Some(greeting) = out.greeting {
-                                let _ = sock.send_to(&greeting[..], dec.remote).await;
+                            for datagram in out.datagrams(&wire) {
+                                let _ = sock.send_to(datagram, dec.remote).await;
                             }
-                            let _ = sock.send_to(&wire[..out.len], dec.remote).await;
                         }
                     }
                 });

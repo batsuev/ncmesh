@@ -41,6 +41,9 @@
   for filters, never a trust or security boundary. A datagram is `MESH_UDP_CAP` plus the
   short header, so size socket buffers with `cover::UDP_DATAGRAM_CAP`. Bound the flow
   table and the greeting rate. A reply to a greeting is never larger than the greeting.
+  A packet over `cover::BASE_DATAGRAM` goes in two parts until a probe to that address is
+  answered. Send a probe only with such a packet, and keep first parts in their own
+  small table: senders are not authenticated.
 - Record a zero window only on a sent ACK. Back off probes and bound stalled writes
   even if the peer keeps replying with a zero window.
 - Lock `.store.lock` and sync the complete seed before publishing without replacement.

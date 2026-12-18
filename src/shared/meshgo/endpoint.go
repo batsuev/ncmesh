@@ -432,7 +432,7 @@ func (e *Endpoint) receiveUDP(read func([]byte) (int, netip.AddrPort, error)) {
 		// Take the mesh packet out of its QUIC short header.
 		raw, reply := e.cover.incoming(addr, b[:n], time.Now())
 		if reply != nil {
-			// Answer a greeting like a QUIC server.
+			// Answer a greeting like a QUIC server, or a probe.
 			e.socket.WriteToUDPAddrPort(reply, addr)
 		}
 		if len(raw) == 0 || len(raw) > mtu {
@@ -560,11 +560,17 @@ func (e *Endpoint) transmit(r route, raw []byte) bool {
 		return false
 	}
 	// Every datagram leaves under a QUIC short header, after a greeting when
-	// the flow is new.
-	greeting, raw := e.cover.outgoing(r.addr, raw, time.Now())
+	// the flow is new, and in two parts while the path is not known to carry
+	// a full one.
+	greeting, packets := e.cover.outgoing(r.addr, raw, time.Now())
 	if greeting != nil {
 		e.socket.WriteToUDPAddrPort(greeting, r.addr)
 	}
-	_, err := e.socket.WriteToUDPAddrPort(raw, r.addr)
-	return err == nil
+	sent := len(packets) > 0
+	for _, packet := range packets {
+		if _, err := e.socket.WriteToUDPAddrPort(packet, r.addr); err != nil {
+			sent = false
+		}
+	}
+	return sent
 }

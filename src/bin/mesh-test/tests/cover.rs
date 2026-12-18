@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mesh_relay::{RelayConfig, RelayServer};
-use ncmesh::cover::{Datagram, GREETING_LEN, classify};
+use ncmesh::cover::{BASE_DATAGRAM, Datagram, GREETING_LEN, UDP_DATAGRAM_CAP, classify};
 use ncmesh::service::{MeshService, MeshServiceConfig, PeerConfig, TransportKind};
 use ncmesh::store::DurableStore;
 use ncmesh::stream::MeshStreamMux;
@@ -21,6 +21,10 @@ struct Seen {
     greetings: usize,
     covered: usize,
     plain: usize,
+    /// Covered datagrams larger than the base size.
+    full: usize,
+    /// Datagrams the path was too narrow for.
+    dropped: usize,
 }
 
 impl Seen {
@@ -30,7 +34,10 @@ impl Seen {
                 assert_eq!(datagram.len(), GREETING_LEN);
                 self.greetings += 1;
             }
-            Datagram::Inner(_) => self.covered += 1,
+            Datagram::Inner(_) => {
+                self.covered += 1;
+                self.full += usize::from(datagram.len() > BASE_DATAGRAM);
+            }
             Datagram::Plain(_) | Datagram::Invalid => self.plain += 1,
         }
     }
@@ -225,8 +232,9 @@ async fn tcp_between_peers_and_a_relay_is_all_tls_records() -> anyhow::Result<()
 }
 
 /// Two peers on a direct path, with no relay.
-#[tokio::test]
-async fn udp_between_two_peers_is_all_quic_shaped() -> anyhow::Result<()> {
+/// Two peers exchange a stream through a hop that drops every datagram
+/// larger than `limit`, without a report. Returns what the hop saw.
+async fn direct_pair(limit: usize) -> anyhow::Result<Seen> {
     let bind: SocketAddr = "127.0.0.1:0".parse()?;
     let client_addr = std::net::UdpSocket::bind(bind)?.local_addr()?;
     let host_addr = std::net::UdpSocket::bind(bind)?.local_addr()?;
@@ -239,6 +247,10 @@ async fn udp_between_two_peers_is_all_quic_shaped() -> anyhow::Result<()> {
             let mut buf = [0; 2048];
             loop {
                 let (n, from) = front.recv_from(&mut buf).await.unwrap();
+                if n > limit {
+                    seen.lock().unwrap().dropped += 1;
+                    continue;
+                }
                 seen.lock().unwrap().add(&buf[..n]);
                 let to = if from == host_addr {
                     client_addr
@@ -283,10 +295,37 @@ async fn udp_between_two_peers_is_all_quic_shaped() -> anyhow::Result<()> {
     host.shutdown().await;
     let _ = (client_task.await, host_task.await);
     proxy.abort();
-    let seen = seen.lock().unwrap();
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    Ok(seen)
+}
+
+#[tokio::test]
+async fn udp_between_two_peers_is_all_quic_shaped() -> anyhow::Result<()> {
+    let seen = direct_pair(UDP_DATAGRAM_CAP).await?;
     // One peer opens the flow with a greeting and the other answers it.
     assert!(seen.greetings >= 2, "{seen:?}");
     assert!(seen.covered > 50, "{seen:?}");
     assert_eq!(seen.plain, 0, "{seen:?}");
+    // Once a probe is answered, packets travel whole.
+    assert_eq!(seen.dropped, 0, "{seen:?}");
+    assert!(seen.full > 50, "{seen:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_path_too_narrow_for_a_full_datagram_still_carries_a_stream() -> anyhow::Result<()> {
+    // The smallest path that works, and the 1,100-byte hop of the lab, less
+    // the IP and UDP headers.
+    for limit in [BASE_DATAGRAM, 1100 - 28] {
+        let seen = direct_pair(limit).await?;
+        // Greetings and probes were lost, and every packet went in parts.
+        assert!(seen.dropped >= 2, "{limit}: {seen:?}");
+        assert_eq!(seen.greetings, 0, "{limit}: {seen:?}");
+        assert_eq!(seen.full, 0, "{limit}: {seen:?}");
+        assert!(seen.covered > 100, "{limit}: {seen:?}");
+        assert_eq!(seen.plain, 0, "{limit}: {seen:?}");
+        // Probes back off, so they stay few.
+        assert!(seen.dropped < 16, "{limit}: {seen:?}");
+    }
     Ok(())
 }

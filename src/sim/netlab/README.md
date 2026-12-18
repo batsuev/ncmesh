@@ -56,7 +56,6 @@ A test that fails on every run for a known reason in `mesh` stays in the default
 | reconnecting after a peer restart takes longer than 10 s | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_both_reconnects`, `restart_relayed_dialer_reconnects`, `graceful_restart_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects` |
 | a relayed session does not survive an address change | `nat_rebinding_keeps_relayed_session`, `address_renewal_behind_nat_keeps_session` |
 | path choice under loss is not stable | `heavy_loss_on_direct_moves_to_relay_and_back`, `light_loss_stays_direct` |
-| datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100` |
 | sessions land on the TCP relay and paths flap in a full mesh | `full_mesh_of_eight_nodes` |
 
 A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
@@ -72,7 +71,6 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 | reconnecting after a peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_with_relay_down_uses_known_address` |
 | a relay change for a 4 ms difference, cause not traced | `relay_ignores_a_small_rtt_difference`, `tcp_relay_ignores_a_small_rtt_difference` |
 | a failed first hole punch is retried only after 30 s | `nat_rebinding_behind_two_nats_keeps_session` |
-| datagrams are not sized to an unreported MTU below 1200 B | `large_messages_pmtu_blackhole_1100` |
 | an address-filtering NAT and a symmetric NAT stay on the relay | `nat_grid_quarantined_pairs` (`easy-af` with `hard` or `cgnat-hard`, both directions) |
 
 ## Continuous Integration
@@ -187,7 +185,7 @@ Where a test replaces a phase of the six-phase lab in `src/sim/run_sim.sh`, the 
 | `large_messages_small_mtu_direct`, `_relay`, `_tcp_relay` | 8000-byte messages over a 1280 MTU path |
 | `large_messages_pmtu_blackhole_1280` | the same through a 1280 MTU hop that never reports its MTU |
 | `large_messages_reported_mtu_1100` | a 1100 MTU hop that does report its MTU |
-| `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU (`#[ignore]`; run with `-- --ignored`). Mesh sends datagrams of up to 1200 bytes and does not probe the path, so this states the wanted behaviour rather than the current one |
+| `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU. Mesh sends a large packet in two datagrams until a probe shows that a full one arrives |
 | `steady_traffic_has_no_gaps` | 40 s of undisturbed traffic, both directions |
 | `simultaneous_dial_makes_one_session` | both nodes are provisioned with each other's contact files (`--peer`) and dial each other simultaneously, ending with one session |
 | `both_relays_offered_pair_goes_direct` | an ordinary pair given the UDP and the TCP relay, as a deployment would be, goes direct and never uses the TCP relay (quarantined) |

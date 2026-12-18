@@ -7,6 +7,13 @@
 //! with its own Initial. Every mesh packet then follows a QUIC short header:
 //! `[first byte][8-byte connection ID][mesh packet]`.
 //!
+//! Path size. A path may not carry a full datagram. Until a padded probe to
+//! an address is answered, a packet that needs more than [`BASE_DATAGRAM`]
+//! bytes goes as two parts, each under its own short header:
+//! `[1][packet number, 2 bytes][0 or 1][half of the mesh packet]`. A probe is
+//! `[3][nonce, 8 bytes][padding]` in a full datagram and its answer is
+//! `[5][nonce]`. A mesh packet never starts with 1, 3 or 5.
+//!
 //! TCP. The client sends a ClientHello, the relay a ServerHello and what
 //! looks like its encrypted flight, the client what looks like its Finished.
 //! Each mesh frame then travels in one application-data record.
@@ -32,6 +39,18 @@ pub const UDP_OVERHEAD: usize = 1 + CID_LEN;
 pub const UDP_DATAGRAM_CAP: usize = UDP_CAP + UDP_OVERHEAD;
 /// A QUIC Initial fills its datagram to this size.
 pub const GREETING_LEN: usize = 1200;
+/// The largest datagram sent to an address before a probe to it is answered.
+/// With IP and UDP headers it takes 641 bytes over IPv4 and 661 over IPv6.
+pub const BASE_DATAGRAM: usize = UDP_OVERHEAD + PART_HEADER + UDP_CAP / 2;
+/// Room for the datagrams of one mesh packet: one whole, or two parts.
+pub const OUT_CAP: usize = UDP_CAP + 2 * (UDP_OVERHEAD + PART_HEADER);
+
+const PART: u8 = 1;
+const PROBE: u8 = 3;
+const PROBE_ACK: u8 = 5;
+const PART_HEADER: usize = 4;
+const NONCE_LEN: usize = 8;
+const PROBE_ACK_LEN: usize = UDP_OVERHEAD + 1 + NONCE_LEN;
 
 const CID_LEN: usize = 8;
 const QUIC_V1_SALT: [u8; 20] = [
@@ -80,8 +99,8 @@ pub fn classify(buf: &[u8]) -> Datagram<'_> {
     Datagram::Plain(buf)
 }
 
-fn short_header(cid: u64, inner: &[u8], out: &mut [u8; UDP_DATAGRAM_CAP]) -> usize {
-    let n = inner.len().min(UDP_CAP);
+fn short_header(cid: u64, inner: &[u8], out: &mut [u8]) -> usize {
+    let n = inner.len().min(UDP_CAP).min(out.len() - UDP_OVERHEAD);
     // The low bits of a real first byte are encrypted, so they vary.
     let vary = inner.last().copied().unwrap_or(0) ^ inner.get(n / 2).copied().unwrap_or(0);
     let mut first = 0x40 | (vary & 0x3f);
@@ -95,16 +114,21 @@ fn short_header(cid: u64, inner: &[u8], out: &mut [u8; UDP_DATAGRAM_CAP]) -> usi
 }
 
 /// A bare UDP socket that speaks the cover, for tools and tests that talk to
-/// a peer or relay without a `MeshService`. It sends each mesh packet under
-/// a short header, with no greeting, and receives only covered packets.
+/// a peer or relay without a `MeshService`. It sends each mesh packet whole
+/// under a short header, with no greeting. It receives covered packets,
+/// joins parts and answers probes.
 pub struct Socket {
     inner: tokio::net::UdpSocket,
+    cover: std::sync::Mutex<Cover>,
+    started: std::time::Instant,
 }
 
 impl Socket {
     pub async fn bind<A: tokio::net::ToSocketAddrs>(addr: A) -> io::Result<Self> {
         Ok(Self {
             inner: tokio::net::UdpSocket::bind(addr).await?,
+            cover: std::sync::Mutex::new(Cover::new(Limits::peer_flows())),
+            started: std::time::Instant::now(),
         })
     }
 
@@ -126,23 +150,36 @@ impl Socket {
         let mut raw = [0u8; UDP_DATAGRAM_CAP];
         loop {
             let (n, from) = self.inner.recv_from(&mut raw).await?;
-            if let Datagram::Inner(packet) = classify(&raw[..n]) {
-                let len = packet.len().min(buf.len());
-                buf[..len].copy_from_slice(&packet[..len]);
-                return Ok((len, from));
+            let now_ms = self.started.elapsed().as_millis() as u64;
+            let seen = self
+                .cover
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .incoming(from, &raw[..n], now_ms);
+            match seen {
+                Incoming::Packet(packet) => {
+                    let len = packet.len().min(buf.len());
+                    buf[..len].copy_from_slice(&packet[..len]);
+                    return Ok((len, from));
+                }
+                // Only a probe: a bare socket does not answer greetings.
+                Incoming::Reply(reply) if reply.len() == PROBE_ACK_LEN => {
+                    self.inner.send_to(&reply, from).await?;
+                }
+                Incoming::Reply(_) | Incoming::Ignore => {}
             }
         }
     }
 }
 
-/// A bounded table that forgets its oldest address first.
-struct Recent<V> {
-    map: HashMap<SocketAddr, V>,
-    order: VecDeque<SocketAddr>,
+/// A bounded table that forgets its oldest key first.
+struct Recent<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
     cap: usize,
 }
 
-impl<V> Recent<V> {
+impl<K: Copy + Eq + std::hash::Hash, V> Recent<K, V> {
     fn new(cap: usize) -> Self {
         Self {
             map: HashMap::new(),
@@ -151,18 +188,19 @@ impl<V> Recent<V> {
         }
     }
 
-    fn insert(&mut self, addr: SocketAddr, value: V) -> Option<V> {
-        if let Some(slot) = self.map.get_mut(&addr) {
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if let Some(slot) = self.map.get_mut(&key) {
             return Some(std::mem::replace(slot, value));
         }
         let mut evicted = None;
-        if self.map.len() >= self.cap
+        // A key taken out earlier may still be in the queue, so bound the queue.
+        if self.order.len() >= self.cap
             && let Some(old) = self.order.pop_front()
         {
             evicted = self.map.remove(&old);
         }
-        self.map.insert(addr, value);
-        self.order.push_back(addr);
+        self.map.insert(key, value);
+        self.order.push_back(key);
         evicted
     }
 }
@@ -173,22 +211,56 @@ struct Flow {
     cid: Option<u64>,
     /// When a greeting or a reply last went to this address.
     greeted_ms: Option<u64>,
+    /// Whether a full datagram is known to reach this address.
+    full: bool,
+    /// When that was last shown.
+    confirmed_ms: u64,
+    /// The probe that waits for its answer: its nonce and when it went.
+    probe: Option<(u64, u64)>,
+    /// How long to wait for that answer before the next probe.
+    probe_gap_ms: u64,
+    /// Probes in a row that got no answer.
+    misses: u32,
+    /// The number of the next packet sent in parts.
+    next_part: u16,
+}
+
+/// The first half of a mesh packet to arrive, kept until the other does.
+struct Half {
+    index: u8,
+    at_ms: u64,
+    data: Box<[u8]>,
 }
 
 /// What to put on the wire for one mesh packet.
 pub struct Outgoing {
     /// Send this first when it is set.
     pub greeting: Option<Box<[u8; GREETING_LEN]>>,
-    /// Bytes of the datagram written to the caller's buffer.
+    /// Bytes of the first datagram written to the caller's buffer.
     pub len: usize,
+    /// Bytes of a second datagram right behind the first, or 0.
+    pub second: usize,
+    /// Send this last when it is set: it asks whether a full datagram arrives.
+    pub probe: Option<Box<[u8; UDP_DATAGRAM_CAP]>>,
+}
+
+impl Outgoing {
+    /// The datagrams to send, in order. `out` is the buffer given to
+    /// [`Cover::outgoing`].
+    pub fn datagrams<'a>(&'a self, out: &'a [u8; OUT_CAP]) -> impl Iterator<Item = &'a [u8]> {
+        let parts = [&out[..self.len], &out[self.len..self.len + self.second]];
+        (self.greeting.as_ref().map(|g| &g[..]).into_iter())
+            .chain(parts.into_iter().filter(|part| !part.is_empty()))
+            .chain(self.probe.as_ref().map(|p| &p[..]))
+    }
 }
 
 /// What a received datagram asks for.
 pub enum Incoming<'a> {
-    /// A mesh packet to handle.
-    Packet(&'a [u8]),
-    /// A greeting to answer with these bytes.
-    Reply(Box<[u8; GREETING_LEN]>),
+    /// A mesh packet to handle. It is owned when it arrived in two parts.
+    Packet(std::borrow::Cow<'a, [u8]>),
+    /// A greeting or a probe to answer with these bytes.
+    Reply(Box<[u8]>),
     /// Nothing to do.
     Ignore,
 }
@@ -196,7 +268,10 @@ pub enum Incoming<'a> {
 /// Per-socket cover state: which addresses a flow is open with.
 pub struct Cover {
     hasher: RandomState,
-    flows: Recent<Flow>,
+    flows: Recent<SocketAddr, Flow>,
+    /// First halves by sender and packet number. Senders are not
+    /// authenticated, so this is small and apart from the flows.
+    halves: Recent<(SocketAddr, u16), Half>,
     budget_start_ms: u64,
     budget_used: u32,
 }
@@ -207,6 +282,7 @@ impl Cover {
         Self {
             hasher: RandomState::new(),
             flows: Recent::new(flows),
+            halves: Recent::new(Limits::halves(flows)),
             budget_start_ms: 0,
             budget_used: 0,
         }
@@ -237,6 +313,12 @@ impl Cover {
             last_ms: now_ms,
             cid: None,
             greeted_ms: None,
+            full: false,
+            confirmed_ms: 0,
+            probe: None,
+            probe_gap_ms: Limits::probe_wait().as_millis() as u64,
+            misses: 0,
+            next_part: 0,
         };
         self.flows.insert(addr, flow);
         None
@@ -259,7 +341,23 @@ impl Cover {
         match classify(buf) {
             Datagram::Inner(packet) => {
                 self.touch(src, now_ms);
-                Incoming::Packet(packet)
+                match packet[0] {
+                    PART => self.join(src, &packet[1..], now_ms),
+                    // Only a full datagram shows that one arrives.
+                    PROBE if buf.len() == UDP_DATAGRAM_CAP => {
+                        let mut ack = [0u8; PROBE_ACK_LEN];
+                        ack[..UDP_OVERHEAD].copy_from_slice(&buf[..UDP_OVERHEAD]);
+                        ack[UDP_OVERHEAD] = PROBE_ACK;
+                        ack[UDP_OVERHEAD + 1..].copy_from_slice(&packet[1..1 + NONCE_LEN]);
+                        Incoming::Reply(Box::new(ack))
+                    }
+                    PROBE_ACK => {
+                        self.probe_answered(src, &packet[1..], now_ms);
+                        Incoming::Ignore
+                    }
+                    PROBE => Incoming::Ignore,
+                    _ => Incoming::Packet(packet.into()),
+                }
             }
             Datagram::Greeting => {
                 self.touch(src, now_ms);
@@ -277,7 +375,7 @@ impl Cover {
                     && let Some(reply) = greeting_reply(buf)
                 {
                     self.set_greeted(src, now_ms);
-                    return Incoming::Reply(reply);
+                    return Incoming::Reply(reply as Box<[u8]>);
                 }
                 Incoming::Ignore
             }
@@ -286,13 +384,90 @@ impl Cover {
         }
     }
 
-    /// Writes the datagram for one mesh packet to `dst` into `out`.
+    /// Takes one part of a mesh packet and returns the packet once both
+    /// parts are here.
+    fn join<'a>(&mut self, src: SocketAddr, part: &[u8], now_ms: u64) -> Incoming<'a> {
+        let Some((&[hi, lo, index], data)) = part.split_first_chunk::<3>() else {
+            return Incoming::Ignore;
+        };
+        if index > 1 || data.is_empty() || data.len() > UDP_CAP / 2 {
+            return Incoming::Ignore;
+        }
+        let key = (src, u16::from_be_bytes([hi, lo]));
+        let wait = Limits::part_wait().as_millis() as u64;
+        match self.halves.map.get(&key) {
+            Some(half) if half.index != index && now_ms.saturating_sub(half.at_ms) < wait => {
+                let half = self.halves.map.remove(&key).expect("present");
+                let (first, second) = if index == 1 {
+                    (&half.data[..], data)
+                } else {
+                    (data, &half.data[..])
+                };
+                Incoming::Packet([first, second].concat().into())
+            }
+            _ => {
+                let half = Half {
+                    index,
+                    at_ms: now_ms,
+                    data: data.into(),
+                };
+                self.halves.insert(key, half);
+                Incoming::Ignore
+            }
+        }
+    }
+
+    fn probe_answered(&mut self, src: SocketAddr, nonce: &[u8], now_ms: u64) {
+        if let Some(flow) = self.flows.map.get_mut(&src)
+            && let Some((sent, _)) = flow.probe
+            && nonce == sent.to_be_bytes()
+        {
+            flow.full = true;
+            flow.confirmed_ms = now_ms;
+            flow.probe = None;
+            flow.probe_gap_ms = Limits::probe_wait().as_millis() as u64;
+            flow.misses = 0;
+        }
+    }
+
+    /// Decides whether a probe goes out with a packet too large for the base
+    /// size, and gives up on full datagrams when probes stay unanswered.
+    /// Small packets never bring a probe, so an address that only sent a
+    /// short request is never sent a large one.
+    fn probe_due(flow: &mut Flow, now_ms: u64) -> Option<u64> {
+        let wait = Limits::probe_wait().as_millis() as u64;
+        if flow.full
+            && now_ms.saturating_sub(flow.confirmed_ms) < Limits::probe_again().as_millis() as u64
+        {
+            return None;
+        }
+        if let Some((_, sent_ms)) = flow.probe {
+            if now_ms.saturating_sub(sent_ms) < flow.probe_gap_ms {
+                return None;
+            }
+            flow.misses += 1;
+            if flow.full && flow.misses >= Limits::probe_misses() {
+                flow.full = false;
+            }
+            if !flow.full {
+                let longest = Limits::probe_wait_max().as_millis() as u64;
+                flow.probe_gap_ms = (flow.probe_gap_ms * 2).clamp(wait, longest);
+            }
+        }
+        let mut nonce = [0u8; NONCE_LEN];
+        random_bytes(&mut nonce).ok()?;
+        let nonce = u64::from_be_bytes(nonce);
+        flow.probe = Some((nonce, now_ms));
+        Some(nonce)
+    }
+
+    /// Writes the datagrams for one mesh packet to `dst` into `out`.
     pub fn outgoing(
         &mut self,
         dst: SocketAddr,
         inner: &[u8],
         now_ms: u64,
-        out: &mut [u8; UDP_DATAGRAM_CAP],
+        out: &mut [u8; OUT_CAP],
     ) -> Outgoing {
         let dst = canonicalize_socket_addr(dst);
         let idle = self.touch(dst, now_ms);
@@ -305,10 +480,51 @@ impl Cover {
         } else {
             None
         };
-        Outgoing {
+        let inner = &inner[..inner.len().min(UDP_CAP)];
+        let mut sent = Outgoing {
             greeting,
-            len: short_header(cid, inner, out),
+            len: 0,
+            second: 0,
+            probe: None,
+        };
+        let flow = self.flows.map.get_mut(&dst);
+        let Some(flow) = flow.filter(|_| UDP_OVERHEAD + inner.len() > BASE_DATAGRAM) else {
+            sent.len = short_header(cid, inner, out);
+            return sent;
+        };
+        if let Some(nonce) = Self::probe_due(flow, now_ms) {
+            let mut probe = Box::new([0u8; UDP_DATAGRAM_CAP]);
+            // Padding that looks like the ciphertext it stands for.
+            if random_bytes(&mut probe[..]).is_ok() {
+                let mut head = [0u8; 1 + NONCE_LEN];
+                head[0] = PROBE;
+                head[1..].copy_from_slice(&nonce.to_be_bytes());
+                short_header(cid, &head, &mut probe[..UDP_OVERHEAD + head.len()]);
+                sent.probe = Some(probe);
+            }
         }
+        if flow.full {
+            sent.len = short_header(cid, inner, out);
+            return sent;
+        }
+        let number = flow.next_part;
+        flow.next_part = number.wrapping_add(1);
+        let (first, second) = inner.split_at(inner.len().div_ceil(2));
+        let mut part = [0u8; PART_HEADER + UDP_CAP / 2];
+        for (index, half) in [first, second].into_iter().enumerate() {
+            part[0] = PART;
+            part[1..3].copy_from_slice(&number.to_be_bytes());
+            part[3] = index as u8;
+            part[PART_HEADER..PART_HEADER + half.len()].copy_from_slice(half);
+            let at = sent.len;
+            let n = short_header(cid, &part[..PART_HEADER + half.len()], &mut out[at..]);
+            if index == 0 {
+                sent.len = n;
+            } else {
+                sent.second = n;
+            }
+        }
+        sent
     }
 }
 
@@ -907,7 +1123,7 @@ mod tests {
     #[test]
     fn a_flow_opens_with_a_greeting_and_repeats_it_after_a_pause() {
         let mut cover = Cover::new(8);
-        let mut out = [0u8; UDP_DATAGRAM_CAP];
+        let mut out = [0u8; OUT_CAP];
         let first = cover.outgoing(addr(1), b"hello", 0, &mut out);
         assert!(first.greeting.is_some());
         assert_eq!(classify(&out[..first.len]), Datagram::Inner(b"hello"));
@@ -935,7 +1151,7 @@ mod tests {
         let seen = out;
         assert!(matches!(
             cover.incoming(addr(1), &seen[..n], 3 * idle),
-            Incoming::Packet(b"reply")
+            Incoming::Packet(packet) if &packet[..] == b"reply"
         ));
         assert!(
             cover
@@ -945,10 +1161,184 @@ mod tests {
         );
     }
 
+    /// Sends `packet` and returns its datagrams apart from a greeting.
+    fn send(cover: &mut Cover, to: u16, packet: &[u8], now_ms: u64) -> Vec<Vec<u8>> {
+        let mut out = [0u8; OUT_CAP];
+        let sent = cover.outgoing(addr(to), packet, now_ms, &mut out);
+        let skip = usize::from(sent.greeting.is_some());
+        sent.datagrams(&out)
+            .skip(skip)
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    fn packet_from(cover: &mut Cover, from: u16, datagram: &[u8], now_ms: u64) -> Option<Vec<u8>> {
+        match cover.incoming(addr(from), datagram, now_ms) {
+            Incoming::Packet(packet) => Some(packet.into_owned()),
+            _ => None,
+        }
+    }
+
+    fn large(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| if i == 0 { 0x0a } else { i as u8 })
+            .collect()
+    }
+
+    #[test]
+    fn a_large_packet_goes_in_two_parts_until_a_probe_is_answered() {
+        let (mut a, mut b) = (Cover::new(8), Cover::new(8));
+        // A small packet goes whole and brings no probe.
+        let small = large(BASE_DATAGRAM - UDP_OVERHEAD);
+        let sent = send(&mut a, 2, &small, 0);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(packet_from(&mut b, 1, &sent[0], 0), Some(small));
+
+        for len in [BASE_DATAGRAM - UDP_OVERHEAD + 1, 1001, UDP_CAP] {
+            let (mut a, mut b) = (Cover::new(8), Cover::new(8));
+            let packet = large(len);
+            let sent = send(&mut a, 2, &packet, 0);
+            // Two parts, then the probe.
+            assert_eq!(sent.len(), 3, "{len}");
+            assert!(sent[..2].iter().all(|d| d.len() <= BASE_DATAGRAM));
+            assert_eq!(sent[2].len(), UDP_DATAGRAM_CAP);
+            assert!(
+                sent.iter()
+                    .all(|d| matches!(classify(d), Datagram::Inner(_)))
+            );
+            assert_eq!(packet_from(&mut b, 1, &sent[0], 1), None);
+            assert_eq!(packet_from(&mut b, 1, &sent[1], 1).as_ref(), Some(&packet));
+            assert!(b.halves.map.is_empty());
+            // In the other order too.
+            let again = send(&mut a, 2, &packet, 2);
+            assert_eq!(again.len(), 2, "the probe waits for its answer");
+            assert_eq!(packet_from(&mut b, 1, &again[1], 3), None);
+            assert_eq!(packet_from(&mut b, 1, &again[0], 3).as_ref(), Some(&packet));
+
+            // The answer to the probe ends the splitting.
+            let Incoming::Reply(answer) = b.incoming(addr(1), &sent[2], 4) else {
+                panic!("a probe is answered");
+            };
+            assert_eq!(answer.len(), PROBE_ACK_LEN);
+            assert!(matches!(a.incoming(addr(2), &answer, 5), Incoming::Ignore));
+            let whole = send(&mut a, 2, &packet, 6);
+            assert_eq!(whole.len(), 1);
+            assert_eq!(packet_from(&mut b, 1, &whole[0], 6), Some(packet));
+        }
+    }
+
+    #[test]
+    fn only_the_answer_to_its_own_full_probe_opens_a_path() {
+        let (mut a, mut b) = (Cover::new(8), Cover::new(8));
+        let packet = large(UDP_CAP);
+        let sent = send(&mut a, 2, &packet, 0);
+        let probe = &sent[2];
+        // A probe cut short on the way shows nothing.
+        assert!(matches!(
+            b.incoming(addr(1), &probe[..BASE_DATAGRAM], 1),
+            Incoming::Ignore
+        ));
+        let Incoming::Reply(answer) = b.incoming(addr(1), probe, 1) else {
+            panic!("a probe is answered");
+        };
+        // A guessed answer, or the right one from another address, is ignored.
+        let mut guess = answer.clone();
+        guess[PROBE_ACK_LEN - 1] ^= 1;
+        a.incoming(addr(2), &guess, 2);
+        a.incoming(addr(3), &answer, 2);
+        assert_eq!(send(&mut a, 2, &packet, 3).len(), 2);
+        a.incoming(addr(2), &answer, 4);
+        assert_eq!(send(&mut a, 2, &packet, 5).len(), 1);
+    }
+
+    #[test]
+    fn unanswered_probes_back_off_and_a_narrower_path_is_noticed() {
+        let mut a = Cover::new(8);
+        let mut b = Cover::new(8);
+        let packet = large(UDP_CAP);
+        let wait = Limits::probe_wait().as_millis() as u64;
+        let longest = Limits::probe_wait_max().as_millis() as u64;
+        // One large packet every 100 ms for ten minutes, nothing answered.
+        let probes: Vec<u64> = (0..6000)
+            .map(|i| i * 100)
+            .filter(|&now| send(&mut a, 2, &packet, now).len() == 3)
+            .collect();
+        let gaps: Vec<u64> = probes.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps[..4], [wait, 2 * wait, 4 * wait, 8 * wait]);
+        assert!(gaps.iter().all(|&gap| gap <= longest));
+        assert!(probes.len() < 20, "{}", probes.len());
+
+        // Once answered, the path is probed again while large packets go.
+        let mut now = 600_000 + longest;
+        let sent = send(&mut a, 2, &packet, now);
+        let Incoming::Reply(answer) = b.incoming(addr(1), &sent[2], now) else {
+            panic!("a probe is answered");
+        };
+        a.incoming(addr(2), &answer, now);
+        let again = Limits::probe_again().as_millis() as u64;
+        assert_eq!(send(&mut a, 2, &packet, now + again - 1).len(), 1);
+        // Small packets never bring a probe, however long the pause.
+        assert_eq!(send(&mut a, 2, b"\x0asmall", now + 10 * again).len(), 1);
+        // The path became narrower: the probes go unanswered.
+        now += again;
+        let mut whole = 0;
+        for _ in 0..Limits::probe_misses() {
+            let sent = send(&mut a, 2, &packet, now);
+            assert_eq!(sent.len(), 2, "whole, with a probe");
+            assert_eq!(sent[1].len(), UDP_DATAGRAM_CAP);
+            whole += 1;
+            now += wait;
+        }
+        assert_eq!(whole, Limits::probe_misses());
+        let sent = send(&mut a, 2, &packet, now);
+        assert_eq!(sent.len(), 3, "back to two parts");
+        assert!(sent[0].len() <= BASE_DATAGRAM && sent[1].len() <= BASE_DATAGRAM);
+    }
+
+    #[test]
+    fn parts_are_bounded_and_bad_ones_are_dropped() {
+        let mut a = Cover::new(8);
+        let mut b = Cover::new(8);
+        let cap = Limits::halves(8);
+        let packet = large(UDP_CAP);
+        // First parts whose second never comes.
+        let firsts: Vec<Vec<u8>> = (0..3 * cap as u64)
+            .map(|i| send(&mut a, 2, &packet, i).swap_remove(0))
+            .collect();
+        for first in &firsts {
+            assert_eq!(packet_from(&mut b, 1, first, 0), None);
+        }
+        assert_eq!(b.halves.map.len(), cap);
+        assert!(b.halves.order.len() <= cap);
+        // The same part twice, a part with no data, an unknown index.
+        let sent = send(&mut a, 2, &packet, 0);
+        assert_eq!(packet_from(&mut b, 1, &sent[0], 0), None);
+        assert_eq!(packet_from(&mut b, 1, &sent[0], 0), None);
+        assert_eq!(
+            packet_from(&mut b, 1, &sent[1][..UDP_OVERHEAD + PART_HEADER], 0),
+            None
+        );
+        let mut third = sent[1].clone();
+        third[UDP_OVERHEAD + 3] = 2;
+        assert_eq!(packet_from(&mut b, 1, &third, 0), None);
+        // A second part from another address does not complete it.
+        assert_eq!(packet_from(&mut b, 9, &sent[1], 0), None);
+        // Nor does one that comes too late.
+        let late = Limits::part_wait().as_millis() as u64;
+        assert_eq!(packet_from(&mut b, 1, &sent[1], late), None);
+        assert_eq!(packet_from(&mut b, 1, &sent[0], late), Some(packet));
+        // An answer to no probe, and a probe too short to hold a nonce.
+        let mut out = [0u8; UDP_DATAGRAM_CAP];
+        for kind in [PROBE_ACK, PROBE] {
+            let n = short_header(1, &[kind, 1, 2, 3], &mut out);
+            assert_eq!(packet_from(&mut b, 1, &out[..n], 0), None);
+        }
+    }
+
     #[test]
     fn a_plain_packet_is_neither_read_nor_sent() {
         let mut cover = Cover::new(8);
-        let mut out = [0u8; UDP_DATAGRAM_CAP];
+        let mut out = [0u8; OUT_CAP];
         let plain = [0x12, 3, 1, 2, 3];
         assert!(matches!(
             cover.incoming(addr(1), &plain, 0),
@@ -966,7 +1356,7 @@ mod tests {
     #[test]
     fn the_flow_table_and_the_greeting_rate_are_bounded() {
         let mut cover = Cover::new(4);
-        let mut out = [0u8; UDP_DATAGRAM_CAP];
+        let mut out = [0u8; OUT_CAP];
         let n = short_header(1, b"hello", &mut out);
         let seen = out;
         for port in 1..=100 {

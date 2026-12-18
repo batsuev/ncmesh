@@ -199,6 +199,44 @@ impl Cover {
         256
     }
 
+    /// How long a probe for a full datagram waits for its answer.
+    pub(crate) const fn probe_wait() -> Duration {
+        Duration::from_secs(1)
+    }
+
+    /// The longest wait between probes to an address that answers none.
+    pub(crate) const fn probe_wait_max() -> Duration {
+        Duration::from_secs(60)
+    }
+
+    /// How often a path that carries full datagrams is probed again while
+    /// large packets go over it. A path can become narrower.
+    pub(crate) const fn probe_again() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    /// Unanswered probes in a row after which packets go in parts again.
+    pub(crate) const fn probe_misses() -> u32 {
+        2
+    }
+
+    /// How long the first part of a packet waits for the second.
+    pub(crate) const fn part_wait() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    /// First parts kept for a table of `flows` addresses, 600 bytes each.
+    pub(crate) const fn halves(flows: usize) -> usize {
+        let wanted = flows / 16;
+        if wanted < 16 {
+            16
+        } else if wanted > 4096 {
+            4096
+        } else {
+            wanted
+        }
+    }
+
     /// The largest ClientHello or ServerHello record read.
     pub(crate) const fn tls_hello_max() -> usize {
         2048

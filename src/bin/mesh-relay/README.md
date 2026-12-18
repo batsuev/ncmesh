@@ -111,7 +111,10 @@ control and forwarded session datagram fits in `<= 1,200` bytes.
 
 Peers reach the relay in the shape of HTTPS: QUIC on UDP and TLS 1.3 on TCP.
 Use port `443` for both to match. Each UDP datagram carries 9 more bytes for
-the QUIC header, so allow UDP payloads of 1,209 bytes. Peers and relays from
+the QUIC header, so allow UDP payloads of 1,209 bytes. A path that cannot
+carry that still works: until a padded probe is answered, a large packet goes
+as two datagrams of at most 613 bytes. A path needs an MTU of 641 bytes for
+IPv4 and 661 for IPv6. Peers and relays from
 0.1 send plain packets, which 0.2 drops, so the two do not work together.
 Upgrade relays and peers at the same time.
 

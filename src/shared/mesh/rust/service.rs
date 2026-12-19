@@ -3,7 +3,9 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::dns::{Dns, Endpoints, Hosts};
@@ -1233,6 +1235,7 @@ struct TcpRelayConnector {
     task: rt::JoinHandle<()>,
     is_global: bool,
     /// Whether the last dial of the relay failed.
+    #[cfg(not(target_family = "wasm"))]
     failing: Arc<AtomicBool>,
     /// Connections to the relay that stopped carrying data and were given up.
     stalls: Arc<AtomicU32>,
@@ -1285,6 +1288,7 @@ impl TcpRelayConnector {
     ) -> Self {
         let (tx, outbound) = mpsc::channel(TcpRelay::queue_capacity());
         let keepalive = config.discovery_keepalive_interval;
+        #[cfg(not(target_family = "wasm"))]
         let failing = Arc::new(AtomicBool::new(false));
         let stalls = Arc::new(AtomicU32::new(0));
         #[cfg(not(target_family = "wasm"))]
@@ -1311,6 +1315,7 @@ impl TcpRelayConnector {
             tx,
             task,
             is_global,
+            #[cfg(not(target_family = "wasm"))]
             failing,
             stalls,
             standby: Standby::default(),

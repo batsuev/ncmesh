@@ -291,11 +291,11 @@ These run an in-process NFQUEUE border DPI thread (`src/dpi/`) on `world.dc` to 
 
 | Test | Covers |
 |---|---|
-| `tcp_relay_on_443_under_non_tls_rule` | TCP relay on port 443 under a real TLS ClientHello filter (known failure) |
-| `non_tls_443_falls_back_to_alt_tcp_port` | TCP relay on 443 blocked by TLS filter; pair falls back to an alternate TCP relay port (`8443`) |
-| `quic_only_443_falls_back_to_tcp_relay` | UDP relay on 443 blocked by cryptographic QUIC v1 Initial filter; pair falls back to TCP relay |
-| `quic_only_443_uses_alt_udp_port_relay` | UDP relay on 443 blocked by QUIC v1 filter; pair uses an alternate UDP relay port (`47620`) |
-| `port_443_strict_dpi_uses_alt_port_relay` | both TCP 443 (`non_tls_443`) and UDP 443 (`quic_only_443`) filtered simultaneously; pair uses an alternate-port relay |
+| `tcp_relay_on_443_under_non_tls_rule` | TCP relay on port 443 under a real TLS ClientHello filter; the pair connects |
+| `non_tls_443_rejects_no_tcp_relay_next_to_an_alt_port` | TCP relays on 443 and on `8443` under the TLS filter; the pair settles on either and the filter rejects no flow |
+| `quic_only_443_keeps_udp_relay_on_443` | UDP relay on 443 under a filter that decrypts the QUIC v1 Initial; the pair stays on UDP 443 and does not need the TCP relay |
+| `quic_only_443_rejects_no_udp_relay_next_to_an_alt_port` | UDP relays on 443 and on `47620` under the QUIC filter; the pair settles on either and the filter rejects no flow |
+| `port_443_strict_dpi_rejects_no_relay` | TCP 443 (`non_tls_443`) and UDP 443 (`quic_only_443`) filtered at once; the pair settles on a UDP relay and the filter rejects no flow |
 | `banned_remote_relay_fails_over_to_local_relay` | directional IP ban on remote relay subnet; pair fails over to a local unbanned relay |
 | `only_relay_banned_recovers_when_unbanned` | sole relay banned during startup, then unbanned; pair connects cleanly after lift |
 | `tcp_only_ban_does_not_disturb_udp_session` | TCP-only directional ban on the relay subnet leaves an active UDP relay session undisturbed |

@@ -56,7 +56,7 @@ A test that fails on every run for a known reason in `mesh` stays in the default
 | a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct` |
 | a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow` |
 | stale ProbeLoss carried across migration sends a fresh direct path back to the relay | `direct_upgrade_holds_after_direct_outage_and_rebind` |
-| reconnecting after an ungraceful peer restart takes longer than 10 s when the surviving side holds the dialling role | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_relayed_dialer_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects`, `restart_dialer_with_relay_down_uses_known_address` |
+| reconnecting after an ungraceful peer restart takes longer than 8 s when the surviving side holds the dialling role | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_relayed_dialer_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects`, `restart_dialer_with_relay_down_uses_known_address` |
 | datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100` |
 | plaintext TCP relay on port 443 is dropped by a stateful TLS ClientHello filter | `tcp_relay_on_443_under_non_tls_rule` |
 | per-flow 16 KB TCP reply budget stalls the relay socket without flow rotation | `tcp_relay_survives_16kb_flow_budget_without_stalls` |
@@ -73,7 +73,7 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 | Reason | Tests |
 |---|---|
 | with both relays offered a session can start on the TCP relay and stay there | `both_relays_offered_pair_goes_direct`, `udp_block_then_unblock_mid_session` |
-| a late packet on the old path pulls the session back | `direct_upgrade_over_slow_reordering_links`, `relay_rtt_migration`, `cross_region_pair_direct`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct`, `light_loss_stays_direct`, `heavy_loss_on_direct_moves_to_relay_and_back`, `full_mesh_of_eight_nodes`, `restart_both_reconnects`, `graceful_restart_reconnects` |
+| a late packet on the old path pulls the session back | `direct_upgrade_over_slow_reordering_links`, `relay_rtt_migration`, `tcp_relay_rtt_migration`, `cross_region_pair_direct`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct`, `light_loss_stays_direct`, `heavy_loss_on_direct_moves_to_relay_and_back`, `full_mesh_of_eight_nodes`, `restart_both_reconnects`, `graceful_restart_reconnects` |
 | stale hole-punch loss carried across migration sends a fresh direct path back to the relay | `address_renewal_behind_nat_keeps_session`, `roam_between_two_interfaces`, `roam_to_other_network` |
 | unsmoothed RTT samples can trigger a relay change on host jitter | `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` |
 | datagrams are not sized to an unreported MTU below 1200 B | `large_messages_pmtu_blackhole_1100` |

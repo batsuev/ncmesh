@@ -259,15 +259,21 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
     let world = World::new("full_mesh_of_eight_nodes").await?;
     let backup = world.add_relay("backup", None, &[]).await?;
     let relays = vec![world.relay.udp(), backup.udp()];
-    let mut nodes: Vec<Node> = Vec::new();
-    let mut uris: Vec<String> = Vec::new();
+    let mut sites = Vec::with_capacity(MESH_SIZE);
+    let mut devs = Vec::with_capacity(MESH_SIZE);
     for index in 0..MESH_SIZE {
         let name = format!("n{index}");
         let site = world.add_site(&format!("site-{name}"), Kind::Easy).await?;
         let dev = site.add_peer(&world, &format!("peer-{name}")).await?;
+        sites.push(site);
+        devs.push((name, dev));
+    }
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut uris: Vec<String> = Vec::new();
+    for (name, dev) in &devs {
         let dir = tempfile::tempdir()?;
         let node = Node::start(
-            &dev,
+            dev,
             dir.path(),
             NodeArgs {
                 name: name.clone(),
@@ -284,6 +290,7 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
         uris.push(node.private_address().await?);
         nodes.push(node);
     }
+    let _sites = sites;
     let mut checks = Checks::new();
     let refs: Vec<&Node> = nodes.iter().collect();
     let mut ids = Vec::new();
@@ -389,10 +396,10 @@ async fn full_mesh_of_eight_nodes() -> Result<()> {
         checks.check("errors", node.assert_no_errors());
         checks.check("logs", node.assert_clean_logs());
     }
-    mesh_report(checks, &nodes)
+    mesh_report(checks, &nodes, &[&world.relay, &backup])
 }
 
-fn mesh_report(checks: Checks, nodes: &[Node]) -> Result<()> {
+fn mesh_report(checks: Checks, nodes: &[Node], relays: &[&mesh_netlab::Relay]) -> Result<()> {
     if let Err(err) = checks.finish() {
         let mut report = err.to_string();
         for (i, node) in nodes.iter().enumerate() {
@@ -401,6 +408,9 @@ fn mesh_report(checks: Checks, nodes: &[Node]) -> Result<()> {
                 node.peer_transports(),
                 node.output()
             ));
+        }
+        for (i, relay) in relays.iter().enumerate() {
+            report.push_str(&format!("\n--- relay{i} ---\n{}", relay.output()));
         }
         bail!("{report}");
     }

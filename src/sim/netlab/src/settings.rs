@@ -53,7 +53,9 @@ pub const LOSSY_HANDSHAKE_LIMIT: Duration = Duration::from_secs(25);
 /// Outage soak on relay while direct is cut: WAN is sampled every 6 s, so 20 s
 /// guarantees >= 3 timed-out direct probes (+88 ms `ProbeLoss` penalty).
 pub const STALE_LOSS_SOAK: Duration = Duration::from_secs(20);
-pub const RESUME_LIMIT: Duration = Duration::from_secs(10);
+/// Must stay below `Liveness::peer_timeout()` (10 s) so an ungraceful restart
+/// test cannot pass by letting the surviving peer time out and reconnect.
+pub const RESUME_LIMIT: Duration = Duration::from_secs(8);
 /// Minimum age before a same-transport `CONNECTED` without an intervening
 /// `CLOSED` counts as a scheduled rekey (`MESH_SESSION_SOFT_MS = 120 s`).
 pub const REKEY_MIN_INTERVAL: Duration = Duration::from_secs(110);

@@ -2930,6 +2930,10 @@ impl MeshService {
             if regular || target_peer_id != NodeId::ZERO {
                 schedule.last_ms = Some(now);
             }
+            #[cfg(not(target_family = "wasm"))]
+            if !relay.is_tcp {
+                self.udp_hold.asked(relay.addr.ip(), now);
+            }
             self.raw_send_relay(&hello, relay).await;
         }
     }
@@ -4832,7 +4836,7 @@ impl MeshService {
                     #[cfg(not(target_family = "wasm"))]
                     let received = res.ok().and_then(|(len, from)| {
                         let now = self.now_ms();
-                        self.udp_hold.heard(canonicalize_socket_addr(from).ip(), now);
+                        self.udp_hold.heard(canonicalize_socket_addr(from).ip());
                         let mut cover = self.cover.lock().unwrap_or_else(|e| e.into_inner());
                         match cover.incoming(from, &rx_buf[..len], now) {
                             cover::Incoming::Packet(pkt) => Some((pkt, from)),

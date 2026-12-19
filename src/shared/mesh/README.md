@@ -88,10 +88,13 @@ that address for a while, TCP included, and start the time again with each
 further datagram. A peer that kept asking the UDP relay would never reach
 the TCP relay on the same address.
 
-So while a TCP relay cannot be reached and no UDP arrives from its address,
-the peer sends no UDP to that address: for 15 seconds at first, then twice
-as long after each new failure, up to 5 minutes. One datagram from the
-address ends this. A peer with only UDP relays, or whose TCP relay connects,
+So while a TCP relay cannot be reached and its address has left the peer's
+UDP requests unanswered for 3 seconds, the peer sends no UDP to that
+address: for 15 seconds at first, then twice as long after each new
+failure, up to 5 minutes. After each hold the peer asks over UDP again and
+waits for the answer before it holds anything back anew, so UDP that works
+is never held back for longer than one hold. One datagram from the address
+ends this. A peer with only UDP relays, or whose TCP relay connects,
 is not affected. A relay host that was down is asked over UDP again only
 when the current hold ends; its TCP relay is redialled all the time. The Go
 peer does not do this yet.

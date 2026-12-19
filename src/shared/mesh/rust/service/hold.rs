@@ -4,8 +4,10 @@
 //! address for a while, TCP included, and start the time again with each
 //! further datagram. A peer that keeps asking the UDP relay then never
 //! reaches the TCP relay on the same address. So while the TCP relay cannot
-//! be reached and UDP from the address is silent, the peer sends it no UDP
-//! for a time that doubles with each new failure.
+//! be reached and the address leaves the peer's UDP unanswered, the peer
+//! sends it no UDP for a time that doubles with each new failure. After a
+//! hold the peer asks over UDP again and waits for the answer before it
+//! holds anything back anew, so UDP that works is never held for long.
 
 use std::net::IpAddr;
 
@@ -13,8 +15,9 @@ use crate::settings::UdpHold as Settings;
 
 #[derive(Default)]
 struct Entry {
-    /// When a datagram last arrived from the address.
-    heard_ms: Option<u64>,
+    /// When the peer first asked the address over UDP without an answer
+    /// since. Cleared by an answer and by a hold.
+    asked_ms: Option<u64>,
     /// No UDP goes to the address before this time.
     until_ms: u64,
     /// The length of the last hold, zero when there was none.
@@ -36,12 +39,18 @@ impl UdpHold {
     }
 
     /// A datagram arrived from `ip`: UDP works there, so nothing is held.
-    pub(super) fn heard(&mut self, ip: IpAddr, now: u64) {
+    pub(super) fn heard(&mut self, ip: IpAddr) {
         if let Some(entry) = self.entry(ip) {
-            *entry = Entry {
-                heard_ms: Some(now),
-                ..Entry::default()
-            };
+            *entry = Entry::default();
+        }
+    }
+
+    /// The peer asks `ip` something over UDP that it answers when it can.
+    pub(super) fn asked(&mut self, ip: IpAddr, now: u64) {
+        if let Some(entry) = self.entry(ip)
+            && now >= entry.until_ms
+        {
+            entry.asked_ms.get_or_insert(now);
         }
     }
 
@@ -63,11 +72,13 @@ impl UdpHold {
         }
         let entry = self.entry(ip)?;
         let silent = entry
-            .heard_ms
-            .is_none_or(|heard| now.saturating_sub(heard) >= Settings::silence_ms());
+            .asked_ms
+            .is_some_and(|asked| now.saturating_sub(asked) >= Settings::silence_ms());
         if now < entry.until_ms || !tcp_failing || !silent {
             return None;
         }
+        // After the hold the peer asks again and waits for the answer.
+        entry.asked_ms = None;
         entry.delay_ms = match entry.delay_ms {
             0 => Settings::first_ms(),
             last => last.saturating_mul(2).min(Settings::longest_ms()),
@@ -88,51 +99,73 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn udp_is_held_back_while_tcp_fails_and_udp_is_silent() {
+    fn udp_is_held_back_while_tcp_fails_and_udp_is_unanswered() {
         let ip = IpAddr::from(Ipv4Addr::new(192, 0, 2, 2));
         let other = IpAddr::from(Ipv4Addr::new(192, 0, 2, 3));
         let (first, longest) = (Settings::first_ms(), Settings::longest_ms());
+        let silence = Settings::silence_ms();
         let mut hold = UdpHold::default();
 
-        // A TCP relay that connects holds nothing back, however silent UDP is.
+        // A TCP relay that connects holds nothing back, whatever UDP does.
         assert_eq!(hold.observe(ip, false, 0), None);
-        assert!(!hold.holds(ip, 0));
-
-        // It cannot be reached and UDP never answered: hold UDP back.
-        assert_eq!(hold.observe(ip, true, 2_000), Some(first));
-        assert!(hold.holds(ip, 2_000) && hold.holds(ip, 2_000 + first - 1));
-        assert!(!hold.holds(other, 2_000));
+        hold.asked(ip, 0);
+        assert_eq!(hold.observe(ip, false, silence), None);
+        // It cannot be reached, and the address has left UDP unanswered
+        // for long enough: hold UDP back.
+        assert_eq!(hold.observe(ip, true, silence - 1), None);
+        assert_eq!(hold.observe(ip, true, silence), Some(first));
+        let mut now = silence;
+        assert!(hold.holds(ip, now) && hold.holds(ip, now + first - 1));
+        assert!(!hold.holds(other, now));
         // The hold runs its time whatever TCP does meanwhile.
-        assert_eq!(hold.observe(ip, true, 3_000), None);
-        assert_eq!(hold.observe(ip, false, 4_000), None);
-        assert!(!hold.holds(ip, 2_000 + first));
+        assert_eq!(hold.observe(ip, true, now + 1), None);
+        assert_eq!(hold.observe(ip, false, now + 2), None);
+        now += first;
+        assert!(!hold.holds(ip, now));
 
-        // TCP fails again once UDP is sent again: each hold is twice the
-        // last, up to the longest.
-        let mut now = 2_000 + first;
+        // No new hold starts before the peer has asked again and waited:
+        // UDP that works gets its chance to answer.
+        assert_eq!(hold.observe(ip, true, now), None);
+        assert_eq!(hold.observe(ip, true, now + 10 * silence), None);
+        // Unanswered again, with TCP failing again: twice as long each
+        // time, up to the longest.
         let mut expected = first;
         for _ in 0..12 {
+            hold.asked(ip, now);
+            hold.asked(ip, now + 1);
+            assert_eq!(hold.observe(ip, true, now + silence - 1), None);
             expected = (expected * 2).min(longest);
-            assert_eq!(hold.observe(ip, true, now), Some(expected));
-            now += expected;
+            assert_eq!(hold.observe(ip, true, now + silence), Some(expected));
+            // Asking during a hold does not count.
+            hold.asked(ip, now + silence + 1);
+            now += silence + expected;
+            assert_eq!(hold.observe(ip, true, now + silence), None);
         }
         assert_eq!(expected, longest);
 
-        // An answer over UDP ends it and the count starts again.
-        assert_eq!(hold.observe(ip, true, now), Some(longest));
-        hold.heard(ip, now + 1);
-        assert!(!hold.holds(ip, now + 1));
-        // UDP that answers is never held back, even when TCP fails.
-        assert_eq!(hold.observe(ip, true, now + 2), None);
-        let later = now + 1 + Settings::silence_ms();
-        assert_eq!(hold.observe(ip, true, later - 1), None);
-        assert_eq!(hold.observe(ip, true, later), Some(first));
+        // An answer over UDP ends a hold, and the count starts again.
+        hold.asked(ip, now);
+        assert_eq!(hold.observe(ip, true, now + silence), Some(longest));
+        hold.heard(ip);
+        assert!(!hold.holds(ip, now + silence));
+        // UDP that answers is never held back, even when TCP fails and
+        // the peer asks only now and then.
+        for round in 1..20 {
+            let at = now + round * 10 * silence;
+            hold.asked(ip, at);
+            assert_eq!(hold.observe(ip, true, at + silence - 1), None);
+            hold.heard(ip);
+            assert_eq!(hold.observe(ip, true, at + 5 * silence), None);
+        }
+        hold.asked(ip, now);
+        assert_eq!(hold.observe(ip, true, now + silence), Some(first));
 
         // An address without a TCP relay is not tracked, and the table is bounded.
-        hold.heard(other, later);
+        hold.heard(other);
+        hold.asked(other, 0);
         assert_eq!(hold.entries.len(), 1);
         hold.retain(|known| known != ip);
-        assert!(hold.entries.is_empty() && !hold.holds(ip, later));
+        assert!(hold.entries.is_empty() && !hold.holds(ip, now));
         for n in 0..Settings::capacity() as u32 + 8 {
             hold.observe(IpAddr::from(Ipv4Addr::from(n)), true, 0);
         }

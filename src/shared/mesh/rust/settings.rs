@@ -40,7 +40,7 @@ impl UdpHold {
         64
     }
 
-    /// UDP from an address counts as silent after this long without a datagram.
+    /// An address that leaves a UDP request unanswered for this long counts as silent.
     pub(crate) const fn silence_ms() -> u64 {
         3_000
     }

@@ -213,7 +213,10 @@ timers pings start after 2 seconds of silence and repeat every 250 ms. After
 3 seconds the peer tries another relay if it knows one. After 3 seconds
 without an answer to those pings, the side that dials also offers the peer
 one new handshake over the newest path a relay reports, in case the peer
-restarted; it does so at once when the silent peer enrolls again. The
+restarted. When the silent peer enrolls again, the side that dials offers a
+handshake to where that came from at once. An enrollment is not
+authenticated, so that handshake is an extra one: the one over a relay
+still follows 3 seconds later if the peer stays silent. The
 session in use stays until the new one is complete. After 10 seconds of
 silence the peer ends the session, which resets the streams, and redials if `auto_connect` is
 set. An outage longer than that closes streams even if the peer comes back.

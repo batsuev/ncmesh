@@ -967,6 +967,10 @@ struct PeerRuntime {
     failover_nonce: Option<[u8; 16]>,
     /// Whether a new handshake was offered since the peer was last heard.
     redialed: bool,
+    /// When a new handshake went to the path the silent peer enrolled from.
+    /// An enrollment is not authenticated, so that one does not use up the
+    /// handshake over a relay: it only delays it.
+    redialed_enrolled_ms: Option<u64>,
     last_hints_sent_ms: u64,
     last_hints_update_ms: u64,
     redial_after_ms: u64,
@@ -982,6 +986,7 @@ impl PeerRuntime {
         self.failover_attempts = 0;
         self.failover_nonce = None;
         self.redialed = false;
+        self.redialed_enrolled_ms = None;
     }
 
     fn pinged(&mut self, now: u64) {
@@ -996,11 +1001,13 @@ impl PeerRuntime {
     /// timeout. Failover gets its turn first, so that a peer that only
     /// changed paths is not given a new session.
     fn redial_due(&self, now: u64) -> bool {
-        !self.redialed
-            && self.keepalive_unanswered >= Liveness::min_pings()
+        let wait = Liveness::redial().as_millis() as u64;
+        self.keepalive_unanswered >= Liveness::min_pings()
             && self.unanswered_since_ms.is_some_and(|since| {
-                now.saturating_sub(since) >= Liveness::redial().as_millis() as u64
-                    || self.enrolled_since(since).is_some()
+                let enrolled =
+                    self.redialed_enrolled_ms.is_none() && self.enrolled_since(since).is_some();
+                let latest = self.redialed_enrolled_ms.unwrap_or(since).max(since);
+                enrolled || (!self.redialed && now.saturating_sub(latest) >= wait)
             })
     }
 
@@ -1988,6 +1995,7 @@ impl MeshService {
                 failover_attempts: 0,
                 failover_nonce: None,
                 redialed: false,
+                redialed_enrolled_ms: None,
                 last_hints_sent_ms: 0,
                 last_hints_update_ms: 0,
                 redial_after_ms: 0,
@@ -2071,6 +2079,7 @@ impl MeshService {
                     failover_attempts: 0,
                     failover_nonce: None,
                     redialed: false,
+                    redialed_enrolled_ms: None,
                     last_hints_sent_ms: 0,
                     last_hints_update_ms: 0,
                     redial_after_ms: 0,
@@ -3170,6 +3179,7 @@ impl MeshService {
             failover_attempts: 0,
             failover_nonce: None,
             redialed: false,
+            redialed_enrolled_ms: None,
             last_hints_sent_ms: 0,
             last_hints_update_ms: 0,
             redial_after_ms: 0,
@@ -3661,7 +3671,6 @@ impl MeshService {
     /// one is known: after a restart its direct port is another. The
     /// session in use stays until the new one is complete.
     async fn redial_silent_peer(&mut self, idx: usize, now: u64) {
-        self.peers[idx].redialed = true;
         self.peers[idx].prune_stale_candidates(now);
         // The circuit a relay reported last: a restarted peer has a new one.
         let relay = self.peers[idx]
@@ -3675,10 +3684,19 @@ impl MeshService {
             });
         // A peer that enrolled again while silent restarted for certain,
         // and that says where it is now, with or without a relay.
-        let peer = &self.peers[idx];
+        let peer = &mut self.peers[idx];
         let enrolled = peer
             .unanswered_since_ms
+            .filter(|_| peer.redialed_enrolled_ms.is_none())
             .and_then(|since| peer.enrolled_since(since));
+        // An enrollment is not authenticated. The handshake to where it
+        // came from is an extra one: the one over a relay still follows if
+        // the peer stays silent.
+        if enrolled.is_some() {
+            peer.redialed_enrolled_ms = Some(now);
+        } else {
+            peer.redialed = true;
+        }
         let Some(path) = enrolled
             .or(relay)
             .or_else(|| self.hub.route(idx).ok().flatten())
@@ -4996,11 +5014,19 @@ mod tests {
         peer.enroll_bootstrap_path = Some((path, 3_000 + wait / 2));
         assert!(peer.redial_due(3_000 + wait / 2));
         assert_eq!(peer.enrolled_since(3_000), Some(path));
-        // Only once, until the peer is heard again.
+        // That handshake is an extra one, because an enrollment is not
+        // authenticated: the one over a relay follows after the usual wait
+        // if the peer stays silent.
+        peer.redialed_enrolled_ms = Some(3_000 + wait / 2);
+        assert!(!peer.redial_due(3_000 + wait));
+        assert!(!peer.redial_due(3_000 + wait / 2 + wait - 1));
+        assert!(peer.redial_due(3_000 + wait / 2 + wait));
+        // Each only once, until the peer is heard again.
         peer.redialed = true;
-        assert!(!peer.redial_due(3_000 + 2 * wait));
+        assert!(!peer.redial_due(3_000 + 4 * wait));
         peer.heard(20_000);
-        assert!(!peer.redialed && !peer.redial_due(20_000 + timeout));
+        assert!(!peer.redialed && peer.redialed_enrolled_ms.is_none());
+        assert!(!peer.redial_due(20_000 + timeout));
     }
 
     #[tokio::test]

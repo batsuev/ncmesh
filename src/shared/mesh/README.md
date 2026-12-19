@@ -166,8 +166,12 @@ active session preserves the streams.
 
 Both ends ping a silent peer, on direct and relayed paths. With the default
 timers pings start after 2 seconds of silence and repeat every 250 ms. After
-3 seconds the peer tries another relay if it knows one. After 10 seconds it
-ends the session, which resets the streams, and redials if `auto_connect` is
+3 seconds the peer tries another relay if it knows one. After 3 seconds
+without an answer to those pings, the side that dials also offers the peer
+one new handshake over the newest path a relay reports, in case the peer
+restarted; it does so at once when the silent peer enrolls again. The
+session in use stays until the new one is complete. After 10 seconds of
+silence the peer ends the session, which resets the streams, and redials if `auto_connect` is
 set. An outage longer than that closes streams even if the peer comes back.
 Set `peer_timeout` to change the limit, and `direct_keepalive_interval` to
 ping less often. After a suspend the peer still gets time to answer.

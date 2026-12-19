@@ -106,6 +106,18 @@ test-wasm: | $(BUILD)/tmp
 	$(WASM_LD) --no-entry --export=main --allow-undefined -z stack-size=1048576 \
 		-o $(WASM_OUT)/test_mesh.wasm $(WASM_OUT)/*.o
 	node tests/wasm_run.mjs $(WASM_OUT)/test_mesh.wasm
+	$(WASM_CC) $(WASM_CFLAGS) -Wall -Wextra -Wconversion -Werror \
+		-c tests/wasm_crypto_parity.c -o $(WASM_OUT)/wasm_crypto_parity.o
+	$(WASM_LD) --no-entry --allow-undefined -z stack-size=1048576 \
+		--export=p_buf --export=p_buf_len --export=p_sha384 --export=p_sha384_2 \
+		--export=p_hmac_sha384 --export=p_aead_seal --export=p_aead_open \
+		--export=p_equal --export=p_wipe --export=p_random \
+		--export=p_kem_keygen --export=p_kem_identity --export=p_kem_encaps \
+		--export=p_kem_decaps --export=p_sign_public_key --export=p_sign --export=p_verify \
+		-o $(WASM_OUT)/crypto_parity.wasm \
+		$(WASM_OUT)/backend_wasm.o $(WASM_OUT)/awslc_*.o $(WASM_OUT)/wasm_host.o \
+		$(WASM_OUT)/wasm_crypto_parity.o
+	MESH_WASM_CRYPTO=$(WASM_OUT)/crypto_parity.wasm node --test tests/wasm_crypto_parity.mjs
 
 # First: three processes on loopback connect all three pairs on one socket
 # each, migrate one peer's UDP port mid-session, and exchange messages.

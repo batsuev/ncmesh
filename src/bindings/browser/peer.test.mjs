@@ -18,7 +18,7 @@ process.env.MESH_NAPI_PATH ??= fileURLToPath(
 const { Host, MeshPeer } = await import(new URL('peer.mjs', BUILT));
 const { default: init, Peer } = await import(new URL('ncmesh.js', BUILT));
 const { MeshClient, connectTunnel } = await import('../node/index.mjs');
-await init({ module_or_path: readFileSync(new URL('ncmesh_bg.wasm', BUILT)) });
+const wasmExports = await init({ module_or_path: readFileSync(new URL('ncmesh_bg.wasm', BUILT)) });
 
 const ECHO = 2;
 
@@ -345,6 +345,57 @@ test('damaged or failing storage never yields a new identity', options, async (t
   const full = new MemoryStorage();
   full.put = async () => { throw new Error('quota exceeded'); };
   await assert.rejects(open(full), /quota exceeded/);
+
+  // Real rust/browser.rs mesh_wasm_random failure path: if crypto.getRandomValues
+  // throws, opening a new peer rejects with mesh operation rejected without trapping WASM.
+  const rngMock = t.mock.method(crypto, 'getRandomValues', () => {
+    throw new Error('entropy unavailable');
+  });
+  try {
+    await assert.rejects(open(new MemoryStorage()), /mesh operation rejected/);
+    assert.ok(rngMock.mock.callCount() > 0, 'expected crypto.getRandomValues to be called');
+  } finally {
+    rngMock.mock.restore();
+  }
+});
+
+test('rust/browser.rs mesh_wasm_random chunks requests over 65536 bytes and catches mid-chunk errors', (t) => {
+  const len = 70_000;
+  const ptr = wasmExports.__wbindgen_malloc(len, 1);
+  try {
+    new Uint8Array(wasmExports.memory.buffer, ptr, len).fill(0xaa);
+    const origGetRandomValues = crypto.getRandomValues.bind(crypto);
+    const chunkSizes = [];
+    const spy = t.mock.method(crypto, 'getRandomValues', (buf) => {
+      chunkSizes.push(buf.byteLength);
+      return origGetRandomValues(buf);
+    });
+    try {
+      assert.equal(wasmExports.mesh_wasm_random(ptr, len), 1);
+    } finally {
+      spy.mock.restore();
+    }
+    assert.deepEqual(chunkSizes, [65_536, len - 65_536]);
+    const out = Buffer.from(new Uint8Array(wasmExports.memory.buffer, ptr, len));
+    assert.notDeepEqual(out.subarray(0, 32), Buffer.alloc(32, 0xaa));
+    assert.notDeepEqual(out.subarray(len - 32), Buffer.alloc(32, 0xaa));
+
+    // A failure on the second chunk must propagate as 0.
+    let calls = 0;
+    const failSecond = t.mock.method(crypto, 'getRandomValues', (buf) => {
+      calls++;
+      if (calls === 2) throw new Error('second chunk failed');
+      return origGetRandomValues(buf);
+    });
+    try {
+      assert.equal(wasmExports.mesh_wasm_random(ptr, len), 0);
+      assert.equal(calls, 2);
+    } finally {
+      failSecond.mock.restore();
+    }
+  } finally {
+    wasmExports.__wbindgen_free(ptr, len, 1);
+  }
 });
 
 test('a silent relay blackhole is detected and replaced under an open stream', options, async (t) => {

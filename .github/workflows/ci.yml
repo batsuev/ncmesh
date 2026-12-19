@@ -134,6 +134,16 @@ jobs:
           rustup target add wasm32-unknown-unknown
           make test-wasm
 
+      - name: Browser transport and peer (Firefox)
+        if: matrix.runner == 'ubuntu-24.04'
+        env:
+          MESH_BROWSER_REQUIRED: "1"
+        run: |
+          firefox="$(command -v firefox)"
+          test -x "$firefox"
+          MESH_BROWSER="$firefox" node --test src/bindings/browser/test.mjs
+          MESH_BROWSER="$firefox" node --test src/bindings/browser/peer.test.mjs
+
       - name: Validate the simulator configuration
         if: matrix.runner == 'ubuntu-24.04'
         run: |

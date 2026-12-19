@@ -676,6 +676,8 @@ struct PathMeasurements {
     /// row since its last answer, its loss record from before that row, and
     /// whether the session had to leave it as silent in that row.
     answered: Vec<(EncodedPath, u32, ProbeLoss, bool)>,
+    /// The round trip of each path's last answer.
+    last_rtt: Vec<(EncodedPath, u32)>,
 }
 
 impl PathMeasurements {
@@ -731,6 +733,13 @@ impl PathMeasurements {
                 self.loss.len() - 1
             }
         };
+        if let Some(ms) = sample.rtt_ms {
+            let ms = ms as u32;
+            match self.last_rtt.iter_mut().find(|(p, _)| *p == sample.path) {
+                Some((_, last)) => *last = ms,
+                None => self.last_rtt.push((sample.path, ms)),
+            }
+        }
         let (_, loss, rtt) = &mut self.loss[index];
         *rtt = sample.rtt_ms;
         // Samples lost before a path first worked, such as before a hole
@@ -797,19 +806,46 @@ impl PathMeasurements {
         }
     }
 
-    // Only completed pairs can win. Charge each missing echo to its own
-    // path once, even when the other path answered on time.
-    fn expire_round(&mut self, now: u64) {
-        if let Some(round) = self.round.take() {
-            for probe in [&round.active, &round.alternate] {
-                if probe.rtt_ms.is_some()
-                    || now.saturating_sub(probe.sent_ms) >= PATH_SAMPLE_TIMEOUT_MS
-                {
-                    self.observe(probe);
-                }
+    /// The price of `path` now, from its loss record and last round trip.
+    fn price(&self, path: &EncodedPath) -> Option<u32> {
+        let (_, rtt) = self.last_rtt.iter().find(|(p, _)| p == path)?;
+        let (_, loss, _) = self.loss.iter().find(|(p, _, _)| p == path)?;
+        Some(loss.score_ms(*rtt))
+    }
+
+    /// One round is decided: `confirmed` when the same pair won twice.
+    fn decide(&mut self, pair: (EncodedPath, EncodedPath), wins: bool) -> Option<EncodedPath> {
+        let confirmed = wins && self.confirming == Some(pair);
+        self.confirming = (wins && !confirmed).then_some(pair);
+        confirmed.then_some(pair.1)
+    }
+
+    // Charge each missing echo to its own path once, even when the other
+    // path answered on time. A round in which only the other path answered
+    // is decided too, by what the active path is priced at with that loss:
+    // a path that loses half of its samples would otherwise rarely finish
+    // two rounds in a row, and the session would stay on it.
+    fn expire_round(&mut self, now: u64) -> Option<EncodedPath> {
+        let round = self.round.take()?;
+        let over = |probe: &PathSample| now.saturating_sub(probe.sent_ms) >= PATH_SAMPLE_TIMEOUT_MS;
+        for probe in [&round.active, &round.alternate] {
+            if probe.rtt_ms.is_some() || over(probe) {
+                self.observe(probe);
             }
-            self.confirming = None;
         }
+        let pair = (round.active.path, round.alternate.path);
+        let prices = (self.price(&pair.0), self.price(&pair.1));
+        let wins = match prices {
+            (Some(active), Some(alternate))
+                if round.active.rtt_ms.is_none()
+                    && over(&round.active)
+                    && round.alternate.rtt_ms.is_some() =>
+            {
+                crate::quality::wins(active, alternate)
+            }
+            _ => false,
+        };
+        self.decide(pair, wins)
     }
 
     // A round has two probes. Allow both replies together and bound return traffic.
@@ -843,13 +879,12 @@ impl PathMeasurements {
         let active = self.observe(&round.active);
         let alternate = self.observe(&round.alternate);
         let wins = crate::quality::wins(active, alternate);
-        let confirmed = wins && self.confirming == Some(pair);
-        self.confirming = (wins && !confirmed).then_some(pair);
+        let winner = self.decide(pair, wins);
         self.earliest_ms = now.saturating_add(PATH_CONFIRM_INTERVAL_MS);
         if self.confirming.is_some() {
             self.next_ms = self.earliest_ms;
         }
-        confirmed.then_some(pair.1)
+        winner
     }
 }
 
@@ -3582,13 +3617,19 @@ impl MeshService {
         let (alternatives, direct_count) = self.alternative_paths(idx, &active, active_relay);
         let tracker = &mut self.peers[idx].measurements;
         tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
-        tracker.expire_round(now);
+        if let Some(winner) = tracker.expire_round(now) {
+            let _ = self.hub.probe_path(idx, &winner, now);
+        }
+        let tracker = &mut self.peers[idx].measurements;
         tracker
             .loss
             .retain(|(path, _, _)| *path == active || alternatives.contains(path));
         tracker
             .answered
             .retain(|(path, _, _, _)| *path == active || alternatives.contains(path));
+        tracker
+            .last_rtt
+            .retain(|(path, _)| *path == active || alternatives.contains(path));
         let Some(alternate) = tracker.next_alternate(active, &alternatives, direct_count) else {
             return;
         };
@@ -5668,19 +5709,37 @@ mod tests {
                 assert_eq!(tracker.on_echo(&active, &[1; 16], start + 10), None);
                 assert_eq!(tracker.on_echo(&alternate, &[2; 16], start + 10), None);
             }
-            // One missed active echo. The next two clean rounds still favor
-            // a reliable 20 ms path over an intermittently lossy 10 ms path.
+            // One missed active echo. That round favors a reliable 20 ms
+            // path over an intermittently lossy 10 ms path, and so does the
+            // clean round after it: two in a row decide.
             tracker.round = Some(round(600));
             tracker.on_echo(&alternate, &[2; 16], 620);
-            tracker.expire_round(3600);
-            for start in [3600, 3900] {
-                tracker.round = Some(round(start));
-                tracker.on_echo(&active, &[1; 16], start + 10);
-                assert_eq!(
-                    tracker.on_echo(&alternate, &[2; 16], start + 20),
-                    (start == 3900).then_some(alternate)
-                );
+            assert_eq!(tracker.expire_round(3600), None);
+            assert_eq!(tracker.confirming, Some((active, alternate)));
+            tracker.round = Some(round(3600));
+            tracker.on_echo(&active, &[1; 16], 3610);
+            assert_eq!(tracker.on_echo(&alternate, &[2; 16], 3620), Some(alternate));
+            // So do two rounds in a row that the active path loses, with
+            // no clean round at all.
+            let mut lossy = PathMeasurements {
+                round: Some(round(0)),
+                ..Default::default()
+            };
+            lossy.on_echo(&active, &[1; 16], 10);
+            lossy.on_echo(&alternate, &[2; 16], 20);
+            let mut winner = None;
+            for start in [300, 3300] {
+                assert_eq!(winner, None);
+                lossy.round = Some(round(start));
+                lossy.on_echo(&alternate, &[2; 16], start + 20);
+                winner = lossy.expire_round(start + 3000);
             }
+            assert_eq!(winner, Some(alternate));
+            // A round in which neither answers, or only the active path,
+            // decides nothing.
+            lossy.round = Some(round(6300));
+            assert_eq!(lossy.expire_round(9300), None);
+            assert_eq!(lossy.confirming, None);
         }
     }
 

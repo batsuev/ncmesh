@@ -96,9 +96,13 @@ interval is three seconds. A first win schedules the same comparison
 250 ms after both replies arrive. A new discovery result respects this
 delay so the peer can reply to both probes again.
 
-The challenger must save at least 8 ms and 15% in two consecutive complete
+The challenger must save at least 8 ms and 15% in two consecutive
 comparisons, then pass a return-path challenge. A tie keeps the current
-path. Direct UDP and UDP or TCP relays compete under the same rule.
+path. Direct UDP and UDP or TCP relays compete under the same rule. A
+comparison in which the active path loses its probe and the alternate
+answers counts too, with the active path priced by its loss and its last
+round trip: a path that loses half of its probes would otherwise seldom
+complete two comparisons in a row.
 
 An outage is not packet loss. When the session has to leave a path as
 silent, or moves back to a path whose last probes were lost, the probes

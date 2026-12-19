@@ -21,6 +21,7 @@ src/sim/netlab/run.sh --test lifecycle
 src/sim/netlab/run.sh --test simulator
 src/sim/netlab/run.sh --test access
 src/sim/netlab/run.sh --test topology
+src/sim/netlab/run.sh --test filtering
 
 # Record the 9x9 NAT pair grid (81 ordered pairs, about 20 minutes) without failing on mismatches
 MESH_NETLAB_GRID=record src/sim/netlab/run.sh --test grid -- --nocapture
@@ -47,9 +48,16 @@ One gap remains. A node behind a UDP-blocking network prints an address that nam
 
 ## Known Failures And Quarantine
 
-A test that fails on every run for a known reason in `mesh` stays in the default run and is listed in `src/sim/netlab/expected-failures.txt`. CI compares the failed tests against that list in both directions: any unexpected failure fails CI, and any listed test that starts passing also fails CI so it is promoted immediately.
+A test that fails on every run for a known reason stays in the default run and fails CI until the reason is fixed:
 
-The list is empty at present.
+| Reason | Tests |
+|---|---|
+| written for plain mesh traffic: the test expects the filter to block port 443, and the QUIC and TLS 1.3 shape passes it | `non_tls_443_falls_back_to_alt_tcp_port`, `port_443_strict_dpi_uses_alt_port_relay`, `quic_only_443_falls_back_to_tcp_relay`, `quic_only_443_uses_alt_udp_port_relay` |
+| written for plain mesh traffic: the filter's opener signatures match a packet without the 9-byte short header | `udp_hello_signature_falls_back_to_tcp_relay`, `direct_probe_signature_keeps_relay_path` |
+| per-flow 16 KB TCP reply budget stalls the relay socket without flow rotation | `tcp_relay_survives_16kb_flow_budget_without_stalls` |
+| fresh TCP reconnect on a 16 KB budgeted relay pulls the session back off a clean slower relay | `tcp_relay_under_16kb_budget_moves_to_clean_relay` |
+| a single UDP socket does not rebind its source port after a per-flow packet budget freezes the 5-tuple | `udp_flow_budget_recovers_by_rebinding` |
+| continuous UDP probes refresh a sliding per-IP UDP penalty and keep TCP 443 on the same IP blocked | `udp_penalty_on_single_relay_recovers_after_udp_backoff` |
 
 A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
 
@@ -61,7 +69,7 @@ No test is quarantined at present.
 
 ## Continuous Integration
 
-`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--expected-failures <file>] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs gated against `expected-failures.txt`, and runs the quarantined tests and parallel trial as non-blocking jobs.
+`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--ignored] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs (failing on any failing test), and runs the quarantined tests and parallel trial as non-blocking jobs.
 
 ## Linux Host Requirements
 
@@ -274,6 +282,37 @@ These run no mesh code. They prove the simulated network behaves as named, so a 
 | `easy_nat_drops_unsolicited_inbound` | port-restricted filtering is enforced |
 | `private_lans_are_isolated` | one site cannot reach another site's private addresses |
 | `shared_carrier_nat_cannot_be_punched` | two homes behind one carrier NAT share its address and cannot hole-punch, so relay is the correct path |
+| `dpi_capability_probe` | host kernel and `nftables` support NFQUEUE forwarding, raw sockets, TUN, and `tc` policing inside router namespaces |
+| `dpi_non_tls_443_requires_real_tls_and_filters_sni` | border DPI enforces real TLS 1.2/1.3 ClientHello framing on TCP 443 (rejecting plaintext and fake TLS headers) and filters blocked SNI |
+| `dpi_quic_only_443_decrypts_initial_and_filters_sni` | border DPI cryptographically decrypts RFC 9001 QUIC v1 Initial packets (HKDF + header protection + AES-128-GCM) on UDP 443, rejects forged QUIC headers, and filters SNI |
+| `dpi_flow_budget_udp_penalty_and_ip_ban_self_test` | border DPI enforces per-flow reply-byte budgets, sliding per-IP UDP-to-TCP penalties, and directional IP bans on plain sockets |
+
+### Stateful & Cryptographic Border Filtering (`tests/filtering.rs`)
+
+These run an in-process NFQUEUE border DPI thread (`src/dpi/`) on `world.dc` to test `mesh-node` and `mesh-relay` under stateful and cryptographic network filtering policies.
+
+| Test | Covers |
+|---|---|
+| `tcp_relay_on_443_under_non_tls_rule` | TCP relay on port 443 under a real TLS ClientHello filter (known failure) |
+| `non_tls_443_falls_back_to_alt_tcp_port` | TCP relay on 443 blocked by TLS filter; pair falls back to an alternate TCP relay port (`8443`) |
+| `quic_only_443_falls_back_to_tcp_relay` | UDP relay on 443 blocked by cryptographic QUIC v1 Initial filter; pair falls back to TCP relay |
+| `quic_only_443_uses_alt_udp_port_relay` | UDP relay on 443 blocked by QUIC v1 filter; pair uses an alternate UDP relay port (`47620`) |
+| `port_443_strict_dpi_uses_alt_port_relay` | both TCP 443 (`non_tls_443`) and UDP 443 (`quic_only_443`) filtered simultaneously; pair uses an alternate-port relay |
+| `banned_remote_relay_fails_over_to_local_relay` | directional IP ban on remote relay subnet; pair fails over to a local unbanned relay |
+| `only_relay_banned_recovers_when_unbanned` | sole relay banned during startup, then unbanned; pair connects cleanly after lift |
+| `tcp_only_ban_does_not_disturb_udp_session` | TCP-only directional ban on the relay subnet leaves an active UDP relay session undisturbed |
+| `mid_session_ban_onset_and_fail_open_leaves_no_stuck_state` | live policy updates across ban onset, fail-open lift, and re-ban leave one healthy session |
+| `tcp_relay_survives_16kb_flow_budget_without_stalls` | single TCP relay under a 16 KB per-flow reply budget (known failure) |
+| `tcp_relay_under_16kb_budget_moves_to_clean_relay` | failover from a faster 16 KB budgeted TCP relay to a slower clean TCP relay (known failure) |
+| `udp_relay_under_25_packet_budget_moves_to_local_relay` | failover from a 25-packet budgeted UDP relay to a clean local UDP relay |
+| `udp_flow_budget_recovers_by_rebinding` | single UDP relay under a 25-packet per-flow budget requiring source-port rebind (known failure) |
+| `direct_to_remote_peer_under_packet_budget_falls_back_to_relay` | direct UDP path to a remote peer frozen by a 25-packet budget falls back cleanly to a local relay |
+| `tcp_relay_accept_then_drop_is_treated_as_dead` | TCP relay that accepts SYN/SYN-ACK and drops client payload is treated as dead; pair moves to backup |
+| `udp_starvation_95pct_stays_on_tcp_relay_without_flapping` | 95% UDP starvation pushes session onto TCP relay and holds it without flapping |
+| `udp_penalty_fails_over_to_second_relay_address` | sliding UDP-triggered per-IP penalty on one relay address fails over to a second relay IP |
+| `udp_penalty_on_single_relay_recovers_after_udp_backoff` | single relay IP under sliding UDP penalty blocks TCP 443 while UDP probes continue (known failure) |
+| `udp_hello_signature_falls_back_to_tcp_relay` | border signature filter dropping mesh UDP handshake openers falls back to TCP relay |
+| `direct_probe_signature_keeps_relay_path` | border signature filter dropping direct peer probes keeps the session stable on the relay |
 
 ### Harness Self-Tests (`tests/harness.rs`, `tests/unrecognised.rs`, `tests/smoke.rs`)
 

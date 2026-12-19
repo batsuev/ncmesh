@@ -7,7 +7,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+aes = "0.9"
+aes-gcm = "0.11"
 anyhow = "1.0.105"
+hkdf = "0.13"
+sha2 = "0.11"
 tempfile.workspace = true
 tokio = { workspace = true }
 
@@ -15,5 +19,6 @@ tokio = { workspace = true }
 ctor = "1.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+nfq = "0.2"
 patchbay = "=0.8.0"
-rustix = { version = "1.1", features = ["process"] }
+rustix = { version = "1.1", features = ["net", "process"] }

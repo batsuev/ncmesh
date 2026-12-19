@@ -205,6 +205,10 @@ jobs:
             suites: faults:2/2
             threads: 1
             quarantine: false
+          - name: filtering
+            suites: filtering
+            threads: 1
+            quarantine: false
           - name: grid
             suites: grid
             threads: 1
@@ -222,7 +226,7 @@ jobs:
             threads: 1
             quarantine: true
           - name: parallel trial
-            suites: mesh_netlab smoke harness unrecognised simulator access connectivity faults lifecycle topology grid
+            suites: mesh_netlab smoke harness unrecognised simulator access connectivity faults filtering lifecycle topology grid
             threads: 4
             quarantine: true
     steps:
@@ -246,15 +250,10 @@ jobs:
         env:
           SUITES: ${{ matrix.suites }}
           NETLAB_THREADS: ${{ matrix.threads }}
-          IS_QUARANTINE: ${{ matrix.quarantine }}
         run: |
           tar -xf netlab-bin.tar
           set -o pipefail
-          EXTRA_ARGS=()
-          if [[ "${IS_QUARANTINE}" == "false" ]]; then
-            EXTRA_ARGS=(--expected-failures src/sim/netlab/expected-failures.txt)
-          fi
-          src/sim/netlab/ci.sh run netlab-bin "${EXTRA_ARGS[@]}" $SUITES 2>&1 | tee netlab.log
+          src/sim/netlab/ci.sh run netlab-bin $SUITES 2>&1 | tee netlab.log
 
       - name: Publish test results
         if: always()

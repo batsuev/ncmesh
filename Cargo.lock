@@ -443,6 +443,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
+ "getrandom 0.4.3",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -1452,10 +1453,15 @@ dependencies = [
 name = "mesh-netlab"
 version = "0.2.0"
 dependencies = [
+ "aes",
+ "aes-gcm",
  "anyhow",
  "ctor",
+ "hkdf",
+ "nfq",
  "patchbay",
  "rustix",
+ "sha2",
  "tempfile",
  "tokio",
 ]
@@ -1600,6 +1606,18 @@ dependencies = [
  "libc",
  "log",
  "tokio",
+]
+
+[[package]]
+name = "nfq"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b36d0d229b49eb06057d61a09d7bcba023e31920530ddd00031d6ce6d256ccfe"
+dependencies = [
+ "bytes",
+ "libc",
+ "rustix",
+ "zerocopy",
 ]
 
 [[package]]

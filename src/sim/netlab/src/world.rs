@@ -218,6 +218,33 @@ impl World {
         Relay::start(dev, &[]).await
     }
 
+    pub async fn add_relay_at_with_ports(
+        &self,
+        name: &str,
+        dc: &Router,
+        udp_port: u16,
+        tcp_port: u16,
+        extra_args: &[&str],
+    ) -> Result<Relay> {
+        let dev = self
+            .lab
+            .add_device(name)
+            .iface("eth0", dc.id())
+            .build()
+            .await?;
+        Relay::start_with_ports(dev, false, udp_port, tcp_port, extra_args).await
+    }
+
+    /// Creates a separate data-centre router on an unfiltered `/24` block attached to `inet`,
+    /// so relays placed on it bypass filters installed on `world.dc`.
+    pub async fn add_local_dc(&self, name: &str, delay_ms: u32) -> Result<Router> {
+        let mut builder = self.public(name).downstream_cidr(self.next_public_block()?);
+        if delay_ms > 0 {
+            builder = builder.downlink_condition(delay(delay_ms));
+        }
+        builder.build().await
+    }
+
     pub async fn add_v6_site(&self, name: &str, preset: RouterPreset) -> Result<Site> {
         if !self.flat {
             bail!("IPv6 sites need a dual-stack world");
@@ -408,6 +435,30 @@ impl World {
                 .await?;
         }
         Relay::start(dev, extra_args).await
+    }
+
+    pub async fn add_relay_with_ports(
+        &self,
+        name: &str,
+        link: Option<LinkCondition>,
+        direction: LinkDirection,
+        udp_port: u16,
+        tcp_port: u16,
+        extra_args: &[&str],
+    ) -> Result<Relay> {
+        let dev = self
+            .lab
+            .add_device(name)
+            .iface("eth0", self.dc.id())
+            .build()
+            .await?;
+        if let Some(cond) = link {
+            dev.default_iface()
+                .ok_or_else(|| anyhow!("relay {name} has no default interface"))?
+                .set_condition(cond, direction)
+                .await?;
+        }
+        Relay::start_with_ports(dev, false, udp_port, tcp_port, extra_args).await
     }
 }
 

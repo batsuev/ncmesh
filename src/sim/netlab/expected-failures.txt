@@ -1,6 +1,0 @@
-# Deterministic known failures in ncmesh for the default netlab run.
-# One `<suite>:<test>` entry per line.
-# `ci.sh run --expected-failures ...` fails CI if any other test fails OR if
-# any test listed here passes (so fixed bugs are promoted immediately).
-#
-# None at present.

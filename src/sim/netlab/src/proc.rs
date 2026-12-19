@@ -7,7 +7,7 @@ use std::path::{Path as FsPath, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use patchbay::Device;
@@ -20,6 +20,8 @@ use crate::settings::{
     FAST_DISCOVERY_KEEPALIVE_MS, MAX_STORED_LINES, POLL_INTERVAL, REKEY_MIN_INTERVAL, RELAY_TCP,
     RELAY_UDP, SETTLE_WINDOW, TAIL_LINES,
 };
+use crate::statefs::StateFs;
+use crate::vm::{Vm, VmSpec, launch};
 
 fn find_binary(env_var: &str, name: &str) -> Result<PathBuf> {
     if let Some(raw) = std::env::var_os(env_var)
@@ -593,6 +595,8 @@ pub struct NodeArgs {
     pub listen_v6: bool,
     pub also_connect: Vec<String>,
     pub peers: Vec<String>,
+    pub vm: bool,
+    pub vm_clock: Option<SystemTime>,
 }
 
 impl Default for NodeArgs {
@@ -612,6 +616,8 @@ impl Default for NodeArgs {
             listen_v6: false,
             also_connect: Vec::new(),
             peers: Vec::new(),
+            vm: false,
+            vm_clock: None,
         }
     }
 }
@@ -623,6 +629,8 @@ pub struct Node {
     child: OwnedChild,
     state: Arc<Mutex<ProcState>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    state_fs: Option<StateFs>,
+    vm: Option<Vm>,
     owned_state: Option<tempfile::TempDir>,
     started_at: Instant,
     stopped: AtomicBool,
@@ -661,64 +669,97 @@ impl Node {
         Ok(())
     }
 
-    pub async fn start(dev: &Device, state: &FsPath, args: NodeArgs) -> Result<Self> {
-        let bin = match &args.bin {
-            Some(path) => path.clone(),
-            None => find_binary("MESH_NODE_BIN", "mesh-node")?,
-        };
-        let mut cmd = Command::new(&bin);
-        cmd.env("RUST_LOG", "info")
-            .arg("run")
-            .arg("--state-dir")
-            .arg(state)
-            .arg("--name")
-            .arg(&args.name)
-            .arg("--listen")
-            .arg(if args.listen_v6 {
-                "[::]:0"
+    fn argv(state_dir: &str, args: &NodeArgs) -> Vec<String> {
+        let mut argv = vec![
+            "run".to_string(),
+            "--state-dir".to_string(),
+            state_dir.to_string(),
+            "--name".to_string(),
+            args.name.clone(),
+            "--listen".to_string(),
+            if args.listen_v6 {
+                "[::]:0".to_string()
             } else {
-                "0.0.0.0:0"
-            })
-            .arg("--send-message")
-            .arg(&args.message)
-            .arg("--send-interval-ms")
-            .arg(args.send_interval_ms.to_string());
+                "0.0.0.0:0".to_string()
+            },
+            "--send-message".to_string(),
+            args.message.clone(),
+            "--send-interval-ms".to_string(),
+            args.send_interval_ms.to_string(),
+        ];
+        let mut flag = |name: &str, value: String| {
+            argv.push(name.to_string());
+            argv.push(value);
+        };
         for relay in &args.relays {
-            cmd.arg("--relay").arg(relay.to_string());
+            flag("--relay", relay.to_string());
         }
         for tcp_relay in &args.tcp_relays {
-            cmd.arg("--tcp-relay").arg(tcp_relay.to_string());
+            flag("--tcp-relay", tcp_relay.to_string());
         }
         if let Some(uri) = &args.connect {
-            cmd.arg("--connect").arg(uri);
+            flag("--connect", uri.clone());
         }
         for uri in &args.also_connect {
-            cmd.arg("--connect").arg(uri);
+            flag("--connect", uri.clone());
         }
         for peer in &args.peers {
-            cmd.arg("--peer").arg(peer);
-        }
-        if args.print_address {
-            cmd.arg("--print-address");
-        }
-        if args.relay_only {
-            cmd.arg("--relay-only");
-        }
-        if args.no_direct_upgrade {
-            cmd.arg("--no-direct-upgrade");
+            flag("--peer", peer.clone());
         }
         if args.fast_keepalive {
-            cmd.arg("--direct-keepalive-ms")
-                .arg(FAST_DIRECT_KEEPALIVE_MS.to_string())
-                .arg("--direct-dead-ms")
-                .arg(FAST_DIRECT_DEAD_MS.to_string())
-                .arg("--discovery-keepalive-ms")
-                .arg(FAST_DISCOVERY_KEEPALIVE_MS.to_string());
+            flag(
+                "--direct-keepalive-ms",
+                FAST_DIRECT_KEEPALIVE_MS.to_string(),
+            );
+            flag("--direct-dead-ms", FAST_DIRECT_DEAD_MS.to_string());
+            flag(
+                "--discovery-keepalive-ms",
+                FAST_DISCOVERY_KEEPALIVE_MS.to_string(),
+            );
         }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = dev
-            .spawn_command(cmd)
-            .with_context(|| format!("spawn {} run", bin.display()))?;
+        if args.print_address {
+            argv.push("--print-address".to_string());
+        }
+        if args.relay_only {
+            argv.push("--relay-only".to_string());
+        }
+        if args.no_direct_upgrade {
+            argv.push("--no-direct-upgrade".to_string());
+        }
+        argv
+    }
+
+    pub async fn start(dev: &Device, state: &FsPath, args: NodeArgs) -> Result<Self> {
+        let (mut child, vm) = if args.vm {
+            if !args.peers.is_empty() || args.listen_v6 {
+                bail!("a guest node takes neither contact files nor an IPv6 listener");
+            }
+            let (vm, child) = launch(VmSpec {
+                dev,
+                state_dir: state,
+                argv: Some(Self::argv("/state", &args)),
+                clock: args.vm_clock,
+            })
+            .await?;
+            (child, Some(vm))
+        } else {
+            let bin = match &args.bin {
+                Some(path) => path.clone(),
+                None => find_binary("MESH_NODE_BIN", "mesh-node")?,
+            };
+            let state_dir = state
+                .to_str()
+                .ok_or_else(|| anyhow!("state path is not UTF-8"))?;
+            let mut cmd = Command::new(&bin);
+            cmd.env("RUST_LOG", "info")
+                .args(Self::argv(state_dir, &args))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let child = dev
+                .spawn_command(cmd)
+                .with_context(|| format!("spawn {} run", bin.display()))?;
+            (child, None)
+        };
         let proc_state = Arc::new(Mutex::new(ProcState::default()));
         let tasks = spawn_readers(&mut child, Arc::clone(&proc_state), true);
         let owned = OwnedChild::new(child)?;
@@ -729,6 +770,8 @@ impl Node {
             child: owned,
             state: proc_state,
             tasks,
+            state_fs: None,
+            vm,
             owned_state: None,
             started_at: Instant::now(),
             stopped: AtomicBool::new(false),
@@ -738,6 +781,40 @@ impl Node {
     pub fn with_owned_state(mut self, dir: tempfile::TempDir) -> Self {
         self.owned_state = Some(dir);
         self
+    }
+
+    pub fn with_state_fs(mut self, fs: Option<StateFs>) -> Self {
+        self.state_fs = fs;
+        self
+    }
+
+    pub fn state_fs(&self) -> Option<&StateFs> {
+        self.state_fs.as_ref()
+    }
+
+    pub fn vm(&self) -> Option<&Vm> {
+        self.vm.as_ref()
+    }
+
+    pub fn state_path(&self) -> &FsPath {
+        &self.state_path
+    }
+
+    pub fn exit_status(&self) -> Result<Option<ExitStatus>> {
+        let stored = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit_status;
+        match stored {
+            Some(status) => Ok(Some(status)),
+            None => self.child.try_wait(),
+        }
+    }
+
+    pub async fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.child.kill_async().await;
     }
 
     pub fn check_parse_error(&self) -> Result<()> {
@@ -1371,7 +1448,12 @@ impl Node {
             drain_output(&self.state).await;
             return Ok(status);
         }
-        self.child.signal_term()?;
+        match &self.vm {
+            Some(vm) => {
+                vm.guest_ok("kill -TERM \"$(cat /node.pid)\"").await?;
+            }
+            None => self.child.signal_term()?,
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(status) = self.child.try_wait()? {
@@ -1406,8 +1488,11 @@ impl Node {
         edit(&mut args);
         let state_path = self.state_path.clone();
         let owned = self.owned_state.take();
+        let state_fs = self.state_fs.take();
         drop(self);
-        let node = Node::start(&dev, &state_path, args).await?;
+        let node = Node::start(&dev, &state_path, args)
+            .await?
+            .with_state_fs(state_fs);
         Ok(match owned {
             Some(dir) => node.with_owned_state(dir),
             None => node,

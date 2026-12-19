@@ -57,7 +57,9 @@ pub const LOSSY_HANDSHAKE_LIMIT: Duration = Duration::from_secs(25);
 /// Outage soak on relay while direct is cut: WAN is sampled every 6 s, so 20 s
 /// guarantees >= 3 timed-out direct probes (+88 ms `ProbeLoss` penalty).
 pub const STALE_LOSS_SOAK: Duration = Duration::from_secs(20);
-pub const RESUME_LIMIT: Duration = Duration::from_secs(10);
+/// Must stay below `Liveness::peer_timeout()` (10 s) so an ungraceful restart
+/// test cannot pass by letting the surviving peer time out and reconnect.
+pub const RESUME_LIMIT: Duration = Duration::from_secs(8);
 /// Minimum age before a same-transport `CONNECTED` without an intervening
 /// `CLOSED` counts as a scheduled rekey (`MESH_SESSION_SOFT_MS = 120 s`).
 pub const REKEY_MIN_INTERVAL: Duration = Duration::from_secs(110);
@@ -74,6 +76,12 @@ pub const MAX_STORED_LINES: usize = 512;
 pub const RELAY_DELAY_MS: u32 = 20;
 pub const REGION_DELAY_MS: [u32; 3] = [8, 32, 88];
 pub const PUBLIC_BLOCKS: u8 = 8;
+pub const STATE_FS_KIB: u32 = 256;
+
+pub const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const VM_GUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const VM_MEMORY_MIB: u32 = 256;
+pub const VM_DISK_MIB: u32 = 16;
 
 pub fn min_messages(window: Duration, interval: Duration, min_ratio: f64) -> usize {
     let expected = window.as_secs_f64() / interval.as_secs_f64();

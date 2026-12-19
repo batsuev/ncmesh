@@ -1,0 +1,423 @@
+#![cfg(target_os = "linux")]
+
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use mesh_netlab::{
+    Checks, EXPECT_TIMEOUT, IdleVm, Kind, Node, NodeArgs, POLL_INTERVAL, Pair, PairOpts, Path,
+    Plan, Vm, World, disk_file_len,
+};
+
+const ROLE_ATTEMPTS: usize = 16;
+const CUT_OFFSETS_MS: [u64; 5] = [0, 50, 200, 1000, 3000];
+const KEYGEN_CUT_STEP_MS: u64 = 3;
+const KEYGEN_CUTS: u64 = 20;
+const KEYGEN_FILES: [&str; 3] = [".crypto_seed", "identity.pub", "own.contact"];
+const KEYGEN_COMMAND: &str =
+    "/bin/mesh-node keygen --state-dir /state --out-contact /state/own.contact >/dev/null 2>&1 &";
+const STALE_FRAMES: Duration = Duration::from_secs(1);
+const SHORT_SUSPEND_HOLD: Duration = Duration::from_secs(5);
+const SHORT_SUSPEND: Duration = Duration::from_secs(5);
+const LONG_SUSPEND: Duration = Duration::from_secs(30);
+const EXPIRING_SUSPEND: Duration = Duration::from_secs(200);
+const WAKE_RESUME: Duration = Duration::from_secs(2);
+const DAY: Duration = Duration::from_secs(86_400);
+const YEAR_2040: u64 = 2_208_988_800;
+const YEAR_2001: u64 = 978_307_200;
+
+#[ctor::ctor(unsafe)]
+fn init() {
+    mesh_netlab::init();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Starts,
+    Accepts,
+    Any,
+}
+
+async fn guest_pair(label: &str, role_of_a: Role, opts: fn() -> PairOpts) -> Result<Pair> {
+    for _ in 0..ROLE_ATTEMPTS {
+        let pair = Plan::new(label, Kind::Easy, Kind::Easy)
+            .await?
+            .connect(opts())
+            .await?;
+        let a_starts = pair.a.node_id()? < pair.b.node_id()?;
+        let ok = match role_of_a {
+            Role::Starts => a_starts,
+            Role::Accepts => !a_starts,
+            Role::Any => true,
+        };
+        if ok {
+            return Ok(pair);
+        }
+    }
+    bail!("{label}: no pair in {ROLE_ATTEMPTS} attempts gave peer-a the wanted handshake role")
+}
+
+fn guest(node: &Node) -> Result<&Vm> {
+    node.vm()
+        .with_context(|| format!("{} does not run in a guest", node.dev.name()))
+}
+
+async fn wait_heard(node: &Node, text: &str, since: Instant, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if node.flow(text, since, Instant::now()).count > 0 {
+            return Ok(());
+        }
+        node.check_health().await?;
+        if Instant::now() >= deadline {
+            bail!(
+                "{} heard no {text:?} within {timeout:?}\n{}",
+                node.dev.name(),
+                node.output()
+            );
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn wait_connected(node: &Node) -> Result<String> {
+    let deadline = Instant::now() + EXPECT_TIMEOUT;
+    loop {
+        if node.connect_count() > 0
+            && let Ok(id) = node.node_id()
+        {
+            return Ok(id);
+        }
+        node.check_health().await?;
+        if Instant::now() >= deadline {
+            bail!(
+                "{} did not connect within {EXPECT_TIMEOUT:?}\n{}",
+                node.dev.name(),
+                node.output()
+            );
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+fn finish(checks: Checks, a: &Node, b: &Node) -> Result<()> {
+    if let Err(err) = checks.finish() {
+        bail!(
+            "{err}\n--- peer-a ---\n{}\n--- peer-b ---\n{}",
+            a.output(),
+            b.output()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn vm_pair_goes_direct() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    let pair = guest_pair("vm_pair", Role::Any, || PairOpts {
+        vm_a: true,
+        vm_b: true,
+        ..Default::default()
+    })
+    .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
+    pair.check_held(&mut checks, Path::Direct, Path::Direct)
+        .await;
+    checks.check("output", pair.a.check_parse_error());
+    checks.check("output", pair.b.check_parse_error());
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn vm_node_and_process_node_go_direct() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    let pair = guest_pair("vm_and_process", Role::Any, || PairOpts {
+        vm_a: true,
+        ..Default::default()
+    })
+    .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
+    pair.check_held(&mut checks, Path::Direct, Path::Direct)
+        .await;
+    pair.finish(checks).await
+}
+
+async fn power_cut_rounds(label: &str, role_of_a: Role) -> Result<()> {
+    let pair = guest_pair(label, role_of_a, || PairOpts {
+        vm_a: true,
+        ..Default::default()
+    })
+    .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
+    let Pair {
+        mut a,
+        b,
+        msg_a,
+        msg_b,
+        site_a: _site_a,
+        site_b: _site_b,
+        world: _world,
+        ..
+    } = pair;
+    let identity = a.node_id()?;
+    a = a.restart().await?;
+    for offset in CUT_OFFSETS_MS {
+        let what = format!("{label}, cut {offset} ms after connecting");
+        let id = match wait_connected(&a).await {
+            Ok(id) => id,
+            Err(err) => {
+                checks.check(&what, Err(err));
+                break;
+            }
+        };
+        checks.require(id == identity, || {
+            format!("{what}: peer-a came back as {id}, was {identity}")
+        });
+        tokio::time::sleep(Duration::from_millis(offset)).await;
+        a = a.restart().await?;
+    }
+    let since = Instant::now();
+    checks.check(label, wait_heard(&a, &msg_b, since, EXPECT_TIMEOUT).await);
+    checks.check(label, wait_heard(&b, &msg_a, since, EXPECT_TIMEOUT).await);
+    checks.require(
+        a.node_id().ok().as_deref() == Some(identity.as_str()),
+        || format!("{label}: peer-a's identity changed after the last cut"),
+    );
+    checks.require(!a.output().contains("panicked at"), || {
+        format!("{label}: peer-a panicked after a power cut")
+    });
+    finish(checks, &a, &b)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn power_cut_after_connect_reconnects_with_same_identity() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    power_cut_rounds("power_cut_starting", Role::Starts).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn power_cut_on_accepting_node_reconnects() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    power_cut_rounds("power_cut_accepting", Role::Accepts).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn power_cut_during_keygen_leaves_a_usable_state() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    let world = World::new("power_cut_keygen").await?;
+    let site = world.add_site("a", Kind::Easy).await?;
+    let mut landed = Vec::new();
+    for index in 0..KEYGEN_CUTS {
+        let offset = index * KEYGEN_CUT_STEP_MS;
+        let name = format!("peer-{index}");
+        let dev = site.add_peer(&world, &name).await?;
+        let dir = tempfile::tempdir()?;
+        let keygen = IdleVm::boot(&dev, dir.path(), None).await?;
+        keygen.vm.guest_ok(KEYGEN_COMMAND).await?;
+        tokio::time::sleep(Duration::from_millis(offset)).await;
+        keygen.power_cut().await?;
+        let mut present = 0;
+        for file in KEYGEN_FILES {
+            if disk_file_len(dir.path(), file)?.is_some_and(|len| len > 0) {
+                present += 1;
+            }
+        }
+        landed.push((offset, present));
+        let node = Node::start(
+            &dev,
+            dir.path(),
+            NodeArgs {
+                name,
+                relays: vec![world.relay.udp()],
+                print_address: true,
+                message: "from-a".to_string(),
+                vm: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        node.private_address().await.with_context(|| {
+            format!("keygen cut after {offset} ms left {present} of 3 files and an unusable state")
+        })?;
+        let errors = node.errors();
+        if !errors.is_empty() {
+            bail!(
+                "node logged errors on the state left by a keygen cut after {offset} ms: {errors:?}"
+            );
+        }
+    }
+    eprintln!("keygen cuts (offset ms, files of 3 on disk): {landed:?}");
+    Ok(())
+}
+
+async fn relayed_guest_pair(label: &str) -> Result<Pair> {
+    let pair = guest_pair(label, Role::Starts, || PairOpts {
+        vm_a: true,
+        relay_only: true,
+        ..Default::default()
+    })
+    .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Relay, Path::Relay)
+        .await?;
+    checks.finish()?;
+    Ok(pair)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn suspend_shorter_than_peer_timeout_keeps_session() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    let label = "short_suspend";
+    let pair = relayed_guest_pair(label).await?;
+    let mut checks = Checks::new();
+    let since = Instant::now();
+    guest(&pair.a)?.suspend_for(SHORT_SUSPEND).await?;
+    let woke = Instant::now();
+    checks.check(
+        label,
+        wait_heard(&pair.b, &pair.msg_a, woke, WAKE_RESUME).await,
+    );
+    checks.check(
+        label,
+        wait_heard(
+            &pair.a,
+            &pair.msg_b,
+            woke + STALE_FRAMES,
+            WAKE_RESUME + STALE_FRAMES,
+        )
+        .await,
+    );
+    tokio::time::sleep(SHORT_SUSPEND_HOLD).await;
+    for node in [&pair.a, &pair.b] {
+        let connects = node.connects_since(since);
+        checks.require(connects == 0, || {
+            format!(
+                "{label}: {} set up {connects} new session(s) over a {SHORT_SUSPEND:?} suspend",
+                node.dev.name()
+            )
+        });
+        let closed = node.closed_since(since);
+        checks.require(closed.is_empty(), || {
+            format!(
+                "{label}: {} closed its session over a {SHORT_SUSPEND:?} suspend: {closed:?}",
+                node.dev.name()
+            )
+        });
+    }
+    finish(checks, &pair.a, &pair.b)
+}
+
+async fn suspend_then_reconnect(label: &str, suspend: Duration) -> Result<()> {
+    let pair = relayed_guest_pair(label).await?;
+    let mut checks = Checks::new();
+    let since = Instant::now();
+    guest(&pair.a)?.suspend_for(suspend).await?;
+    let woke = Instant::now();
+    checks.require(!pair.b.closed_since(since).is_empty(), || {
+        format!("{label}: peer-b kept its session while peer-a was suspended for {suspend:?}")
+    });
+    checks.check(
+        label,
+        wait_heard(&pair.b, &pair.msg_a, woke, EXPECT_TIMEOUT).await,
+    );
+    checks.require(pair.b.connects_since(woke) > 0, || {
+        format!("{label}: peer-b heard peer-a after the wake without a new session")
+    });
+    let live = Instant::now();
+    checks.check(
+        label,
+        wait_heard(&pair.a, &pair.msg_b, live, EXPECT_TIMEOUT).await,
+    );
+    finish(checks, &pair.a, &pair.b)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn suspend_longer_than_peer_timeout_reconnects() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    suspend_then_reconnect("long_suspend", LONG_SUSPEND).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn suspend_past_session_limit_reconnects() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    suspend_then_reconnect("expiring_suspend", EXPIRING_SUSPEND).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wall_clock_step_does_not_disturb_session() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    let label = "clock_step";
+    let pair = guest_pair(label, Role::Any, || PairOpts {
+        vm_a: true,
+        ..Default::default()
+    })
+    .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
+    let since = Instant::now();
+    for (what, target) in [
+        ("a day forward", SystemTime::now() + DAY),
+        ("two days back", SystemTime::now() - DAY),
+    ] {
+        guest(&pair.a)?.set_clock(target).await?;
+        for _ in 0..2 {
+            pair.check_held(&mut checks, Path::Direct, Path::Direct)
+                .await;
+        }
+        for node in [&pair.a, &pair.b] {
+            let closed = node.closed_since(since);
+            checks.require(closed.is_empty(), || {
+                format!(
+                    "{label}: {} closed its session after the clock moved {what}: {closed:?}",
+                    node.dev.name()
+                )
+            });
+        }
+    }
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nodes_with_skewed_clocks_connect() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    let pair = guest_pair("skewed_clocks", Role::Any, || PairOpts {
+        vm_a: true,
+        vm_b: true,
+        vm_clock_a: Some(UNIX_EPOCH + Duration::from_secs(YEAR_2001)),
+        vm_clock_b: Some(UNIX_EPOCH + Duration::from_secs(YEAR_2040)),
+        ..Default::default()
+    })
+    .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
+    pair.check_held(&mut checks, Path::Direct, Path::Direct)
+        .await;
+    pair.finish(checks).await
+}

@@ -504,27 +504,44 @@ async fn blocked_udp(direct: bool) -> anyhow::Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::net::UdpSocket;
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, watch};
 
-    /// Carries datagrams between `near` and `far` until blocked.
+    /// Carries datagrams between `near` and `far` until blocked. Destination
+    /// addresses arrive over `watch` channels once the peers bind `127.0.0.1:0`,
+    /// avoiding a probe-and-rebind port race across concurrent tests.
     async fn udp_proxy(
-        near: SocketAddr,
-        far: SocketAddr,
+        near: watch::Receiver<Option<SocketAddr>>,
+        far: watch::Receiver<Option<SocketAddr>>,
         blocked: &Arc<AtomicBool>,
+        tasks: &mut Vec<tokio::task::JoinHandle<()>>,
     ) -> anyhow::Result<SocketAddr> {
         let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let addr = front.local_addr()?;
-        for (from, to, dst) in [(&front, &back, far), (&back, &front, near)] {
+        for (from, to, mut dst_rx) in [(&front, &back, far), (&back, &front, near)] {
             let (from, to, blocked) = (Arc::clone(from), Arc::clone(to), Arc::clone(blocked));
-            tokio::spawn(async move {
+            tasks.push(tokio::spawn(async move {
                 let mut buf = [0; 2048];
                 while let Ok((n, _)) = from.recv_from(&mut buf).await {
+                    if blocked.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let known = *dst_rx.borrow();
+                    let dst = match known {
+                        Some(addr) => addr,
+                        None => match dst_rx.wait_for(Option::is_some).await {
+                            Ok(guard) => match *guard {
+                                Some(addr) => addr,
+                                None => continue,
+                            },
+                            Err(_) => break,
+                        },
+                    };
                     if !blocked.load(Ordering::Relaxed) {
                         let _ = to.send_to(&buf[..n], dst).await;
                     }
                 }
-            });
+            }));
         }
         Ok(addr)
     }
@@ -554,15 +571,19 @@ async fn blocked_udp(direct: bool) -> anyhow::Result<()> {
     let (a, b) = (tempdir()?, tempdir()?);
     let pa = DurableStore::open(a.path())?.load_or_generate_identity()?.1;
     let pb = DurableStore::open(b.path())?.load_or_generate_identity()?.1;
-    let free = || std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr();
-    let (addr_a, addr_b) = (free()?, free()?);
-    let mut ca = MeshServiceConfig::new(a.path(), addr_a);
-    let mut cb = MeshServiceConfig::new(b.path(), addr_b);
-    for (cfg, public_key, own, peer) in
-        [(&mut ca, pb, addr_a, addr_b), (&mut cb, pa, addr_b, addr_a)]
-    {
-        for relay in &udp {
-            cfg.relays.push(udp_proxy(own, *relay, &blocked).await?);
+    let (tx_a, rx_a) = watch::channel(None);
+    let (tx_b, rx_b) = watch::channel(None);
+    let mut proxy_tasks = Vec::new();
+    let mut ca = MeshServiceConfig::new(a.path(), bind);
+    let mut cb = MeshServiceConfig::new(b.path(), bind);
+    for (cfg, public_key, own_rx, peer_rx) in [
+        (&mut ca, pb, rx_a.clone(), rx_b.clone()),
+        (&mut cb, pa, rx_b.clone(), rx_a.clone()),
+    ] {
+        for &relay in &udp {
+            let (_tx, relay_rx) = watch::channel(Some(relay));
+            cfg.relays
+                .push(udp_proxy(own_rx.clone(), relay_rx, &blocked, &mut proxy_tasks).await?);
         }
         cfg.discovery_keepalive_interval = Duration::from_millis(500);
         cfg.auto_upgrade_direct = false;
@@ -570,7 +591,7 @@ async fn blocked_udp(direct: bool) -> anyhow::Result<()> {
         cfg.peers.push(PeerConfig {
             public_key,
             direct_addr: if direct {
-                Some(udp_proxy(own, peer, &blocked).await?)
+                Some(udp_proxy(own_rx, peer_rx, &blocked, &mut proxy_tasks).await?)
             } else {
                 None
             },
@@ -581,6 +602,8 @@ async fn blocked_udp(direct: bool) -> anyhow::Result<()> {
     let (dialer, _raw_a) = MeshStreamMux::new(client.clone(), rx);
     let (host, rx, mut host_events, host_task) = MeshService::start_observed(cb).await?;
     let (server, _raw_b) = MeshStreamMux::new(host.clone(), rx);
+    let _ = tx_a.send(Some(client.local_addr()));
+    let _ = tx_b.send(Some(host.local_addr()));
     let mut listener = server.listen(7).await?;
     let target = host.local_node_id();
     let mut tx = tokio::time::timeout(Duration::from_secs(8), dialer.connect(target, 7)).await??;
@@ -630,6 +653,9 @@ async fn blocked_udp(direct: bool) -> anyhow::Result<()> {
     host.shutdown().await;
     client_task.await?;
     host_task.await?;
+    for task in proxy_tasks {
+        task.abort();
+    }
     for (stop, task) in relays {
         let _ = stop.send(());
         task.await??;

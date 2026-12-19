@@ -222,7 +222,7 @@ jobs:
             threads: 1
             quarantine: false
           - name: quarantined
-            suites: --ignored connectivity faults grid lifecycle topology access
+            suites: --ignored connectivity faults filtering grid lifecycle topology access
             threads: 1
             quarantine: true
           - name: parallel trial

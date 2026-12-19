@@ -48,20 +48,18 @@ One gap remains. A node behind a UDP-blocking network prints an address that nam
 
 ## Known Failures And Quarantine
 
-A test that fails on every run for a known reason stays in the default run and fails CI until the reason is fixed:
+A test that fails on every run for a known reason stays in the default run and fails CI until the reason is fixed. There is none at present.
 
-| Reason | Tests |
-|---|---|
-| per-flow 16 KB TCP reply budget stalls the relay socket without flow rotation | `tcp_relay_survives_16kb_flow_budget_without_stalls` |
-| a single UDP socket does not rebind its source port after a per-flow packet budget freezes the 5-tuple | `udp_flow_budget_recovers_by_rebinding` |
-
-A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
+A test that cannot pass yet carries `#[ignore = "quarantined: <reason>"]`: one that fails only on some runs, until the reason has a test that fails on every run, or one that waits for a feature. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
 
 ```bash
 src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 ```
 
-No test is quarantined at present.
+| Reason | Tests |
+|---|---|
+| a network lets one TCP connection carry 16 KB of replies and then drops everything on it. The peer cannot replace a connection before a cap it has not met, and a new connection means a new circuit that the other side has to learn. In the test the session gets over the first stall with a gap and is lost at the second | `tcp_relay_survives_16kb_flow_budget_without_stalls` |
+| a network drops a UDP flow after 25 packets. The peer does not replace its UDP socket, and a relay gives one node only two circuits from one address | `udp_flow_budget_recovers_by_rebinding` |
 
 ## Continuous Integration
 

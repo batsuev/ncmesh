@@ -37,12 +37,6 @@ impl Liveness {
         Duration::from_secs(2)
     }
 
-    /// Path samples lost in a row that count as an outage of the path, not
-    /// as packet loss on it.
-    pub(crate) const fn outage_samples() -> u32 {
-        3
-    }
-
     pub(crate) const fn failover() -> Duration {
         Duration::from_secs(1)
     }

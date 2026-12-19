@@ -99,6 +99,11 @@ delay so the peer can reply to both probes again.
 The challenger must save at least 8 ms and 15% in two consecutive complete
 comparisons, then pass a return-path challenge. A tie keeps the current
 path. Direct UDP and UDP or TCP relays compete under the same rule.
+
+An outage is not packet loss. When the session has to leave a path as
+silent, or moves back to a path whose last probes were lost, the probes
+lost in that row are taken out of the path's record. Probes lost in a row
+are otherwise counted like any other, however many.
 Before a session exists, bootstrap uses configured addresses and discovery.
 If the peer lacks sampling support, keep a healthy path. A dead path can
 still fail over without waiting for two successful comparisons.

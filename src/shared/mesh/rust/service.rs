@@ -673,8 +673,9 @@ struct PathMeasurements {
     confirming: Option<(EncodedPath, EncodedPath)>,
     loss: Vec<(EncodedPath, ProbeLoss, Option<u64>)>,
     /// Paths that have answered a sample, each with the samples lost in a
-    /// row since its last answer. Bounded like `loss`.
-    answered: Vec<(EncodedPath, u32)>,
+    /// row since its last answer, its loss record from before that row, and
+    /// whether the session had to leave it as silent in that row.
+    answered: Vec<(EncodedPath, u32, ProbeLoss, bool)>,
 }
 
 impl PathMeasurements {
@@ -735,18 +736,31 @@ impl PathMeasurements {
         // Samples lost before a path first worked, such as before a hole
         // punch, say nothing about its loss now. Counting them would send a
         // session back to the relay right after it moved to the new path.
-        // The same holds for a path that was down for a while and is back,
-        // such as after an address change: an outage is not packet loss.
-        let known = self.answered.iter_mut().find(|(p, _)| *p == sample.path);
+        // The same holds for a path the session had to leave as silent and
+        // that is back, such as after an address change: an outage is not
+        // packet loss. Only that row of samples is taken back. Lost samples
+        // in a row do not show an outage by themselves: a path that loses
+        // half of its packets has such rows all the time.
+        let known = self
+            .answered
+            .iter_mut()
+            .find(|(p, _, _, _)| *p == sample.path);
         match (known, sample.rtt_ms.is_some()) {
-            (Some((_, lost)), true) => {
-                if std::mem::take(lost) >= Liveness::outage_samples() {
-                    *loss = ProbeLoss::default();
+            (Some((_, lost, before, silent)), true) => {
+                *lost = 0;
+                if std::mem::take(silent) {
+                    *loss = *before;
                 }
             }
-            (Some((_, lost)), false) => *lost = lost.saturating_add(1),
+            (Some((_, lost, before, silent)), false) => {
+                if *lost == 0 && !*silent {
+                    *before = *loss;
+                }
+                *lost = lost.saturating_add(1);
+            }
             (None, true) => {
-                self.answered.push((sample.path, 0));
+                self.answered
+                    .push((sample.path, 0, ProbeLoss::default(), false));
                 *loss = ProbeLoss::default();
             }
             (None, false) => {}
@@ -758,20 +772,28 @@ impl PathMeasurements {
     /// Records that `path` went silent and the session had to leave it. Few
     /// samples may have been lost on it by then, but it is an outage.
     fn went_silent(&mut self, path: &EncodedPath) {
-        if let Some((_, lost)) = self.answered.iter_mut().find(|(p, _)| p == path) {
-            *lost = (*lost).max(Liveness::outage_samples());
+        let record = self.loss.iter().find(|(p, _, _)| p == path).map(|r| r.1);
+        if let Some((_, lost, before, silent)) =
+            self.answered.iter_mut().find(|(p, _, _, _)| p == path)
+        {
+            if *lost == 0 && !*silent {
+                *before = record.unwrap_or_default();
+            }
+            *silent = true;
         }
     }
 
     /// Records that the session moved to `path`, which proves that it
     /// answers. If its last samples were lost, it was down and is back, so
-    /// it starts clean. The other side may have noticed first and led here.
+    /// those are taken back. The other side may have noticed first and led
+    /// here.
     fn moved_to(&mut self, path: &EncodedPath) {
-        if let Some((_, lost)) = self.answered.iter_mut().find(|(p, _)| p == path)
-            && std::mem::take(lost) > 0
+        if let Some((_, lost, before, silent)) =
+            self.answered.iter_mut().find(|(p, _, _, _)| p == path)
+            && (std::mem::take(lost) > 0) | std::mem::take(silent)
             && let Some((_, loss, _)) = self.loss.iter_mut().find(|(p, _, _)| p == path)
         {
-            *loss = ProbeLoss::default();
+            *loss = *before;
         }
     }
 
@@ -3566,7 +3588,7 @@ impl MeshService {
             .retain(|(path, _, _)| *path == active || alternatives.contains(path));
         tracker
             .answered
-            .retain(|(path, _)| *path == active || alternatives.contains(path));
+            .retain(|(path, _, _, _)| *path == active || alternatives.contains(path));
         let Some(alternate) = tracker.next_alternate(active, &alternatives, direct_count) else {
             return;
         };
@@ -5576,21 +5598,36 @@ mod tests {
             "{lost} {after}"
         );
         assert_eq!(tracker.answered.len(), 2);
-        // Enough losses in a row are an outage. Once the path is back it
-        // starts clean; fewer than that stay counted as loss.
-        for _ in 0..Liveness::outage_samples() {
-            tracker.observe(&sample(direct, None));
+        // Losses in a row stay counted too, however many: a path that
+        // loses half of its packets has such rows again and again, and its
+        // record must grow until the relay wins.
+        let mut lossy = PathMeasurements::default();
+        lossy.observe(&sample(direct, Some(2)));
+        for round in 0..12 {
+            // An answer, then three lost in a row.
+            lossy.observe(&sample(direct, (round % 4 == 0).then_some(2)));
         }
-        assert_eq!(tracker.observe(&sample(direct, Some(2))), 2);
-        for _ in 1..Liveness::outage_samples() {
-            tracker.observe(&sample(direct, None));
-        }
-        assert!(tracker.observe(&sample(direct, Some(2))) > 2);
-        // So is one loss on a path that the session had to leave as silent.
-        tracker.observe(&sample(relay, None));
+        let settled = lossy.observe(&sample(direct, Some(2)));
+        assert!(crate::quality::wins(settled, 40), "{settled}");
+        // A path that the session had to leave as silent was down. When it
+        // answers again, that row is taken back and what was lost before
+        // it stays.
+        let mut expected = tracker.loss.iter().find(|r| r.0 == direct).unwrap().1;
+        tracker.observe(&sample(direct, None));
+        tracker.went_silent(&direct);
+        tracker.observe(&sample(direct, None));
+        expected.observe(true);
+        let back = tracker.observe(&sample(direct, Some(2)));
+        assert!(back > 2 && back == expected.score_ms(2), "{back}");
+        // Only once: the next lost sample counts.
+        tracker.observe(&sample(direct, None));
+        assert!(tracker.observe(&sample(direct, Some(2))) > back);
+        // It is the same when the path went silent before any sample was
+        // lost on it.
         tracker.went_silent(&relay);
+        tracker.observe(&sample(relay, None));
         assert_eq!(tracker.observe(&sample(relay, Some(40))), 40);
-        // And one on a path the session then moves to: the other side found
+        // So is a loss on a path the session then moves to: the other side found
         // it working again. A path that answered last keeps its record.
         tracker.observe(&sample(relay, None));
         tracker.moved_to(&relay);

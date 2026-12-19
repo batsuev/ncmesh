@@ -35,6 +35,41 @@ async fn feed(mut child: Child, script: Option<&str>, what: &str) -> Result<()> 
     Ok(())
 }
 
+/// Keeps the address of every bridge on `router` as it is now. A Linux bridge
+/// with no address of its own takes the lowest one among its ports, so it
+/// changes when a later site or device joins. The routers already there keep
+/// sending to the old address until their neighbour entry expires, and
+/// nothing they send arrives for up to a minute.
+pub async fn pin_bridge_addresses(router: &Router) -> Result<()> {
+    // Not from /sys: a command started in the router sees the host's.
+    let script = "\
+ip -o link show type bridge | while read -r _ name rest; do
+    address=$(printf '%s' \"$rest\" | sed -n 's/.*link\\/ether \\([0-9a-f:]*\\).*/\\1/p')
+    [ -n \"$address\" ] || exit 1
+    ip link set dev \"${name%%[:@]*}\" address \"$address\" || exit 1
+done
+";
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = router
+        .as_root()
+        .spawn_command(cmd)?
+        .wait_with_output()
+        .await?;
+    if !out.status.success() {
+        bail!(
+            "pinning the bridge address on {} failed ({}): {}",
+            router.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
 pub async fn install_host_firewall(dev: &Device) -> Result<()> {
     let script = "\
 table inet hostfw {

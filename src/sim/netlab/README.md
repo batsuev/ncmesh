@@ -61,7 +61,6 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 |---|---|
 | intermittent, the move to the relay under 30% loss can take over 60 s | `heavy_loss_on_direct_moves_to_relay_and_back` |
 | intermittent, the side whose UDP works can land on the TCP relay too | `udp_block_then_unblock_mid_session` |
-| intermittent, one node can stay unconnected for about 50 s after start, cause not traced | `full_mesh_of_eight_nodes` |
 
 ## Continuous Integration
 
@@ -84,6 +83,7 @@ On macOS, `run.sh` builds `src/sim/netlab/Dockerfile` and runs the suite inside 
 - An `inet` router with `203.0.113.0/24` stands under the `patchbay` exchange. Every site, carrier and data centre router is attached to it, so every address a node learns is outside `198.18.0.0/15`.
 - Routed subnets must be `/24` in `patchbay` 0.8.0. The data centre uses `192.0.2.0/24`; public sites and transit hops take `198.51.100.0/24` upwards and regions `198.51.110.0/24` to `198.51.112.0/24`. Only the first of those is a documentation range; all of them exist only inside the lab's namespaces.
 - The data centre link adds `RELAY_DELAY_MS` (20 ms), so a relayed path is measurably slower than a direct one.
+- Every router has the address of its bridge set when it is made. A Linux bridge otherwise takes the lowest address among its ports, so it would change when a later site joins, and routers already there would send to the old one until their neighbour entry expires: nothing they send arrives for up to a minute.
 - `World::with_regions` adds three region routers with `REGION_DELAY_MS` (8, 32 and 88 ms) and puts the relay in the farthest one. `World::set_region_delay` changes a region's delay during a test.
 - `World::dual_stack` keeps the plain `patchbay` layout, because its IPv6 range is accepted. IPv4 direct paths cannot form in that world.
 

@@ -678,6 +678,10 @@ struct PathMeasurements {
     answered: Vec<(EncodedPath, u32, ProbeLoss, bool)>,
     /// The round trip of each path's last answer.
     last_rtt: Vec<(EncodedPath, u32)>,
+    /// The route when paths were last sampled.
+    route: Option<EncodedPath>,
+    /// The path this side decided to move to and has not reached yet.
+    chosen: Option<EncodedPath>,
 }
 
 impl PathMeasurements {
@@ -817,6 +821,9 @@ impl PathMeasurements {
     fn decide(&mut self, pair: (EncodedPath, EncodedPath), wins: bool) -> Option<EncodedPath> {
         let confirmed = wins && self.confirming == Some(pair);
         self.confirming = (wins && !confirmed).then_some(pair);
+        if confirmed {
+            self.chosen = Some(pair.1);
+        }
         confirmed.then_some(pair.1)
     }
 
@@ -846,6 +853,37 @@ impl PathMeasurements {
             _ => false,
         };
         self.decide(pair, wins)
+    }
+
+    /// The session moved from `from` to `to` and this side did not decide
+    /// it: the other side did, from its own samples of the same two paths.
+    /// Each side sees only some of the loss, so this side takes the other's
+    /// word and prices the two paths as equal. Otherwise it moves the
+    /// session back, and the two sides pull it to and fro.
+    fn peer_moved(&mut self, from: &EncodedPath, to: &EncodedPath) {
+        let (Some(left), Some(reached)) = (self.price(from), self.price(to)) else {
+            return;
+        };
+        if reached <= left {
+            return;
+        }
+        let rtt = |path: &EncodedPath| {
+            self.last_rtt
+                .iter()
+                .find(|(p, _)| p == path)
+                .map_or(0, |(_, ms)| *ms)
+        };
+        // The slower path was chosen: the faster one loses packets.
+        // The faster path was chosen: its loss is over.
+        let (path, price) = if rtt(to) >= rtt(from) {
+            (from, reached)
+        } else {
+            (to, left)
+        };
+        let loss = ProbeLoss::priced(price.saturating_sub(rtt(path)));
+        if let Some((_, record, _)) = self.loss.iter_mut().find(|(p, _, _)| p == path) {
+            *record = loss;
+        }
     }
 
     // A round has two probes. Allow both replies together and bound return traffic.
@@ -3617,6 +3655,7 @@ impl MeshService {
         let (alternatives, direct_count) = self.alternative_paths(idx, &active, active_relay);
         let tracker = &mut self.peers[idx].measurements;
         tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
+        tracker.route = Some(active);
         if let Some(winner) = tracker.expire_round(now) {
             let _ = self.hub.probe_path(idx, &winner, now);
         }
@@ -4265,7 +4304,15 @@ impl MeshService {
                     tracker.confirming = None;
                     tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
                     if let Some(route) = self.hub.route(idx).ok().flatten() {
-                        self.peers[idx].measurements.moved_to(&route);
+                        let tracker = &mut self.peers[idx].measurements;
+                        tracker.moved_to(&route);
+                        let own = tracker.chosen.take() == Some(route);
+                        if let Some(left) = tracker.route.replace(route)
+                            && left != route
+                            && !own
+                        {
+                            tracker.peer_moved(&left, &route);
+                        }
                     }
                     if let Some(transport) = self.classify_transport(idx) {
                         info!(
@@ -5719,6 +5766,7 @@ mod tests {
             tracker.round = Some(round(3600));
             tracker.on_echo(&active, &[1; 16], 3610);
             assert_eq!(tracker.on_echo(&alternate, &[2; 16], 3620), Some(alternate));
+            assert_eq!(tracker.chosen, Some(alternate));
             // So do two rounds in a row that the active path loses, with
             // no clean round at all.
             let mut lossy = PathMeasurements {
@@ -5740,6 +5788,33 @@ mod tests {
             lossy.round = Some(round(6300));
             assert_eq!(lossy.expire_round(9300), None);
             assert_eq!(lossy.confirming, None);
+
+            // The other side moves the session to the alternate while this
+            // side still prices the active path lower. This side then
+            // prices the two as equal and does not move the session back.
+            let mut follower = PathMeasurements {
+                round: Some(round(0)),
+                ..Default::default()
+            };
+            follower.on_echo(&active, &[1; 16], 10);
+            follower.on_echo(&alternate, &[2; 16], 20);
+            let (before_active, before_alternate) = (
+                follower.price(&active).unwrap(),
+                follower.price(&alternate).unwrap(),
+            );
+            assert!(before_active < before_alternate);
+            follower.peer_moved(&active, &alternate);
+            let (left, reached) = (
+                follower.price(&active).unwrap(),
+                follower.price(&alternate).unwrap(),
+            );
+            assert_eq!(left, reached);
+            assert!(!crate::quality::wins(reached, left));
+            // The other way, to the path it already prices lower, changes
+            // nothing.
+            follower.peer_moved(&alternate, &active);
+            assert_eq!(follower.price(&active), Some(left));
+            assert_eq!(follower.price(&alternate), Some(reached));
         }
     }
 

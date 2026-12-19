@@ -104,6 +104,11 @@ answers counts too, with the active path priced by its loss and its last
 round trip: a path that loses half of its probes would otherwise seldom
 complete two comparisons in a row.
 
+Each side keeps its own loss record and sees only some of the loss. When
+the other side moves the session to a path this side prices higher, this
+side takes its word and prices the two paths as equal, so that it does not
+move the session back at once.
+
 An outage is not packet loss. When the session has to leave a path as
 silent, or moves back to a path whose last probes were lost, the probes
 lost in that row are taken out of the path's record. Probes lost in a row

@@ -301,7 +301,7 @@ These tests run `mesh-node` as the only program in a QEMU/KVM guest with its own
 | `vm_boots_and_reaches_the_lab_router_and_relay` | the guest pings its router and opens TCP to the relay through the site's NAT |
 | `vm_clock_is_set_at_boot_and_stepped_while_running` | the guest clock starts at the requested date and follows a step |
 | `vm_power_cut_drops_unsynced_writes` | after a cut, a synced 64 KiB file is intact and an unsynced one is not |
-| `vm_suspend_advances_guest_uptime` | a 10 s suspend adds at least 10 s to guest uptime, and the network works after wake |
+| `vm_suspend_advances_guest_uptime` | a 10 s suspend adds at least 9 s to guest uptime (the guest counts sleep from a clock with one-second steps), and the network works after wake |
 | `vm_pair_goes_direct`, `vm_node_and_process_node_go_direct` | guest nodes behave like process nodes: same path, same output |
 | `power_cut_after_connect_reconnects_with_same_identity`, `power_cut_on_accepting_node_reconnects` | after one warm-up cut, power is cut 0, 50, 200, 1000 and 3000 ms after each fresh connect; the node comes back with the same identity and the pair reconnects. One test per handshake role. The accepting-role test cannot see a sequence floor that was lost in the cut |
 | `power_cut_during_keygen_leaves_a_usable_state` | 20 fresh disks; power is cut 0, 3, ... 57 ms after `keygen` starts; a normal start on each disk then prints its address and logs no error. The test prints how many of the three key files each cut left; it does not require a cut to land mid-write |

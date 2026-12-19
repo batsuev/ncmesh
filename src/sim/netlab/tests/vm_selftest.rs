@@ -9,6 +9,7 @@ const YEAR_2040: u64 = 2_208_988_800;
 const YEAR_2001: u64 = 978_307_200;
 const FILE_BYTES: u64 = 65_536;
 const SUSPEND: Duration = Duration::from_secs(10);
+const SLEEP_CLOCK_STEP: Duration = Duration::from_secs(1);
 
 #[ctor::ctor(unsafe)]
 fn init() {
@@ -107,7 +108,7 @@ async fn vm_suspend_advances_guest_uptime() -> Result<()> {
     let before = guest.vm.uptime().await?;
     guest.vm.suspend_for(SUSPEND).await?;
     let after = guest.vm.uptime().await?;
-    if after < before + SUSPEND {
+    if after + SLEEP_CLOCK_STEP < before + SUSPEND {
         bail!(
             "guest uptime grew {:?} over a {SUSPEND:?} suspend",
             after - before

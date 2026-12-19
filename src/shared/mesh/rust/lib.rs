@@ -1487,6 +1487,20 @@ impl RelayState {
         u16::try_from(slot_idx).map_err(|_| MeshError::Rejected)
     }
 
+    /// Clears every circuit bound from `client_path` and returns how many
+    /// there were. For a connection that is closed: nothing reaches the
+    /// client there any more.
+    pub fn release_path(&mut self, client_path: &EncodedPath) -> u32 {
+        unsafe {
+            sys::mesh_relay_release_path(
+                self.slots.as_mut_ptr(),
+                self.slots.len() as u32,
+                client_path.as_bytes().as_ptr(),
+                client_path.as_bytes().len() as u32,
+            )
+        }
+    }
+
     /// Configures open-relay per-circuit and global `FORWARD` packet and byte rate limits.
     /// Any `*_per_ms == 0` disables that specific cap.
     pub fn set_limits(&mut self, limits: RelayRateLimits, now_ms: u64) -> Result<(), MeshError> {

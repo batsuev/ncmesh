@@ -1809,6 +1809,14 @@ impl RelayServer {
                                     && existing.conn_id == conn_id
                                 {
                                     self.tcp_clients.remove(&(tcp_idx, peer_addr));
+                                    // Nothing reaches the client on this
+                                    // connection any more, and its next one
+                                    // needs the room.
+                                    if let Ok(path) =
+                                        self.tcp_listeners[tcp_idx].encode_client_path(peer_addr)
+                                    {
+                                        self.state.release_path(&path);
+                                    }
                                     self.stats
                                         .active_tcp_conns
                                         .store(self.tcp_clients.len() as u64, Ordering::Relaxed);

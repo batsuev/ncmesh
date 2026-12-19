@@ -797,6 +797,13 @@ unsafe extern "C" {
         now: u64,
     ) -> mesh_status;
 
+    pub fn mesh_relay_release_path(
+        slots: *mut mesh_relay_slot,
+        slot_count: u32,
+        path: *const u8,
+        path_len: u32,
+    ) -> u32;
+
     pub fn mesh_enroll_datagram_kind(d: *const u8, len: u32) -> u8;
 
     pub fn mesh_enroll_probe_encode(

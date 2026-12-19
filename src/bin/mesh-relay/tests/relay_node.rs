@@ -513,6 +513,82 @@ impl SpawnedRelay {
 }
 
 #[tokio::test]
+async fn a_tcp_client_that_reconnects_gets_a_circuit_each_time() {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let relay = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            enable_gossip: false,
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("reconnect")),
+    )
+    .await;
+    let tcp = relay.tcp_addr.unwrap();
+    let id = |byte: &str| NodeId::from_hex(&byte.repeat(48)).unwrap();
+    let (self_id, peer_id) = (id("07"), id("08"));
+
+    // A relay allows one node two circuits from one address. Each closed
+    // connection must give its circuit up, or the third one gets none.
+    let mut circuits = Vec::new();
+    for _ in 0..4 {
+        let mut stream = ncmesh::cover::connect(tcp, "mesh.normacore.dev")
+            .await
+            .unwrap();
+        let (reader, mut writer) = stream.split();
+        let mut reader = BufReader::new(reader);
+        let mut nonce = [0u8; 16];
+        random_bytes(&mut nonce).unwrap();
+        let mut hello = [0u8; RELAY_HELLO_SIZE];
+        relay_hello_encode(&self_id, &nonce, &mut hello);
+        ncmesh::cover::write_tls_frame(&mut writer, &hello)
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let mut rx = [0u8; UDP_CAP];
+        let read = ncmesh::cover::read_tls_frame(&mut reader, &mut rx);
+        let len = tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        relay_challenge_check(&rx[..len], &self_id, &nonce).unwrap();
+        let mut bind = [0u8; RELAY_BIND_SIZE];
+        relay_bind_encode(&rx[..len], &self_id, &nonce, &peer_id, &mut bind).unwrap();
+        ncmesh::cover::write_tls_frame(&mut writer, &bind)
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let mut answer = [0u8; UDP_CAP];
+        let read = ncmesh::cover::read_tls_frame(&mut reader, &mut answer);
+        let len = tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .expect("the relay gave this connection no circuit")
+            .unwrap()
+            .unwrap();
+        let peers = relay_peers_decode(&answer[..len], &nonce).unwrap();
+        assert!(!circuits.contains(&peers.self_circuit));
+        circuits.push(peers.self_circuit);
+
+        drop(stream);
+        let closed = async {
+            while relay.stats.active_tcp_conns.load(Ordering::Relaxed) != 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .unwrap();
+    }
+    relay.shutdown().await;
+}
+
+#[tokio::test]
 async fn three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux() {
     use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig, TransportKind};
     use ncmesh::stream::MeshStreamMux;

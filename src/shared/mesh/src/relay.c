@@ -1254,6 +1254,26 @@ mesh_status mesh_relay_receive(mesh_relay *r, mesh_relay_slot *slots,
     return MESH_REJECT;
 }
 
+uint32_t mesh_relay_release_path(mesh_relay_slot *slots, uint32_t slot_count,
+                                 const uint8_t *path, uint32_t path_len)
+{
+    uint32_t released = 0;
+
+    /*@ loop invariant 0 <= i <= slot_count;
+        loop invariant released <= i;
+        loop invariant mesh_relay_slots_valid(slots, slot_count);
+        loop assigns i, released, slots[0 .. slot_count - 1];
+        loop variant slot_count - i; */
+    for (uint32_t i = 0; i < slot_count; i++) {
+        if (slots[i].active != 0 && slots[i].path_len == path_len &&
+            mesh_equal(slots[i].path, path, path_len)) {
+            mesh_relay_slot_clear(&slots[i]);
+            released++;
+        }
+    }
+    return released;
+}
+
 mesh_status mesh_relay_charge_path(mesh_relay *r, mesh_relay_slot *slots,
                                    uint32_t slot_count, const uint8_t *path,
                                    uint32_t path_len, uint32_t bytes,

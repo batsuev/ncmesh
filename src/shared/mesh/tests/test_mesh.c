@@ -3334,6 +3334,23 @@ static void test_relay_multihop(void)
     CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
                                  &charged_slot, now) == MESH_REJECT);
 
+    /* A closed connection gives up its slot: A's path can no longer charge
+       and its circuit leads nowhere, B's slot stays, and A can bind again. */
+    CHECK(mesh_relay_release_path(slots, 4, p_ra, l_ra) == 1);
+    CHECK(mesh_relay_release_path(slots, 4, p_ra, l_ra) == 0);
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                 &charged_slot, now + 10) == MESH_REJECT);
+    CHECK(mesh_relay_forward_wrap(fwd, sizeof fwd, &wlen, peers_out.self_circuit,
+                                  frag, 160) == MESH_OK);
+    CHECK(mesh_relay_receive(&relay, slots, 4, 2, fwd, wlen, p_rb, l_rb, out,
+                             &out_len, dst, &dst_len, now + 10) == MESH_REJECT);
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_rb, l_rb, 200,
+                                 &charged_slot, now + 10) == MESH_OK);
+    relay_client_bind(&relay, slots, 4, 2, p_ra, l_ra, id_a, id_b, &peers_out,
+                      now + 10);
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                 &charged_slot, now + 20) == MESH_OK);
+
     /* 4. `mesh_relay_peers_encode` <-> `mesh_relay_peers_decode` canonical round-trip. */
     memset(&peers_in, 0, sizeof peers_in);
     peers_in.nonce[0] = 0x99;

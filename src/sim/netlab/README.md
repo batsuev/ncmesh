@@ -57,10 +57,7 @@ A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]
 src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 ```
 
-| Reason | Tests |
-|---|---|
-| intermittent, the move to the relay under 30% loss can take over 60 s | `heavy_loss_on_direct_moves_to_relay_and_back` |
-| intermittent, the side whose UDP works can land on the TCP relay too | `udp_block_then_unblock_mid_session` |
+No test is quarantined at present.
 
 ## Continuous Integration
 

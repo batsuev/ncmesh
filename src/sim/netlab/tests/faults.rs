@@ -723,7 +723,6 @@ async fn tcp_relay_failover() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: intermittent, the side whose UDP works can land on the TCP relay too"]
 async fn udp_block_then_unblock_mid_session() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -1291,7 +1290,6 @@ async fn light_loss_stays_direct() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: intermittent, the move to the relay under 30% loss can take over 60 s"]
 async fn heavy_loss_on_direct_moves_to_relay_and_back() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());

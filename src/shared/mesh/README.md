@@ -96,6 +96,18 @@ is not affected. A relay host that was down is asked over UDP again only
 when the current hold ends; its TCP relay is redialled all the time. The Go
 peer does not do this yet.
 
+## Networks that cut off a connection
+
+Some networks let one TCP connection carry only so much and then drop
+everything on it without closing it. A new connection to the same relay
+works, and stalls the same way.
+
+When a TCP relay connection stops carrying data and has to be given up,
+that relay is a last resort for 30 seconds: no session moves to it while
+another path works. Each further stall within as long again after that
+doubles the time, up to 10 minutes. A connection that the relay closes is
+not a stall. The Go peer does not do this yet.
+
 ## Path selection
 
 Peers compare the active path and one alternate using authenticated

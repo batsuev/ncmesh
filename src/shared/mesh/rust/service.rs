@@ -3,7 +3,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::dns::{Dns, Endpoints, Hosts};
@@ -1234,6 +1234,45 @@ struct TcpRelayConnector {
     is_global: bool,
     /// Whether the last dial of the relay failed.
     failing: Arc<AtomicBool>,
+    /// Connections to the relay that stopped carrying data and were given up.
+    stalls: Arc<AtomicU32>,
+    standby: Standby,
+}
+
+/// A TCP relay whose connection stalled may be on a network that lets each
+/// connection carry only so much. A new connection works again, and stalls
+/// again. Until `until_ms` the relay is a last resort, so that a session
+/// that left it is not moved back to it.
+#[derive(Default)]
+struct Standby {
+    stalls_seen: u32,
+    until_ms: u64,
+    delay_ms: u64,
+}
+
+impl Standby {
+    /// Takes note of the connector's count of stalls. Returns the length of
+    /// a standby that starts now.
+    fn observe(&mut self, stalls: u32, now: u64) -> Option<u64> {
+        if stalls == self.stalls_seen {
+            return None;
+        }
+        self.stalls_seen = stalls;
+        let again = self.delay_ms > 0 && now < self.until_ms.saturating_add(self.delay_ms);
+        self.delay_ms = if again {
+            self.delay_ms
+                .saturating_mul(2)
+                .min(TcpRelay::standby_longest_ms())
+        } else {
+            TcpRelay::standby_first_ms()
+        };
+        self.until_ms = now.saturating_add(self.delay_ms);
+        Some(self.delay_ms)
+    }
+
+    fn holds(&self, now: u64) -> bool {
+        now < self.until_ms
+    }
 }
 
 impl TcpRelayConnector {
@@ -1247,6 +1286,7 @@ impl TcpRelayConnector {
         let (tx, outbound) = mpsc::channel(TcpRelay::queue_capacity());
         let keepalive = config.discovery_keepalive_interval;
         let failing = Arc::new(AtomicBool::new(false));
+        let stalls = Arc::new(AtomicU32::new(0));
         #[cfg(not(target_family = "wasm"))]
         let task = spawn_tcp_relay_connector(
             relay,
@@ -1255,6 +1295,7 @@ impl TcpRelayConnector {
             keepalive,
             local_id,
             Arc::clone(&failing),
+            Arc::clone(&stalls),
         );
         #[cfg(target_family = "wasm")]
         let task = browser::spawn_relay_connector(
@@ -1271,6 +1312,8 @@ impl TcpRelayConnector {
             task,
             is_global,
             failing,
+            stalls,
+            standby: Standby::default(),
         }
     }
 }
@@ -1289,6 +1332,7 @@ fn spawn_tcp_relay_connector(
     keepalive: Duration,
     local_id: NodeId,
     failing: Arc<AtomicBool>,
+    stalls: Arc<AtomicU32>,
 ) -> rt::JoinHandle<()> {
     use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 
@@ -1348,9 +1392,21 @@ fn spawn_tcp_relay_connector(
             let read = async {
                 let mut reader = BufReader::with_capacity(TcpRelay::buffer_size(), raw_reader);
                 let mut buf = [0; UDP_CAP];
-                while let Ok(Ok(Some(len))) =
-                    rt::timeout(read_timeout, cover::read_tls_frame(&mut reader, &mut buf)).await
-                {
+                loop {
+                    let len = match rt::timeout(
+                        read_timeout,
+                        cover::read_tls_frame(&mut reader, &mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(len))) => len,
+                        // The relay closed the connection: no stall.
+                        Ok(_) => break,
+                        Err(_) => {
+                            stalls.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    };
                     health.received(&buf[..len]);
                     if in_tx
                         .send(InboundTcpRelayFrame {
@@ -1377,7 +1433,10 @@ fn spawn_tcp_relay_connector(
                             if in_tx.capacity() == 0 { continue; }
                             match health.tick() {
                                 HealthAction::Wait => continue,
-                                HealthAction::Reconnect => return false,
+                                HealthAction::Reconnect => {
+                                    stalls.fetch_add(1, Ordering::Relaxed);
+                                    return false;
+                                }
                                 HealthAction::Probe => {
                                     // A HELLO elicits a challenge with no target lookup,
                                     // Bind, or change to normal discovery schedules.
@@ -1406,11 +1465,13 @@ fn spawn_tcp_relay_connector(
                         }
                         writer.flush().await
                     };
-                    if !matches!(
-                        rt::timeout(TcpRelay::write_timeout(), batch).await,
-                        Ok(Ok(()))
-                    ) {
-                        return false;
+                    match rt::timeout(TcpRelay::write_timeout(), batch).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return false,
+                        Err(_) => {
+                            stalls.fetch_add(1, Ordering::Relaxed);
+                            return false;
+                        }
                     }
                 }
             };
@@ -3525,7 +3586,14 @@ impl MeshService {
                 let rtt = self.relay_rtt_ms.get(&c.relay).copied().unwrap_or(500);
                 let tie = deterministic_relay_tie_break(&local_id, &peer.peer_id, c.relay);
                 (
-                    (same_relay, c.failures, c.relay.is_tcp, rtt, tie),
+                    (
+                        same_relay,
+                        self.on_standby(c.relay, now),
+                        c.failures,
+                        c.relay.is_tcp,
+                        rtt,
+                        tie,
+                    ),
                     c.relay,
                     c.circuit_id,
                 )
@@ -3555,7 +3623,7 @@ impl MeshService {
         if self.peers[idx].measurements.supported == Some(true)
             && let Some(active) = self.hub.route(idx).ok().flatten()
         {
-            let (mut paths, direct) = self.alternative_paths(idx, &active, active_relay);
+            let (mut paths, direct) = self.alternative_paths(idx, &active, active_relay, now, true);
             // Relays first, in case there are more paths than the limit.
             paths.rotate_left(direct);
             paths.truncate(Liveness::failover_paths());
@@ -3660,13 +3728,25 @@ impl MeshService {
         targets
     }
 
+    /// Whether `relay` is a TCP relay that is a last resort now.
+    fn on_standby(&self, relay: RelayEndpointKey, now: u64) -> bool {
+        relay.is_tcp
+            && self
+                .tcp_connectors
+                .get(&relay.addr)
+                .is_some_and(|connector| connector.standby.holds(now))
+    }
+
     /// Every known path to the peer except `active`, and how many of them are
-    /// direct. Those come first.
+    /// direct. Those come first. A relay on standby is left out, unless
+    /// `last_resort` is set and there is no other path.
     fn alternative_paths(
         &self,
         idx: usize,
         active: &EncodedPath,
         active_relay: Option<(RelayEndpointKey, CircuitId)>,
+        now: u64,
+        last_resort: bool,
     ) -> (Vec<EncodedPath>, usize) {
         let mut alternatives = Vec::new();
         if self.config.auto_upgrade_direct && !self.config.relay_only {
@@ -3679,6 +3759,7 @@ impl MeshService {
             }
         }
         let direct_count = alternatives.len();
+        let mut standby = Vec::new();
         for c in &self.peers[idx].candidates {
             if let Ok(path) = self.encode_path_with_transport(
                 c.relay.addr,
@@ -3686,8 +3767,15 @@ impl MeshService {
                 c.relay.is_tcp,
             ) && path != *active
             {
-                alternatives.push(path);
+                if self.on_standby(c.relay, now) {
+                    standby.push(path);
+                } else {
+                    alternatives.push(path);
+                }
             }
+        }
+        if last_resort && alternatives.is_empty() {
+            alternatives = standby;
         }
         (alternatives, direct_count)
     }
@@ -3701,7 +3789,8 @@ impl MeshService {
         };
         let active_relay = self.active_relay_endpoint(idx);
         self.peers[idx].prune_stale_candidates(now);
-        let (alternatives, direct_count) = self.alternative_paths(idx, &active, active_relay);
+        let (alternatives, direct_count) =
+            self.alternative_paths(idx, &active, active_relay, now, false);
         let tracker = &mut self.peers[idx].measurements;
         tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
         tracker.route = Some(active);
@@ -4770,11 +4859,19 @@ impl MeshService {
                     }
                 }
                 maybe_tcp = self.tcp_in_rx.recv() => {
+                    let now = self.clock.now_ms();
                     if let Some(frame) = maybe_tcp
                         && let Some(connector) = self.tcp_connectors.get_mut(&frame.relay_addr)
                     {
                         if frame.len == 0 {
                             connector.generation = connector.generation.wrapping_add(1);
+                            let stalls = connector.stalls.load(Ordering::Relaxed);
+                            if let Some(delay) = connector.standby.observe(stalls, now) {
+                                info!(
+                                    "TCP relay {} stalled: a last resort for {delay} ms",
+                                    frame.relay_addr
+                                );
+                            }
                             let ep = RelayEndpointKey { addr: frame.relay_addr, is_tcp: true };
                             self.pending_queries.retain(|(relay, _), _| *relay != ep);
                             self.discovery_retries.retain(|(relay, _), _| *relay != ep);
@@ -5777,6 +5874,29 @@ mod tests {
             before > 2 && after > 2 && after <= before,
             "{before} {after}"
         );
+    }
+
+    #[test]
+    fn a_stalled_tcp_relay_is_a_last_resort_for_a_doubling_time() {
+        let (first, longest) = (TcpRelay::standby_first_ms(), TcpRelay::standby_longest_ms());
+        let mut standby = Standby::default();
+        assert_eq!(standby.observe(0, 1_000), None);
+        assert!(!standby.holds(1_000));
+        // A stall starts it. The same count again changes nothing.
+        assert_eq!(standby.observe(1, 1_000), Some(first));
+        assert_eq!(standby.observe(1, 2_000), None);
+        assert!(standby.holds(1_000 + first - 1) && !standby.holds(1_000 + first));
+        // A stall within as long again after the standby doubles it.
+        let mut now = 1_000 + 2 * first - 1;
+        let mut expected = first;
+        for stalls in 2..12 {
+            expected = (expected * 2).min(longest);
+            assert_eq!(standby.observe(stalls, now), Some(expected));
+            now += 2 * expected - 1;
+        }
+        assert_eq!(expected, longest);
+        // A relay that then worked for as long as it stood by starts over.
+        assert_eq!(standby.observe(12, now + 1), Some(first));
     }
 
     #[test]

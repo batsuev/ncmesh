@@ -124,6 +124,16 @@ impl TcpRelay {
     pub(crate) const fn write_timeout() -> Duration {
         Duration::from_secs(5)
     }
+
+    /// How long a TCP relay whose connection stalled is a last resort only.
+    /// Each further stall within as long again doubles it, up to the longest.
+    pub(crate) const fn standby_first_ms() -> u64 {
+        30_000
+    }
+
+    pub(crate) const fn standby_longest_ms() -> u64 {
+        600_000
+    }
 }
 
 impl TcpRelay {

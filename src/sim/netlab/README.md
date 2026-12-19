@@ -53,7 +53,6 @@ A test that fails on every run for a known reason stays in the default run and f
 | Reason | Tests |
 |---|---|
 | per-flow 16 KB TCP reply budget stalls the relay socket without flow rotation | `tcp_relay_survives_16kb_flow_budget_without_stalls` |
-| fresh TCP reconnect on a 16 KB budgeted relay pulls the session back off a clean slower relay | `tcp_relay_under_16kb_budget_moves_to_clean_relay` |
 | a single UDP socket does not rebind its source port after a per-flow packet budget freezes the 5-tuple | `udp_flow_budget_recovers_by_rebinding` |
 
 A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:

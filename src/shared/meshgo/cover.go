@@ -65,20 +65,22 @@ const (
 )
 
 // Limits of the cover. Keep in step with Rust's settings::Cover.
-func (Timers) coverServerName() string          { return "mesh.normacore.dev" }
-func (Timers) coverFlowIdle() time.Duration     { return 25 * time.Second }
-func (Timers) coverFlows() int                  { return 1024 }
-func (Timers) coverGreetingsPerSecond() int     { return 256 }
-func (Timers) coverProbeWait() time.Duration    { return time.Second }
-func (Timers) coverProbeWaitMax() time.Duration { return 15 * time.Second }
-func (Timers) coverProbeAgain() time.Duration   { return 5 * time.Second }
-func (Timers) coverProbeRetry() time.Duration   { return 250 * time.Millisecond }
-func (Timers) coverNarrowPairs() int            { return 2 }
-func (Timers) coverLargeSeen() time.Duration    { return 3 * time.Second }
-func (Timers) coverPartWait() time.Duration     { return 5 * time.Second }
-func (Timers) coverHalves() int                 { return 64 }
-func (Timers) coverHelloMax() int               { return 2048 }
-func (Timers) coverFlightMax() int              { return 4096 }
+func (Timers) coverServerName() string           { return "mesh.normacore.dev" }
+func (Timers) coverFlowIdle() time.Duration      { return 25 * time.Second }
+func (Timers) coverFlows() int                   { return 1024 }
+func (Timers) coverGreetingsPerSecond() int      { return 256 }
+func (Timers) coverGreetingRetry() time.Duration { return time.Second }
+func (Timers) coverStrangers() int               { return 256 }
+func (Timers) coverProbeWait() time.Duration     { return time.Second }
+func (Timers) coverProbeWaitMax() time.Duration  { return 15 * time.Second }
+func (Timers) coverProbeAgain() time.Duration    { return 5 * time.Second }
+func (Timers) coverProbeRetry() time.Duration    { return 250 * time.Millisecond }
+func (Timers) coverNarrowPairs() int             { return 2 }
+func (Timers) coverLargeSeen() time.Duration     { return 3 * time.Second }
+func (Timers) coverPartWait() time.Duration      { return 5 * time.Second }
+func (Timers) coverHalves() int                  { return 64 }
+func (Timers) coverHelloMax() int                { return 2048 }
+func (Timers) coverFlightMax() int               { return 4096 }
 
 var quicV1Salt = []byte{
 	0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
@@ -136,6 +138,10 @@ type coverFlow struct {
 	last time.Time
 	// greeted is when a greeting or a reply last went to this address.
 	greeted time.Time
+	// heard says something arrived from this address since then. Until then
+	// the greeting may be lost, and it goes again after greetGap.
+	heard    bool
+	greetGap time.Duration
 	// limit is the largest datagram sent whole. A path is taken to carry a
 	// full one until probes show otherwise.
 	limit int
@@ -182,51 +188,97 @@ type cover struct {
 	mu     sync.Mutex
 	timers Timers
 	seed   maphash.Seed
-	flows  map[netip.AddrPort]*coverFlow
-	order  []netip.AddrPort
+	// flows has one flow for each address this side has sent to.
+	flows map[netip.AddrPort]*coverFlow
+	order []netip.AddrPort
+	// strangers holds the flows of addresses that only sent to this side so
+	// far. A sender is not authenticated, so a flood of them must not push
+	// out the flows in use: these have a small table of their own, and a
+	// flow moves to flows when this side first sends to its address.
+	strangers     map[netip.AddrPort]*coverFlow
+	strangerOrder []netip.AddrPort
 	// halves holds first halves by sender and packet number. Senders are not
 	// authenticated, so it is small and apart from the flows.
-	halves      map[halfKey]coverHalf
-	halfOrder   []halfKey
-	budgetStart time.Time
-	budgetUsed  int
+	halves    map[halfKey]coverHalf
+	halfOrder []halfKey
+	// greetings and replies are the budgets of the current second. Replies
+	// answer senders that are not authenticated, so they have their own and
+	// cannot use up the one for greetings.
+	greetings coverBudget
+	replies   coverBudget
+}
+
+type coverBudget struct {
+	start time.Time
+	used  int
 }
 
 func newCover(t Timers) *cover {
 	return &cover{
 		timers: t, seed: maphash.MakeSeed(),
-		flows: map[netip.AddrPort]*coverFlow{}, halves: map[halfKey]coverHalf{},
+		flows: map[netip.AddrPort]*coverFlow{}, strangers: map[netip.AddrPort]*coverFlow{},
+		halves: map[halfKey]coverHalf{},
 	}
 }
 
-// spend limits greetings, which are large, to a rate per second.
-func (c *cover) spend(now time.Time) bool {
-	if now.Sub(c.budgetStart) >= time.Second {
-		c.budgetStart, c.budgetUsed = now, 0
+// spend limits greetings or replies, which are large, to a rate per second.
+func (c *cover) spend(b *coverBudget, now time.Time) bool {
+	if now.Sub(b.start) >= time.Second {
+		b.start, b.used = now, 0
 	}
-	if c.budgetUsed >= c.timers.coverGreetingsPerSecond() {
+	if b.used >= c.timers.coverGreetingsPerSecond() {
 		return false
 	}
-	c.budgetUsed++
+	b.used++
 	return true
 }
 
 // touch records activity and returns how long the flow was idle. A new flow
-// reports ok false.
-func (c *cover) touch(addr netip.AddrPort, now time.Time) (flow *coverFlow, idle time.Duration, ok bool) {
-	if flow = c.flows[addr]; flow != nil {
+// reports ok false. sending says this side sends to addr: that makes the
+// flow one of its own.
+func (c *cover) touch(addr netip.AddrPort, now time.Time, sending bool) (flow *coverFlow, idle time.Duration, ok bool) {
+	flow = c.flows[addr]
+	if flow == nil {
+		if flow = c.strangers[addr]; flow != nil && sending {
+			delete(c.strangers, addr)
+			c.own(addr, flow)
+		}
+	}
+	if flow != nil {
 		idle = now.Sub(flow.last)
 		flow.last = now
+		if !sending {
+			flow.heard, flow.greetGap = true, c.timers.coverGreetingRetry()
+		}
 		return flow, idle, true
 	}
+	flow = &coverFlow{
+		last: now, limit: coverDatagram, probeGap: c.timers.coverProbeWait(),
+		heard: !sending, greetGap: c.timers.coverGreetingRetry(),
+	}
+	if sending {
+		c.own(addr, flow)
+		return flow, 0, false
+	}
+	// A key taken out earlier may still be in the queue, so bound the queue.
+	if len(c.strangerOrder) >= c.timers.coverStrangers() {
+		delete(c.strangers, c.strangerOrder[0])
+		c.strangerOrder = append(c.strangerOrder[:0], c.strangerOrder[1:]...)
+	}
+	c.strangers[addr] = flow
+	c.strangerOrder = append(c.strangerOrder, addr)
+	return flow, 0, false
+}
+
+// own adds a flow that this side opened and forgets the oldest one when the
+// table is full.
+func (c *cover) own(addr netip.AddrPort, flow *coverFlow) {
 	if len(c.flows) >= c.timers.coverFlows() {
 		delete(c.flows, c.order[0])
 		c.order = append(c.order[:0], c.order[1:]...)
 	}
-	flow = &coverFlow{last: now, limit: coverDatagram, probeGap: c.timers.coverProbeWait()}
 	c.flows[addr] = flow
 	c.order = append(c.order, addr)
-	return flow, 0, false
 }
 
 // join takes one part of a mesh packet and returns the packet once both
@@ -264,11 +316,11 @@ func (c *cover) incoming(src netip.AddrPort, b []byte, now time.Time) (inner, re
 		return nil, nil
 	}
 	c.mu.Lock()
-	flow, _, _ := c.touch(src, now)
+	flow, _, _ := c.touch(src, now, false)
 	// Answer like a server, unless this side opened the flow too. That also
 	// keeps a reply from being answered.
 	answer := kind == coverGreeting && len(b) >= greetingLen &&
-		(flow.greeted.IsZero() || now.Sub(flow.greeted) >= c.timers.coverFlowIdle()) && c.spend(now)
+		(flow.greeted.IsZero() || now.Sub(flow.greeted) >= c.timers.coverFlowIdle()) && c.spend(&c.replies, now)
 	if answer {
 		flow.greeted = now
 	}
@@ -380,10 +432,20 @@ func (c *cover) outgoing(dst netip.AddrPort, inner []byte, now time.Time) (greet
 	}
 	cid := maphash.Comparable(c.seed, dst)
 	c.mu.Lock()
-	flow, idle, known := c.touch(dst, now)
-	greet := (!known || idle >= c.timers.coverFlowIdle()) && c.spend(now)
+	flow, idle, known := c.touch(dst, now, true)
+	// A flow opens with a greeting, and again after it was idle. A greeting
+	// that nothing came back for may be lost, and a filter that wants one
+	// first then passes nothing: it goes again, at a growing interval. One
+	// that the budget refused goes with the next packet.
+	flowIdle := c.timers.coverFlowIdle()
+	due := flow.greeted.IsZero() || (known && idle >= flowIdle) ||
+		(!flow.heard && now.Sub(flow.greeted) >= flow.greetGap)
+	greet := due && c.spend(&c.greetings, now)
 	if greet {
-		flow.greeted = now
+		if !flow.greeted.IsZero() && !flow.heard {
+			flow.greetGap = min(2*flow.greetGap, flowIdle)
+		}
+		flow.greeted, flow.heard = now, false
 	}
 	large := coverOverhead+len(inner) > coverBase
 	var probe []byte

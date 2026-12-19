@@ -217,6 +217,10 @@ struct Flow {
     cid: Option<u64>,
     /// When a greeting or a reply last went to this address.
     greeted_ms: Option<u64>,
+    /// Whether anything arrived from this address since then. Until then
+    /// the greeting may be lost, and it goes again after `greet_gap_ms`.
+    heard: bool,
+    greet_gap_ms: u64,
     /// The largest datagram sent whole. A path is taken to carry a full one
     /// until probes show otherwise.
     limit: usize,
@@ -289,12 +293,21 @@ pub enum Incoming<'a> {
 /// Per-socket cover state: which addresses a flow is open with.
 pub struct Cover {
     hasher: RandomState,
+    /// One flow for each address this side has sent to.
     flows: Recent<SocketAddr, Flow>,
+    /// Flows of addresses that only sent to this side so far. A sender is
+    /// not authenticated, so a flood of them must not push out the flows
+    /// in use: these have a small table of their own, and a flow moves to
+    /// `flows` when this side first sends to its address.
+    strangers: Recent<SocketAddr, Flow>,
     /// First halves by sender and packet number. Senders are not
     /// authenticated, so this is small and apart from the flows.
     halves: Recent<(SocketAddr, u16), Half>,
-    budget_start_ms: u64,
-    budget_used: u32,
+    /// Greetings and replies built in the current second: `[start, used]`.
+    /// Replies answer senders that are not authenticated, so they have a
+    /// budget of their own and cannot use up the one for greetings.
+    greetings: [u64; 2],
+    replies: [u64; 2],
 }
 
 impl Cover {
@@ -303,37 +316,64 @@ impl Cover {
         Self {
             hasher: RandomState::new(),
             flows: Recent::new(flows),
+            strangers: Recent::new(Limits::strangers(flows)),
             halves: Recent::new(Limits::halves(flows)),
-            budget_start_ms: 0,
-            budget_used: 0,
+            greetings: [0; 2],
+            replies: [0; 2],
         }
     }
 
-    /// Limits greetings and replies, which are large, to a rate per second.
-    fn spend(&mut self, now_ms: u64) -> bool {
-        if now_ms.saturating_sub(self.budget_start_ms) >= 1000 {
-            self.budget_start_ms = now_ms;
-            self.budget_used = 0;
+    /// Limits greetings or replies, which are large, to a rate per second.
+    fn spend(budget: &mut [u64; 2], now_ms: u64) -> bool {
+        if now_ms.saturating_sub(budget[0]) >= 1000 {
+            *budget = [now_ms, 0];
         }
-        if self.budget_used >= Limits::greetings_per_second() {
+        if budget[1] >= u64::from(Limits::greetings_per_second()) {
             return false;
         }
-        self.budget_used += 1;
+        budget[1] += 1;
         true
     }
 
+    fn flow(&self, addr: &SocketAddr) -> Option<&Flow> {
+        self.flows
+            .map
+            .get(addr)
+            .or_else(|| self.strangers.map.get(addr))
+    }
+
+    fn flow_mut(&mut self, addr: &SocketAddr) -> Option<&mut Flow> {
+        match self.flows.map.get_mut(addr) {
+            Some(flow) => Some(flow),
+            None => self.strangers.map.get_mut(addr),
+        }
+    }
+
     /// Records activity and returns how long the flow was idle, or `None`
-    /// for a new flow.
-    fn touch(&mut self, addr: SocketAddr, now_ms: u64) -> Option<u64> {
-        if let Some(flow) = self.flows.map.get_mut(&addr) {
+    /// for a new flow. `sending` says this side sends to `addr`: that makes
+    /// the flow one of its own.
+    fn touch(&mut self, addr: SocketAddr, now_ms: u64, sending: bool) -> Option<u64> {
+        if sending
+            && !self.flows.map.contains_key(&addr)
+            && let Some(flow) = self.strangers.map.remove(&addr)
+        {
+            self.flows.insert(addr, flow);
+        }
+        if let Some(flow) = self.flow_mut(&addr) {
             let idle = now_ms.saturating_sub(flow.last_ms);
             flow.last_ms = now_ms;
+            if !sending {
+                flow.heard = true;
+                flow.greet_gap_ms = Limits::greeting_retry().as_millis() as u64;
+            }
             return Some(idle);
         }
         let flow = Flow {
             last_ms: now_ms,
             cid: None,
             greeted_ms: None,
+            heard: !sending,
+            greet_gap_ms: Limits::greeting_retry().as_millis() as u64,
             limit: UDP_DATAGRAM_CAP,
             sure: false,
             nonce: None,
@@ -347,17 +387,21 @@ impl Cover {
             next_probe_ms: 0,
             next_part: 0,
         };
-        self.flows.insert(addr, flow);
+        if sending {
+            self.flows.insert(addr, flow);
+        } else {
+            self.strangers.insert(addr, flow);
+        }
         None
     }
 
     fn greeted_lately(&self, addr: SocketAddr, now_ms: u64) -> bool {
-        let sent = self.flows.map.get(&addr).and_then(|flow| flow.greeted_ms);
+        let sent = self.flow(&addr).and_then(|flow| flow.greeted_ms);
         sent.is_some_and(|at| now_ms.saturating_sub(at) < Limits::flow_idle().as_millis() as u64)
     }
 
     fn set_greeted(&mut self, addr: SocketAddr, now_ms: u64) {
-        if let Some(flow) = self.flows.map.get_mut(&addr) {
+        if let Some(flow) = self.flow_mut(&addr) {
             flow.greeted_ms = Some(now_ms);
         }
     }
@@ -367,10 +411,10 @@ impl Cover {
         let src = canonicalize_socket_addr(src);
         match classify(buf) {
             Datagram::Inner(packet) => {
-                self.touch(src, now_ms);
+                self.touch(src, now_ms, false);
                 let seen = Limits::large_seen().as_millis() as u64;
                 let mut top = buf.len();
-                if let Some(flow) = self.flows.map.get_mut(&src) {
+                if let Some(flow) = self.flow_mut(&src) {
                     if buf.len() >= flow.top || now_ms.saturating_sub(flow.top_ms) >= seen {
                         flow.top = buf.len();
                         flow.top_ms = now_ms;
@@ -382,7 +426,7 @@ impl Cover {
                         // The other side found the path narrow. Until this
                         // side has an answer of its own, it takes that for
                         // both directions.
-                        if let Some(flow) = self.flows.map.get_mut(&src)
+                        if let Some(flow) = self.flow_mut(&src)
                             && !flow.sure
                         {
                             flow.limit = BASE_DATAGRAM;
@@ -407,10 +451,10 @@ impl Cover {
                 }
             }
             Datagram::Greeting => {
-                self.touch(src, now_ms);
+                self.touch(src, now_ms, false);
                 // Later packets to this address carry the ID it chose.
                 if let Some(cid) = source_cid(buf)
-                    && let Some(flow) = self.flows.map.get_mut(&src)
+                    && let Some(flow) = self.flow_mut(&src)
                 {
                     flow.cid = Some(cid);
                 }
@@ -418,7 +462,7 @@ impl Cover {
                 // too. That also keeps a reply from being answered.
                 if buf.len() >= GREETING_LEN
                     && !self.greeted_lately(src, now_ms)
-                    && self.spend(now_ms)
+                    && Self::spend(&mut self.replies, now_ms)
                     && let Some(reply) = greeting_reply(buf)
                 {
                     self.set_greeted(src, now_ms);
@@ -465,7 +509,7 @@ impl Cover {
     }
 
     fn probe_answered(&mut self, src: SocketAddr, answer: &[u8], now_ms: u64) {
-        let Some(flow) = self.flows.map.get_mut(&src) else {
+        let Some(flow) = self.flow_mut(&src) else {
             return;
         };
         let Some((nonce, &[hi, lo])) = answer.split_first_chunk::<NONCE_LEN>() else {
@@ -555,12 +599,31 @@ impl Cover {
         out: &mut [u8; OUT_CAP],
     ) -> Outgoing {
         let dst = canonicalize_socket_addr(dst);
-        let idle = self.touch(dst, now_ms);
+        let idle = self.touch(dst, now_ms, true);
         let chosen = self.flows.map.get(&dst).and_then(|flow| flow.cid);
         let cid = chosen.unwrap_or_else(|| self.hasher.hash_one(dst));
-        let stale = idle.is_none_or(|idle| idle >= Limits::flow_idle().as_millis() as u64);
-        let greeting = if stale && self.spend(now_ms) {
-            self.set_greeted(dst, now_ms);
+        let flow_idle = Limits::flow_idle().as_millis() as u64;
+        // A flow opens with a greeting, and again after it was idle. A
+        // greeting that nothing came back for may be lost, and a filter
+        // that wants one first then passes nothing: it goes again, at a
+        // growing interval. One that the budget refused goes with the next
+        // packet.
+        let due = self.flows.map.get(&dst).is_some_and(|flow| {
+            let Some(greeted) = flow.greeted_ms else {
+                return true;
+            };
+            let waited = now_ms.saturating_sub(greeted);
+            idle.is_some_and(|idle| idle >= flow_idle)
+                || (!flow.heard && waited >= flow.greet_gap_ms)
+        });
+        let greeting = if due && Self::spend(&mut self.greetings, now_ms) {
+            if let Some(flow) = self.flows.map.get_mut(&dst) {
+                if flow.greeted_ms.is_some() && !flow.heard {
+                    flow.greet_gap_ms = flow.greet_gap_ms.saturating_mul(2).min(flow_idle);
+                }
+                flow.greeted_ms = Some(now_ms);
+                flow.heard = false;
+            }
             greeting(&cid.to_be_bytes(), Limits::server_name())
         } else {
             None
@@ -1216,41 +1279,46 @@ mod tests {
     fn a_flow_opens_with_a_greeting_and_repeats_it_after_a_pause() {
         let mut cover = Cover::new(8);
         let mut out = [0u8; OUT_CAP];
-        let first = cover.outgoing(addr(1), b"hello", 0, &mut out);
-        assert!(first.greeting.is_some());
-        assert_eq!(classify(&out[..first.len]), Datagram::Inner(b"hello"));
-        assert!(
+        let mut greets = |cover: &mut Cover, now_ms| {
             cover
-                .outgoing(addr(1), b"hello", 10, &mut out)
-                .greeting
-                .is_none()
-        );
-        let idle = Limits::flow_idle().as_millis() as u64;
-        assert!(
-            cover
-                .outgoing(addr(1), b"hello", idle + 9, &mut out)
-                .greeting
-                .is_none()
-        );
-        assert!(
-            cover
-                .outgoing(addr(1), b"hello", 2 * idle + 9, &mut out)
+                .outgoing(addr(1), b"hello", now_ms, &mut out)
                 .greeting
                 .is_some()
-        );
-        // A packet from the other side keeps the flow open too.
-        let n = short_header(1, b"reply", &mut out);
-        let seen = out;
+        };
+        let first = cover.outgoing(addr(1), b"hello", 0, &mut [0u8; OUT_CAP]);
+        assert!(first.greeting.is_some());
+        assert!(!greets(&mut cover, 10));
+        // Nothing comes back: the greeting may be lost, and a filter that
+        // wants one first would then pass nothing. It goes again, after
+        // twice as long each time and at most the idle time.
+        let retry = Limits::greeting_retry().as_millis() as u64;
+        let idle = Limits::flow_idle().as_millis() as u64;
+        let (mut at, mut gap) = (0, retry);
+        for _ in 0..8 {
+            assert!(!greets(&mut cover, at + gap - 1));
+            at += gap;
+            assert!(greets(&mut cover, at));
+            gap = (2 * gap).min(idle);
+        }
+        assert_eq!(gap, idle);
+        // A packet from the other side ends that.
+        let mut wire = [0u8; OUT_CAP];
+        let n = short_header(1, b"reply", &mut wire);
         assert!(matches!(
-            cover.incoming(addr(1), &seen[..n], 3 * idle),
+            cover.incoming(addr(1), &wire[..n], at + 1),
             Incoming::Packet(packet) if &packet[..] == b"reply"
         ));
-        assert!(
-            cover
-                .outgoing(addr(1), b"hello", 4 * idle - 1, &mut out)
-                .greeting
-                .is_none()
-        );
+        assert!(!greets(&mut cover, at + idle));
+        assert!(!greets(&mut cover, at + 2 * idle - 1));
+        // A flow that was idle opens with a greeting again, and the wait
+        // for an answer starts short again.
+        at += 3 * idle;
+        assert!(greets(&mut cover, at));
+        assert!(!greets(&mut cover, at + retry - 1));
+        assert!(greets(&mut cover, at + retry));
+        // A packet from the other side keeps the flow open too.
+        cover.incoming(addr(1), &wire[..n], at + idle);
+        assert!(!greets(&mut cover, at + 2 * idle - 1));
     }
 
     /// Sends `packet` and returns its datagrams apart from a greeting.
@@ -1572,11 +1640,42 @@ mod tests {
         let mut out = [0u8; OUT_CAP];
         let n = short_header(1, b"hello", &mut out);
         let seen = out;
-        for port in 1..=100 {
-            cover.incoming(addr(port), &seen[..n], 0);
+        // Senders are not authenticated. Their flows fill a small table of
+        // their own and leave the flows this side opened alone.
+        let request = greeting(&[9; CID_LEN], "").unwrap();
+        for port in 1..=4 {
+            assert!(
+                cover
+                    .outgoing(addr(port), b"hello", 0, &mut out)
+                    .greeting
+                    .is_some()
+            );
         }
+        cover.incoming(addr(1), &request[..], 0);
+        for port in 100..=1100 {
+            cover.incoming(addr(port), &seen[..n], 0);
+            cover.incoming(addr(port + 2000), &request[..], 0);
+        }
+        let strangers = Limits::strangers(4);
+        assert_eq!(cover.strangers.map.len(), strangers);
+        assert_eq!(cover.strangers.order.len(), strangers);
         assert_eq!(cover.flows.map.len(), 4);
-        assert_eq!(cover.flows.order.len(), 4);
+        for port in 1..=4 {
+            assert!(cover.flows.map.contains_key(&addr(port)));
+        }
+        // The flow to the first address still knows the ID it was given.
+        cover.outgoing(addr(1), b"hello", 1, &mut out);
+        assert_eq!(out[1..UDP_OVERHEAD], request[7 + CID_LEN..7 + 2 * CID_LEN]);
+        // A fifth flow of this side's own pushes out its oldest, as before.
+        cover.outgoing(addr(5), b"hello", 1, &mut out);
+        assert_eq!(cover.flows.map.len(), 4);
+        assert!(!cover.flows.map.contains_key(&addr(1)));
+        // A sender that this side then sends to becomes one of its flows
+        // and keeps what was learned from it.
+        cover.outgoing(addr(3100), b"hello", 2, &mut out);
+        assert!(cover.flows.map.contains_key(&addr(3100)));
+        assert!(!cover.strangers.map.contains_key(&addr(3100)));
+        assert_eq!(out[1..UDP_OVERHEAD], request[7 + CID_LEN..7 + 2 * CID_LEN]);
 
         let mut cover = Cover::new(4096);
         let limit = Limits::greetings_per_second() as usize;
@@ -1589,18 +1688,40 @@ mod tests {
             })
             .count();
         assert_eq!(sent, limit);
-        // The budget also covers replies. This address was not greeted.
-        let request = greeting(&[9; CID_LEN], "").unwrap();
+        // A flow that the budget refused a greeting gets it with a later
+        // packet.
+        let refused = addr(2 * limit as u16 - 1);
+        assert!(
+            cover
+                .outgoing(refused, b"hello", 1005, &mut out)
+                .greeting
+                .is_some()
+        );
+        // Replies have a budget of their own: greetings from outside do
+        // not use up the one above, and they are bounded too.
+        let replied = (0..2 * limit)
+            .filter(|&i| {
+                let from = addr(30_000 + i as u16);
+                matches!(cover.incoming(from, &request[..], 2005), Incoming::Reply(_))
+            })
+            .count();
+        assert_eq!(replied, limit);
+        assert!(
+            cover
+                .outgoing(addr(29_000), b"hello", 2005, &mut out)
+                .greeting
+                .is_some()
+        );
         assert!(matches!(
-            cover.incoming(addr(60_000), &request[..], 5),
+            cover.incoming(addr(60_000), &request[..], 2005),
             Incoming::Ignore
         ));
         assert!(matches!(
-            cover.incoming(addr(60_000), &request[..], 1005),
+            cover.incoming(addr(60_000), &request[..], 3005),
             Incoming::Reply(_)
         ));
         // The relay then addresses that client by the ID it chose.
-        let sent = cover.outgoing(addr(60_000), b"hello", 1006, &mut out);
+        let sent = cover.outgoing(addr(60_000), b"hello", 3006, &mut out);
         assert!(sent.greeting.is_none());
         assert_eq!(out[1..UDP_OVERHEAD], request[7 + CID_LEN..7 + 2 * CID_LEN]);
         // A reply is not answered, and neither is a greeting that crossed ours.

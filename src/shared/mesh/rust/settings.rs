@@ -237,9 +237,26 @@ impl Cover {
         1024
     }
 
-    /// Greetings and replies built in one second, 1,200 bytes each.
+    /// Greetings built in one second, 1,200 bytes each. Replies to
+    /// greetings have a budget of their own of the same size, so that a
+    /// flood of greetings from outside cannot keep this side from opening
+    /// its own flows.
     pub(crate) const fn greetings_per_second() -> u32 {
         256
+    }
+
+    /// How long a greeting waits for anything from the address before it
+    /// goes again. Twice as long each time, up to `flow_idle`.
+    pub(crate) const fn greeting_retry() -> Duration {
+        Duration::from_secs(1)
+    }
+
+    /// Addresses that sent something before this side sent them anything.
+    /// They are not authenticated, so their flows are kept apart from the
+    /// ones this side opened and cannot push those out.
+    pub(crate) const fn strangers(flows: usize) -> usize {
+        let wanted = flows / 4;
+        if wanted < 64 { 64 } else { wanted }
     }
 
     /// How long a pair of probes waits for any answer.

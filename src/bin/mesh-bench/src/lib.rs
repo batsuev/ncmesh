@@ -1090,7 +1090,7 @@ where
 
 enum PeerBEndpoint {
     Udp {
-        sock: UdpSocket,
+        sock: Box<UdpSocket>,
         relay_udp_addr: SocketAddr,
     },
     Tcp {
@@ -1212,7 +1212,7 @@ async fn bench_mesh_tcp_relay_live(
             bind_relay_over_udp(&sock_b, r_udp_addr, pk_b.node_id(), pk_a.node_id()).await?;
         (
             PeerBEndpoint::Udp {
-                sock: sock_b,
+                sock: Box::new(sock_b),
                 relay_udp_addr: r_udp_addr,
             },
             addr_b,

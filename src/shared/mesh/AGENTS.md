@@ -41,6 +41,10 @@
   for filters, never a trust or security boundary. A datagram is `MESH_UDP_CAP` plus the
   short header, so size socket buffers with `cover::UDP_DATAGRAM_CAP`. Bound the flow
   table and the greeting rate. A reply to a greeting is never larger than the greeting.
+  Senders are not authenticated: a datagram that arrives never adds to the flows this
+  side opened (it goes to the small `strangers` table), and replies have a budget apart
+  from greetings. A greeting goes again, at a growing interval, until the address
+  answers: a filter may want one before it passes anything.
   A packet goes whole until probe answers show the path is narrower, then in two parts
   of at most `cover::BASE_DATAGRAM`. An answer reports the largest datagram seen, so
   loss alone never splits packets: on a full link two parts fare worse than one.

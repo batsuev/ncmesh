@@ -118,16 +118,41 @@ func TestCoverFlows(t *testing.T) {
 	if kind, inner := uncover(packets[0]); greeting == nil || len(packets) != 1 || kind != coverInner || !bytes.Equal(inner, plain) {
 		t.Fatal("first packet")
 	}
-	if greeting, _ = c.outgoing(addr(1), plain, now.Add(idle-1)); greeting != nil {
+	greets := func(at time.Time) bool {
+		greeting, _ := c.outgoing(addr(1), plain, at)
+		return greeting != nil
+	}
+	if greets(now.Add(10 * time.Millisecond)) {
 		t.Fatal("greeting on a live flow")
 	}
-	if greeting, _ = c.outgoing(addr(1), plain, now.Add(2*idle)); greeting == nil {
-		t.Fatal("no greeting after a pause")
+	// Nothing comes back: the greeting may be lost, and a filter that wants
+	// one first would then pass nothing. It goes again, after twice as long
+	// each time and at most the idle time.
+	at, gap := now, timers.coverGreetingRetry()
+	for range 8 {
+		if greets(at.Add(gap - 1)) {
+			t.Fatal("greeting repeated early")
+		}
+		if at = at.Add(gap); !greets(at) {
+			t.Fatal("unanswered greeting not repeated")
+		}
+		gap = min(2*gap, idle)
+	}
+	// A packet from the other side ends that.
+	c.incoming(addr(1), shortHeader(1, plain), at.Add(1))
+	if greets(at.Add(idle)) || greets(at.Add(2*idle-1)) {
+		t.Fatal("greeting after a received packet")
+	}
+	// A flow that was idle opens with a greeting again, and the wait for
+	// an answer starts short again.
+	at = at.Add(3 * idle)
+	if !greets(at) || greets(at.Add(timers.coverGreetingRetry()-1)) || !greets(at.Add(timers.coverGreetingRetry())) {
+		t.Fatal("greeting after a pause")
 	}
 	// A packet from the other side keeps the flow open too.
-	c.incoming(addr(1), shortHeader(1, plain), now.Add(3*idle-1))
-	if greeting, _ = c.outgoing(addr(1), plain, now.Add(4*idle-2)); greeting != nil {
-		t.Fatal("greeting after a received packet")
+	c.incoming(addr(1), shortHeader(1, plain), at.Add(idle))
+	if greets(at.Add(2*idle - 1)) {
+		t.Fatal("greeting on a flow kept open")
 	}
 
 	// A plain packet is dropped. Neither its sender nor an address that
@@ -162,9 +187,44 @@ func TestCoverFlows(t *testing.T) {
 		t.Fatal("answered a crossing greeting")
 	}
 
+	// Senders are not authenticated. Their flows fill a small table of
+	// their own and leave the flows this side opened alone.
+	before := len(c.flows)
+	for port := range 4 * timers.coverStrangers() {
+		c.incoming(addr(uint16(10_000+port)), shortHeader(1, plain), now)
+	}
+	if len(c.flows) != before || c.flows[addr(1)] == nil {
+		t.Fatal("senders changed the flows of this side")
+	}
+	if len(c.strangers) != timers.coverStrangers() || len(c.strangerOrder) != len(c.strangers) {
+		t.Fatalf("strangers=%d order=%d", len(c.strangers), len(c.strangerOrder))
+	}
+	// A sender that this side then sends to becomes one of its flows.
+	last := addr(uint16(10_000 + 4*timers.coverStrangers() - 1))
+	c.outgoing(last, plain, now)
+	if c.flows[last] == nil || c.strangers[last] != nil {
+		t.Fatal("a flow this side sends on stayed with the strangers")
+	}
+
+	// Replies have a budget of their own: greetings from outside do not use
+	// up the one for this side's greetings, and they are bounded too.
+	later := now.Add(time.Hour)
+	replied := 0
+	for port := range 2 * timers.coverGreetingsPerSecond() {
+		if _, reply = c.incoming(addr(uint16(20_000+port)), request, later); reply != nil {
+			replied++
+		}
+	}
+	if replied != timers.coverGreetingsPerSecond() {
+		t.Fatalf("replies=%d", replied)
+	}
+	if greeting, _ = c.outgoing(addr(30_000), plain, later); greeting == nil {
+		t.Fatal("replies used up the greetings")
+	}
+
 	// The table and the greeting rate are bounded.
 	sent := 0
-	later := now.Add(2 * time.Hour)
+	later = now.Add(2 * time.Hour)
 	for port := range 2 * timers.coverFlows() {
 		if greeting, _ = c.outgoing(addr(uint16(port)), plain, later); greeting != nil {
 			sent++
@@ -172,6 +232,11 @@ func TestCoverFlows(t *testing.T) {
 	}
 	if len(c.flows) != timers.coverFlows() || len(c.order) != len(c.flows) || sent != timers.coverGreetingsPerSecond() {
 		t.Fatalf("flows=%d order=%d greetings=%d", len(c.flows), len(c.order), sent)
+	}
+	// A flow that the budget refused a greeting gets it with a later packet.
+	refused := addr(uint16(2*timers.coverFlows() - 1))
+	if greeting, _ = c.outgoing(refused, plain, later.Add(time.Second)); greeting == nil {
+		t.Fatal("no greeting once the budget allows one")
 	}
 }
 

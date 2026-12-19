@@ -1838,9 +1838,12 @@ async fn dpi_flow_budget_udp_penalty_and_ip_ban_self_test() -> Result<()> {
         bail!("5-packet UDP budget delivered {pkts1} and {pkts2} (expected 5 each)");
     }
 
-    // 3. UDP penalty blocks TCP to the same IP for 2 s, then recovers after silence.
+    // 3. UDP penalty blocks TCP to the same IP, then recovers after silence.
+    // The TCP attempt starts about 1 s after the datagram and gives up 2 s
+    // later, with a second SYN in between. The penalty must outlast all of
+    // that with room to spare, and be over after the wait that follows.
     dpi.set_policy(
-        DpiPolicy::for_subnet(net.0, net.1).with_udp_penalty(Duration::from_secs(2), true),
+        DpiPolicy::for_subnet(net.0, net.1).with_udp_penalty(Duration::from_secs(5), true),
     );
     let _ = udp_send_sequence(&remote_srv, &client, 4442, vec![b"trigger".to_vec()])?;
     if tcp_echo_chunks(

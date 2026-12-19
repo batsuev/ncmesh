@@ -30,19 +30,23 @@ class MemoryStorage {
 
 const options = { timeout: 60_000 };
 
-/** A page-side peer that reaches the relay over UDP. */
-async function openPeer(t, relay, { storage = new MemoryStorage(), channels = [] } = {}) {
+/** A page-side peer that reaches one or more relays over UDP. */
+async function openPeer(t, relay, { storage = new MemoryStorage(), channels = [], name } = {}) {
+  const relays = (Array.isArray(relay) ? relay : [relay]).map((r) => r.udp);
   const connect = async (url) => {
     const [address, port] = url.slice('webrtc://'.length).split(':');
     const socket = createSocket('udp4');
     socket.connect(Number(port), address);
     await once(socket, 'connect');
     const channel = {
+      url,
       ondatagram: null,
       onclose: null,
       closed: false,
+      blackholed: false,
       send(datagram) {
         if (this.closed) return false;
+        if (this.blackholed) return true;
         // The datagram is a view of WebAssembly memory.
         socket.send(Buffer.from(datagram));
         return true;
@@ -54,20 +58,23 @@ async function openPeer(t, relay, { storage = new MemoryStorage(), channels = []
         this.onclose?.();
       },
     };
-    socket.on('message', (d) => channel.ondatagram?.(new Uint8Array(d)));
+    socket.on('message', (d) => {
+      if (!channel.blackholed) channel.ondatagram?.(new Uint8Array(d));
+    });
     socket.on('error', () => {});
     channels.push(channel);
     return channel;
   };
   const host = new Host(storage, { connect });
-  const peer = new MeshPeer(await Peer.open(host, [relay.udp], undefined), host);
+  const peer = new MeshPeer(await Peer.open(host, relays, name), host);
   t.after(() => peer.close());
   return peer;
 }
 
 async function openNative(t, relay) {
+  const relays = (Array.isArray(relay) ? relay : [relay]).map((r) => r.udp);
   const native = await MeshClient.start({
-    stateDir: tempDir(t), listen: '127.0.0.1:0', relays: [relay.udp],
+    stateDir: tempDir(t), listen: '127.0.0.1:0', relays,
   });
   t.after(() => native.close());
   await native.startEchoListener(ECHO);
@@ -197,12 +204,16 @@ test('a lost relay connection is replaced under an open stream', options, async 
 /** Run `step` on a clock that jumps to the next timer once all is quiet. */
 async function withVirtualTime(t, step) {
   const { setTimeout, clearTimeout } = globalThis;
-  const restore = () => Object.assign(globalThis, { setTimeout, clearTimeout });
-  t.after(restore);
   let now = performance.now();
-  t.mock.method(performance, 'now', () => now);
-  const date = Date.now();
-  t.mock.method(Date, 'now', () => date);
+  let date = Date.now();
+  const monoMock = t.mock.method(performance, 'now', () => now);
+  const wallMock = t.mock.method(Date, 'now', () => date);
+  const restore = () => {
+    Object.assign(globalThis, { setTimeout, clearTimeout });
+    wallMock.mock.restore();
+    monoMock.mock.restore();
+  };
+  t.after(restore);
   const timers = new Map();
   let last = 0;
   globalThis.setTimeout = (callback, ms) => {
@@ -210,8 +221,12 @@ async function withVirtualTime(t, step) {
     return last;
   };
   globalThis.clearTimeout = (id) => timers.delete(id);
+  const clock = {
+    now: () => now,
+    shiftWall: (deltaMs) => { date += deltaMs; },
+  };
   let running = true;
-  const result = step(() => now).finally(() => { running = false; });
+  const result = step(() => now, clock).finally(() => { running = false; });
   while (running) {
     await new Promise(setImmediate);
     const [next] = [...timers].sort(([a, x], [b, y]) => x.at - y.at || a - b);
@@ -330,6 +345,434 @@ test('damaged or failing storage never yields a new identity', options, async (t
   const full = new MemoryStorage();
   full.put = async () => { throw new Error('quota exceeded'); };
   await assert.rejects(open(full), /quota exceeded/);
+});
+
+test('a silent relay blackhole is detected and replaced under an open stream', options, async (t) => {
+  const relay = await startRelay(t);
+  const { address } = await openNative(t, relay);
+  const channels = [];
+  const peer = await openPeer(t, relay, { channels });
+  const lost = [];
+  peer.ondisconnect = (id) => lost.push(id);
+  const id = await peer.connect(address);
+  const stream = await peer.openStream(id, ECHO);
+  const writer = stream.writable.getWriter();
+  writer.write(pattern(1000));
+  // Drop packets silently without firing onclose; TcpHealth probes must detect and replace it.
+  channels[0].blackholed = true;
+  writer.write(pattern(1000));
+  const [received] = await Promise.all([readAll(stream.readable), writer.close()]);
+  assert.equal(received.length, 2000);
+  assert.equal(channels[0].closed, true);
+  assert.ok(channels.length >= 2);
+  assert.deepEqual(lost, []);
+});
+
+test('killing the active relay fails over to a second relay mid-stream', options, async (t) => {
+  const relayA = await startRelay(t);
+  const relayB = await startRelay(t);
+  const { address } = await openNative(t, [relayA, relayB]);
+  const peer = await openPeer(t, [relayA, relayB]);
+  const lost = [];
+  peer.ondisconnect = (id) => lost.push(id);
+  const id = await peer.connect(address);
+
+  const [before] = await peer.peers();
+  const activeIsA = before.relay === `webrtc://${relayA.udp}`;
+  const active = activeIsA ? relayA : relayB;
+  const standby = activeIsA ? relayB : relayA;
+
+  const stream = await peer.openStream(id, ECHO);
+  const writer = stream.writable.getWriter();
+  const part1 = pattern(4000);
+  const part2 = pattern(4000);
+  writer.write(part1);
+  active.process.kill('SIGTERM');
+  writer.write(part2);
+  const [received] = await Promise.all([readAll(stream.readable), writer.close()]);
+  assert.ok(Buffer.concat([part1, part2]).equals(received), 'stream data corrupted across failover');
+  assert.deepEqual(lost, []);
+
+  const [after] = await peer.peers();
+  assert.equal(after.connected, true);
+  assert.equal(after.relay, `webrtc://${standby.udp}`);
+});
+
+test('a page reaches a native peer across two federated relays', options, async (t) => {
+  const entry = await startRelay(t);
+  const exit = await startRelay(t, ['--peer-relay', entry.udp]);
+  const { native, address } = await openNative(t, exit);
+  const peer = await openPeer(t, entry);
+  const id = await peer.connect(address);
+  assert.equal(id, native.nodeId);
+  await echo(peer, id, pattern(64_000));
+
+  const [status] = await peer.peers();
+  assert.equal(status.connected, true);
+  assert.equal(status.relay, `webrtc://${entry.udp}`);
+  assert.equal(status.relayHops.length, 2);
+});
+
+test('inbound datagram flood and invalid frame sizes do not disrupt a session', options, async (t) => {
+  const relay = await startRelay(t);
+  const { address } = await openNative(t, relay);
+  const channels = [];
+  const peer = await openPeer(t, relay, { channels });
+  const id = await peer.connect(address);
+
+  // Synchronously overflow inbound_capacity (256) and inject empty / oversized frames.
+  channels[0].ondatagram(new Uint8Array(0));
+  channels[0].ondatagram(new Uint8Array(1201));
+  for (let i = 0; i < 400; i++) {
+    channels[0].ondatagram(new Uint8Array([0xff, i & 0xff, 1, 2, 3, 4]));
+  }
+  await echo(peer, id, pattern(8192));
+});
+
+test('lookup timeout, address cap, and unspecified or duplicate IPs are handled', options, async (t) => {
+  const opened = await withVirtualTime(t, async (now) => {
+    const start = now();
+    const urls = [];
+    let attempt = 0;
+    let finish;
+    const done = new Promise((resolve) => { finish = resolve; });
+    const lookup = async () => {
+      attempt++;
+      if (attempt === 1) {
+        // Hang forever on first lookup so Lookup::timeout() (5 s) must fire.
+        return new Promise(() => {});
+      }
+      if (attempt === 2) {
+        return [
+          '0.0.0.0', '::', '192.0.2.1', '192.0.2.1',
+          '192.0.2.2', '192.0.2.3', '192.0.2.4', '192.0.2.5',
+          '192.0.2.6', '192.0.2.7', '192.0.2.8', '192.0.2.9', '192.0.2.10',
+        ];
+      }
+      finish();
+      return ['192.0.2.1'];
+    };
+    const connect = async (url) => {
+      urls.push([url, Math.round((now() - start) / 1000)]);
+      return { ondatagram: null, onclose: null, send: () => true, close() {} };
+    };
+    const host = new Host(new MemoryStorage(), { connect, lookup });
+    const peer = new MeshPeer(await Peer.open(host, ['relay.test:47621'], undefined), host);
+    await done;
+    await peer.close();
+    return urls;
+  });
+  const uniqueUrls = new Set(opened.map(([u]) => u));
+  // Attempt 1 timed out at 5 s + retry 5 s => answers arrive at 10 s.
+  assert.ok(opened.length > 0 && opened[0][1] >= 9 && opened[0][1] <= 11, `first open at ${opened[0]?.[1]} s`);
+  assert.ok(!uniqueUrls.has('webrtc://0.0.0.0:47621'));
+  assert.ok(!uniqueUrls.has('webrtc://[::]:47621'));
+  // Lookup::max_addresses() caps answers per name at 8 (before dedup of 192.0.2.1 => <= 8).
+  assert.ok(uniqueUrls.size >= 5 && uniqueUrls.size <= 8, `expected <= 8 unique URLs, got ${uniqueUrls.size}`);
+});
+
+test('browser clock stays monotonic on backward wall-clock jumps and advances across sleep', options, async (t) => {
+  // 1. Backward Date.now() jump must not freeze reconnect backoff.
+  const waits = await withVirtualTime(t, async (now, clock) => {
+    const times = [];
+    let enough;
+    const done = new Promise((resolve) => { enough = resolve; });
+    const connect = async () => {
+      times.push(now());
+      if (times.length === 2) clock.shiftWall(-60_000);
+      if (times.length === 5) enough();
+      const channel = { ondatagram: null, onclose: null, send: () => true, close() {} };
+      setImmediate(() => channel.onclose?.());
+      return channel;
+    };
+    const host = new Host(new MemoryStorage(), { connect });
+    const peer = new MeshPeer(await Peer.open(host, ['192.0.2.1:1'], undefined), host);
+    await done;
+    await peer.close();
+    return times.slice(1, 5).map((at, i) => at - times[i]);
+  });
+  for (const [i, expected] of [250, 500, 1000, 2000].entries()) {
+    assert.ok(waits[i] >= expected && waits[i] < expected + 50, `wait ${i} was ${waits[i]} ms`);
+  }
+
+  // 2. Forward Date.now() jump while performance.now() paused (OS/tab sleep)
+  // triggers read_timeout on the very next health tick (~750 ms mono, well below
+  // the 1500+ ms needed for missed health probes or 5 s monotonic read_timeout).
+  const sleepResult = await withVirtualTime(t, async (now, clock) => {
+    let opens = 0;
+    let jumped = false;
+    let jumpedAtMono = null;
+    let closedAtMono = null;
+    let enough;
+    const done = new Promise((resolve) => { enough = resolve; });
+    const connect = async () => {
+      opens++;
+      if (opens === 2) enough();
+      return {
+        ondatagram: null,
+        onclose: null,
+        send() {
+          if (opens === 1 && !jumped) {
+            jumped = true;
+            jumpedAtMono = now();
+            clock.shiftWall(30_000);
+          }
+          return true;
+        },
+        close() {
+          if (closedAtMono === null) closedAtMono = now();
+        },
+      };
+    };
+    const host = new Host(new MemoryStorage(), { connect });
+    const peer = new MeshPeer(await Peer.open(host, ['192.0.2.1:1'], undefined), host);
+    await done;
+    await peer.close();
+    return { opens, closedAfterMono: closedAtMono - jumpedAtMono };
+  });
+  assert.equal(sleepResult.opens, 2);
+  assert.ok(
+    sleepResult.closedAfterMono <= 850,
+    `expected wall-clock sleep jump to close on first 750 ms tick, took ${sleepResult.closedAfterMono} ms mono`,
+  );
+});
+
+test('storage validates every peer record and ignores unrelated app keys', options, async (t) => {
+  const relay = await startRelay(t);
+  const { address } = await openNative(t, relay);
+  const base = new MemoryStorage();
+  const first = await openPeer(t, relay, { storage: base });
+  await first.connect(address);
+  await first.close();
+
+  const cloneWith = (mutate) => {
+    const copy = new MemoryStorage();
+    for (const [k, v] of base.records) copy.records.set(k, new Uint8Array(v));
+    mutate(copy.records);
+    return copy;
+  };
+
+  // Unrelated application keys in the same storage are ignored.
+  const withAppKeys = cloneWith((r) => {
+    r.set('app_theme', new Uint8Array([1, 2, 3]));
+    r.set('other/settings', new Uint8Array([4, 5]));
+  });
+  const reopened = await openPeer(t, relay, { storage: withAppKeys });
+  assert.equal(reopened.id, first.id);
+  await reopened.close();
+
+  const contactKey = [...base.records.keys()].find((k) => k.endsWith('.contact'));
+  assert.ok(contactKey);
+  const hexId = contactKey.slice('peers/'.length, -'.contact'.length);
+  const wrongHex = (hexId.startsWith('00') ? 'ff' : '00') + hexId.slice(2);
+
+  const cases = [
+    ['truncated contact', (r) => r.set(contactKey, new Uint8Array(10))],
+    ['contact node_id mismatch', (r) => r.set(`peers/${wrongHex}.contact`, r.get(contactKey))],
+    ['short seq', (r) => r.set(`peers/${hexId}.seq`, new Uint8Array(7))],
+    ['long floor', (r) => r.set(`peers/${hexId}.floor`, new Uint8Array(9))],
+    ['invalid UTF-8 name', (r) => r.set(`peers/${hexId}.name`, new Uint8Array([0xff, 0xfe]))],
+    ['bad hex id', (r) => r.set('peers/not-valid-hex.contact', new Uint8Array(32))],
+    ['non-Uint8Array value', (r) => r.set(contactKey, 'not-bytes')],
+  ];
+  for (const [label, mutate] of cases) {
+    await assert.rejects(
+      openPeer(t, relay, { storage: cloneWith(mutate) }),
+      /invalid stored record/,
+      label,
+    );
+  }
+});
+
+test('storage write failure aborts handshake and stale counter snapshots are rejected', options, async (t) => {
+  const relay = await startRelay(t);
+  const { address } = await openNative(t, relay);
+
+  // 1. Mid-session put() failure on seq/floor counter write aborts connect
+  // regardless of which side initiates the handshake.
+  const failing = new MemoryStorage();
+  const realPut = failing.put.bind(failing);
+  failing.put = async (name, bytes) => {
+    if (/\.(seq|floor)$/.test(name)) throw new Error('disk full');
+    return realPut(name, bytes);
+  };
+  const blocked = await openPeer(t, relay, { storage: failing });
+  await assert.rejects(blocked.connect(address, { timeoutMs: 2500 }));
+  await blocked.close();
+
+  // 2. Restoring a rolled-back initiator storage snapshot is rejected by the
+  // responder's persisted replay floor.
+  const storageA = new MemoryStorage();
+  const storageB = new MemoryStorage();
+  const peerA = await openPeer(t, relay, { storage: storageA });
+  const peerB = await openPeer(t, relay, { storage: storageB });
+  assert.equal(await peerA.connect(await peerB.privateAddress()), peerB.id);
+
+  // Determine which side initiated (holds a .seq record) vs responded (holds .floor).
+  const aInitiated = [...storageA.records.keys()].some((k) => k.endsWith('.seq'));
+  const initLive = aInitiated ? storageA : storageB;
+  const respPeer = aInitiated ? peerB : peerA;
+  const initPeer1 = aInitiated ? peerA : peerB;
+  await initPeer1.close();
+
+  const stale = new MemoryStorage();
+  for (const [k, v] of initLive.records) stale.records.set(k, new Uint8Array(v));
+
+  // Reconnect once with live storage so the responder raises its replay floor.
+  const initPeer2 = await openPeer(t, relay, { storage: initLive });
+  assert.equal(await initPeer2.connect(`ncmesh://${respPeer.id}`), respPeer.id);
+  await initPeer2.close();
+
+  // Reopen the initiator from the rolled-back snapshot: the responder must reject it.
+  const initPeer3 = await openPeer(t, relay, { storage: stale });
+  await assert.rejects(initPeer3.connect(`ncmesh://${respPeer.id}`, { timeoutMs: 3000 }));
+});
+
+test('streams support concurrency, half-close, BYOB reads, BufferSource views, and abort', options, async (t) => {
+  const relay = await startRelay(t);
+  const { address } = await openNative(t, relay);
+  const peer = await openPeer(t, relay);
+  const id = await peer.connect(address);
+
+  // 8 concurrent streams on the same echo port with distinct payloads.
+  await Promise.all(Array.from({ length: 8 }, async (_, i) => {
+    const data = pattern(12_000 + i * 777);
+    await echo(peer, id, data);
+  }));
+
+  // Half-close + ReadableStream BYOB reader with small buffers.
+  const byobStream = await peer.openStream(id, ECHO);
+  const payload = pattern(32_000);
+  const byobWriter = byobStream.writable.getWriter();
+  byobWriter.write(payload);
+  const writeDone = byobWriter.close();
+  const byobReader = byobStream.readable.getReader({ mode: 'byob' });
+  const got = [];
+  for (;;) {
+    const { value, done } = await byobReader.read(new Uint8Array(1024));
+    if (done) break;
+    got.push(new Uint8Array(value));
+  }
+  await writeDone;
+  assert.ok(Buffer.from(payload).equals(Buffer.concat(got)), 'BYOB read changed bytes');
+
+  // BufferSource view types: non-zero byteOffset subarray, ArrayBuffer, DataView, Int16Array, empty.
+  const viewsStream = await peer.openStream(id, ECHO);
+  const backing = Uint8Array.from([99, 1, 2, 3, 4, 5, 6, 7, 8, 99]);
+  const sub = backing.subarray(1, 5); // [1, 2, 3, 4]
+  const rawBuf = Uint8Array.from([5, 6]).buffer;
+  const view = new DataView(backing.buffer, 7, 2); // [7, 8]
+  const i16 = new Int16Array([0x0a09]);
+  const expected = Buffer.concat([
+    Buffer.from(sub), Buffer.from(rawBuf), Buffer.from([7, 8]),
+    Buffer.from(i16.buffer, i16.byteOffset, i16.byteLength),
+  ]);
+  const vw = viewsStream.writable.getWriter();
+  vw.write(new Uint8Array(0));
+  vw.write(sub);
+  vw.write(rawBuf);
+  vw.write(view);
+  vw.write(i16);
+  const [viewsGot] = await Promise.all([readAll(viewsStream.readable), vw.close()]);
+  assert.ok(expected.equals(viewsGot), 'BufferSource views changed bytes');
+
+  // writer.abort() closes the stream cleanly and rejects pending reads.
+  const abortStream = await peer.openStream(id, ECHO);
+  const readPromise = assert.rejects(readAll(abortStream.readable), /closed/);
+  await abortStream.writable.getWriter().abort(new Error('stop'));
+  await readPromise;
+});
+
+test('peer API validates inputs, isolates handler errors, and handles disconnect, timeouts, and close races', options, async (t) => {
+  const relay = await startRelay(t);
+  const [a, b] = [
+    await openPeer(t, relay, { name: 'browser-alpha' }),
+    await openPeer(t, relay, { name: 'browser-beta' }),
+  ];
+
+  // Peer name appears in privateAddress().
+  const bAddr = await b.privateAddress();
+  assert.match(bAddr, /browser-beta/);
+
+  // Invalid port validation.
+  for (const badPort of [0, -1, 65536, 1.5, Number.NaN]) {
+    await assert.rejects(() => a.listen(badPort), RangeError);
+    await assert.rejects(() => a.openStream(b.id, badPort), RangeError);
+  }
+
+  // Duplicate listen rejects; async iterator exits cleanly on listener.close().
+  const listener = await b.listen(77);
+  await assert.rejects(b.listen(77));
+  const iterDone = (async () => {
+    const items = [];
+    for await (const s of listener) items.push(s);
+    return items;
+  })();
+  listener.close();
+  assert.deepEqual(await iterDone, []);
+
+  // Connect timeout to unreachable peer ID rejects without breaking the peer.
+  const unreachable = `ncmesh://${Buffer.alloc(48, 0xaa).toString('base64url')}`;
+  await assert.rejects(a.connect(unreachable, { timeoutMs: 400 }));
+
+  // Handler error isolation: throwing inside onmessage must not kill #dispatch().
+  const reported = [];
+  const prevReportError = globalThis.reportError;
+  globalThis.reportError = (err) => reported.push(err);
+  t.after(() => {
+    if (prevReportError === undefined) delete globalThis.reportError;
+    else globalThis.reportError = prevReportError;
+  });
+  const messages = [];
+  let secondArrived;
+  const bothDone = new Promise((resolve) => { secondArrived = resolve; });
+  b.onmessage = (_from, data) => {
+    messages.push(data.length);
+    if (messages.length === 1) throw new Error('boom in handler');
+    secondArrived();
+  };
+
+  assert.equal(await a.connect(bAddr), b.id);
+  // 0-byte message rejected; 1-byte succeeds.
+  await assert.rejects(a.send(b.id, new Uint8Array(0)));
+  await a.send(b.id, new Uint8Array([42]));
+  await a.send(b.id, new Uint8Array([1, 2, 3]));
+  await bothDone;
+  assert.deepEqual(messages, [1, 3]);
+  assert.equal(reported.length, 1);
+  assert.match(reported[0].message, /boom in handler/);
+
+  // openStream to unlistened port rejects cleanly.
+  await assert.rejects(a.openStream(b.id, 9999, { timeoutMs: 3000 }));
+
+  // Explicit disconnect notifies remote and allows clean reconnect by ID.
+  const disconnected = new Promise((resolve) => { b.ondisconnect = resolve; });
+  await a.disconnect(b.id);
+  assert.equal(await disconnected, a.id);
+  assert.equal(await a.connect(`ncmesh://${b.id}`), b.id);
+
+  // Double close() is idempotent and returns the same promise.
+  const c1 = a.close();
+  const c2 = a.close();
+  assert.equal(c1, c2);
+  await c1;
+
+  // Closing a peer while openRelay() is still pending closes the late-resolving channel.
+  let resolveLate;
+  let lateClosed = false;
+  const lateHost = new Host(new MemoryStorage(), {
+    connect: () => new Promise((resolve) => { resolveLate = resolve; }),
+  });
+  const pendingPeer = new MeshPeer(await Peer.open(lateHost, ['192.0.2.1:1'], undefined), lateHost);
+  const closeDone = pendingPeer.close();
+  resolveLate({
+    ondatagram: null,
+    onclose: null,
+    send: () => true,
+    close() { lateClosed = true; },
+  });
+  await closeDone;
+  assert.equal(lateClosed, true);
 });
 
 const PAGE = `<!doctype html><meta charset="utf-8"><script type="module">

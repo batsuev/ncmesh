@@ -1,30 +1,117 @@
 // Two tabs' worth of relay clients in a real browser, against a real relay.
 // See testing.mjs for the environment variables.
 import assert from 'node:assert/strict';
+import { createSocket } from 'node:dgram';
+import { once } from 'node:events';
 import test from 'node:test';
 
 import { runPage, skip, startRelay } from './testing.mjs';
-import { parseRelayUrl, relayAnswer } from './webrtc-relay.mjs';
+import {
+  connectRelay,
+  MAX_DATAGRAM,
+  parseRelayUrl,
+  relayAnswer,
+  RelayChannel,
+} from './webrtc-relay.mjs';
 
 test('relay URLs carry an address', () => {
   const v4 = parseRelayUrl('webrtc://192.0.2.1:47621');
   assert.deepEqual([v4.ip, v4.family, v4.port], ['192.0.2.1', 4, 47621]);
-  assert.equal(parseRelayUrl('webrtc://[2001:db8::1]:443').family, 6);
-  assert.equal(parseRelayUrl('webrtc://192.0.2.1').port, 47621);
+  const v6 = parseRelayUrl('webrtc://[2001:db8::1]:443');
+  assert.deepEqual([v6.ip, v6.family, v6.port], ['2001:db8::1', 6, 443]);
+  assert.equal(parseRelayUrl('WEBRTC://192.0.2.1').port, 47621);
   assert.equal(parseRelayUrl('webrtc://[2001:db8::1]').port, 47621);
   for (const bad of [
     'webrtc://192.0.2.1:',
     'webrtc://192.0.2.1:0',
     'webrtc://192.0.2.1:65536',
+    'webrtc://192.0.2.1:-1',
     'webrtc://192.0.2.1:1/path',
     'webrtc://192.0.2.1:1\r\na=x',
+    'webrtc://192.0.2.1:1\na=x',
+    'webrtc://2001:db8::1:443',
+    'webrtc://',
     'https://192.0.2.1:1',
   ]) {
     assert.throws(() => parseRelayUrl(bad), TypeError);
   }
   const sdp = relayAnswer(v4, 'secret', 'data');
   assert.match(sdp, /^a=mid:data\r$/m);
+  assert.match(sdp, /^c=IN IP4 192\.0\.2\.1\r$/m);
   assert.match(sdp, /^a=candidate:1 1 udp 2130706431 192\.0\.2\.1 47621 typ host\r$/m);
+  const sdp6 = relayAnswer(v6, 'secret6');
+  assert.match(sdp6, /^a=mid:0\r$/m);
+  assert.match(sdp6, /^c=IN IP6 2001:db8::1\r$/m);
+  assert.match(sdp6, /^a=candidate:1 1 udp 2130706431 2001:db8::1 443 typ host\r$/m);
+});
+
+test('RelayChannel enforces bounds, backpressure, binary filtering, and idempotent close', () => {
+  const sent = [];
+  let pcClosed = 0;
+  const fakePc = {
+    connectionState: 'connected',
+    onconnectionstatechange: null,
+    close() { pcClosed++; },
+  };
+  const fakeDc = {
+    readyState: 'open',
+    bufferedAmount: 0,
+    onmessage: null,
+    onclose: null,
+    send(d) { sent.push(d); },
+  };
+  const ch = new RelayChannel(fakePc, fakeDc);
+  const received = [];
+  let closes = 0;
+  ch.ondatagram = (d) => received.push(d);
+  ch.onclose = () => { closes++; };
+
+  // Bounds: 5..=1200 accepted, <5 and >1200 throw RangeError.
+  assert.throws(() => ch.send(new Uint8Array(0)), RangeError);
+  assert.throws(() => ch.send(new Uint8Array(4)), RangeError);
+  assert.throws(() => ch.send(new Uint8Array(MAX_DATAGRAM + 1)), RangeError);
+  assert.equal(ch.send(new Uint8Array(5)), true);
+  assert.equal(ch.send(new Uint8Array(MAX_DATAGRAM)), true);
+  assert.equal(sent.length, 2);
+
+  // Backpressure: exact 64 KiB allowed, above 64 KiB dropped silently (returns false).
+  fakeDc.bufferedAmount = 64 * 1024;
+  assert.equal(ch.send(new Uint8Array(5)), true);
+  fakeDc.bufferedAmount = 64 * 1024 + 1;
+  assert.equal(ch.send(new Uint8Array(5)), false);
+  fakeDc.bufferedAmount = 0;
+
+  // Non-open channel drops silently.
+  fakeDc.readyState = 'closing';
+  assert.equal(ch.send(new Uint8Array(5)), false);
+  fakeDc.readyState = 'open';
+
+  // Only ArrayBuffer messages are forwarded as Uint8Array.
+  fakeDc.onmessage({ data: 'ignore-text' });
+  fakeDc.onmessage({ data: Uint8Array.from([1, 2, 3, 4, 5]).buffer });
+  assert.equal(received.length, 1);
+  assert.deepEqual([...received[0]], [1, 2, 3, 4, 5]);
+
+  // Connection state failure closes once; subsequent close() / dc.onclose are no-ops.
+  fakePc.connectionState = 'failed';
+  fakePc.onconnectionstatechange();
+  ch.close();
+  fakeDc.onclose();
+  assert.equal(ch.closed, true);
+  assert.equal(pcClosed, 1);
+  assert.equal(closes, 1);
+  assert.equal(ch.send(new Uint8Array(5)), false);
+});
+
+test('connectRelay rejects invalid URLs and pre-aborted signals before opening a connection', async () => {
+  await assert.rejects(connectRelay('https://192.0.2.1:1'), TypeError);
+  const controller = new AbortController();
+  const reason = new Error('cancelled before connect');
+  controller.abort(reason);
+  await assert.rejects(
+    connectRelay('webrtc://192.0.2.1:47621', { signal: controller.signal }),
+    (err) => err === reason,
+  );
 });
 
 // Minimal protobuf writer and reader for the relay messages used below.
@@ -117,4 +204,73 @@ test('browser clients exchange datagrams through a relay', { skip, timeout: 90_0
     onAct: () => relay.process.kill('SIGTERM'),
   });
   assert.deepEqual(result, { count: 100 });
+});
+
+const LIFECYCLE_PAGE = `<!doctype html><meta charset="utf-8"><script type="module">
+import { connectRelay } from './webrtc-relay.mjs';
+async function run() {
+  const query = new URLSearchParams(location.search);
+  const silent = query.get('silent');
+  const relay = query.get('relay');
+
+  // 1. Timeout against a silent UDP socket.
+  let timeoutMsg = null;
+  try {
+    await connectRelay(silent, { timeoutMs: 400 });
+  } catch (err) {
+    timeoutMsg = err.message;
+  }
+
+  // 2. Mid-handshake abort against the same silent socket.
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(new Error('mid-handshake-abort')), 100);
+  let abortMsg = null;
+  try {
+    await connectRelay(silent, { timeoutMs: 10_000, signal: ac.signal });
+  } catch (err) {
+    abortMsg = err.message;
+  }
+
+  // 3. Real channel: verify send bounds and idempotent client-side close.
+  const ch = await connectRelay(relay, { timeoutMs: 10_000 });
+  let shortThrew = false;
+  try { ch.send(new Uint8Array(4)); } catch (err) { shortThrew = err instanceof RangeError; }
+  let longThrew = false;
+  try { ch.send(new Uint8Array(1201)); } catch (err) { longThrew = err instanceof RangeError; }
+  let closes = 0;
+  ch.onclose = () => { closes++; };
+  ch.close();
+  ch.close();
+  const sendAfterClose = ch.send(new Uint8Array(10));
+  return { timeoutMsg, abortMsg, shortThrew, longThrew, closes, closed: ch.closed, sendAfterClose };
+}
+run().then((r) => r, (e) => ({ error: String(e?.stack ?? e) }))
+  .then((r) => fetch('/result', { method: 'POST', body: JSON.stringify(r) }));
+</script>`;
+
+test('connectRelay handles timeout, mid-handshake abort, and client close in a browser', { skip, timeout: 90_000 }, async (t) => {
+  const relay = await startRelay(t);
+  // Keep a silent UDP socket on the same host family as the relay so neither
+  // Chrome nor Firefox gets an immediate ICMP error before timeout/abort fires.
+  const host = /^webrtc:\/\/([^:]+):/.exec(relay.webrtc)[1];
+  const blackhole = createSocket('udp4');
+  blackhole.bind(0, host);
+  await once(blackhole, 'listening');
+  t.after(() => blackhole.close());
+  const silent = `webrtc://${host}:${blackhole.address().port}`;
+
+  const result = await runPage(t, {
+    page: LIFECYCLE_PAGE,
+    files: new URL('./', import.meta.url),
+    query: { relay: relay.webrtc, silent },
+  });
+  assert.deepEqual(result, {
+    timeoutMsg: 'timed out connecting to the relay',
+    abortMsg: 'mid-handshake-abort',
+    shortThrew: true,
+    longThrew: true,
+    closes: 1,
+    closed: true,
+    sendAfterClose: false,
+  });
 });

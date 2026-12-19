@@ -10,15 +10,16 @@ use mesh_relay::{
 };
 use ncmesh::{
     CircuitId, NodeId, RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RelayPeers, RelayTrace,
-    RelayTransport, UDP_CAP, random_bytes, relay_bind_request_reports, relay_challenge_check,
-    relay_forward_unwrap, relay_forward_wrap, relay_hello_encode, relay_peers_decode,
+    RelayTransport, UDP_CAP, random_bytes, read_relay_tcp_frame, relay_bind_request_reports,
+    relay_challenge_check, relay_forward_unwrap, relay_forward_wrap, relay_hello_encode,
+    relay_peers_decode, write_relay_tcp_frame,
 };
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::Fingerprint;
-use str0m::ice::IceCreds;
+use str0m::ice::{IceCreds, StunMessage};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -27,6 +28,7 @@ const WAIT: Duration = Duration::from_secs(10);
 
 struct Relay {
     udp: SocketAddr,
+    tcp: Option<SocketAddr>,
     webrtc: SocketAddr,
     stats: Arc<AtomicRelayStats>,
     stop: oneshot::Sender<()>,
@@ -35,9 +37,22 @@ struct Relay {
 
 impl Relay {
     async fn start(config: RelayConfig) -> Self {
+        Self::start_on(
+            vec!["127.0.0.1:0".parse().unwrap()],
+            vec!["127.0.0.1:0".parse().unwrap()],
+            config,
+        )
+        .await
+    }
+
+    async fn start_on(
+        listen_addrs: Vec<SocketAddr>,
+        webrtc_listen_addrs: Vec<SocketAddr>,
+        config: RelayConfig,
+    ) -> Self {
         let server = RelayServer::bind(RelayConfig {
-            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            webrtc_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            listen_addrs,
+            webrtc_listen_addrs,
             slots: 64,
             stats_interval: Duration::ZERO,
             ..config
@@ -47,6 +62,7 @@ impl Relay {
         let (stop, stopped) = oneshot::channel();
         Self {
             udp: server.local_addrs()[0],
+            tcp: server.tcp_local_addrs().first().copied(),
             webrtc: server.webrtc_local_addrs()[0],
             stats: server.stats(),
             stop,
@@ -83,7 +99,16 @@ enum Happened {
 
 impl Client {
     async fn new(relay: SocketAddr) -> Self {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bind = if relay.is_ipv6() {
+            "[::1]:0"
+        } else {
+            "127.0.0.1:0"
+        };
+        let socket = UdpSocket::bind(bind).await.unwrap();
+        Self::from_socket(socket, relay)
+    }
+
+    fn from_socket(socket: UdpSocket, relay: SocketAddr) -> Self {
         let mut rtc = RtcConfig::new().clear_codecs().build(Instant::now());
         let local = Candidate::host(socket.local_addr().unwrap(), "udp").unwrap();
         rtc.add_local_candidate(local).unwrap();
@@ -114,6 +139,47 @@ impl Client {
             relay,
             rtc,
             channel,
+        }
+    }
+
+    async fn open_with_socket(socket: UdpSocket, relay: SocketAddr) -> Self {
+        let mut client = Self::from_socket(socket, relay);
+        assert!(matches!(client.next().await, Happened::Open));
+        client
+    }
+
+    async fn close_gracefully(&mut self) {
+        let _ = self.rtc.close();
+        for _ in 0..32 {
+            match self.rtc.poll_output() {
+                Ok(Output::Transmit(packet)) => {
+                    let _ = self.socket.send_to(&packet.contents, self.relay).await;
+                }
+                Ok(Output::Event(_)) => {}
+                Ok(Output::Timeout(_)) | Err(_) => break,
+            }
+        }
+    }
+
+    async fn flush(&mut self) {
+        for _ in 0..64 {
+            match self.rtc.poll_output() {
+                Ok(Output::Transmit(packet)) => {
+                    let _ = self.socket.send_to(&packet.contents, self.relay).await;
+                }
+                Ok(Output::Event(_)) => {}
+                Ok(Output::Timeout(_)) | Err(_) => break,
+            }
+        }
+    }
+
+    fn next_transmit(&mut self) -> Vec<u8> {
+        loop {
+            match self.rtc.poll_output().unwrap() {
+                Output::Transmit(packet) => return packet.contents.to_vec(),
+                Output::Timeout(at) => self.rtc.handle_input(Input::Timeout(at)).unwrap(),
+                Output::Event(_) => {}
+            }
         }
     }
 
@@ -473,4 +539,622 @@ async fn unauthenticated_packets_get_no_reply() {
     let mut buf = [0u8; 64];
     assert!(socket.try_recv_from(&mut buf).is_err());
     assert_eq!(relay.stop().await.rejected, 4);
+}
+
+fn build_stun_packet(msg_type: u16, username: &str, key: &[u8], corrupt_hmac: bool) -> Vec<u8> {
+    let mut attrs = Vec::new();
+    attrs.extend_from_slice(&0x0006u16.to_be_bytes()); // USERNAME
+    attrs.extend_from_slice(&(username.len() as u16).to_be_bytes());
+    attrs.extend_from_slice(username.as_bytes());
+    while attrs.len() % 4 != 0 {
+        attrs.push(0);
+    }
+    if msg_type == 0x0001 {
+        attrs.extend_from_slice(&0x0024u16.to_be_bytes()); // PRIORITY
+        attrs.extend_from_slice(&4u16.to_be_bytes());
+        attrs.extend_from_slice(&1_853_824_767u32.to_be_bytes());
+        attrs.extend_from_slice(&0x802au16.to_be_bytes()); // ICE-CONTROLLING
+        attrs.extend_from_slice(&8u16.to_be_bytes());
+        attrs.extend_from_slice(&1u64.to_be_bytes());
+    } else if msg_type == 0x0101 {
+        attrs.extend_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
+        attrs.extend_from_slice(&8u16.to_be_bytes());
+        attrs.extend_from_slice(&[0x00, 0x01]); // IPv4
+        attrs.extend_from_slice(&(12345u16 ^ 0x2112).to_be_bytes());
+        attrs.extend_from_slice(&(u32::from_be_bytes([127, 0, 0, 1]) ^ 0x2112_a442).to_be_bytes());
+    }
+
+    let len_with_mi = (attrs.len() + 24) as u16;
+    let mut pkt = Vec::with_capacity(20 + len_with_mi as usize);
+    pkt.extend_from_slice(&msg_type.to_be_bytes());
+    pkt.extend_from_slice(&len_with_mi.to_be_bytes());
+    pkt.extend_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+    let mut tx_id = [0u8; 12];
+    random_bytes(&mut tx_id).unwrap();
+    pkt.extend_from_slice(&tx_id);
+    pkt.extend_from_slice(&attrs);
+
+    let crypto = str0m::crypto::from_feature_flags();
+    let mut hmac = crypto.sha1_hmac_provider.sha1_hmac(key, &[&pkt]);
+    if corrupt_hmac {
+        hmac[0] ^= 0xff;
+    }
+    pkt.extend_from_slice(&0x0008u16.to_be_bytes()); // MESSAGE-INTEGRITY
+    pkt.extend_from_slice(&20u16.to_be_bytes());
+    pkt.extend_from_slice(&hmac);
+
+    StunMessage::parse(&pkt).expect("test helper built unparseable STUN packet");
+    pkt
+}
+
+async fn tcp_receive(stream: &mut TcpStream) -> Vec<u8> {
+    let mut buf = [0u8; UDP_CAP];
+    let len = timeout(WAIT, read_relay_tcp_frame(stream, &mut buf))
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("TCP relay connection closed unexpectedly");
+    buf[..len].to_vec()
+}
+
+async fn tcp_bind(stream: &mut TcpStream, me: &NodeId, peer: &NodeId) -> RelayPeers {
+    let nonce = nonce();
+    let mut hello = [0u8; RELAY_HELLO_SIZE];
+    relay_hello_encode(me, &nonce, &mut hello);
+    write_relay_tcp_frame(stream, &hello).await.unwrap();
+    let challenge = tcp_receive(stream).await;
+    let mut buf = [0u8; RELAY_BIND_REPORT_SIZE];
+    let bind = relay_bind_request_reports(&challenge, me, &nonce, peer, &mut buf).unwrap();
+    write_relay_tcp_frame(stream, bind).await.unwrap();
+    let peers_frame = tcp_receive(stream).await;
+    relay_peers_decode(&peers_frame, &nonce).unwrap()
+}
+
+#[tokio::test]
+async fn handshake_timeout_expires_stalled_handshake_and_frees_address() {
+    let relay = Relay::start(RelayConfig::default()).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = socket.local_addr().unwrap();
+
+    // Send one valid STUN Binding Request, then go silent so the handshake stalls.
+    let ufrag = "a".repeat(32);
+    let check = build_stun_packet(0x0001, &format!("{ufrag}:peer1"), ufrag.as_bytes(), false);
+    socket.send_to(&check, relay.webrtc).await.unwrap();
+    let mut buf = [0u8; 256];
+    let (n, _) = timeout(WAIT, socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n >= 20, "expected STUN Binding Response");
+    assert_eq!(relay.stats.active_webrtc_conns.load(Ordering::Relaxed), 0);
+
+    // While the stalled handshake holds the address, another username from it is rejected.
+    let other_ufrag = "b".repeat(32);
+    let competing = build_stun_packet(
+        0x0001,
+        &format!("{other_ufrag}:peer2"),
+        other_ufrag.as_bytes(),
+        false,
+    );
+    socket.send_to(&competing, relay.webrtc).await.unwrap();
+    let _barrier = Client::open(&relay).await;
+    assert_eq!(relay.stats.rejected.load(Ordering::Relaxed), 1);
+
+    // After the 8 s handshake timeout expires, the same address can open a real channel.
+    tokio::time::sleep(Duration::from_millis(8_400)).await;
+    let mut recovered = Client::open_with_socket(socket, relay.webrtc).await;
+    let peers = recovered.bind(&NodeId([3; 48]), &NodeId::ZERO).await;
+    assert_eq!(peers.self_addr, stalled_addr);
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn unproven_client_stays_within_three_times_amplification_limit() {
+    let relay = Relay::start(RelayConfig::default()).await;
+    let mut client = Client::new(relay.webrtc).await;
+
+    let mut total_sent = 0usize;
+    let mut total_received = 0usize;
+    let mut collected = Vec::new();
+    let mut buf = [0u8; 2048];
+
+    // Send only the initial STUN check, collect reply, then send the first DTLS flight.
+    let stun_req = client.next_transmit();
+    assert!(matches!(stun_req.first(), Some(0..=3)));
+    client
+        .socket
+        .send_to(&stun_req, relay.webrtc)
+        .await
+        .unwrap();
+    total_sent += stun_req.len();
+
+    let (len, source) = timeout(WAIT, client.socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    total_received += len;
+    assert!(total_received <= total_sent * 3);
+    client
+        .rtc
+        .handle_input(Input::Receive(
+            Instant::now(),
+            Receive {
+                proto: Protocol::Udp,
+                source,
+                destination: client.socket.local_addr().unwrap(),
+                contents: buf[..len].try_into().unwrap(),
+            },
+        ))
+        .unwrap();
+
+    // Advance until str0m emits the first DTLS ClientHello packet, send it, then stop sending.
+    let dtls_hello = loop {
+        let pkt = client.next_transmit();
+        if matches!(pkt.first(), Some(20..=63)) {
+            break pkt;
+        }
+        client.socket.send_to(&pkt, relay.webrtc).await.unwrap();
+        total_sent += pkt.len();
+    };
+    client
+        .socket
+        .send_to(&dtls_hello, relay.webrtc)
+        .await
+        .unwrap();
+    total_sent += dtls_hello.len();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while let Ok(Ok((len, source))) =
+        tokio::time::timeout_at(deadline, client.socket.recv_from(&mut buf)).await
+    {
+        total_received += len;
+        collected.push((source, buf[..len].to_vec()));
+    }
+    assert!(
+        total_received <= total_sent * 3,
+        "relay sent {total_received} B for {total_sent} B received (> 3x)"
+    );
+
+    // Feed collected packets back and confirm the handshake completes cleanly once client resumes.
+    for (source, pkt) in collected {
+        client
+            .rtc
+            .handle_input(Input::Receive(
+                Instant::now(),
+                Receive {
+                    proto: Protocol::Udp,
+                    source,
+                    destination: client.socket.local_addr().unwrap(),
+                    contents: pkt.as_slice().try_into().unwrap(),
+                },
+            ))
+            .unwrap();
+    }
+    assert!(matches!(client.next().await, Happened::Open));
+    let peers = client.bind(&NodeId([4; 48]), &NodeId::ZERO).await;
+    assert_eq!(peers.self_addr, client.socket.local_addr().unwrap());
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn malformed_stun_credentials_and_non_requests_are_rejected() {
+    let relay = Relay::start(RelayConfig::default()).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let ok_local = "a".repeat(24);
+    let short_local = "a".repeat(21);
+    let long_local = "a".repeat(65);
+    let bad_chars_local = format!("{}_bad", "a".repeat(20));
+    let long_remote = "r".repeat(257);
+
+    let bad_packets = [
+        // local.len() < 22
+        build_stun_packet(
+            0x0001,
+            &format!("{short_local}:peer"),
+            short_local.as_bytes(),
+            false,
+        ),
+        // local.len() > 64
+        build_stun_packet(
+            0x0001,
+            &format!("{long_local}:peer"),
+            long_local.as_bytes(),
+            false,
+        ),
+        // non-alphanumeric local
+        build_stun_packet(
+            0x0001,
+            &format!("{bad_chars_local}:peer"),
+            bad_chars_local.as_bytes(),
+            false,
+        ),
+        // remote.len() < 4
+        build_stun_packet(
+            0x0001,
+            &format!("{ok_local}:abc"),
+            ok_local.as_bytes(),
+            false,
+        ),
+        // remote.len() > 256
+        build_stun_packet(
+            0x0001,
+            &format!("{ok_local}:{long_remote}"),
+            ok_local.as_bytes(),
+            false,
+        ),
+        // valid lengths, wrong HMAC
+        build_stun_packet(
+            0x0001,
+            &format!("{ok_local}:peer"),
+            ok_local.as_bytes(),
+            true,
+        ),
+        // STUN Binding Indication (not a Binding Request)
+        build_stun_packet(
+            0x0011,
+            &format!("{ok_local}:peer"),
+            ok_local.as_bytes(),
+            false,
+        ),
+        // STUN Binding Success Response (not a Binding Request)
+        build_stun_packet(
+            0x0101,
+            &format!("{ok_local}:peer"),
+            ok_local.as_bytes(),
+            false,
+        ),
+    ];
+
+    for pkt in &bad_packets {
+        socket.send_to(pkt, relay.webrtc).await.unwrap();
+    }
+
+    // Synchronization barrier on the same listener.
+    let _client = Client::open(&relay).await;
+    let mut buf = [0u8; 64];
+    assert!(socket.try_recv_from(&mut buf).is_err());
+    assert_eq!(relay.stop().await.rejected, bad_packets.len() as u64);
+}
+
+#[tokio::test]
+async fn handshake_admission_limit_protects_open_channels_and_recovers() {
+    let relay = Relay::start(RelayConfig::default()).await;
+    let mut established = Client::open(&relay).await;
+
+    // Exceed the 64/s handshake burst from distinct addresses and usernames.
+    let mut sockets = Vec::with_capacity(96);
+    for i in 0..96u32 {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ufrag = format!("ufrag{i:020}");
+        let req = build_stun_packet(0x0001, &format!("{ufrag}:peer"), ufrag.as_bytes(), false);
+        sock.send_to(&req, relay.webrtc).await.unwrap();
+        sockets.push(sock);
+    }
+
+    // Existing open session stays responsive through the burst.
+    let peers = established.bind(&NodeId([5; 48]), &NodeId::ZERO).await;
+    assert_eq!(peers.self_addr, established.socket.local_addr().unwrap());
+
+    let rejected = relay.stats.rejected.load(Ordering::Relaxed);
+    assert!(
+        rejected >= 20,
+        "expected admission limit to reject excess handshakes, got {rejected}"
+    );
+
+    // Wait for token bucket refill (64/s => ~6 tokens in 100 ms) and confirm recovery.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut newcomer = Client::open(&relay).await;
+    let peers = newcomer.bind(&NodeId([6; 48]), &NodeId::ZERO).await;
+    assert_eq!(peers.self_addr, newcomer.socket.local_addr().unwrap());
+    drop(sockets);
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn multipath_probing_caps_paths_and_releases_non_pinned_addresses() {
+    let relay = Relay::start(RelayConfig::default()).await;
+    let mut sockets = Vec::with_capacity(9);
+    for _ in 0..9 {
+        sockets.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    }
+    let primary = sockets.remove(0);
+    let mut client = Client::from_socket(primary, relay.webrtc);
+    let check = client.next_transmit();
+    assert!(matches!(check.first(), Some(0..=3)));
+
+    // Primary + 7 alternate sockets = 8 paths (WebRtc::max_paths()).
+    client.socket.send_to(&check, relay.webrtc).await.unwrap();
+    let mut buf = [0u8; 256];
+    let (n, source) = timeout(WAIT, client.socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n >= 20);
+    let primary_stun_resp = buf[..n].to_vec();
+
+    for sock in &sockets[..7] {
+        sock.send_to(&check, relay.webrtc).await.unwrap();
+        let (n, _) = timeout(WAIT, sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n >= 20, "expected STUN response on allowed alternate path");
+    }
+
+    // 9th path exceeds max_paths() and must be rejected.
+    let overflow_sock = &sockets[7];
+    overflow_sock.send_to(&check, relay.webrtc).await.unwrap();
+
+    // Complete the handshake on the primary socket so the relay pins it and evicts alternates.
+    client
+        .rtc
+        .handle_input(Input::Receive(
+            Instant::now(),
+            Receive {
+                proto: Protocol::Udp,
+                source,
+                destination: client.socket.local_addr().unwrap(),
+                contents: primary_stun_resp.as_slice().try_into().unwrap(),
+            },
+        ))
+        .unwrap();
+    assert!(matches!(client.next().await, Happened::Open));
+    assert!(overflow_sock.try_recv_from(&mut buf).is_err());
+    assert!(relay.stats.rejected.load(Ordering::Relaxed) >= 1);
+
+    // An evicted alternate socket is now free for a brand-new connection.
+    let reused_sock = sockets.remove(0);
+    let reused_addr = reused_sock.local_addr().unwrap();
+    let mut second = Client::open_with_socket(reused_sock, relay.webrtc).await;
+    assert_eq!(
+        second.bind(&NodeId([7; 48]), &NodeId::ZERO).await.self_addr,
+        reused_addr
+    );
+
+    // Another evicted alternate socket sending DTLS noise is rejected without hurting `client`.
+    let before_reject = relay.stats.rejected.load(Ordering::Relaxed);
+    sockets[0]
+        .send_to(&[23, 254, 253, 0, 1, 2, 3, 4], relay.webrtc)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.bind(&NodeId([8; 48]), &NodeId::ZERO).await.self_addr,
+        client.socket.local_addr().unwrap()
+    );
+    assert!(relay.stats.rejected.load(Ordering::Relaxed) > before_reject);
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn channel_rejects_text_and_out_of_range_frames_without_closing() {
+    let relay = Relay::start(RelayConfig::default()).await;
+    let mut client = Client::open(&relay).await;
+    let before = relay.stats.rejected.load(Ordering::Relaxed);
+
+    // Text (non-binary) frame of valid length, plus 1 B and 4 B (< MIN_FRAME = 5) binary frames.
+    {
+        let mut ch = client.rtc.channel(client.channel).unwrap();
+        assert!(ch.write(false, b"hello world").unwrap());
+        assert!(ch.write(true, &[1]).unwrap());
+        assert!(ch.write(true, &[1, 2, 3, 4]).unwrap());
+    }
+    client
+        .rtc
+        .handle_input(Input::Timeout(Instant::now()))
+        .unwrap();
+    client.flush().await;
+
+    // The channel stays open and still handles a valid relay bind afterwards.
+    let peers = client.bind(&NodeId([9; 48]), &NodeId::ZERO).await;
+    assert_eq!(peers.self_addr, client.socket.local_addr().unwrap());
+    let after = relay.stats.rejected.load(Ordering::Relaxed);
+    assert!(
+        after >= before + 3,
+        "expected at least 3 rejected frames, got {}",
+        after - before
+    );
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn client_close_releases_per_ip_permit_and_active_count() {
+    let relay = Relay::start(RelayConfig {
+        per_ip: 1,
+        ..RelayConfig::default()
+    })
+    .await;
+    let mut first = Client::open(&relay).await;
+    assert_eq!(relay.stats.active_webrtc_conns.load(Ordering::Relaxed), 1);
+
+    first.close_gracefully().await;
+    timeout(Duration::from_secs(3), async {
+        while relay.stats.active_webrtc_conns.load(Ordering::Relaxed) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("relay did not observe client WebRTC close");
+
+    let mut second = Client::open(&relay).await;
+    let peers = second.bind(&NodeId([10; 48]), &NodeId::ZERO).await;
+    assert_eq!(peers.self_addr, second.socket.local_addr().unwrap());
+    assert_eq!(relay.stats.active_webrtc_conns.load(Ordering::Relaxed), 1);
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn webrtc_to_webrtc_and_webrtc_to_tcp_forwarding() {
+    let relay = Relay::start(RelayConfig {
+        tcp_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        ..RelayConfig::default()
+    })
+    .await;
+    let tcp_addr = relay.tcp.unwrap();
+
+    // 1. WebRTC <-> WebRTC
+    let (a_id, b_id) = (NodeId([11; 48]), NodeId([12; 48]));
+    let mut a = Client::open(&relay).await;
+    let mut b = Client::open(&relay).await;
+    a.bind(&a_id, &b_id).await;
+    let to_a = b.bind(&b_id, &a_id).await.candidates[0].circuit_id;
+    let to_b = a.bind(&a_id, &b_id).await.candidates[0].circuit_id;
+
+    let ready = ncmesh::protobuf::Record {
+        record_type: ncmesh::protobuf::RECORD_READY,
+        sender: 1,
+        session: &[8; 48],
+        number: 0,
+        sealed: &[7; 16],
+    }
+    .encode();
+    let mut wrapped = [0u8; UDP_CAP];
+    let len = relay_forward_wrap(&to_b, &ready, &mut wrapped).unwrap();
+    a.send(&wrapped[..len]);
+    a.flush().await;
+    let at_b = b.receive().await;
+    assert_eq!(
+        relay_forward_unwrap(&at_b).unwrap(),
+        (to_a, ready.as_slice())
+    );
+    assert_eq!(
+        RelayTrace::from_forward(&at_b).unwrap().client_transport(),
+        RelayTransport::WebRtc
+    );
+
+    let full = largest_record(FORWARD_MAX_INNER, 1);
+    let len = relay_forward_wrap(&to_a, &full, &mut wrapped).unwrap();
+    b.send(&wrapped[..len]);
+    b.flush().await;
+    let at_a = a.receive().await;
+    assert_eq!(
+        relay_forward_unwrap(&at_a).unwrap(),
+        (to_b, full.as_slice())
+    );
+
+    // 2. WebRTC <-> TCP
+    let tcp_id = NodeId([13; 48]);
+    let mut tcp = TcpStream::connect(tcp_addr).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    a.bind(&a_id, &tcp_id).await;
+    let to_a_from_tcp = tcp_bind(&mut tcp, &tcp_id, &a_id).await.candidates[0].circuit_id;
+    let to_tcp_from_a = a.bind(&a_id, &tcp_id).await.candidates[0].circuit_id;
+
+    let len = relay_forward_wrap(&to_tcp_from_a, &ready, &mut wrapped).unwrap();
+    a.send(&wrapped[..len]);
+    a.flush().await;
+    let at_tcp = tcp_receive(&mut tcp).await;
+    assert_eq!(
+        relay_forward_unwrap(&at_tcp).unwrap(),
+        (to_a_from_tcp, ready.as_slice())
+    );
+    assert_eq!(
+        RelayTrace::from_forward(&at_tcp)
+            .unwrap()
+            .client_transport(),
+        RelayTransport::WebRtc
+    );
+
+    let len = relay_forward_wrap(&to_a_from_tcp, &ready, &mut wrapped).unwrap();
+    write_relay_tcp_frame(&mut tcp, &wrapped[..len])
+        .await
+        .unwrap();
+    let at_webrtc = a.receive().await;
+    assert_eq!(
+        relay_forward_unwrap(&at_webrtc).unwrap(),
+        (to_tcp_from_a, ready.as_slice())
+    );
+    assert_eq!(
+        RelayTrace::from_forward(&at_webrtc)
+            .unwrap()
+            .client_transport(),
+        RelayTransport::Tcp
+    );
+
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn slow_webrtc_client_drops_excess_without_blocking_other_clients() {
+    let relay = Relay::start(RelayConfig::default()).await;
+    let (slow_id, fast_id, udp_id) = (NodeId([14; 48]), NodeId([15; 48]), NodeId([16; 48]));
+    let mut slow = Client::open(&relay).await;
+    let mut fast = Client::open(&relay).await;
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    slow.bind(&slow_id, &udp_id).await;
+    fast.bind(&fast_id, &udp_id).await;
+    let to_slow = udp_bind(&udp, relay.udp, &udp_id, &slow_id)
+        .await
+        .candidates[0]
+        .circuit_id;
+    let to_fast = udp_bind(&udp, relay.udp, &udp_id, &fast_id)
+        .await
+        .candidates[0]
+        .circuit_id;
+    let to_udp = fast.bind(&fast_id, &udp_id).await.candidates[0].circuit_id;
+
+    // Stop polling `slow` and flood well past WebRtc::send_buffer() (64 KiB).
+    let mut wrapped = [0u8; UDP_CAP];
+    for n in 1..=300u64 {
+        let rec = largest_record(FORWARD_MAX_INNER, n);
+        let len = relay_forward_wrap(&to_slow, &rec, &mut wrapped).unwrap();
+        udp.send_to(&wrapped[..len], relay.udp).await.unwrap();
+    }
+
+    // `fast` still exchanges packets promptly despite `slow` overflowing its send buffer.
+    exchange(
+        &mut fast,
+        &udp,
+        relay.udp,
+        to_udp,
+        to_fast,
+        &largest_record(FORWARD_MAX_INNER, 1),
+    )
+    .await;
+
+    let send_errors = relay.stats.send_errors.load(Ordering::Relaxed);
+    assert!(
+        send_errors > 0,
+        "expected slow WebRTC client overflow to count send_errors, got 0"
+    );
+    drop(slow);
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn ipv6_webrtc_listener_forwards_full_size_packets() {
+    if UdpSocket::bind("[::1]:0").await.is_err() {
+        return;
+    }
+    let relay = Relay::start_on(
+        vec!["[::1]:0".parse().unwrap()],
+        vec!["[::1]:0".parse().unwrap()],
+        RelayConfig::default(),
+    )
+    .await;
+    let (browser_id, native_id) = (NodeId([17; 48]), NodeId([18; 48]));
+    let mut browser = Client::open(&relay).await;
+    let native = UdpSocket::bind("[::1]:0").await.unwrap();
+
+    browser.bind(&browser_id, &native_id).await;
+    let to_browser = udp_bind(&native, relay.udp, &native_id, &browser_id)
+        .await
+        .candidates[0]
+        .circuit_id;
+    let to_native = browser.bind(&browser_id, &native_id).await.candidates[0].circuit_id;
+
+    check_client_transports(&mut browser, &native, relay.udp, to_native, to_browser, 1).await;
+    assert_no_report(
+        exchange(
+            &mut browser,
+            &native,
+            relay.udp,
+            to_native,
+            to_browser,
+            &largest_record(FORWARD_MAX_INNER, 1),
+        )
+        .await,
+    );
+    relay.stop().await;
 }

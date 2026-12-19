@@ -52,7 +52,6 @@ A test that fails on every run for a known reason stays in the default run and f
 
 | Reason | Tests |
 |---|---|
-| written for plain mesh traffic: the test expects the filter to block port 443, and the QUIC and TLS 1.3 shape passes it | `non_tls_443_falls_back_to_alt_tcp_port`, `port_443_strict_dpi_uses_alt_port_relay`, `quic_only_443_falls_back_to_tcp_relay`, `quic_only_443_uses_alt_udp_port_relay` |
 | per-flow 16 KB TCP reply budget stalls the relay socket without flow rotation | `tcp_relay_survives_16kb_flow_budget_without_stalls` |
 | fresh TCP reconnect on a 16 KB budgeted relay pulls the session back off a clean slower relay | `tcp_relay_under_16kb_budget_moves_to_clean_relay` |
 | a single UDP socket does not rebind its source port after a per-flow packet budget freezes the 5-tuple | `udp_flow_budget_recovers_by_rebinding` |

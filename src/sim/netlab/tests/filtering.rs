@@ -106,14 +106,14 @@ async fn finish_with_dpi(pair: Pair, checks: Checks, dpi: DpiHandle) -> Result<(
 // ============================================================================
 
 #[tokio::test(flavor = "current_thread")]
-async fn non_tls_443_falls_back_to_alt_tcp_port() -> Result<()> {
+async fn non_tls_443_rejects_no_tcp_relay_next_to_an_alt_port() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
     }
     // Use Hard NAT + explicit UDP block (instead of Kind::UdpBlocked / Corporate firewall,
     // which only opens TCP 80/443) so non-443 TCP port 8443 is reachable.
     let plan = Plan::new(
-        "non_tls_443_falls_back_to_alt_tcp_port",
+        "non_tls_443_rejects_no_tcp_relay_next_to_an_alt_port",
         Kind::Hard,
         Kind::Hard,
     )
@@ -135,24 +135,33 @@ async fn non_tls_443_falls_back_to_alt_tcp_port() -> Result<()> {
         DpiPolicy::for_subnet(REMOTE_DC_NET.0, REMOTE_DC_NET.1).with_non_tls_443(vec![], false);
     let dpi = DpiHandle::install(&plan.world.dc, policy).await?;
 
-    let tcp_relays = vec![plan.world.relay.tcp(), alt.tcp()];
+    let main_tcp = plan.world.relay.tcp();
+    let tcp_relays = vec![main_tcp, alt.tcp()];
     let pair = plan.connect(fast_relay_only(vec![], tcp_relays)).await?;
     let mut checks = Checks::new();
     pair.settle_on(&mut checks, Path::RelayTcp, Path::RelayTcp)
         .await?;
-    let want = Transport::RelayedTcp(alt.tcp());
+    // A peer opens TCP with a TLS 1.3 ClientHello, so the rule has nothing
+    // to reject and either relay will do.
+    let offered = [
+        Transport::RelayedTcp(main_tcp),
+        Transport::RelayedTcp(alt.tcp()),
+    ];
     for node in [&pair.a, &pair.b] {
         let seen = node.transports();
-        checks.require(seen.last().copied() == Some(want), || {
-            format!(
-                "{} did not settle on alt TCP port {want:?}: {seen:?}",
-                node.dev.name()
-            )
-        });
+        checks.require(
+            seen.last().is_some_and(|last| offered.contains(last)),
+            || {
+                format!(
+                    "{} did not settle on an offered TCP relay: {seen:?}",
+                    node.dev.name()
+                )
+            },
+        );
     }
     let stats = dpi.stats();
-    checks.require(stats.tls_rejected >= 1, || {
-        format!("expected non_tls_443 DPI to reject plaintext TCP 443, stats={stats:?}")
+    checks.require(stats.tls_valid >= 1 && stats.tls_rejected == 0, || {
+        format!("expected non_tls_443 DPI to accept every TCP 443 flow, stats={stats:?}")
     });
     checks.check("alt relay", alt.check_health().await);
     finish_with_dpi(pair, checks, dpi).await
@@ -202,12 +211,12 @@ async fn tcp_relay_on_443_under_non_tls_rule() -> Result<()> {
 // ============================================================================
 
 #[tokio::test(flavor = "current_thread")]
-async fn quic_only_443_falls_back_to_tcp_relay() -> Result<()> {
+async fn quic_only_443_keeps_udp_relay_on_443() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
     }
     let plan = Plan::new(
-        "quic_only_443_falls_back_to_tcp_relay",
+        "quic_only_443_keeps_udp_relay_on_443",
         Kind::Hard,
         Kind::Hard,
     )
@@ -231,14 +240,15 @@ async fn quic_only_443_falls_back_to_tcp_relay() -> Result<()> {
         .connect(fast_relay_only(vec![relay443.udp()], vec![relay443.tcp()]))
         .await?;
     let mut checks = Checks::new();
-    // Both peers sit behind the border relative to relay-443, so both must settle on TCP 443.
-    pair.settle_on(&mut checks, Path::RelayTcp, Path::RelayTcp)
+    // A peer opens each UDP flow with a QUIC v1 Initial that the rule can
+    // decrypt, so both stay on UDP 443 and do not need the TCP relay.
+    pair.settle_on(&mut checks, Path::Relay, Path::Relay)
         .await?;
-    let want = Transport::RelayedTcp(relay443.tcp());
+    let want = Transport::Relayed(relay443.udp());
     for node in [&pair.a, &pair.b] {
         checks.require(node.transports().last().copied() == Some(want), || {
             format!(
-                "{} did not settle on TCP 443 after UDP 443 died at packet 4: {:?}",
+                "{} did not settle on UDP 443: {:?}",
                 node.dev.name(),
                 node.transports()
             )
@@ -246,20 +256,20 @@ async fn quic_only_443_falls_back_to_tcp_relay() -> Result<()> {
     }
     let stats = dpi.stats();
     checks.require(
-        stats.quic_rejected >= 1 && stats.packets_dropped >= 1,
-        || format!("expected quic_only_443 DPI to reject non-QUIC UDP 443, stats={stats:?}"),
+        stats.quic_valid >= 1 && stats.quic_rejected == 0 && stats.packets_dropped == 0,
+        || format!("expected quic_only_443 DPI to accept every UDP 443 flow, stats={stats:?}"),
     );
     checks.check("relay-443 health", relay443.check_health().await);
     finish_with_dpi(pair, checks, dpi).await
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn quic_only_443_uses_alt_udp_port_relay() -> Result<()> {
+async fn quic_only_443_rejects_no_udp_relay_next_to_an_alt_port() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
     }
     let plan = Plan::new(
-        "quic_only_443_uses_alt_udp_port_relay",
+        "quic_only_443_rejects_no_udp_relay_next_to_an_alt_port",
         Kind::Hard,
         Kind::Hard,
     )
@@ -279,34 +289,45 @@ async fn quic_only_443_uses_alt_udp_port_relay() -> Result<()> {
         DpiPolicy::for_subnet(REMOTE_DC_NET.0, REMOTE_DC_NET.1).with_quic_only_443(3, vec![]);
     let dpi = DpiHandle::install(&plan.world.dc, policy).await?;
 
-    // Offer UDP 443 (killed at packet 4) alongside default UDP 47620 (untouched).
+    // Offer UDP 443 (inspected) alongside default UDP 47620 (untouched). Both work.
     let alt_udp = plan.world.relay.udp();
     let udp_relays = vec![relay443.udp(), alt_udp];
     let pair = plan.connect(fast_relay_only(udp_relays, vec![])).await?;
     let mut checks = Checks::new();
     pair.settle_on(&mut checks, Path::Relay, Path::Relay)
         .await?;
-    let want = Transport::Relayed(alt_udp);
+    let offered = [
+        Transport::Relayed(relay443.udp()),
+        Transport::Relayed(alt_udp),
+    ];
     for node in [&pair.a, &pair.b] {
-        checks.require(node.transports().last().copied() == Some(want), || {
-            format!(
-                "{} did not settle on alt UDP port {want:?}: {:?}",
-                node.dev.name(),
-                node.transports()
-            )
-        });
+        let seen = node.transports();
+        checks.require(
+            seen.last().is_some_and(|last| offered.contains(last)),
+            || {
+                format!(
+                    "{} did not settle on an offered UDP relay: {seen:?}",
+                    node.dev.name()
+                )
+            },
+        );
     }
+    let stats = dpi.stats();
+    checks.require(
+        stats.quic_valid >= 1 && stats.quic_rejected == 0 && stats.packets_dropped == 0,
+        || format!("expected quic_only_443 DPI to accept every UDP 443 flow, stats={stats:?}"),
+    );
     checks.check("relay-443 health", relay443.check_health().await);
     finish_with_dpi(pair, checks, dpi).await
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn port_443_strict_dpi_uses_alt_port_relay() -> Result<()> {
+async fn port_443_strict_dpi_rejects_no_relay() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
     }
     let plan = Plan::new(
-        "port_443_strict_dpi_uses_alt_port_relay",
+        "port_443_strict_dpi_rejects_no_relay",
         Kind::Hard,
         Kind::Hard,
     )
@@ -346,20 +367,30 @@ async fn port_443_strict_dpi_uses_alt_port_relay() -> Result<()> {
         ))
         .await?;
     let mut checks = Checks::new();
-    pair.hold_from(&mut checks, "on non-443 relay", SETTLE_WINDOW)
+    pair.hold_from(&mut checks, "on a UDP relay", SETTLE_WINDOW)
         .await;
+    // UDP works on both relays, so neither peer needs a TCP relay.
+    let offered = [
+        Transport::Relayed(relay443.udp()),
+        Transport::Relayed(relay_alt.udp()),
+    ];
     for node in [&pair.a, &pair.b] {
-        let last = node.transports().last().copied();
-        let on_alt = last == Some(Transport::Relayed(relay_alt.udp()))
-            || last == Some(Transport::RelayedTcp(relay_alt.tcp()));
-        checks.require(on_alt, || {
-            format!(
-                "{} did not settle on alt-port relay: {:?}",
-                node.dev.name(),
-                node.transports()
-            )
-        });
+        let seen = node.transports();
+        checks.require(
+            seen.last().is_some_and(|last| offered.contains(last)),
+            || {
+                format!(
+                    "{} did not settle on an offered UDP relay: {seen:?}",
+                    node.dev.name()
+                )
+            },
+        );
     }
+    let stats = dpi.stats();
+    checks.require(
+        stats.quic_valid >= 1 && stats.quic_rejected == 0 && stats.tls_rejected == 0,
+        || format!("expected the strict 443 DPI to accept every flow, stats={stats:?}"),
+    );
     checks.check("relay-443 health", relay443.check_health().await);
     checks.check("relay-alt health", relay_alt.check_health().await);
     finish_with_dpi(pair, checks, dpi).await

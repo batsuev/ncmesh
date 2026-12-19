@@ -81,6 +81,21 @@ address with `handle.connect_address(address).await?` or use a common relay
 for discovery. A saved peer ID alone cannot locate a new address. The direct
 route is promoted in the peer store after the session authenticates it.
 
+## Networks that punish UDP
+
+Some networks answer a UDP datagram to an address by dropping everything to
+that address for a while, TCP included, and start the time again with each
+further datagram. A peer that kept asking the UDP relay would never reach
+the TCP relay on the same address.
+
+So while a TCP relay cannot be reached and no UDP arrives from its address,
+the peer sends no UDP to that address: for 15 seconds at first, then twice
+as long after each new failure, up to 5 minutes. One datagram from the
+address ends this. A peer with only UDP relays, or whose TCP relay connects,
+is not affected. A relay host that was down is asked over UDP again only
+when the current hold ends; its TCP relay is redialled all the time. The Go
+peer does not do this yet.
+
 ## Path selection
 
 Peers compare the active path and one alternate using authenticated

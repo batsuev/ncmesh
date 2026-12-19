@@ -33,6 +33,8 @@
   before `completeFlight` peer lookup.
 - `link.go`: `Hints` refresh overwrites `p.learned` without retaining active relays.
 - `relay.go` still has no separate cap for dynamic TCP dialers.
+- The Go peer does not hold back UDP to an address whose TCP relay cannot be reached
+  (`rust/service/hold.rs`).
 - `endpoint.go`/`stream.go`: concurrent `Endpoint.Close()` can return before `e.wg.Wait()`/
   `.store.lock` release; aborted streams stay in `l.pending` until `Accept()`.
 

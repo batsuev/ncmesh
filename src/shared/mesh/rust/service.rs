@@ -3,7 +3,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use crate::dns::{Dns, Endpoints, Hosts};
@@ -32,6 +32,8 @@ use crate::{
 
 #[cfg(target_family = "wasm")]
 mod browser;
+#[cfg(not(target_family = "wasm"))]
+mod hold;
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16;
 const MAX_PENDING_INBOUND_ENROLLS: usize = 16;
@@ -1230,6 +1232,8 @@ struct TcpRelayConnector {
     tx: mpsc::Sender<Box<[u8]>>,
     task: rt::JoinHandle<()>,
     is_global: bool,
+    /// Whether the last dial of the relay failed.
+    failing: Arc<AtomicBool>,
 }
 
 impl TcpRelayConnector {
@@ -1242,8 +1246,16 @@ impl TcpRelayConnector {
     ) -> Self {
         let (tx, outbound) = mpsc::channel(TcpRelay::queue_capacity());
         let keepalive = config.discovery_keepalive_interval;
+        let failing = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_family = "wasm"))]
-        let task = spawn_tcp_relay_connector(relay, outbound, inbound, keepalive, local_id);
+        let task = spawn_tcp_relay_connector(
+            relay,
+            outbound,
+            inbound,
+            keepalive,
+            local_id,
+            Arc::clone(&failing),
+        );
         #[cfg(target_family = "wasm")]
         let task = browser::spawn_relay_connector(
             config.host.clone(),
@@ -1258,6 +1270,7 @@ impl TcpRelayConnector {
             tx,
             task,
             is_global,
+            failing,
         }
     }
 }
@@ -1275,6 +1288,7 @@ fn spawn_tcp_relay_connector(
     in_tx: mpsc::Sender<InboundTcpRelayFrame>,
     keepalive: Duration,
     local_id: NodeId,
+    failing: Arc<AtomicBool>,
 ) -> rt::JoinHandle<()> {
     use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 
@@ -1296,6 +1310,7 @@ fn spawn_tcp_relay_connector(
                 cover::connect(relay_addr, settings::Cover::server_name()),
             )
             .await;
+            failing.store(!matches!(connect_res, Ok(Ok(_))), Ordering::Relaxed);
             let stream = match connect_res {
                 Ok(Ok(s)) => s,
                 _ => {
@@ -1708,6 +1723,8 @@ pub struct MeshService {
     last_lan_scan_ms: u64,
     tcp_in_tx: mpsc::Sender<InboundTcpRelayFrame>,
     tcp_connectors: HashMap<SocketAddr, TcpRelayConnector>,
+    #[cfg(not(target_family = "wasm"))]
+    udp_hold: hold::UdpHold,
     tcp_in_rx: mpsc::Receiver<InboundTcpRelayFrame>,
     clock: Arc<MonotonicClock>,
     hub: Hub,
@@ -2038,6 +2055,8 @@ impl MeshService {
             last_lan_scan_ms: now_init,
             tcp_in_tx,
             tcp_connectors,
+            #[cfg(not(target_family = "wasm"))]
+            udp_hold: hold::UdpHold::default(),
             tcp_in_rx,
             clock,
             hub,
@@ -2455,6 +2474,12 @@ impl MeshService {
         // known to carry a full one.
         #[cfg(not(target_family = "wasm"))]
         {
+            if self
+                .udp_hold
+                .holds(canonicalize_socket_addr(dst).ip(), self.now_ms())
+            {
+                return;
+            }
             let mut wire = [0u8; cover::OUT_CAP];
             let out = self
                 .cover
@@ -2673,6 +2698,8 @@ impl MeshService {
             self.pending_queries.clear();
             return;
         }
+        #[cfg(not(target_family = "wasm"))]
+        self.watch_udp_holds(now);
         let mut targets = std::collections::HashSet::new();
         let mut retries = std::collections::HashSet::new();
         for (idx, p) in self.peers.iter().enumerate() {
@@ -2786,6 +2813,10 @@ impl MeshService {
         });
         let mut due = Vec::new();
         for pair in seen {
+            #[cfg(not(target_family = "wasm"))]
+            if !pair.0.is_tcp && self.udp_hold.holds(pair.0.addr.ip(), now) {
+                continue;
+            }
             let schedule = self.discovery_retries.entry(pair).or_default();
             if !retries.contains(&pair.1) {
                 schedule.delay_ms = 0;
@@ -2834,6 +2865,24 @@ impl MeshService {
                 schedule.last_ms = Some(now);
             }
             self.raw_send_relay(&hello, relay).await;
+        }
+    }
+
+    /// Holds back UDP to each address whose TCP relay cannot be reached
+    /// while UDP from it is silent: there UDP may be what gets TCP blocked.
+    #[cfg(not(target_family = "wasm"))]
+    fn watch_udp_holds(&mut self, now: u64) {
+        let connectors = &self.tcp_connectors;
+        self.udp_hold
+            .retain(|ip| connectors.keys().any(|addr| addr.ip() == ip));
+        for (addr, connector) in connectors {
+            let failing = connector.failing.load(Ordering::Relaxed);
+            if let Some(delay) = self.udp_hold.observe(addr.ip(), failing, now) {
+                info!(
+                    "no UDP to {} for {delay} ms: its TCP relay cannot be reached and UDP is silent",
+                    addr.ip()
+                );
+            }
         }
     }
 
@@ -4689,6 +4738,7 @@ impl MeshService {
                     #[cfg(not(target_family = "wasm"))]
                     let received = res.ok().and_then(|(len, from)| {
                         let now = self.now_ms();
+                        self.udp_hold.heard(canonicalize_socket_addr(from).ip(), now);
                         let mut cover = self.cover.lock().unwrap_or_else(|e| e.into_inner());
                         match cover.incoming(from, &rx_buf[..len], now) {
                             cover::Incoming::Packet(pkt) => Some((pkt, from)),

@@ -29,6 +29,33 @@ impl SeedStore {
     }
 }
 
+/// Holding back UDP to an address whose TCP relay cannot be reached.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct UdpHold;
+
+#[cfg(not(target_family = "wasm"))]
+impl UdpHold {
+    /// Addresses with a TCP relay that are watched.
+    pub(crate) const fn capacity() -> usize {
+        64
+    }
+
+    /// UDP from an address counts as silent after this long without a datagram.
+    pub(crate) const fn silence_ms() -> u64 {
+        3_000
+    }
+
+    /// The first hold. It must outlast a block of several seconds and leave
+    /// the TCP relay time for a new dial.
+    pub(crate) const fn first_ms() -> u64 {
+        15_000
+    }
+
+    pub(crate) const fn longest_ms() -> u64 {
+        300_000
+    }
+}
+
 /// Peer pings on direct and relayed paths. Keep in step with Go's `Timers`.
 pub(crate) struct Liveness;
 

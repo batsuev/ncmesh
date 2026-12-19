@@ -55,7 +55,6 @@ A test that fails on every run for a known reason stays in the default run and f
 | per-flow 16 KB TCP reply budget stalls the relay socket without flow rotation | `tcp_relay_survives_16kb_flow_budget_without_stalls` |
 | fresh TCP reconnect on a 16 KB budgeted relay pulls the session back off a clean slower relay | `tcp_relay_under_16kb_budget_moves_to_clean_relay` |
 | a single UDP socket does not rebind its source port after a per-flow packet budget freezes the 5-tuple | `udp_flow_budget_recovers_by_rebinding` |
-| continuous UDP probes refresh a sliding per-IP UDP penalty and keep TCP 443 on the same IP blocked | `udp_penalty_on_single_relay_recovers_after_udp_backoff` |
 
 A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
 
@@ -308,7 +307,7 @@ These run an in-process NFQUEUE border DPI thread (`src/dpi/`) on `world.dc` to 
 | `tcp_relay_accept_then_drop_is_treated_as_dead` | TCP relay that accepts SYN/SYN-ACK and drops client payload is treated as dead; pair moves to backup |
 | `udp_starvation_95pct_stays_on_tcp_relay_without_flapping` | 95% UDP starvation pushes session onto TCP relay and holds it without flapping |
 | `udp_penalty_fails_over_to_second_relay_address` | sliding UDP-triggered per-IP penalty on one relay address fails over to a second relay IP |
-| `udp_penalty_on_single_relay_recovers_after_udp_backoff` | single relay IP under sliding UDP penalty blocks TCP 443 while UDP probes continue (known failure) |
+| `udp_penalty_on_single_relay_recovers_after_udp_backoff` | any UDP to the relay address blocks that address for 8 s, TCP included; the pair holds UDP back and connects over the TCP relay |
 | `udp_hello_signature_falls_back_to_tcp_relay` | border signature filter dropping mesh UDP handshake openers falls back to TCP relay |
 | `direct_probe_signature_keeps_relay_path` | border signature filter dropping direct peer probes keeps the session stable on the relay |
 

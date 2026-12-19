@@ -5,10 +5,15 @@ usage() {
     cat <<'EOF'
 Usage:
   src/sim/netlab/ci.sh build <dir>
+  src/sim/netlab/ci.sh vm-image <dir>
   src/sim/netlab/ci.sh run <dir> [--ignored] <suite>[:<part>/<parts>]...
 
 build  Builds release mesh-node, mesh-relay and every mesh-netlab test
        executable and copies them into <dir>.
+vm-image
+       Downloads the stock Ubuntu virtual kernel and packs busybox, the
+       guest init and <dir>/mesh-node with its libraries into
+       <dir>/vm/vmlinuz and <dir>/vm/initrd.img. Needs busybox-static and cpio.
 run    Runs the named suites from <dir> and fails after the last suite if any
        test failed. "faults:1/2" runs the first half of the faults suite.
        --ignored runs only the quarantined tests. NETLAB_THREADS sets how many
@@ -45,6 +50,36 @@ build() {
     ls "${out}/tests"
 }
 
+vm_image() {
+    local dir="$1"
+    dir="$(cd "${dir}" && pwd)"
+    local node="${dir}/mesh-node"
+    [[ -x "${node}" ]] || { echo "no mesh-node in ${dir}; run build first" >&2; exit 2; }
+    local work="${dir}/vm"
+    rm -rf "${work}"
+    mkdir -p "${work}/deb" "${work}/root" "${work}/initrd/bin" "${work}/initrd/proc" \
+        "${work}/initrd/sys" "${work}/initrd/dev" "${work}/initrd/state" "${work}/initrd/tmp"
+    local version
+    version="$(apt-cache depends linux-image-virtual \
+        | grep -o 'linux-image-[0-9][^ ]*' | head -1 | sed 's/^linux-image-//' || true)"
+    [[ -n "${version}" ]] || { echo "cannot resolve linux-image-virtual" >&2; exit 1; }
+    (cd "${work}/deb" && apt-get download "linux-image-${version}")
+    dpkg-deb -x "${work}/deb/linux-image-${version}"_*.deb "${work}/root"
+    command cp -f "${work}/root/boot/vmlinuz-${version}" "${work}/vmlinuz"
+    command cp -f "$(command -v busybox)" "${work}/initrd/bin/busybox"
+    command cp -f "${node}" "${work}/initrd/bin/mesh-node"
+    command cp -f "${SCRIPT_DIR}/vm/init" "${work}/initrd/init"
+    chmod +x "${work}/initrd/init"
+    local lib
+    while read -r lib; do
+        mkdir -p "${work}/initrd$(dirname "${lib}")"
+        command cp -fL "${lib}" "${work}/initrd${lib}"
+    done < <(ldd "${node}" | grep -o '/[^ ]*')
+    (cd "${work}/initrd" && find . | cpio -o -H newc --quiet | gzip -1) > "${work}/initrd.img"
+    rm -rf "${work}/deb" "${work}/root" "${work}/initrd"
+    ls -l "${work}"
+}
+
 run() {
     local dir="$1"
     shift
@@ -60,6 +95,10 @@ run() {
     export MESH_NODE_BIN="${dir}/mesh-node"
     export MESH_RELAY_BIN="${dir}/mesh-relay"
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+    if [[ -f "${dir}/vm/vmlinuz" && -f "${dir}/vm/initrd.img" ]]; then
+        export MESH_VM_KERNEL="${dir}/vm/vmlinuz"
+        export MESH_VM_INITRD="${dir}/vm/initrd.img"
+    fi
     local failed=()
     local spec suite part parts bin
     for spec in "$@"; do
@@ -98,6 +137,10 @@ case "${1:-}" in
     build)
         [[ $# -eq 2 ]] || { usage >&2; exit 2; }
         build "$2"
+        ;;
+    vm-image)
+        [[ $# -eq 2 ]] || { usage >&2; exit 2; }
+        vm_image "$2"
         ;;
     run)
         [[ $# -ge 3 ]] || { usage >&2; exit 2; }

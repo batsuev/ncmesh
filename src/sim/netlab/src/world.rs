@@ -2,6 +2,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::SystemTime;
 
 use anyhow::{Result, anyhow, bail};
 use patchbay::{
@@ -10,7 +11,10 @@ use patchbay::{
 };
 
 use crate::proc::{Node, NodeArgs, Relay};
-use crate::settings::{DEFAULT_SEND_INTERVAL_MS, PUBLIC_BLOCKS, REGION_DELAY_MS, RELAY_DELAY_MS};
+use crate::settings::{
+    DEFAULT_SEND_INTERVAL_MS, PUBLIC_BLOCKS, REGION_DELAY_MS, RELAY_DELAY_MS, STATE_FS_KIB,
+};
+use crate::statefs::StateFs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -481,6 +485,12 @@ pub struct PairOpts {
     pub send_interval_ms: Option<u64>,
     pub message_a: Option<String>,
     pub message_b: Option<String>,
+    pub state_fs_a: bool,
+    pub state_fs_b: bool,
+    pub vm_a: bool,
+    pub vm_b: bool,
+    pub vm_clock_a: Option<SystemTime>,
+    pub vm_clock_b: Option<SystemTime>,
 }
 
 pub async fn connect_pair(world: &World, a: &Device, b: &Device) -> Result<(Node, Node)> {
@@ -495,6 +505,25 @@ pub async fn connect_pair_with(
 ) -> Result<(Node, Node)> {
     let dir_a = tempfile::tempdir()?;
     let dir_b = tempfile::tempdir()?;
+    if opts.mutual && (opts.state_fs_a || opts.state_fs_b) {
+        bail!("a private state filesystem hides contact files from the other node");
+    }
+    if (opts.vm_a || opts.vm_b) && (opts.mutual || opts.listen_v6) {
+        bail!("a guest node takes neither contact files nor an IPv6 listener");
+    }
+    if (opts.vm_a && opts.state_fs_a) || (opts.vm_b && opts.state_fs_b) {
+        bail!("a guest node keeps its state on its own disk");
+    }
+    let fs_a = if opts.state_fs_a {
+        Some(StateFs::mount(a, dir_a.path(), STATE_FS_KIB).await?)
+    } else {
+        None
+    };
+    let fs_b = if opts.state_fs_b {
+        Some(StateFs::mount(b, dir_b.path(), STATE_FS_KIB).await?)
+    } else {
+        None
+    };
     let relays_a = opts.relays_a.unwrap_or_else(|| vec![world.relay.udp()]);
     let tcp_relays_a = opts.tcp_relays_a.unwrap_or_else(|| vec![world.relay.tcp()]);
     let relays_b = opts.relays_b.unwrap_or_else(|| vec![world.relay.udp()]);
@@ -529,11 +558,14 @@ pub async fn connect_pair_with(
             relay_only: opts.relay_only,
             listen_v6: opts.listen_v6,
             peers: contact_b,
+            vm: opts.vm_a,
+            vm_clock: opts.vm_clock_a,
             ..Default::default()
         },
     )
     .await?
-    .with_owned_state(dir_a);
+    .with_owned_state(dir_a)
+    .with_state_fs(fs_a);
     let uri_a = if opts.mutual {
         None
     } else {
@@ -554,11 +586,14 @@ pub async fn connect_pair_with(
             relay_only: opts.relay_only,
             listen_v6: opts.listen_v6,
             peers: contact_a,
+            vm: opts.vm_b,
+            vm_clock: opts.vm_clock_b,
             ..Default::default()
         },
     )
     .await?
-    .with_owned_state(dir_b);
+    .with_owned_state(dir_b)
+    .with_state_fs(fs_b);
     node_a.wait_message(&message_b).await?;
     node_b.wait_message(&message_a).await?;
     Ok((node_a, node_b))

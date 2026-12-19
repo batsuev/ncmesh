@@ -70,6 +70,12 @@ pub const MAX_STORED_LINES: usize = 512;
 pub const RELAY_DELAY_MS: u32 = 20;
 pub const REGION_DELAY_MS: [u32; 3] = [8, 32, 88];
 pub const PUBLIC_BLOCKS: u8 = 8;
+pub const STATE_FS_KIB: u32 = 256;
+
+pub const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const VM_GUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const VM_MEMORY_MIB: u32 = 256;
+pub const VM_DISK_MIB: u32 = 16;
 
 pub fn min_messages(window: Duration, interval: Duration, min_ratio: f64) -> usize {
     let expected = window.as_secs_f64() / interval.as_secs_f64();

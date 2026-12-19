@@ -22,6 +22,7 @@ src/sim/netlab/run.sh --test simulator
 src/sim/netlab/run.sh --test access
 src/sim/netlab/run.sh --test topology
 src/sim/netlab/run.sh --test filtering
+src/sim/netlab/run.sh --test storage
 
 # Record the 9x9 NAT pair grid (81 ordered pairs, about 20 minutes) without failing on mismatches
 MESH_NETLAB_GRID=record src/sim/netlab/run.sh --test grid -- --nocapture
@@ -80,6 +81,8 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 ## Continuous Integration
 
 `src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--ignored] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs (failing on any failing test), and runs the quarantined tests and parallel trial as non-blocking jobs.
+
+The `vm` job also runs `src/sim/netlab/ci.sh vm-image <dir>`, which packs the guest image described under "VM Tier", and sets `MESH_NETLAB_VM=1`.
 
 ## Linux Host Requirements
 
@@ -269,6 +272,47 @@ IPv6 tests start nodes with `--listen [::]:0` and the relay on `[::]`.
 
 A restarted node must reach the expected path with no downgrade, no same-tier churn and no use of the TCP relay (unless its network blocks UDP). The node that kept running may fall back once while its peer is away; a second downgrade, churn or TCP relay use after the restart is a failure.
 
+### Storage (`tests/storage.rs`)
+
+A node's state directory is mounted as a 256 KiB `tmpfs` inside that node's own mount namespace (`PairOpts::state_fs_a` / `state_fs_b`, `StateFs`). The test fills it until writes fail with `ENOSPC`, frees it, or remounts it read-only. Other nodes and the host do not see the mount.
+
+`mesh` writes to the state directory while running: the node that starts a handshake reserves sequence numbers in batches of 64, and the node that accepts a handshake saves a sequence floor before answering. Only the node with the lower id starts handshakes, so each test rebuilds its pair until the node with the blocked disk holds the wanted role.
+
+| Test | Covers |
+|---|---|
+| `statefs_fill_and_free`, `statefs_read_only_and_back`, `statefs_is_private_to_its_device` | the state filesystem itself: full means a 1-byte write fails, read-only means `EROFS`, and neither leaks to another node or to the host |
+| `pair_with_state_fs_connects_and_keeps_identity_across_restart` | a node on the private filesystem pairs, restarts and keeps its identity |
+| `accepting_node_with_full_disk_refuses_handshakes_until_space_returns` | the accepting node's disk is full and its peer restarts: no session for 20 s, the node logs that it could not save its sequence floor, and the pair reconnects once space is freed, with no restart of the full node |
+| `starting_node_with_full_disk_reconnects_from_its_reserved_numbers` | the handshake-starting node's disk is full and its peer restarts: the pair reconnects while the disk is still full |
+| `full_disk_on_accepting_node_ends_the_session_at_its_limit_and_recovers` | nothing but the full disk: messages flow until the session is 165 s old, the rekey cannot complete, the session is gone by 202 s (limit 180 s), and the pair recovers once space is freed |
+| `node_start_on_read_only_state_exits_with_a_clear_error` | a node started on a read-only state directory exits non-zero and names the read-only filesystem |
+| `keygen_on_full_disk_fails_cleanly` | `keygen` fails on a full disk without a panic, and succeeds on the same directory once space is freed |
+
+### VM Tier (`tests/vm_selftest.rs`, `tests/machine.rs`)
+
+These tests run `mesh-node` as the only program in a QEMU/KVM guest with its own kernel, for events a shared kernel cannot produce: power loss, suspend and wall-clock changes. They run only when `MESH_NETLAB_VM=1`, on x86-64 Linux with `/dev/kvm`; they do not run in Docker on macOS.
+
+`PairOpts::vm_a` / `vm_b` put a node in a guest. The harness bridges the device's interface to a tap inside the device's namespace and gives the guest the device's address and MAC, so NAT, relays and every assertion work unchanged. The guest's first two serial ports carry the node's stdout and stderr into the usual line parser; a third carries shell commands; QMP drives suspend and wake. The state directory is an ext4 image on a `virtio` disk, so killing QEMU loses whatever the guest had not yet written to the disk; writes the guest issued without a flush survive, unlike on a drive with a volatile cache. If the image does not mount, the guest powers off instead of starting the node. `Node::restart` on a guest node is therefore a power cut.
+
+`src/sim/netlab/ci.sh vm-image <dir>` downloads the stock Ubuntu `linux-image-virtual` kernel (nothing is installed) and packs `busybox-static`, `vm/init`, `mesh-node` and its libraries into `<dir>/vm`. `ci.sh run` exports `MESH_VM_KERNEL` and `MESH_VM_INITRD` when that directory exists. Needs `qemu-system-x86`, `busybox-static`, `cpio` and `e2fsprogs`, and `/dev/kvm` readable by the test user.
+
+| Test | Covers |
+|---|---|
+| `vm_boots_and_reaches_the_lab_router_and_relay` | the guest pings its router and opens TCP to the relay through the site's NAT |
+| `vm_clock_is_set_at_boot_and_stepped_while_running` | the guest clock starts at the requested date and follows a step |
+| `vm_power_cut_drops_unsynced_writes` | after a cut, a synced 64 KiB file is intact and an unsynced one is not |
+| `vm_suspend_advances_guest_uptime` | a 10 s suspend adds at least 10 s to guest uptime, and the network works after wake |
+| `vm_pair_goes_direct`, `vm_node_and_process_node_go_direct` | guest nodes behave like process nodes: same path, same output |
+| `power_cut_after_connect_reconnects_with_same_identity`, `power_cut_on_accepting_node_reconnects` | after one warm-up cut, power is cut 0, 50, 200, 1000 and 3000 ms after each fresh connect; the node comes back with the same identity and the pair reconnects. One test per handshake role. The accepting-role test cannot see a sequence floor that was lost in the cut |
+| `power_cut_during_keygen_leaves_a_usable_state` | 20 fresh disks; power is cut 0, 3, ... 57 ms after `keygen` starts; a normal start on each disk then prints its address and logs no error. The test prints how many of the three key files each cut left; it does not require a cut to land mid-write |
+| `suspend_shorter_than_peer_timeout_keeps_session` | a 5 s suspend: messages resume within 2 s of wake, and 5 s later neither side has closed the session or set up a new one |
+| `suspend_longer_than_peer_timeout_reconnects` | a 30 s suspend: the peer closes the session, then accepts a new one after wake and messages flow both ways |
+| `suspend_past_session_limit_reconnects` | a 200 s suspend, past the 180 s session limit: the pair reconnects after wake |
+| `wall_clock_step_does_not_disturb_session` | the clock moves a day forward, then two days back; the direct session holds for 20 s after each step with no `CLOSED` |
+| `nodes_with_skewed_clocks_connect` | one guest boots in 2001 and one in 2040; the pair goes direct |
+
+The suspend tests use a relay-only pair and give the suspended node the handshake-starting role, so the known direct-path and restart failures cannot affect them. Reconnect bounds in this tier are `EXPECT_TIMEOUT`: they measure whether state survives, not how fast a pair reconnects.
+
 ### Simulator Sanity (`tests/simulator.rs`)
 
 These run no mesh code. They prove the simulated network behaves as named, so a mesh result can be trusted (sim phase 0).
@@ -350,6 +394,9 @@ Expected path for every pair (listener path / dialer path):
 
 ## Not Covered
 
+- A state directory that turns read-only under a running node: the kernel refuses the remount while the node holds its lock file open, and `tmpfs` has no forced read-only mode. The full-disk tests cover the same failed-write paths.
+- A handshake replayed against a sequence floor lost in a power cut: needs packet capture and injection.
+- Guest nodes with contact files or IPv6 listeners, and Windows or macOS guests.
 - Port mapping (NAT-PMP, PCP, UPnP): `mesh` has no implementation.
 - NAT64: an IPv6-only node reaching an IPv4-only relay or peer.
 - Direct paths through a hairpinning carrier NAT: `patchbay` 0.8.0 does not deliver a hole punch between two homes behind one carrier NAT even with `hairpin(true)`, checked with plain UDP sockets and no mesh code.

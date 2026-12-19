@@ -413,62 +413,101 @@ test('a page reaches a native peer across two federated relays', options, async 
   assert.equal(status.relayHops.length, 2);
 });
 
-test('inbound datagram flood and invalid frame sizes do not disrupt a session', options, async (t) => {
+test('inbound datagram flood and invalid frame sizes overflow cleanly without disrupting a session', options, async (t) => {
   const relay = await startRelay(t);
-  const { address } = await openNative(t, relay);
-  const channels = [];
-  const peer = await openPeer(t, relay, { channels });
-  const id = await peer.connect(address);
+  const channelsB = [];
+  const [a, b] = [await openPeer(t, relay), await openPeer(t, relay, { channels: channelsB })];
+  const received = [];
+  let gotAfter;
+  const afterArrived = new Promise((resolve) => { gotAfter = resolve; });
+  const marker = pattern(900);
+  const after = Uint8Array.from([0xca, 0xfe, 0xba, 0xbe]);
+  b.onmessage = (_from, data) => {
+    received.push(Buffer.from(data));
+    if (Buffer.from(data).equals(after)) gotAfter();
+  };
 
-  // Synchronously overflow inbound_capacity (256) and inject empty / oversized frames.
-  channels[0].ondatagram(new Uint8Array(0));
-  channels[0].ondatagram(new Uint8Array(1201));
-  for (let i = 0; i < 400; i++) {
-    channels[0].ondatagram(new Uint8Array([0xff, i & 0xff, 1, 2, 3, 4]));
+  assert.equal(await a.connect(await b.privateAddress()), b.id);
+
+  // Capture the real peer->peer message datagram arriving on b's channel.
+  // A 900-byte payload produces a forwarded datagram > 900 bytes, well above
+  // any keepalive/control packet.
+  const chB = channelsB[0];
+  const origOnDatagram = chB.ondatagram;
+  let resolveCaptured;
+  const captured = new Promise((resolve) => { resolveCaptured = resolve; });
+  chB.ondatagram = (datagram) => {
+    if (datagram.length > 900) {
+      chB.ondatagram = origOnDatagram;
+      resolveCaptured(datagram);
+      return;
+    }
+    origOnDatagram(datagram);
+  };
+  await a.send(b.id, marker);
+  const realDatagram = await captured;
+
+  // Synchronously fill inbound_capacity (256) with garbage frames plus invalid sizes,
+  // then push the captured valid datagram as #301 so it MUST be dropped by try_send().
+  origOnDatagram(new Uint8Array(0));
+  origOnDatagram(new Uint8Array(1201));
+  for (let i = 0; i < 300; i++) {
+    origOnDatagram(new Uint8Array([0xff, i & 0xff, 1, 2, 3, 4]));
   }
-  await echo(peer, id, pattern(8192));
+  origOnDatagram(realDatagram);
+
+  // Yield so the service drains the queue, then send a fresh message that must arrive.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await a.send(b.id, after);
+  await afterArrived;
+
+  assert.ok(!received.some((m) => m.equals(marker)), 'expected #301 datagram to be dropped on overflow');
+  assert.ok(received.some((m) => m.equals(after)), 'expected fresh post-flood message to arrive');
 });
 
 test('lookup timeout, address cap, and unspecified or duplicate IPs are handled', options, async (t) => {
   const opened = await withVirtualTime(t, async (now) => {
     const start = now();
-    const urls = [];
+    const events = [];
     let attempt = 0;
     let finish;
     const done = new Promise((resolve) => { finish = resolve; });
     const lookup = async () => {
       attempt++;
       if (attempt === 1) {
-        // Hang forever on first lookup so Lookup::timeout() (5 s) must fire.
+        // Hang forever on first lookup so Lookup::timeout() (5 s) + retry (5 s) fire at 10 s.
         return new Promise(() => {});
       }
       if (attempt === 2) {
-        return [
-          '0.0.0.0', '::', '192.0.2.1', '192.0.2.1',
-          '192.0.2.2', '192.0.2.3', '192.0.2.4', '192.0.2.5',
-          '192.0.2.6', '192.0.2.7', '192.0.2.8', '192.0.2.9', '192.0.2.10',
-        ];
+        return ['0.0.0.0', '::', '192.0.2.1', '192.0.2.1'];
+      }
+      if (attempt === 3) {
+        return Array.from({ length: 12 }, (_, i) => `192.0.2.${i + 1}`);
       }
       finish();
       return ['192.0.2.1'];
     };
     const connect = async (url) => {
-      urls.push([url, Math.round((now() - start) / 1000)]);
+      events.push([url, Math.round((now() - start) / 1000)]);
       return { ondatagram: null, onclose: null, send: () => true, close() {} };
     };
     const host = new Host(new MemoryStorage(), { connect, lookup });
     const peer = new MeshPeer(await Peer.open(host, ['relay.test:47621'], undefined), host);
     await done;
     await peer.close();
-    return urls;
+    return events;
   });
-  const uniqueUrls = new Set(opened.map(([u]) => u));
-  // Attempt 1 timed out at 5 s + retry 5 s => answers arrive at 10 s.
-  assert.ok(opened.length > 0 && opened[0][1] >= 9 && opened[0][1] <= 11, `first open at ${opened[0]?.[1]} s`);
-  assert.ok(!uniqueUrls.has('webrtc://0.0.0.0:47621'));
-  assert.ok(!uniqueUrls.has('webrtc://[::]:47621'));
-  // Lookup::max_addresses() caps answers per name at 8 (before dedup of 192.0.2.1 => <= 8).
-  assert.ok(uniqueUrls.size >= 5 && uniqueUrls.size <= 8, `expected <= 8 unique URLs, got ${uniqueUrls.size}`);
+
+  // Pass 2 (at exact 10 s): unspecified filtered, duplicate collapsed to the single valid IP.
+  const pass2 = new Set(opened.filter(([, s]) => s < 70).map(([u]) => u));
+  assert.deepEqual([...pass2], ['webrtc://192.0.2.1:47621']);
+  assert.equal(opened[0][1], 10);
+
+  // Pass 3 (at exact 70 s): 12 distinct valid IPs capped at exact Lookup::max_addresses() === 8.
+  const pass3 = new Set(opened.filter(([, s]) => s >= 70).map(([u]) => u));
+  const expected8 = Array.from({ length: 8 }, (_, i) => `webrtc://192.0.2.${i + 1}:47621`);
+  assert.deepEqual([...pass3].sort(), expected8);
+  assert.equal(opened.find(([u]) => u === 'webrtc://192.0.2.2:47621')?.[1], 70);
 });
 
 test('browser clock stays monotonic on backward wall-clock jumps and advances across sleep', options, async (t) => {
@@ -589,43 +628,86 @@ test('storage write failure aborts handshake and stale counter snapshots are rej
   const { address } = await openNative(t, relay);
 
   // 1. Mid-session put() failure on seq/floor counter write aborts connect
-  // regardless of which side initiates the handshake.
+  // regardless of which side initiates; re-enabling put() lets the same peer connect.
   const failing = new MemoryStorage();
   const realPut = failing.put.bind(failing);
+  const blockedWrites = [];
+  let failCounters = true;
   failing.put = async (name, bytes) => {
-    if (/\.(seq|floor)$/.test(name)) throw new Error('disk full');
+    if (failCounters && /\.(seq|floor)$/.test(name)) {
+      blockedWrites.push(name);
+      throw new Error('disk full');
+    }
     return realPut(name, bytes);
   };
   const blocked = await openPeer(t, relay, { storage: failing });
-  await assert.rejects(blocked.connect(address, { timeoutMs: 2500 }));
+  await assert.rejects(blocked.connect(address, { timeoutMs: 2500 }), /timed out/);
+  assert.ok(blockedWrites.length > 0, 'expected handshake to attempt a counter write');
+  assert.ok(
+    ![...failing.records.keys()].some((k) => /\.(seq|floor)$/.test(k)),
+    'failed counter write must not be committed',
+  );
+  // Restore storage on the same peer: it must now complete pairing cleanly.
+  failCounters = false;
+  const nativeId = await blocked.connect(address, { timeoutMs: 10_000 });
+  await echo(blocked, nativeId, pattern(256));
   await blocked.close();
 
   // 2. Restoring a rolled-back initiator storage snapshot is rejected by the
-  // responder's persisted replay floor.
+  // responder's persisted replay floor, while the live storage still connects.
+  // Use a second relay for the post-rollback positive control so loopback
+  // per-(ip, node_id) UDP relay slots (cap 2) from earlier sockets never interfere.
+  const relay2 = await startRelay(t);
   const storageA = new MemoryStorage();
   const storageB = new MemoryStorage();
-  const peerA = await openPeer(t, relay, { storage: storageA });
-  const peerB = await openPeer(t, relay, { storage: storageB });
+  const peerA = await openPeer(t, [relay, relay2], { storage: storageA });
+  const peerB = await openPeer(t, [relay, relay2], { storage: storageB });
   assert.equal(await peerA.connect(await peerB.privateAddress()), peerB.id);
 
   // Determine which side initiated (holds a .seq record) vs responded (holds .floor).
   const aInitiated = [...storageA.records.keys()].some((k) => k.endsWith('.seq'));
   const initLive = aInitiated ? storageA : storageB;
+  const respLive = aInitiated ? storageB : storageA;
   const respPeer = aInitiated ? peerB : peerA;
-  const initPeer1 = aInitiated ? peerA : peerB;
-  await initPeer1.close();
+  const initPeer = aInitiated ? peerA : peerB;
 
   const stale = new MemoryStorage();
   for (const [k, v] of initLive.records) stale.records.set(k, new Uint8Array(v));
 
-  // Reconnect once with live storage so the responder raises its replay floor.
-  const initPeer2 = await openPeer(t, relay, { storage: initLive });
-  assert.equal(await initPeer2.connect(`ncmesh://${respPeer.id}`), respPeer.id);
-  await initPeer2.close();
+  // Reconnect 3 times on the same initiator so the responder's replay floor moves
+  // well ahead of the snapshot (a stale peer cannot catch up on a single retry).
+  for (let i = 0; i < 3; i++) {
+    const respGone = new Promise((resolve) => { respPeer.ondisconnect = resolve; });
+    await initPeer.disconnect(respPeer.id);
+    await respGone;
+    const respUp = new Promise((resolve) => { respPeer.onconnect = resolve; });
+    assert.equal(await initPeer.connect(`ncmesh://${respPeer.id}`, { timeoutMs: 5000 }), respPeer.id);
+    await respUp;
+  }
+  const initGone = new Promise((resolve) => { respPeer.ondisconnect = resolve; });
+  await initPeer.close();
+  await initGone;
 
-  // Reopen the initiator from the rolled-back snapshot: the responder must reject it.
-  const initPeer3 = await openPeer(t, relay, { storage: stale });
-  await assert.rejects(initPeer3.connect(`ncmesh://${respPeer.id}`, { timeoutMs: 3000 }));
+  const readCounter = (store, suffix) => Buffer.from(
+    [...store.records].find(([k]) => k.endsWith(suffix))[1],
+  ).readBigUInt64BE();
+  const staleSeq = readCounter(stale, '.seq');
+  const floorBeforeStale = readCounter(respLive, '.floor');
+  assert.ok(
+    floorBeforeStale >= staleSeq + 4n,
+    `expected responder floor (${floorBeforeStale}) >= stale seq + 4 (${staleSeq + 4n})`,
+  );
+
+  // Reopen the initiator from the rolled-back snapshot: the responder silently rejects it
+  // and its replay floor must not move.
+  const stalePeer = await openPeer(t, relay, { storage: stale });
+  await assert.rejects(stalePeer.connect(`ncmesh://${respPeer.id}`, { timeoutMs: 2500 }), /timed out/);
+  await stalePeer.close();
+  assert.equal(readCounter(respLive, '.floor'), floorBeforeStale);
+
+  // Positive control: the un-rolled-back storage still reconnects promptly to the same responder.
+  const liveAfter = await openPeer(t, relay2, { storage: initLive });
+  assert.equal(await liveAfter.connect(`ncmesh://${respPeer.id}`, { timeoutMs: 5000 }), respPeer.id);
 });
 
 test('streams support concurrency, half-close, BYOB reads, BufferSource views, and abort', options, async (t) => {

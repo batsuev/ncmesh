@@ -553,6 +553,8 @@ fn build_stun_packet(msg_type: u16, username: &str, key: &[u8], corrupt_hmac: bo
         attrs.extend_from_slice(&0x0024u16.to_be_bytes()); // PRIORITY
         attrs.extend_from_slice(&4u16.to_be_bytes());
         attrs.extend_from_slice(&1_853_824_767u32.to_be_bytes());
+        attrs.extend_from_slice(&0x0025u16.to_be_bytes()); // USE-CANDIDATE
+        attrs.extend_from_slice(&0u16.to_be_bytes());
         attrs.extend_from_slice(&0x802au16.to_be_bytes()); // ICE-CONTROLLING
         attrs.extend_from_slice(&8u16.to_be_bytes());
         attrs.extend_from_slice(&1u64.to_be_bytes());
@@ -610,39 +612,110 @@ async fn tcp_bind(stream: &mut TcpStream, me: &NodeId, peer: &NodeId) -> RelayPe
     relay_peers_decode(&peers_frame, &nonce).unwrap()
 }
 
+fn build_dtls_client_hello(seq: u16, cookie: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0xfe, 0xfd]); // DTLS 1.2
+    body.extend_from_slice(&[0x42; 32]); // random
+    body.push(0); // session_id_len
+    body.push(cookie.len() as u8);
+    body.extend_from_slice(cookie);
+    // Cipher suites: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    body.extend_from_slice(&4u16.to_be_bytes());
+    body.extend_from_slice(&[0xc0, 0x2b, 0xc0, 0x2c]);
+    // Compression: null
+    body.extend_from_slice(&[1, 0]);
+    // Extensions: supported_groups (secp256r1), ec_point_formats (uncompressed),
+    // signature_algorithms, extended_master_secret, and use_srtp (required by WebRTC DTLS).
+    let exts: &[u8] = &[
+        0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x17, // supported_groups: secp256r1
+        0x00, 0x0b, 0x00, 0x02, 0x01, 0x00, // ec_point_formats: uncompressed
+        0x00, 0x0d, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03, // sig_algs: ecdsa_secp256r1_sha256
+        0x00, 0x17, 0x00, 0x00, // extended_master_secret
+        0x00, 0x0e, 0x00, 0x05, 0x00, 0x02, 0x00, 0x07, 0x00, // use_srtp: AEAD_AES_128_GCM
+    ];
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(exts);
+
+    let body_len = body.len();
+    let mut hs = Vec::with_capacity(12 + body_len);
+    hs.push(1); // HandshakeType::ClientHello
+    hs.extend_from_slice(&[
+        (body_len >> 16) as u8,
+        (body_len >> 8) as u8,
+        body_len as u8,
+    ]);
+    hs.extend_from_slice(&seq.to_be_bytes()); // message_seq
+    hs.extend_from_slice(&[0, 0, 0]); // fragment_offset
+    hs.extend_from_slice(&[
+        (body_len >> 16) as u8,
+        (body_len >> 8) as u8,
+        body_len as u8,
+    ]);
+    hs.extend_from_slice(&body);
+
+    let mut rec = Vec::with_capacity(13 + hs.len());
+    rec.push(22); // ContentType::Handshake
+    rec.extend_from_slice(&[0xfe, 0xfd]); // DTLS 1.2
+    rec.extend_from_slice(&0u16.to_be_bytes()); // epoch 0
+    rec.extend_from_slice(&[0, 0, 0, 0, (seq >> 8) as u8, seq as u8]); // sequence_number
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
 #[tokio::test]
 async fn handshake_timeout_expires_stalled_handshake_and_frees_address() {
     let relay = Relay::start(RelayConfig::default()).await;
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stalled_addr = socket.local_addr().unwrap();
 
-    // Send one valid STUN Binding Request, then go silent so the handshake stalls.
+    // Send valid STUN Binding Requests every 2 s (keeping ICE alive so str0m's
+    // ~15 s ICE disconnect timeout cannot fire) without ever starting DTLS.
     let ufrag = "a".repeat(32);
     let check = build_stun_packet(0x0001, &format!("{ufrag}:peer1"), ufrag.as_bytes(), false);
-    socket.send_to(&check, relay.webrtc).await.unwrap();
     let mut buf = [0u8; 256];
-    let (n, _) = timeout(WAIT, socket.recv_from(&mut buf))
+    let started = tokio::time::Instant::now();
+
+    for step in 0..4u64 {
+        if step > 0 {
+            tokio::time::sleep_until(started + Duration::from_secs(step * 2)).await;
+        }
+        socket.send_to(&check, relay.webrtc).await.unwrap();
+        let (n, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+            .await
+            .expect("expected STUN reply while stalled handshake is alive")
+            .unwrap();
+        assert!(n >= 20, "expected STUN Binding Response");
+        if step < 2 {
+            assert_eq!(relay.stats.active_webrtc_conns.load(Ordering::Relaxed), 0);
+        }
+
+        if step == 2 {
+            // At t=4 s the stalled handshake still owns the address; a competing user is rejected.
+            let before_reject = relay.stats.rejected.load(Ordering::Relaxed);
+            let other_ufrag = "b".repeat(32);
+            let competing = build_stun_packet(
+                0x0001,
+                &format!("{other_ufrag}:peer2"),
+                other_ufrag.as_bytes(),
+                false,
+            );
+            socket.send_to(&competing, relay.webrtc).await.unwrap();
+            let mut barrier = Client::open(&relay).await;
+            barrier.close_gracefully().await;
+            assert!(socket.try_recv_from(&mut buf).is_err());
+            assert!(relay.stats.rejected.load(Ordering::Relaxed) > before_reject);
+        }
+    }
+
+    // Wait just past WebRtc::handshake_timeout() (8 s from t=0, only 2.4 s after the last STUN
+    // keepalive) and verify the address is immediately free within 2 s (well before ICE timeout).
+    tokio::time::sleep_until(started + Duration::from_millis(8_400)).await;
+    let mut recovered = Client::from_socket(socket, relay.webrtc);
+    let opened = timeout(Duration::from_secs(2), recovered.next())
         .await
-        .unwrap()
-        .unwrap();
-    assert!(n >= 20, "expected STUN Binding Response");
-    assert_eq!(relay.stats.active_webrtc_conns.load(Ordering::Relaxed), 0);
-
-    // While the stalled handshake holds the address, another username from it is rejected.
-    let other_ufrag = "b".repeat(32);
-    let competing = build_stun_packet(
-        0x0001,
-        &format!("{other_ufrag}:peer2"),
-        other_ufrag.as_bytes(),
-        false,
-    );
-    socket.send_to(&competing, relay.webrtc).await.unwrap();
-    let _barrier = Client::open(&relay).await;
-    assert_eq!(relay.stats.rejected.load(Ordering::Relaxed), 1);
-
-    // After the 8 s handshake timeout expires, the same address can open a real channel.
-    tokio::time::sleep(Duration::from_millis(8_400)).await;
-    let mut recovered = Client::open_with_socket(socket, relay.webrtc).await;
+        .expect("handshake_timeout did not free stalled address within 8.4s + 2s");
+    assert!(matches!(opened, Happened::Open));
     let peers = recovered.bind(&NodeId([3; 48]), &NodeId::ZERO).await;
     assert_eq!(peers.self_addr, stalled_addr);
     relay.stop().await;
@@ -651,162 +724,239 @@ async fn handshake_timeout_expires_stalled_handshake_and_frees_address() {
 #[tokio::test]
 async fn unproven_client_stays_within_three_times_amplification_limit() {
     let relay = Relay::start(RelayConfig::default()).await;
-    let mut client = Client::new(relay.webrtc).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
+    // Minimal valid STUN check (22-char local, 4-char remote) + minimal DTLS 1.2 ClientHello
+    // so 3x allowance is smaller than the relay's DTLS ServerHello+Certificate flight and
+    // Allowance::hold must genuinely gate egress packets.
+    let ufrag = "a".repeat(22);
+    let stun_req = build_stun_packet(0x0001, &format!("{ufrag}:peer"), ufrag.as_bytes(), false);
     let mut total_sent = 0usize;
     let mut total_received = 0usize;
-    let mut collected = Vec::new();
     let mut buf = [0u8; 2048];
 
-    // Send only the initial STUN check, collect reply, then send the first DTLS flight.
-    let stun_req = client.next_transmit();
-    assert!(matches!(stun_req.first(), Some(0..=3)));
-    client
-        .socket
-        .send_to(&stun_req, relay.webrtc)
-        .await
-        .unwrap();
+    socket.send_to(&stun_req, relay.webrtc).await.unwrap();
     total_sent += stun_req.len();
-
-    let (len, source) = timeout(WAIT, client.socket.recv_from(&mut buf))
+    let (n, _) = timeout(WAIT, socket.recv_from(&mut buf))
         .await
         .unwrap()
         .unwrap();
-    total_received += len;
+    total_received += n;
     assert!(total_received <= total_sent * 3);
-    client
-        .rtc
-        .handle_input(Input::Receive(
-            Instant::now(),
-            Receive {
-                proto: Protocol::Udp,
-                source,
-                destination: client.socket.local_addr().unwrap(),
-                contents: buf[..len].try_into().unwrap(),
-            },
-        ))
-        .unwrap();
 
-    // Advance until str0m emits the first DTLS ClientHello packet, send it, then stop sending.
-    let dtls_hello = loop {
-        let pkt = client.next_transmit();
-        if matches!(pkt.first(), Some(20..=63)) {
-            break pkt;
+    let ch = build_dtls_client_hello(0, &[]);
+    socket.send_to(&ch, relay.webrtc).await.unwrap();
+    total_sent += ch.len();
+
+    // Collect every packet the relay can send under the 3x budget.
+    let mut dtls_before_extra = 0usize;
+    let mut hvr_cookie: Option<Vec<u8>> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while let Ok(Ok((n, _))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
+        total_received += n;
+        assert!(
+            total_received <= total_sent * 3,
+            "relay sent {total_received} B for {total_sent} B received (> 3x)"
+        );
+        if matches!(buf.first(), Some(20..=63)) {
+            dtls_before_extra += n;
+            // DTLS HelloVerifyRequest: record[0]==22, handshake[0]==3, cookie_len at offset 27.
+            if n > 28 && buf[0] == 22 && buf[13] == 3 {
+                let clen = buf[27] as usize;
+                if 28 + clen <= n {
+                    hvr_cookie = Some(buf[28..28 + clen].to_vec());
+                }
+            }
         }
-        client.socket.send_to(&pkt, relay.webrtc).await.unwrap();
-        total_sent += pkt.len();
-    };
-    client
-        .socket
-        .send_to(&dtls_hello, relay.webrtc)
-        .await
-        .unwrap();
-    total_sent += dtls_hello.len();
+    }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    while let Ok(Ok((len, source))) =
-        tokio::time::timeout_at(deadline, client.socket.recv_from(&mut buf)).await
-    {
-        total_received += len;
-        collected.push((source, buf[..len].to_vec()));
+    // If the DTLS server sent HelloVerifyRequest, echo the cookie once so it produces
+    // the large ServerHello+Certificate flight.
+    if let Some(cookie) = hvr_cookie {
+        let ch2 = build_dtls_client_hello(1, &cookie);
+        socket.send_to(&ch2, relay.webrtc).await.unwrap();
+        total_sent += ch2.len();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        while let Ok(Ok((n, _))) =
+            tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await
+        {
+            total_received += n;
+            assert!(
+                total_received <= total_sent * 3,
+                "relay sent {total_received} B for {total_sent} B received (> 3x)"
+            );
+            if matches!(buf.first(), Some(20..=63)) {
+                dtls_before_extra += n;
+            }
+        }
+    }
+
+    // Now send ONLY STUN checks (no DTLS packets) to earn more allowance. If the 3x limit
+    // genuinely held back DTLS packets above, earning allowance must flush at least one
+    // held DTLS packet (which would NOT happen if the limit were raised to 1000x).
+    let mut flushed_dtls = 0usize;
+    for _ in 0..8 {
+        socket.send_to(&stun_req, relay.webrtc).await.unwrap();
+        total_sent += stun_req.len();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        while let Ok(Ok((n, _))) =
+            tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await
+        {
+            total_received += n;
+            assert!(
+                total_received <= total_sent * 3,
+                "relay sent {total_received} B for {total_sent} B received (> 3x)"
+            );
+            if matches!(buf.first(), Some(20..=63)) {
+                flushed_dtls += n;
+            }
+        }
+        if flushed_dtls > 0 {
+            break;
+        }
     }
     assert!(
-        total_received <= total_sent * 3,
-        "relay sent {total_received} B for {total_sent} B received (> 3x)"
+        flushed_dtls > 0,
+        "expected 3x amplification cap to hold back DTLS packets until more bytes were received \
+         (sent={total_sent}, received={total_received}, dtls_before={dtls_before_extra})"
     );
-
-    // Feed collected packets back and confirm the handshake completes cleanly once client resumes.
-    for (source, pkt) in collected {
-        client
-            .rtc
-            .handle_input(Input::Receive(
-                Instant::now(),
-                Receive {
-                    proto: Protocol::Udp,
-                    source,
-                    destination: client.socket.local_addr().unwrap(),
-                    contents: pkt.as_slice().try_into().unwrap(),
-                },
-            ))
-            .unwrap();
-    }
-    assert!(matches!(client.next().await, Happened::Open));
-    let peers = client.bind(&NodeId([4; 48]), &NodeId::ZERO).await;
-    assert_eq!(peers.self_addr, client.socket.local_addr().unwrap());
     relay.stop().await;
 }
 
 #[tokio::test]
 async fn malformed_stun_credentials_and_non_requests_are_rejected() {
     let relay = Relay::start(RelayConfig::default()).await;
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let crypto = str0m::crypto::from_feature_flags();
 
+    // Positive controls at exact min (22/4) and max (64/256) credential boundaries prove
+    // build_stun_packet() produces packets accepted by route_stun().
+    for (local, remote) in [
+        ("p".repeat(22), "r".repeat(4)),
+        ("q".repeat(64), "s".repeat(256)),
+    ] {
+        let ok_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let req = build_stun_packet(
+            0x0001,
+            &format!("{local}:{remote}"),
+            local.as_bytes(),
+            false,
+        );
+        ok_sock.send_to(&req, relay.webrtc).await.unwrap();
+        let mut reply = [0u8; 256];
+        let (n, _) = timeout(WAIT, ok_sock.recv_from(&mut reply))
+            .await
+            .expect("positive boundary STUN request should be accepted")
+            .unwrap();
+        assert!(n >= 20);
+    }
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let ok_local = "a".repeat(24);
     let short_local = "a".repeat(21);
     let long_local = "a".repeat(65);
     let bad_chars_local = format!("{}_bad", "a".repeat(20));
     let long_remote = "r".repeat(257);
 
-    let bad_packets = [
-        // local.len() < 22
-        build_stun_packet(
-            0x0001,
-            &format!("{short_local}:peer"),
+    let bad_cases: [(&str, Vec<u8>, &[u8], bool); 8] = [
+        (
+            "local.len() < 22",
+            build_stun_packet(
+                0x0001,
+                &format!("{short_local}:peer"),
+                short_local.as_bytes(),
+                false,
+            ),
             short_local.as_bytes(),
-            false,
+            true,
         ),
-        // local.len() > 64
-        build_stun_packet(
-            0x0001,
-            &format!("{long_local}:peer"),
+        (
+            "local.len() > 64",
+            build_stun_packet(
+                0x0001,
+                &format!("{long_local}:peer"),
+                long_local.as_bytes(),
+                false,
+            ),
             long_local.as_bytes(),
-            false,
+            true,
         ),
-        // non-alphanumeric local
-        build_stun_packet(
-            0x0001,
-            &format!("{bad_chars_local}:peer"),
+        (
+            "non-alphanumeric local",
+            build_stun_packet(
+                0x0001,
+                &format!("{bad_chars_local}:peer"),
+                bad_chars_local.as_bytes(),
+                false,
+            ),
             bad_chars_local.as_bytes(),
-            false,
+            true,
         ),
-        // remote.len() < 4
-        build_stun_packet(
-            0x0001,
-            &format!("{ok_local}:abc"),
-            ok_local.as_bytes(),
-            false,
-        ),
-        // remote.len() > 256
-        build_stun_packet(
-            0x0001,
-            &format!("{ok_local}:{long_remote}"),
-            ok_local.as_bytes(),
-            false,
-        ),
-        // valid lengths, wrong HMAC
-        build_stun_packet(
-            0x0001,
-            &format!("{ok_local}:peer"),
+        (
+            "remote.len() < 4",
+            build_stun_packet(
+                0x0001,
+                &format!("{ok_local}:abc"),
+                ok_local.as_bytes(),
+                false,
+            ),
             ok_local.as_bytes(),
             true,
         ),
-        // STUN Binding Indication (not a Binding Request)
-        build_stun_packet(
-            0x0011,
-            &format!("{ok_local}:peer"),
+        (
+            "remote.len() > 256",
+            build_stun_packet(
+                0x0001,
+                &format!("{ok_local}:{long_remote}"),
+                ok_local.as_bytes(),
+                false,
+            ),
+            ok_local.as_bytes(),
+            true,
+        ),
+        (
+            "wrong HMAC",
+            build_stun_packet(
+                0x0001,
+                &format!("{ok_local}:peer"),
+                ok_local.as_bytes(),
+                true,
+            ),
             ok_local.as_bytes(),
             false,
         ),
-        // STUN Binding Success Response (not a Binding Request)
-        build_stun_packet(
-            0x0101,
-            &format!("{ok_local}:peer"),
+        (
+            "STUN Binding Indication",
+            build_stun_packet(
+                0x0011,
+                &format!("{ok_local}:peer"),
+                ok_local.as_bytes(),
+                false,
+            ),
             ok_local.as_bytes(),
-            false,
+            true,
+        ),
+        (
+            "STUN Binding Success Response",
+            build_stun_packet(
+                0x0101,
+                &format!("{ok_local}:peer"),
+                ok_local.as_bytes(),
+                false,
+            ),
+            ok_local.as_bytes(),
+            true,
         ),
     ];
 
-    for pkt in &bad_packets {
+    for (label, pkt, key, expect_hmac_ok) in &bad_cases {
+        let parsed = StunMessage::parse(pkt).expect(label);
+        let verified = parsed.verify(key, |k, parts| {
+            crypto.sha1_hmac_provider.sha1_hmac(k, parts)
+        });
+        assert_eq!(
+            verified, *expect_hmac_ok,
+            "unexpected HMAC result for {label}"
+        );
         socket.send_to(pkt, relay.webrtc).await.unwrap();
     }
 
@@ -814,7 +964,7 @@ async fn malformed_stun_credentials_and_non_requests_are_rejected() {
     let _client = Client::open(&relay).await;
     let mut buf = [0u8; 64];
     assert!(socket.try_recv_from(&mut buf).is_err());
-    assert_eq!(relay.stop().await.rejected, bad_packets.len() as u64);
+    assert_eq!(relay.stop().await.rejected, bad_cases.len() as u64);
 }
 
 #[tokio::test]
@@ -822,14 +972,17 @@ async fn handshake_admission_limit_protects_open_channels_and_recovers() {
     let relay = Relay::start(RelayConfig::default()).await;
     let mut established = Client::open(&relay).await;
 
-    // Exceed the 64/s handshake burst from distinct addresses and usernames.
-    let mut sockets = Vec::with_capacity(96);
+    // Pre-bind all 96 std sockets and pre-build all 96 STUN packets before the burst so
+    // sending completes synchronously in < 1 ms even on a loaded CI runner.
+    let mut burst = Vec::with_capacity(96);
     for i in 0..96u32 {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let ufrag = format!("ufrag{i:020}");
         let req = build_stun_packet(0x0001, &format!("{ufrag}:peer"), ufrag.as_bytes(), false);
-        sock.send_to(&req, relay.webrtc).await.unwrap();
-        sockets.push(sock);
+        burst.push((sock, req));
+    }
+    for (sock, req) in &burst {
+        sock.send_to(req, relay.webrtc).unwrap();
     }
 
     // Existing open session stays responsive through the burst.
@@ -847,7 +1000,7 @@ async fn handshake_admission_limit_protects_open_channels_and_recovers() {
     let mut newcomer = Client::open(&relay).await;
     let peers = newcomer.bind(&NodeId([6; 48]), &NodeId::ZERO).await;
     assert_eq!(peers.self_addr, newcomer.socket.local_addr().unwrap());
-    drop(sockets);
+    drop(burst);
     relay.stop().await;
 }
 
@@ -1124,7 +1277,12 @@ async fn slow_webrtc_client_drops_excess_without_blocking_other_clients() {
 
 #[tokio::test]
 async fn ipv6_webrtc_listener_forwards_full_size_packets() {
-    if UdpSocket::bind("[::1]:0").await.is_err() {
+    if let Err(err) = UdpSocket::bind("[::1]:0").await {
+        assert!(
+            std::env::var_os("CI").is_none() && err.kind() == std::io::ErrorKind::AddrNotAvailable,
+            "IPv6 loopback bind failed: {err}"
+        );
+        eprintln!("skipping ipv6_webrtc_listener_forwards_full_size_packets: {err}");
         return;
     }
     let relay = Relay::start_on(

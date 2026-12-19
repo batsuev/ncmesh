@@ -73,8 +73,8 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 | Reason | Tests |
 |---|---|
 | with both relays offered a session can start on the TCP relay and stay there | `both_relays_offered_pair_goes_direct`, `udp_block_then_unblock_mid_session` |
-| a late packet on the old path pulls the session back | `direct_upgrade_over_slow_reordering_links`, `relay_rtt_migration`, `tcp_relay_rtt_migration`, `cross_region_pair_direct`, `region_reroute_keeps_session`, `dual_stack_homes_with_ipv6_relay_direct`, `light_loss_stays_direct`, `heavy_loss_on_direct_moves_to_relay_and_back`, `full_mesh_of_eight_nodes`, `restart_both_reconnects`, `graceful_restart_reconnects` |
-| stale hole-punch loss carried across migration sends a fresh direct path back to the relay | `address_renewal_behind_nat_keeps_session`, `roam_between_two_interfaces`, `roam_to_other_network` |
+| a late packet on the old path pulls the session back | `direct_upgrade_over_slow_reordering_links`, `relay_rtt_migration`, `tcp_relay_rtt_migration`, `cross_region_pair_direct`, `region_reroute_keeps_session`, `dual_stack_homes_direct`, `dual_stack_homes_with_ipv6_relay_direct`, `light_loss_stays_direct`, `heavy_loss_on_direct_moves_to_relay_and_back`, `full_mesh_of_eight_nodes`, `restart_both_reconnects`, `graceful_restart_reconnects` |
+| stale hole-punch loss carried across migration sends a fresh direct path back to the relay | `simultaneous_dial_makes_one_session`, `address_renewal_behind_nat_keeps_session`, `roam_between_two_interfaces`, `roam_to_other_network` |
 | unsmoothed RTT samples can trigger a relay change on host jitter | `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` |
 | datagrams are not sized to an unreported MTU below 1200 B | `large_messages_pmtu_blackhole_1100` |
 

@@ -64,7 +64,7 @@ src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 
 ## Continuous Integration
 
-`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--ignored] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs (failing on any failing test), and runs the quarantined tests and parallel trial as non-blocking jobs.
+`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--ignored] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs (failing on any failing test), and runs the quarantined tests and parallel trial as non-blocking jobs. The quarantined job reports and does not fail on a failing test: it puts a warning on the run for each test that still fails and a notice for each that passes and can leave quarantine. It fails only when the lab cannot run.
 
 The `vm` job also runs `src/sim/netlab/ci.sh vm-image <dir>`, which packs the guest image described under "VM Tier", and sets `MESH_NETLAB_VM=1`.
 

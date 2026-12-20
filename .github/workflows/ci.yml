@@ -244,6 +244,9 @@ jobs:
             suites: --ignored connectivity faults filtering grid lifecycle topology access
             threads: 1
             quarantine: true
+            # These tests are known to fail. The job reports them and
+            # fails only when the lab itself does not run.
+            report: true
           - name: parallel trial
             suites: mesh_netlab smoke harness unrecognised simulator access connectivity faults filtering lifecycle topology grid
             threads: 4
@@ -280,10 +283,19 @@ jobs:
           SUITES: ${{ matrix.suites }}
           NETLAB_THREADS: ${{ matrix.threads }}
           MESH_NETLAB_VM: ${{ matrix.vm && '1' || '' }}
+          REPORT: ${{ matrix.report && 'true' || 'false' }}
         run: |
           [ -d netlab-bin ] || tar -xf netlab-bin.tar
           set -o pipefail
-          src/sim/netlab/ci.sh run netlab-bin $SUITES 2>&1 | tee netlab.log
+          status=0
+          src/sim/netlab/ci.sh run netlab-bin $SUITES 2>&1 | tee netlab.log || status=$?
+          if [ "$REPORT" = true ]; then
+            # ci.sh exits 1 when tests fail and 2 when it cannot run them.
+            sed -n 's/^test \(.*\) \.\.\. FAILED$/::warning::quarantined test still fails: \1/p' netlab.log
+            sed -n 's/^test \(.*\) \.\.\. ok$/::notice::quarantined test passes and can leave quarantine: \1/p' netlab.log
+            [ "$status" -le 1 ] && status=0
+          fi
+          exit "$status"
 
       - name: Publish test results
         if: always()

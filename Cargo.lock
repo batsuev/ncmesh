@@ -1458,10 +1458,12 @@ dependencies = [
  "anyhow",
  "ctor",
  "hkdf",
+ "ncmesh",
  "nfq",
  "patchbay",
  "rustix",
  "sha2",
+ "str0m",
  "tempfile",
  "tokio",
 ]

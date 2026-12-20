@@ -130,12 +130,16 @@ pub struct Socket {
 }
 
 impl Socket {
-    pub async fn bind<A: tokio::net::ToSocketAddrs>(addr: A) -> io::Result<Self> {
-        Ok(Self {
-            inner: tokio::net::UdpSocket::bind(addr).await?,
+    pub fn from_udp(inner: tokio::net::UdpSocket) -> Self {
+        Self {
+            inner,
             cover: std::sync::Mutex::new(Cover::new(Limits::peer_flows())),
             started: std::time::Instant::now(),
-        })
+        }
+    }
+
+    pub async fn bind<A: tokio::net::ToSocketAddrs>(addr: A) -> io::Result<Self> {
+        Ok(Self::from_udp(tokio::net::UdpSocket::bind(addr).await?))
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

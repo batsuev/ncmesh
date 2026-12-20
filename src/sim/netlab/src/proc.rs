@@ -382,6 +382,7 @@ pub struct Relay {
     pub dev: Device,
     udp_port: u16,
     tcp_port: u16,
+    webrtc_port: Option<u16>,
     child: OwnedChild,
     state: Arc<Mutex<ProcState>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -412,6 +413,28 @@ impl Relay {
         tcp_port: u16,
         extra_args: &[&str],
     ) -> Result<Self> {
+        Self::start_full(dev, v6, udp_port, tcp_port, None, extra_args).await
+    }
+
+    pub(crate) async fn start_with_webrtc(
+        dev: Device,
+        v6: bool,
+        udp_port: u16,
+        tcp_port: u16,
+        webrtc_port: u16,
+        extra_args: &[&str],
+    ) -> Result<Self> {
+        Self::start_full(dev, v6, udp_port, tcp_port, Some(webrtc_port), extra_args).await
+    }
+
+    async fn start_full(
+        dev: Device,
+        v6: bool,
+        udp_port: u16,
+        tcp_port: u16,
+        webrtc_port: Option<u16>,
+        extra_args: &[&str],
+    ) -> Result<Self> {
         let any = if v6 { "[::]" } else { "0.0.0.0" };
         let bin = find_binary("MESH_RELAY_BIN", "mesh-relay")?;
         let mut cmd = Command::new(&bin);
@@ -419,8 +442,11 @@ impl Relay {
             .arg("--listen")
             .arg(format!("{any}:{udp_port}"))
             .arg("--tcp-listen")
-            .arg(format!("{any}:{tcp_port}"))
-            .arg("--stats-interval-secs")
+            .arg(format!("{any}:{tcp_port}"));
+        if let Some(port) = webrtc_port {
+            cmd.arg("--webrtc-listen").arg(format!("{any}:{port}"));
+        }
+        cmd.arg("--stats-interval-secs")
             .arg("0")
             .args(extra_args)
             .stdout(Stdio::piped())
@@ -435,6 +461,7 @@ impl Relay {
             dev,
             udp_port,
             tcp_port,
+            webrtc_port,
             child: owned,
             state,
             tasks,
@@ -506,6 +533,28 @@ impl Relay {
             IpAddr::V4(self.dev.ip().expect("relay device has no IPv4 address")),
             self.tcp_port,
         )
+    }
+
+    pub fn webrtc(&self) -> Result<SocketAddr> {
+        let port = self
+            .webrtc_port
+            .ok_or_else(|| anyhow!("relay {} has no WebRTC listener", self.dev.name()))?;
+        let ip = self
+            .dev
+            .ip()
+            .ok_or_else(|| anyhow!("relay device has no IPv4 address"))?;
+        Ok(SocketAddr::new(IpAddr::V4(ip), port))
+    }
+
+    pub fn webrtc_v6(&self) -> Result<SocketAddr> {
+        let port = self
+            .webrtc_port
+            .ok_or_else(|| anyhow!("relay {} has no WebRTC listener", self.dev.name()))?;
+        let ip = self
+            .dev
+            .ip6()
+            .ok_or_else(|| anyhow!("relay device has no IPv6 address"))?;
+        Ok(SocketAddr::new(IpAddr::V6(ip), port))
     }
 
     pub fn pid(&self) -> u32 {

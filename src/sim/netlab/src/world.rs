@@ -261,6 +261,29 @@ impl World {
         })
     }
 
+    pub async fn add_v6_site_with_mtu(
+        &self,
+        name: &str,
+        preset: RouterPreset,
+        mtu: u32,
+    ) -> Result<Site> {
+        if !self.flat {
+            bail!("IPv6 sites need a dual-stack world");
+        }
+        let router = self
+            .lab
+            .add_router(name)
+            .preset(preset)
+            .mtu(mtu)
+            .build()
+            .await?;
+        Ok(Site {
+            router,
+            outer: None,
+            udp_blocked: false,
+        })
+    }
+
     pub async fn add_site(&self, name: &str, kind: Kind) -> Result<Site> {
         self.add_site_with(name, kind, SiteOpts::default()).await
     }
@@ -463,6 +486,23 @@ impl World {
                 .await?;
         }
         Relay::start_with_ports(dev, false, udp_port, tcp_port, extra_args).await
+    }
+
+    pub async fn add_webrtc_relay(
+        &self,
+        name: &str,
+        udp_port: u16,
+        tcp_port: u16,
+        webrtc_port: u16,
+        extra_args: &[&str],
+    ) -> Result<Relay> {
+        let dev = self
+            .lab
+            .add_device(name)
+            .iface("eth0", self.dc.id())
+            .build()
+            .await?;
+        Relay::start_with_webrtc(dev, self.flat, udp_port, tcp_port, webrtc_port, extra_args).await
     }
 }
 

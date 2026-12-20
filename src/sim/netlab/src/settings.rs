@@ -1,11 +1,23 @@
 use std::time::Duration;
 
 pub const RELAY_UDP: u16 = 47620;
+pub const RELAY_WEBRTC: u16 = 47621;
 pub const RELAY_TCP: u16 = 443;
 /// Production default UDP port (shared with TCP 443, exposed to QUIC-only-443 DPI).
 pub const RELAY_UDP_443: u16 = 443;
 /// Alternate non-443 TCP relay port for port-diversity fallback tests.
 pub const RELAY_TCP_ALT: u16 = 8443;
+
+/// Handshake timeout for WebRTC data-channel clients over normal links.
+pub const WEBRTC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+/// Handshake timeout for WebRTC data-channel clients over 5% bidirectional loss + jitter links.
+pub const WEBRTC_LOSSY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
+/// Per-operation timeout for WebRTC bind/forward exchanges.
+pub const WEBRTC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Short timeout for WebRTC negative/blocked tests.
+pub const WEBRTC_BLOCKED_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum inner record size for a single-hop relay forward (`UDP_CAP` = 1200 B).
+pub const WEBRTC_FORWARD_MAX_INNER: usize = 1174;
 
 /// Bounded capacity of the stateful DPI flow table per border router.
 pub const DPI_MAX_FLOWS: usize = 4096;

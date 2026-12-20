@@ -23,6 +23,7 @@ src/sim/netlab/run.sh --test access
 src/sim/netlab/run.sh --test topology
 src/sim/netlab/run.sh --test filtering
 src/sim/netlab/run.sh --test storage
+src/sim/netlab/run.sh --test webrtc
 
 # Record the 9x9 NAT pair grid (81 ordered pairs, about 20 minutes) without failing on mismatches
 MESH_NETLAB_GRID=record src/sim/netlab/run.sh --test grid -- --nocapture
@@ -351,6 +352,23 @@ These run an in-process NFQUEUE border DPI thread (`src/dpi/`) on `world.dc` to 
 | `udp_penalty_on_single_relay_recovers_after_udp_backoff` | any UDP to the relay address blocks that address for 8 s, TCP included; the pair holds UDP back and connects over the TCP relay |
 | `udp_hello_signature_falls_back_to_tcp_relay` | border signature filter dropping mesh UDP handshake openers falls back to TCP relay |
 | `direct_probe_signature_keeps_relay_path` | border signature filter dropping direct peer probes keeps the session stable on the relay |
+
+### WebRTC Relay (`tests/webrtc.rs`)
+
+These drive `mesh-relay --webrtc-listen` from an in-namespace WebRTC data-channel client (`src/webrtc_client.rs`, matching `src/bindings/browser/webrtc-relay.mjs`) across kernel NATs, `tc netem` impairments, narrow MTUs, IPv6, NAT rebinding, and border DPI policies.
+
+| Test | Covers |
+|---|---|
+| `webrtc_nat_traversal_across_nat_kinds` | Outbound WebRTC relay connectivity, WAN address reporting, `RelayTrace` transport tags, and full-size 1,200 B `UDP_CAP` forwarding behind `Easy`, `Hard`, `CgnatHard`, and `DoubleNat` to a `Hard`-NAT UDP peer and a `UdpBlocked` TCP-443 peer |
+| `webrtc_handshake_and_data_survive_loss_and_jitter` | Deterministic single-packet outbound and inbound DTLS handshake drops under 15 ms ± 5 ms jitter (single connect attempt, both `nft` drop counters verified == 1), followed by sustained 5% bidirectional loss + jitter on `bind` and 25 bidirectional 800 B datagrams (`>= 17/25` each way) |
+| `webrtc_narrow_mtu_1100_passes_small_frames` | WebRTC handshake and 900 B inner datagram forwarding over an 1,100 B transit MTU hop |
+| `webrtc_narrow_mtu_1100_full_size_datagram` | Full-size 1,200 B `UDP_CAP` datagrams sent by `mesh-relay` (`UDP peer -> mesh-relay -> WebRTC client`) over a genuine L3 reported 1,100 B transit MTU hop: verifies the initial `> 1100 B` relay packet triggers ICMP Fragmentation Needed (`relay_oversize >= 1`, `dc_frag_needed >= 1`) and subsequent datagrams recover via IPv4 PMTU fragmentation (`>= 3/5` delivered) |
+| `webrtc_full_size_datagram_over_ipv6_mtu_1280` | Dual-stack IPv6 WebRTC relay over a verified 1,280 B IPv6 MTU site (positive control: 1,000 B IPv6 UDP passes while 1,298 B IPv6 UDP is dropped with ICMPv6 Packet Too Big); full-size 1,200 B `UDP_CAP` mesh datagram crosses both ways with zero IPv6 packets > 1,280 B |
+| `webrtc_nat_rebinding_drops_pinned_port_and_recovers_on_reconnect` | Flushing `conntrack` on a `Hard` NAT rebinds the existing socket's external port (verified via `conntrack -L` and a surgical `nft` counter on `world.dc` matching only `site_a` WAN IP + `sport != before_ext_port` → relay WebRTC port); the relay's pinned-address guard drops the stale datagram and a fresh WebRTC reconnect resumes forwarding |
+| `webrtc_udp_blocked_fails_while_tcp_control_succeeds` | `UdpBlocked` firewall times out WebRTC over UDP while TCP 443 to the same relay succeeds as positive control |
+| `webrtc_passes_plaintext_mesh_opener_dpi_filter` | Border opener DPI blocks plaintext UDP relay `HELLO` (positive control, `opener_blocked >= 1`) while DTLS-encapsulated WebRTC passes |
+| `webrtc_flow_budget_recovers_on_rebind_and_second_relay` | 24-packet per-flow UDP budget freezes a WebRTC flow (`budget_blocked >= 1`); rebinding a fresh source port recovers and failing over to a clean second relay sustains continuous traffic |
+| `webrtc_on_udp_443_blocked_by_quic_only_443_dpi_falls_back_to_alt_port` | Cryptographic QUIC-v1-only DPI on UDP 443 rejects WebRTC (`quic_rejected >= 1`) while WebRTC on alternate port 47621 passes |
 
 ### Harness Self-Tests (`tests/harness.rs`, `tests/unrecognised.rs`, `tests/smoke.rs`)
 

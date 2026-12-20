@@ -58,10 +58,7 @@ A test that cannot pass yet carries `#[ignore = "quarantined: <reason>"]`: one t
 src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 ```
 
-| Reason | Tests |
-|---|---|
-| a network lets one TCP connection carry 16 KB of replies and then drops everything on it. The peer cannot replace a connection before a cap it has not met, and a new connection means a new circuit that the other side has to learn. In the test the session gets over the first stall with a gap and is lost at the second | `tcp_relay_survives_16kb_flow_budget_without_stalls` |
-| a network drops a UDP flow after 25 packets. The peer does not replace its UDP socket, and a relay gives one node only two circuits from one address | `udp_flow_budget_recovers_by_rebinding` |
+No test is quarantined at present.
 
 ## Continuous Integration
 
@@ -341,10 +338,10 @@ These run an in-process NFQUEUE border DPI thread (`src/dpi/`) on `world.dc` to 
 | `only_relay_banned_recovers_when_unbanned` | sole relay banned during startup, then unbanned; pair connects cleanly after lift |
 | `tcp_only_ban_does_not_disturb_udp_session` | TCP-only directional ban on the relay subnet leaves an active UDP relay session undisturbed |
 | `mid_session_ban_onset_and_fail_open_leaves_no_stuck_state` | live policy updates across ban onset, fail-open lift, and re-ban leave one healthy session |
-| `tcp_relay_survives_16kb_flow_budget_without_stalls` | single TCP relay under a 16 KB per-flow reply budget (known failure) |
-| `tcp_relay_under_16kb_budget_moves_to_clean_relay` | failover from a faster 16 KB budgeted TCP relay to a slower clean TCP relay (known failure) |
+| `tcp_relay_survives_16kb_flow_budget_without_stalls` | single TCP relay under a 16 KB per-flow reply budget; learns the cap on the first stall and rotates with circuit hand-over without further stalls |
+| `tcp_relay_under_16kb_budget_moves_to_clean_relay` | failover from a faster 16 KB budgeted TCP relay to a slower clean TCP relay |
 | `udp_relay_under_25_packet_budget_moves_to_local_relay` | failover from a 25-packet budgeted UDP relay to a clean local UDP relay |
-| `udp_flow_budget_recovers_by_rebinding` | single UDP relay under a 25-packet per-flow budget requiring source-port rebind (known failure) |
+| `udp_flow_budget_recovers_by_rebinding` | single UDP relay under a 25-packet per-flow budget; rebinds source port with circuit hand-over and learns the packet cap |
 | `direct_to_remote_peer_under_packet_budget_falls_back_to_relay` | direct UDP path to a remote peer frozen by a 25-packet budget falls back cleanly to a local relay |
 | `tcp_relay_accept_then_drop_is_treated_as_dead` | TCP relay that accepts SYN/SYN-ACK and drops client payload is treated as dead; pair moves to backup |
 | `udp_starvation_95pct_stays_on_tcp_relay_without_flapping` | 95% UDP starvation pushes session onto TCP relay and holds it without flapping |

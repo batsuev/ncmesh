@@ -75,9 +75,10 @@ impl Liveness {
     }
 
     /// How long pings go unanswered before a silent peer is offered a new
-    /// handshake. Longer than a failover takes, shorter than the timeout.
+    /// handshake. Longer than a failover or single TCP relay stall recovery
+    /// takes, shorter than the timeout.
     pub(crate) const fn redial() -> Duration {
-        Duration::from_secs(3)
+        Duration::from_secs(4)
     }
 
     /// Retry quickly so that ordinary packet loss cannot end a session.

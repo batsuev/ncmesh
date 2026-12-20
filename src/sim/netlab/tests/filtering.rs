@@ -673,7 +673,6 @@ async fn mid_session_ban_onset_and_fail_open_leaves_no_stuck_state() -> Result<(
 // ============================================================================
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a peer cannot replace a TCP relay connection before a cap it has not met, and a new connection means a new circuit"]
 async fn tcp_relay_survives_16kb_flow_budget_without_stalls() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -700,12 +699,31 @@ async fn tcp_relay_survives_16kb_flow_budget_without_stalls() -> Result<()> {
         .connect(fast_relay_only(vec![], vec![remote_tcp]))
         .await?;
     let mut checks = Checks::new();
-    let start = Instant::now();
-    // 35 s of 250 ms messages crosses the 16 KB reply budget ~2 times.
+    // Phase 1: a peer cannot know a network's cap before meeting it once.
+    // Allow each side one stall to hit the 16 KB cap, learn it, and hand over
+    // its circuit onto a fresh TCP flow without losing the session.
+    let learn_start = Instant::now();
     pair.observe(
         &mut checks,
-        "under 16 KB TCP flow budget",
-        start,
+        "learning 16 KB TCP flow budget",
+        learn_start,
+        Duration::from_secs(15),
+        0.5,
+        RECOVERY_DEFAULT,
+    )
+    .await;
+    let stats_after_learn = dpi.stats();
+    checks.require(stats_after_learn.budget_blocked >= 1, || {
+        format!("16 KB TCP budget did not trigger during learn phase: stats={stats_after_learn:?}")
+    });
+    // Phase 2: once learned, 35 s of 250 ms messages crosses the 16 KB budget
+    // multiple times per side via proactive make-before-break hand-over with
+    // no stalls (> 1 s) and no further budget hits.
+    let steady_start = Instant::now();
+    pair.observe(
+        &mut checks,
+        "under learned 16 KB TCP flow budget",
+        steady_start,
         Duration::from_secs(35),
         0.9,
         SECOND,
@@ -713,8 +731,10 @@ async fn tcp_relay_survives_16kb_flow_budget_without_stalls() -> Result<()> {
     .await;
     pair.check_sessions(&mut checks, "session survives 16 KB TCP budget");
     let stats = dpi.stats();
-    checks.require(stats.budget_blocked >= 1, || {
-        format!("16 KB TCP budget did not trigger during 35 s run: stats={stats:?}")
+    checks.require(stats.budget_blocked == stats_after_learn.budget_blocked, || {
+        format!(
+            "16 KB TCP budget triggered again after learning: before={stats_after_learn:?} after={stats:?}"
+        )
     });
     finish_with_dpi(pair, checks, dpi).await
 }
@@ -822,7 +842,6 @@ async fn udp_relay_under_25_packet_budget_moves_to_local_relay() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a peer does not replace its UDP socket, and a relay gives one node two circuits from one address"]
 async fn udp_flow_budget_recovers_by_rebinding() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -851,8 +870,8 @@ async fn udp_flow_budget_recovers_by_rebinding() -> Result<()> {
         },
     );
     let dpi = DpiHandle::install(&pair.world.dc, policy).await?;
-    // Wait long enough for 25 packets to exhaust the single UDP 5-tuple and check whether
-    // traffic resumes on a rebound source port.
+    // Wait long enough for 25 packets to exhaust the single UDP 5-tuple and
+    // for each peer to rebind, learn the packet cap, and switch proactively.
     tokio::time::sleep(Duration::from_secs(12)).await;
     let check_start = Instant::now();
     pair.observe(
@@ -864,6 +883,11 @@ async fn udp_flow_budget_recovers_by_rebinding() -> Result<()> {
         Duration::from_secs(5),
     )
     .await;
+    pair.check_sessions(&mut checks, "session survives 25-packet UDP budget");
+    let stats = dpi.stats();
+    checks.require(stats.budget_blocked >= 1, || {
+        format!("25-packet UDP budget did not trigger: stats={stats:?}")
+    });
     finish_with_dpi(pair, checks, dpi).await
 }
 

@@ -1406,9 +1406,11 @@ impl RelayServer {
             .unwrap_or(src_listener);
         let kind = RelayDatagramKind::classify(&tx_buf[..out_len]);
 
-        // 5. On successful client BIND: retire any superseded TCP connection after a
-        //    circuit hand-over, publish presence to HRW Rendezvous shards, and augment
+        // 5. On successful client BIND: publish presence to HRW Rendezvous shards and augment
         //    PEERS with remote multi-hop Virtual Bridge Circuits (or initiate an async HRW query).
+        //    Any superseded TCP connection from a circuit hand-over is retired AFTER Peers is
+        //    queued on the new socket so the old FIN does not race ahead of Peers.
+        let mut retire_tcp = None;
         if let Some(bind_nonce) = bind_nonce_opt {
             if let Some(slot_snap) = self.state.find_slot_by_path(&client_path, now) {
                 if let Some((prev_slot, prev_path)) = handover_prev
@@ -1419,16 +1421,7 @@ impl RelayServer {
                     && let Some(ListenerRef::Tcp(old_tcp_idx)) =
                         self.resolve_listener_by_id(&prev_dec.socket_id)
                 {
-                    let old_remote = canonicalize_socket_addr(prev_dec.remote);
-                    if self
-                        .tcp_clients
-                        .remove(&(old_tcp_idx, old_remote))
-                        .is_some()
-                    {
-                        self.stats
-                            .active_tcp_conns
-                            .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
-                    }
+                    retire_tcp = Some((old_tcp_idx, canonicalize_socket_addr(prev_dec.remote)));
                 }
                 // Only a UDP client's observed address can accept direct packets.
                 let direct_opt =
@@ -1465,6 +1458,13 @@ impl RelayServer {
                         target_peer_id: peers_msg.peer_id,
                         deadline_ms: now.saturating_add(PENDING_BIND_LOOKUP_TIMEOUT_MS),
                     });
+                    if let Some(old_key) = retire_tcp
+                        && self.tcp_clients.remove(&old_key).is_some()
+                    {
+                        self.stats
+                            .active_tcp_conns
+                            .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
+                    }
                     self.flush_federation_io(now).await;
                     return;
                 }
@@ -1479,6 +1479,13 @@ impl RelayServer {
             kind,
         )
         .await;
+        if let Some(old_key) = retire_tcp
+            && self.tcp_clients.remove(&old_key).is_some()
+        {
+            self.stats
+                .active_tcp_conns
+                .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
+        }
     }
 
     async fn refresh_seeds(&mut self) {

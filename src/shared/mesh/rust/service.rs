@@ -975,6 +975,11 @@ struct PeerRuntime {
     /// An enrollment is not authenticated, so that one does not use up the
     /// handshake over a relay: it only delays it.
     redialed_enrolled_ms: Option<u64>,
+    /// When the local TCP relay socket carrying this peer was last replaced.
+    /// Delays a silent-peer redial so pings lost on our own stalled socket do
+    /// not replace a healthy session, while `timed_out` still uses the original
+    /// `unanswered_since_ms`.
+    tcp_reconnected_ms: Option<u64>,
     last_hints_sent_ms: u64,
     last_hints_update_ms: u64,
     redial_after_ms: u64,
@@ -991,6 +996,7 @@ impl PeerRuntime {
         self.failover_nonce = None;
         self.redialed = false;
         self.redialed_enrolled_ms = None;
+        self.tcp_reconnected_ms = None;
     }
 
     fn pinged(&mut self, now: u64) {
@@ -1010,7 +1016,11 @@ impl PeerRuntime {
             && self.unanswered_since_ms.is_some_and(|since| {
                 let enrolled =
                     self.redialed_enrolled_ms.is_none() && self.enrolled_since(since).is_some();
-                let latest = self.redialed_enrolled_ms.unwrap_or(since).max(since);
+                let latest = self
+                    .redialed_enrolled_ms
+                    .unwrap_or(since)
+                    .max(self.tcp_reconnected_ms.unwrap_or(since))
+                    .max(since);
                 enrolled || (!self.redialed && now.saturating_sub(latest) >= wait)
             })
     }
@@ -1589,11 +1599,12 @@ fn spawn_tcp_relay_connector(
             let flow =
                 handover::TcpFlowCounter::new(ready.rx_tls_bytes, ready.rx_frames, ready.tx_frames);
             let replace_notify = Notify::new();
+            let mut proactive_task: Option<rt::JoinHandle<io::Result<handover::ReadyTcp>>> = None;
             if budget.should_replace(flow.rx_est()) {
                 replace_notify.notify_one();
             }
 
-            let outcome = {
+            let mut outcome = {
                 let read = async {
                     let mut buf = [0; UDP_CAP];
                     loop {
@@ -1676,22 +1687,33 @@ fn spawn_tcp_relay_connector(
                 };
                 let proactive = async {
                     loop {
-                        replace_notify.notified().await;
-                        if !budget.should_replace(flow.rx_est()) {
-                            continue;
-                        }
-                        if slot.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-                            continue;
-                        }
-                        match handover::connect_and_handover_tcp(relay_addr, local_id, &slot).await
-                        {
-                            Ok(next) => return TcpLoopOutcome::Replaced(next),
-                            Err(_) => {
-                                rt::sleep(TcpRelay::proactive_retry_delay()).await;
-                                if budget.should_replace(flow.rx_est()) {
-                                    replace_notify.notify_one();
+                        if let Some(handle) = proactive_task.as_mut() {
+                            match handle.await {
+                                Ok(Ok(next)) => {
+                                    proactive_task = None;
+                                    return TcpLoopOutcome::Replaced(next);
+                                }
+                                _ => {
+                                    proactive_task = None;
+                                    rt::sleep(TcpRelay::proactive_retry_delay()).await;
+                                    if budget.should_replace(flow.rx_est()) {
+                                        replace_notify.notify_one();
+                                    }
                                 }
                             }
+                        } else {
+                            replace_notify.notified().await;
+                            if !budget.should_replace(flow.rx_est()) {
+                                continue;
+                            }
+                            if slot.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                                continue;
+                            }
+                            let slot_ref = Arc::clone(&slot);
+                            proactive_task = Some(rt::spawn(async move {
+                                handover::connect_and_handover_tcp(relay_addr, local_id, &slot_ref)
+                                    .await
+                            }));
                         }
                     }
                 };
@@ -1701,6 +1723,19 @@ fn spawn_tcp_relay_connector(
                     out = proactive => out,
                 }
             };
+
+            // If the old socket closed or stalled while a proactive replacement
+            // was already handing over the circuit, wait for it instead of
+            // aborting the replacement socket (the relay retires the old socket
+            // as soon as the replacement's Bind completes).
+            if let Some(handle) = proactive_task.take() {
+                if matches!(outcome, TcpLoopOutcome::Shutdown) {
+                    handle.abort();
+                    let _ = handle.await;
+                } else if let Ok(Ok(next)) = handle.await {
+                    outcome = TcpLoopOutcome::Replaced(next);
+                }
+            }
 
             match outcome {
                 TcpLoopOutcome::Shutdown => {
@@ -2269,6 +2304,7 @@ impl MeshService {
                 failover_nonce: None,
                 redialed: false,
                 redialed_enrolled_ms: None,
+                tcp_reconnected_ms: None,
                 last_hints_sent_ms: 0,
                 last_hints_update_ms: 0,
                 redial_after_ms: 0,
@@ -2353,6 +2389,7 @@ impl MeshService {
                     failover_nonce: None,
                     redialed: false,
                     redialed_enrolled_ms: None,
+                    tcp_reconnected_ms: None,
                     last_hints_sent_ms: 0,
                     last_hints_update_ms: 0,
                     redial_after_ms: 0,
@@ -3740,6 +3777,7 @@ impl MeshService {
             failover_nonce: None,
             redialed: false,
             redialed_enrolled_ms: None,
+            tcp_reconnected_ms: None,
             last_hints_sent_ms: 0,
             last_hints_update_ms: 0,
             redial_after_ms: 0,
@@ -5546,6 +5584,14 @@ impl MeshService {
                                 );
                             }
                             let ep = RelayEndpointKey { addr: frame.relay_addr, is_tcp: true };
+                            for idx in 0..self.peers.len() {
+                                if self
+                                    .active_relay_endpoint(idx)
+                                    .is_some_and(|(active, _)| active == ep)
+                                {
+                                    self.peers[idx].tcp_reconnected_ms = Some(now);
+                                }
+                            }
                             self.pending_queries.retain(|(relay, _), _| *relay != ep);
                             self.discovery_retries.retain(|(relay, _), _| *relay != ep);
                             self.relay_rtt_ms.remove(&ep);
@@ -5683,10 +5729,17 @@ mod tests {
         assert!(!peer.redial_due(3_000 + wait));
         assert!(!peer.redial_due(3_000 + wait / 2 + wait - 1));
         assert!(peer.redial_due(3_000 + wait / 2 + wait));
+        // Reconnecting our own stalled TCP relay gives the remote peer a fresh
+        // redial window without extending the hard session timeout.
+        peer.tcp_reconnected_ms = Some(3_000 + wait / 2 + 500);
+        assert!(!peer.redial_due(3_000 + wait / 2 + wait));
+        assert!(peer.redial_due(3_000 + wait / 2 + 500 + wait));
+        assert!(peer.timed_out(2_000, timeout, 3_000 + timeout));
         // Each only once, until the peer is heard again.
         peer.redialed = true;
         assert!(!peer.redial_due(3_000 + 4 * wait));
         peer.heard(20_000);
+        assert!(peer.tcp_reconnected_ms.is_none());
         assert!(!peer.redialed && peer.redialed_enrolled_ms.is_none());
         assert!(!peer.redial_due(20_000 + timeout));
     }

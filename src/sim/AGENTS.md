@@ -14,6 +14,7 @@ Run from the repository root. Start with the affected path. Follow the
 | Interface or VPN-style route change | `./src/sim/run_isolated.sh --handover-only` | Verify the new source address, path updates and sustained two-way delivery on both switches. |
 | Constrained mobile uplink | `SIM_MOBILE_PROFILE=slow ./src/sim/run_isolated.sh --handover-only` | Require kernel shaping. Check dial time and delivery time separately. |
 | NAT, UDP blocking or loss across subnets | `./src/sim/run_sim.sh` | Check all six phases, including delivery after fallback. |
+| NAT kinds, faults, restarts, regions or IPv6 | `./src/sim/netlab/run.sh --test connectivity` | See the [lab guide](netlab/README.md) for the suites and what counts as a failure. |
 
 `make check` includes the native reconnect, relay and Go tests. Linux x86-64 CI
 also runs `make test-sim` under Docker, which includes the behavior regressions,

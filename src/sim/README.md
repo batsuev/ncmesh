@@ -16,6 +16,7 @@ not contact public peers.
 | One open stream across a clean disconnect and a silent failure | `cargo test --locked -p mesh-test --test reconnect live_tcp_stream -- --nocapture` |
 | Go path selection under loss | `go test -count=1 ./src/sim/go` |
 | Six phases covering NAT, relay selection and firewall behavior | `./src/sim/run_sim.sh` |
+| NAT kinds, faults, restarts, regions and IPv6 in network namespaces | [`./src/sim/netlab/run.sh`](netlab/README.md) |
 | Interactive network with manually controlled peers | [Compose lab](#compose-lab) |
 
 ## Setup

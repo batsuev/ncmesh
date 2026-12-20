@@ -1,0 +1,26 @@
+[package]
+name = "mesh-netlab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aes = "0.9"
+aes-gcm = "0.11"
+anyhow = "1.0.105"
+hkdf = "0.13"
+sha2 = "0.11"
+tempfile.workspace = true
+tokio = { workspace = true }
+
+[dev-dependencies]
+ctor = "1.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ncmesh.workspace = true
+nfq = "0.2"
+patchbay = "=0.8.0"
+rustix = { version = "1.1", features = ["mount", "net", "process"] }
+str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"] }

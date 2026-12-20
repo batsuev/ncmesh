@@ -50,7 +50,7 @@ updates:
         update-types: [minor, patch]
 
   - package-ecosystem: docker
-    directory: "/src/sim"
+    directories: ["/src/sim", "/src/sim/netlab"]
     schedule:
       interval: weekly
       timezone: Europe/Madrid

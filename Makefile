@@ -56,6 +56,7 @@ browser:
 # native peers.
 test-wasm: browser
 	$(MAKE) -C $(CORE) test-wasm
+	MESH_WASM_CRYPTO="$(CURDIR)/$(CORE)/build/wasm/crypto_parity.wasm" cargo test --locked -p ncmesh --test crypto_parity -- --ignored
 	cargo clippy --locked --target wasm32-unknown-unknown -p ncmesh -p mesh-wasm -- -D warnings
 	cargo build --locked -p mesh-relay -p mesh-napi
 	node --test src/bindings/browser/peer.test.mjs

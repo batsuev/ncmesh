@@ -7,11 +7,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use ncmesh::cover::{Socket as CoverUdpSocket, read_tls_frame, tls_connect, write_tls_frame};
 use ncmesh::protobuf::{RECORD_READY, Record};
 use ncmesh::{
     CircuitId, NodeId, RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RelayPeers, UDP_CAP, random_bytes,
-    read_relay_tcp_frame, relay_bind_request_reports, relay_challenge_check, relay_forward_unwrap,
-    relay_forward_wrap, relay_hello_encode, relay_peers_decode, write_relay_tcp_frame,
+    relay_bind_request_reports, relay_challenge_check, relay_forward_unwrap, relay_forward_wrap,
+    relay_hello_encode, relay_peers_decode,
 };
 use patchbay::Device;
 use sha2::{Digest, Sha256};
@@ -56,8 +57,13 @@ pub fn bind_udp_in_device(dev: &Device, v6: bool) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
-/// Connect a TCP stream inside `dev`'s Linux network namespace.
-pub fn connect_tcp_in_device(
+/// Bind a covered UDP socket inside `dev`'s Linux network namespace for talking to `mesh-relay`.
+pub fn bind_cover_udp_in_device(dev: &Device, v6: bool) -> Result<CoverUdpSocket> {
+    Ok(CoverUdpSocket::from_udp(bind_udp_in_device(dev, v6)?))
+}
+
+/// Connect a TLS-covered TCP stream inside `dev`'s Linux network namespace.
+pub async fn connect_tcp_in_device(
     dev: &Device,
     remote: SocketAddr,
     connect_timeout: Duration,
@@ -68,7 +74,11 @@ pub fn connect_tcp_in_device(
         stream.set_nonblocking(true)?;
         Ok(stream)
     })?;
-    Ok(TcpStream::from_std(std_stream)?)
+    let mut stream = TcpStream::from_std(std_stream)?;
+    timeout(connect_timeout, tls_connect(&mut stream, ""))
+        .await
+        .map_err(|_| anyhow!("TCP cover handshake timed out"))??;
+    Ok(stream)
 }
 
 #[derive(Debug)]
@@ -387,9 +397,9 @@ impl WebRtcClient {
     }
 }
 
-/// Bind a plain UDP client to `relay`, retrying on loss until `wait` expires.
+/// Bind a covered UDP client to `relay`, retrying on loss until `wait` expires.
 pub async fn udp_bind(
-    socket: &UdpSocket,
+    socket: &CoverUdpSocket,
     relay: SocketAddr,
     me: &NodeId,
     peer: &NodeId,
@@ -430,7 +440,7 @@ pub async fn udp_bind(
 }
 
 pub async fn udp_send_forward(
-    socket: &UdpSocket,
+    socket: &CoverUdpSocket,
     relay: SocketAddr,
     circuit: &CircuitId,
     record: &[u8],
@@ -443,7 +453,7 @@ pub async fn udp_send_forward(
 }
 
 pub async fn udp_recv_forward(
-    socket: &UdpSocket,
+    socket: &CoverUdpSocket,
     wait: Duration,
 ) -> Result<(CircuitId, Vec<u8>, Vec<u8>)> {
     let deadline = Instant::now() + wait;
@@ -471,17 +481,17 @@ pub async fn tcp_bind(
     let nonce = random_nonce();
     let mut hello = [0u8; RELAY_HELLO_SIZE];
     relay_hello_encode(me, &nonce, &mut hello);
-    write_relay_tcp_frame(stream, &hello).await?;
+    write_tls_frame(stream, &hello).await?;
     let mut buf = [0u8; UDP_CAP];
-    let n = timeout(wait, read_relay_tcp_frame(stream, &mut buf))
+    let n = timeout(wait, read_tls_frame(stream, &mut buf))
         .await
         .map_err(|_| anyhow!("TCP relay challenge timed out"))??
         .ok_or_else(|| anyhow!("TCP relay closed before challenge"))?;
     let mut bind_buf = [0u8; RELAY_BIND_REPORT_SIZE];
     let bind = relay_bind_request_reports(&buf[..n], me, &nonce, peer, &mut bind_buf)
         .map_err(|e| anyhow!("relay_bind_request_reports: {e}"))?;
-    write_relay_tcp_frame(stream, bind).await?;
-    let n = timeout(wait, read_relay_tcp_frame(stream, &mut buf))
+    write_tls_frame(stream, bind).await?;
+    let n = timeout(wait, read_tls_frame(stream, &mut buf))
         .await
         .map_err(|_| anyhow!("TCP relay peers timed out"))??
         .ok_or_else(|| anyhow!("TCP relay closed before peers"))?;
@@ -496,7 +506,7 @@ pub async fn tcp_send_forward(
     let mut wrapped = [0u8; UDP_CAP];
     let len = relay_forward_wrap(circuit, record, &mut wrapped)
         .map_err(|e| anyhow!("relay_forward_wrap: {e}"))?;
-    write_relay_tcp_frame(stream, &wrapped[..len]).await?;
+    write_tls_frame(stream, &wrapped[..len]).await?;
     Ok(())
 }
 
@@ -505,7 +515,7 @@ pub async fn tcp_recv_forward(
     wait: Duration,
 ) -> Result<(CircuitId, Vec<u8>, Vec<u8>)> {
     let mut buf = [0u8; UDP_CAP];
-    let n = timeout(wait, read_relay_tcp_frame(stream, &mut buf))
+    let n = timeout(wait, read_tls_frame(stream, &mut buf))
         .await
         .map_err(|_| anyhow!("TCP recv_forward timed out"))??
         .ok_or_else(|| anyhow!("TCP relay closed"))?;

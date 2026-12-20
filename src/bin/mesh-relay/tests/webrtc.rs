@@ -10,15 +10,16 @@ use mesh_relay::{
 };
 use ncmesh::{
     CircuitId, NodeId, RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RelayPeers, RelayTrace,
-    RelayTransport, UDP_CAP, random_bytes, read_relay_tcp_frame, relay_bind_request_reports,
-    relay_challenge_check, relay_forward_unwrap, relay_forward_wrap, relay_hello_encode,
-    relay_peers_decode, write_relay_tcp_frame,
+    RelayTransport, UDP_CAP, random_bytes, relay_bind_request_reports, relay_challenge_check,
+    relay_forward_unwrap, relay_forward_wrap, relay_hello_encode, relay_peers_decode,
 };
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::Fingerprint;
 use str0m::ice::{IceCreds, StunMessage};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
+// A native peer speaks the QUIC cover on the mesh UDP port.
+use ncmesh::cover::Socket as Native;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -270,7 +271,7 @@ fn nonce() -> [u8; 16] {
     nonce
 }
 
-async fn udp_receive(socket: &UdpSocket) -> Vec<u8> {
+async fn udp_receive(socket: &Native) -> Vec<u8> {
     let mut buf = [0u8; UDP_CAP];
     let (len, _) = timeout(WAIT, socket.recv_from(&mut buf))
         .await
@@ -279,7 +280,7 @@ async fn udp_receive(socket: &UdpSocket) -> Vec<u8> {
     buf[..len].to_vec()
 }
 
-async fn udp_bind(socket: &UdpSocket, relay: SocketAddr, me: &NodeId, peer: &NodeId) -> RelayPeers {
+async fn udp_bind(socket: &Native, relay: SocketAddr, me: &NodeId, peer: &NodeId) -> RelayPeers {
     let nonce = nonce();
     let mut hello = [0u8; RELAY_HELLO_SIZE];
     relay_hello_encode(me, &nonce, &mut hello);
@@ -316,7 +317,7 @@ fn largest_record(max: usize, number: u64) -> Vec<u8> {
 /// Check the return circuit and inner bytes independently of path reporting.
 async fn exchange(
     browser: &mut Client,
-    native: &UdpSocket,
+    native: &Native,
     native_relay: SocketAddr,
     to_native: CircuitId,
     to_browser: CircuitId,
@@ -343,7 +344,7 @@ async fn exchange(
 
 async fn check_client_transports(
     browser: &mut Client,
-    native: &UdpSocket,
+    native: &Native,
     native_relay: SocketAddr,
     to_native: CircuitId,
     to_browser: CircuitId,
@@ -387,7 +388,7 @@ async fn data_channel_and_udp_clients_exchange_full_size_packets() {
     let relay = Relay::start(RelayConfig::default()).await;
     let (browser_id, native_id) = (NodeId([1; 48]), NodeId([2; 48]));
     let mut browser = Client::open(&relay).await;
-    let native = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let native = Native::bind("127.0.0.1:0").await.unwrap();
 
     let first = browser.bind(&browser_id, &native_id).await;
     assert_eq!(first.self_addr, browser.socket.local_addr().unwrap());
@@ -429,7 +430,7 @@ async fn data_channel_clients_reach_peers_on_a_federated_relay() {
     .await;
     let (browser_id, native_id) = (NodeId([1; 48]), NodeId([2; 48]));
     let mut browser = Client::open(&entry).await;
-    let native = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let native = Native::bind("127.0.0.1:0").await.unwrap();
 
     // Presence spreads between the relays, so keep asking as a peer does.
     let (to_native, to_browser) = timeout(WAIT, async {
@@ -591,7 +592,7 @@ fn build_stun_packet(msg_type: u16, username: &str, key: &[u8], corrupt_hmac: bo
 
 async fn tcp_receive(stream: &mut TcpStream) -> Vec<u8> {
     let mut buf = [0u8; UDP_CAP];
-    let len = timeout(WAIT, read_relay_tcp_frame(stream, &mut buf))
+    let len = timeout(WAIT, ncmesh::cover::read_tls_frame(stream, &mut buf))
         .await
         .unwrap()
         .unwrap()
@@ -603,11 +604,13 @@ async fn tcp_bind(stream: &mut TcpStream, me: &NodeId, peer: &NodeId) -> RelayPe
     let nonce = nonce();
     let mut hello = [0u8; RELAY_HELLO_SIZE];
     relay_hello_encode(me, &nonce, &mut hello);
-    write_relay_tcp_frame(stream, &hello).await.unwrap();
+    ncmesh::cover::write_tls_frame(stream, &hello)
+        .await
+        .unwrap();
     let challenge = tcp_receive(stream).await;
     let mut buf = [0u8; RELAY_BIND_REPORT_SIZE];
     let bind = relay_bind_request_reports(&challenge, me, &nonce, peer, &mut buf).unwrap();
-    write_relay_tcp_frame(stream, bind).await.unwrap();
+    ncmesh::cover::write_tls_frame(stream, bind).await.unwrap();
     let peers_frame = tcp_receive(stream).await;
     relay_peers_decode(&peers_frame, &nonce).unwrap()
 }
@@ -972,17 +975,21 @@ async fn handshake_admission_limit_protects_open_channels_and_recovers() {
     let relay = Relay::start(RelayConfig::default()).await;
     let mut established = Client::open(&relay).await;
 
-    // Pre-bind all 96 std sockets and pre-build all 96 STUN packets before the burst so
-    // sending completes synchronously in < 1 ms even on a loaded CI runner.
-    let mut burst = Vec::with_capacity(96);
-    for i in 0..96u32 {
+    // Pre-bind all 128 std sockets and pre-build all 128 STUN packets before the burst,
+    // yielding every 32 packets so small loopback receive buffers (e.g. macOS) never drop
+    // datagrams before the worker sees them while still exhausting the 64/s admission bucket.
+    let mut burst = Vec::with_capacity(128);
+    for i in 0..128u32 {
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let ufrag = format!("ufrag{i:020}");
         let req = build_stun_packet(0x0001, &format!("{ufrag}:peer"), ufrag.as_bytes(), false);
         burst.push((sock, req));
     }
-    for (sock, req) in &burst {
+    for (idx, (sock, req)) in burst.iter().enumerate() {
         sock.send_to(req, relay.webrtc).unwrap();
+        if idx % 32 == 31 {
+            tokio::task::yield_now().await;
+        }
     }
 
     // Existing open session stays responsive through the burst.
@@ -1187,8 +1194,14 @@ async fn webrtc_to_webrtc_and_webrtc_to_tcp_forwarding() {
 
     // 2. WebRTC <-> TCP
     let tcp_id = NodeId([13; 48]);
-    let mut tcp = TcpStream::connect(tcp_addr).await.unwrap();
-    tcp.set_nodelay(true).unwrap();
+    // A native peer opens a TCP relay the way a TLS 1.3 client does.
+    let mut tcp = timeout(
+        WAIT,
+        ncmesh::cover::connect(tcp_addr, ncmesh::cover::server_name()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     a.bind(&a_id, &tcp_id).await;
     let to_a_from_tcp = tcp_bind(&mut tcp, &tcp_id, &a_id).await.candidates[0].circuit_id;
     let to_tcp_from_a = a.bind(&a_id, &tcp_id).await.candidates[0].circuit_id;
@@ -1209,7 +1222,7 @@ async fn webrtc_to_webrtc_and_webrtc_to_tcp_forwarding() {
     );
 
     let len = relay_forward_wrap(&to_a_from_tcp, &ready, &mut wrapped).unwrap();
-    write_relay_tcp_frame(&mut tcp, &wrapped[..len])
+    ncmesh::cover::write_tls_frame(&mut tcp, &wrapped[..len])
         .await
         .unwrap();
     let at_webrtc = a.receive().await;
@@ -1233,7 +1246,7 @@ async fn slow_webrtc_client_drops_excess_without_blocking_other_clients() {
     let (slow_id, fast_id, udp_id) = (NodeId([14; 48]), NodeId([15; 48]), NodeId([16; 48]));
     let mut slow = Client::open(&relay).await;
     let mut fast = Client::open(&relay).await;
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp = Native::bind("127.0.0.1:0").await.unwrap();
 
     slow.bind(&slow_id, &udp_id).await;
     fast.bind(&fast_id, &udp_id).await;
@@ -1293,7 +1306,7 @@ async fn ipv6_webrtc_listener_forwards_full_size_packets() {
     .await;
     let (browser_id, native_id) = (NodeId([17; 48]), NodeId([18; 48]));
     let mut browser = Client::open(&relay).await;
-    let native = UdpSocket::bind("[::1]:0").await.unwrap();
+    let native = Native::bind("[::1]:0").await.unwrap();
 
     browser.bind(&browser_id, &native_id).await;
     let to_browser = udp_bind(&native, relay.udp, &native_id, &browser_id)

@@ -61,6 +61,12 @@ fn net(a: u8, b: u8, c: u8, d: u8, prefix: u8) -> Result<Ipv4Net> {
     Ok(Ipv4Net::new(Ipv4Addr::new(a, b, c, d), prefix)?)
 }
 
+/// Every router of the lab goes through here: see `pin_bridge_addresses`.
+async fn pinned(router: Router) -> Result<Router> {
+    crate::fault::pin_bridge_addresses(&router).await?;
+    Ok(router)
+}
+
 fn delay(ms: u32) -> LinkCondition {
     LinkCondition::new().latency_ms(ms)
 }
@@ -114,12 +120,14 @@ impl World {
     async fn build(label: &str, regions: bool, v6: bool) -> Result<Self> {
         let lab = Lab::builder().label(label).build().await?;
         if v6 {
-            let dc = lab
-                .add_router("dc")
-                .preset(RouterPreset::Public)
-                .downlink_condition(delay(RELAY_DELAY_MS))
-                .build()
-                .await?;
+            let dc = pinned(
+                lab.add_router("dc")
+                    .preset(RouterPreset::Public)
+                    .downlink_condition(delay(RELAY_DELAY_MS))
+                    .build()
+                    .await?,
+            )
+            .await?;
             let relay_dev = lab
                 .add_device("relay")
                 .iface("eth0", dc.id())
@@ -136,22 +144,27 @@ impl World {
                 next_block: AtomicU8::new(0),
             });
         }
-        let inet = lab
-            .add_router("inet")
-            .preset(RouterPreset::PublicV4)
-            .ip_support(IpSupport::V4Only)
-            .downstream_cidr(net(203, 0, 113, 0, 24)?)
-            .build()
-            .await?;
-        let region = async |name: &str, third: u8, ms: u32| -> Result<Router> {
-            lab.add_router(name)
+        let inet = pinned(
+            lab.add_router("inet")
                 .preset(RouterPreset::PublicV4)
                 .ip_support(IpSupport::V4Only)
-                .upstream(inet.id())
-                .downstream_cidr(net(198, 51, third, 0, 24)?)
-                .downlink_condition(delay(ms))
+                .downstream_cidr(net(203, 0, 113, 0, 24)?)
                 .build()
-                .await
+                .await?,
+        )
+        .await?;
+        let region = async |name: &str, third: u8, ms: u32| -> Result<Router> {
+            pinned(
+                lab.add_router(name)
+                    .preset(RouterPreset::PublicV4)
+                    .ip_support(IpSupport::V4Only)
+                    .upstream(inet.id())
+                    .downstream_cidr(net(198, 51, third, 0, 24)?)
+                    .downlink_condition(delay(ms))
+                    .build()
+                    .await?,
+            )
+            .await
         };
         let regions = if regions {
             Some(Regions {
@@ -165,14 +178,17 @@ impl World {
         let dc = match &regions {
             Some(regions) => regions.asia.clone(),
             None => {
-                lab.add_router("dc")
-                    .upstream(inet.id())
-                    .preset(RouterPreset::PublicV4)
-                    .ip_support(IpSupport::V4Only)
-                    .downstream_cidr(net(192, 0, 2, 0, 24)?)
-                    .downlink_condition(delay(RELAY_DELAY_MS))
-                    .build()
-                    .await?
+                pinned(
+                    lab.add_router("dc")
+                        .upstream(inet.id())
+                        .preset(RouterPreset::PublicV4)
+                        .ip_support(IpSupport::V4Only)
+                        .downstream_cidr(net(192, 0, 2, 0, 24)?)
+                        .downlink_condition(delay(RELAY_DELAY_MS))
+                        .build()
+                        .await?,
+                )
+                .await?
             }
         };
         let relay_dev = lab
@@ -237,7 +253,7 @@ impl World {
         if !self.flat {
             bail!("IPv6 sites need a dual-stack world");
         }
-        let router = self.lab.add_router(name).preset(preset).build().await?;
+        let router = pinned(self.lab.add_router(name).preset(preset).build().await?).await?;
         Ok(Site {
             router,
             outer: None,
@@ -286,11 +302,14 @@ impl World {
             Some(self.add_isp(&format!("{name}-outer")).await?)
         } else if let Some(mtu) = opts.transit_mtu {
             Some(
-                self.public(&format!("{name}-transit"))
-                    .downstream_cidr(self.next_public_block()?)
-                    .mtu(mtu)
-                    .build()
-                    .await?,
+                pinned(
+                    self.public(&format!("{name}-transit"))
+                        .downstream_cidr(self.next_public_block()?)
+                        .mtu(mtu)
+                        .build()
+                        .await?,
+                )
+                .await?,
             )
         } else {
             None
@@ -341,7 +360,7 @@ impl World {
         if opts.pmtu_blackhole {
             builder = builder.block_icmp_frag_needed();
         }
-        let router = builder.ip_support(IpSupport::V4Only).build().await?;
+        let router = pinned(builder.ip_support(IpSupport::V4Only).build().await?).await?;
         if opts.pmtu_blackhole {
             crate::fault::install_pmtu_blackhole(&router).await?;
             if let Some(outer) = &outer {
@@ -375,24 +394,29 @@ impl World {
     }
 
     pub async fn add_isp(&self, name: &str) -> Result<Router> {
-        self.lab
-            .add_router(name)
-            .preset(RouterPreset::IspCgnat)
-            .upstream(self.inet.id())
-            .ip_support(IpSupport::V4Only)
-            .build()
-            .await
+        pinned(
+            self.lab
+                .add_router(name)
+                .preset(RouterPreset::IspCgnat)
+                .upstream(self.inet.id())
+                .ip_support(IpSupport::V4Only)
+                .build()
+                .await?,
+        )
+        .await
     }
 
     pub async fn add_home_behind(&self, name: &str, isp: &Router) -> Result<Site> {
-        let router = self
-            .lab
-            .add_router(name)
-            .nat(Nat::Moderate)
-            .upstream(isp.id())
-            .ip_support(IpSupport::V4Only)
-            .build()
-            .await?;
+        let router = pinned(
+            self.lab
+                .add_router(name)
+                .nat(Nat::Moderate)
+                .upstream(isp.id())
+                .ip_support(IpSupport::V4Only)
+                .build()
+                .await?,
+        )
+        .await?;
         Ok(Site {
             router,
             outer: None,

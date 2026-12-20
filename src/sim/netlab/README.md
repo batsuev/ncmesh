@@ -44,44 +44,25 @@ The consequence is that the check "used the TCP relay although its network does 
 |---|---|
 | `session_started_on_tcp_relay_reaches_direct` | UDP is blocked for both sides until the session is up on the TCP relay, then allowed; the pair must reach direct |
 | `udp_block_then_unblock_mid_session` | the same after a direct session was pushed onto the TCP relay |
-| `both_relays_offered_pair_goes_direct` | both relays offered on an open network, as a deployment would; quarantined because the race decides the result |
+| `both_relays_offered_pair_goes_direct` | both relays offered on an open network, as a deployment would |
 
 One gap remains. A node behind a UDP-blocking network prints an address that names its TCP relay, so a peer that dials that address learns the TCP relay even though it was not given one. In a pair with one such listener the dialer can still land on the TCP relay.
 
 ## Known Failures And Quarantine
 
-A test that fails on every run for a known reason in `mesh` stays in the default run and fails CI until the underlying bug is fixed:
+A test that fails on every run for a known reason stays in the default run and fails CI until the reason is fixed. There is none at present.
 
-| Reason | Tests |
-|---|---|
-| a session that lands on the TCP relay does not leave it | `session_started_on_tcp_relay_reaches_direct` |
-| a late packet on the old path pulls the session back | `direct_upgrade_holds_when_one_direction_is_slow` |
-| stale ProbeLoss carried across migration sends a fresh direct path back to the relay | `direct_upgrade_holds_after_direct_outage_and_rebind` |
-| reconnecting after an ungraceful peer restart takes longer than 8 s when the surviving side holds the dialling role | `restart_dialer_reconnects`, `restart_listener_reconnects`, `restart_relayed_dialer_reconnects`, `restart_of_contact_paired_node_reconnects`, `restart_with_public_address_reconnects_from_stored_keys`, `restart_tcp_relayed_each_side_reconnects`, `restart_dialer_with_relay_down_uses_known_address` |
-| datagrams are not sized to a reported MTU below 1200 B | `large_messages_reported_mtu_1100` |
-| plaintext TCP relay on port 443 is dropped by a stateful TLS ClientHello filter | `tcp_relay_on_443_under_non_tls_rule` |
-| per-flow 16 KB TCP reply budget stalls the relay socket without flow rotation | `tcp_relay_survives_16kb_flow_budget_without_stalls` |
-| fresh TCP reconnect on a 16 KB budgeted relay pulls the session back off a clean slower relay | `tcp_relay_under_16kb_budget_moves_to_clean_relay` |
-| a single UDP socket does not rebind its source port after a per-flow packet budget freezes the 5-tuple | `udp_flow_budget_recovers_by_rebinding` |
-| continuous UDP probes refresh a sliding per-IP UDP penalty and keep TCP 443 on the same IP blocked | `udp_penalty_on_single_relay_recovers_after_udp_backoff` |
-
-A test that fails only on some runs carries `#[ignore = "quarantined: <reason>"]` until the reason has a test that fails on every run. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
+A test that cannot pass yet carries `#[ignore = "quarantined: <reason>"]`: one that fails only on some runs, until the reason has a test that fails on every run, or one that waits for a feature. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
 
 ```bash
 src/sim/netlab/run.sh --no-fail-fast -- --ignored --test-threads=1
 ```
 
-| Reason | Tests |
-|---|---|
-| with both relays offered a session can start on the TCP relay and stay there | `both_relays_offered_pair_goes_direct`, `udp_block_then_unblock_mid_session` |
-| a late packet on the old path pulls the session back | `direct_upgrade_over_slow_reordering_links`, `relay_rtt_migration`, `tcp_relay_rtt_migration`, `cross_region_pair_direct`, `region_reroute_keeps_session`, `dual_stack_homes_direct`, `dual_stack_homes_with_ipv6_relay_direct`, `light_loss_stays_direct`, `heavy_loss_on_direct_moves_to_relay_and_back`, `full_mesh_of_eight_nodes`, `restart_both_reconnects`, `graceful_restart_reconnects` |
-| stale hole-punch loss carried across migration sends a fresh direct path back to the relay | `simultaneous_dial_makes_one_session`, `address_renewal_behind_nat_keeps_session`, `roam_between_two_interfaces`, `roam_to_other_network` |
-| unsmoothed RTT samples can trigger a relay change on host jitter | `relay_holds_through_half_the_switching_threshold`, `tcp_relay_holds_through_half_the_switching_threshold` |
-| datagrams are not sized to an unreported MTU below 1200 B | `large_messages_pmtu_blackhole_1100` |
+No test is quarantined at present.
 
 ## Continuous Integration
 
-`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--ignored] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs (failing on any failing test), and runs the quarantined tests and parallel trial as non-blocking jobs.
+`src/sim/netlab/ci.sh build <dir>` builds the peer, the relay and every test executable once. `src/sim/netlab/ci.sh run <dir> [--ignored] <suite>...` runs suites from that directory with no compiler present; `faults:1/2` runs the first half of a suite and `--ignored` runs the quarantined tests. The workflow builds once, runs the required suites as parallel jobs (failing on any failing test), and runs the quarantined tests and parallel trial as non-blocking jobs. The quarantined job reports and does not fail on a failing test: it puts a warning on the run for each test that still fails and a notice for each that passes and can leave quarantine. It fails only when the lab cannot run.
 
 The `vm` job also runs `src/sim/netlab/ci.sh vm-image <dir>`, which packs the guest image described under "VM Tier", and sets `MESH_NETLAB_VM=1`.
 
@@ -102,6 +83,7 @@ On macOS, `run.sh` builds `src/sim/netlab/Dockerfile` and runs the suite inside 
 - An `inet` router with `203.0.113.0/24` stands under the `patchbay` exchange. Every site, carrier and data centre router is attached to it, so every address a node learns is outside `198.18.0.0/15`.
 - Routed subnets must be `/24` in `patchbay` 0.8.0. The data centre uses `192.0.2.0/24`; public sites and transit hops take `198.51.100.0/24` upwards and regions `198.51.110.0/24` to `198.51.112.0/24`. Only the first of those is a documentation range; all of them exist only inside the lab's namespaces.
 - The data centre link adds `RELAY_DELAY_MS` (20 ms), so a relayed path is measurably slower than a direct one.
+- Every router has the address of its bridge set when it is made. A Linux bridge otherwise takes the lowest address among its ports, so it would change when a later site joins, and routers already there would send to the old one until their neighbour entry expires: nothing they send arrives for up to a minute.
 - `World::with_regions` adds three region routers with `REGION_DELAY_MS` (8, 32 and 88 ms) and puts the relay in the farthest one. `World::set_region_delay` changes a region's delay during a test.
 - `World::dual_stack` keeps the plain `patchbay` layout, because its IPv6 range is accepted. IPv4 direct paths cannot form in that world.
 
@@ -194,10 +176,10 @@ Where a test replaces a phase of the six-phase lab in `src/sim/run_sim.sh`, the 
 | `large_messages_small_mtu_direct`, `_relay`, `_tcp_relay` | 8000-byte messages over a 1280 MTU path |
 | `large_messages_pmtu_blackhole_1280` | the same through a 1280 MTU hop that never reports its MTU |
 | `large_messages_reported_mtu_1100` | a 1100 MTU hop that does report its MTU |
-| `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU (`#[ignore]`; run with `-- --ignored`). Mesh sends datagrams of up to 1200 bytes and does not probe the path, so this states the wanted behaviour rather than the current one |
+| `large_messages_pmtu_blackhole_1100` | a 1100 MTU hop that never reports its MTU. Mesh sends a large packet in two datagrams once probes show that full ones do not arrive |
 | `steady_traffic_has_no_gaps` | 40 s of undisturbed traffic, both directions |
 | `simultaneous_dial_makes_one_session` | both nodes are provisioned with each other's contact files (`--peer`) and dial each other simultaneously, ending with one session |
-| `both_relays_offered_pair_goes_direct` | an ordinary pair given the UDP and the TCP relay, as a deployment would be, goes direct and never uses the TCP relay (quarantined) |
+| `both_relays_offered_pair_goes_direct` | an ordinary pair given the UDP and the TCP relay, as a deployment would be, goes direct and never uses the TCP relay |
 | `three_nodes_through_one_listener` | one listener, one direct and one relayed dialer; the listener's path to each named peer is checked for the expected tier, downgrades and churn |
 | `losing_one_peer_does_not_disturb_the_other` | one dialer is killed; the other dialer and the listener's path to it keep their path, session and traffic |
 
@@ -347,24 +329,24 @@ These run an in-process NFQUEUE border DPI thread (`src/dpi/`) on `world.dc` to 
 
 | Test | Covers |
 |---|---|
-| `tcp_relay_on_443_under_non_tls_rule` | TCP relay on port 443 under a real TLS ClientHello filter (known failure) |
-| `non_tls_443_falls_back_to_alt_tcp_port` | TCP relay on 443 blocked by TLS filter; pair falls back to an alternate TCP relay port (`8443`) |
-| `quic_only_443_falls_back_to_tcp_relay` | UDP relay on 443 blocked by cryptographic QUIC v1 Initial filter; pair falls back to TCP relay |
-| `quic_only_443_uses_alt_udp_port_relay` | UDP relay on 443 blocked by QUIC v1 filter; pair uses an alternate UDP relay port (`47620`) |
-| `port_443_strict_dpi_uses_alt_port_relay` | both TCP 443 (`non_tls_443`) and UDP 443 (`quic_only_443`) filtered simultaneously; pair uses an alternate-port relay |
+| `tcp_relay_on_443_under_non_tls_rule` | TCP relay on port 443 under a real TLS ClientHello filter; the pair connects |
+| `non_tls_443_rejects_no_tcp_relay_next_to_an_alt_port` | TCP relays on 443 and on `8443` under the TLS filter; the pair settles on either and the filter rejects no flow |
+| `quic_only_443_keeps_udp_relay_on_443` | UDP relay on 443 under a filter that decrypts the QUIC v1 Initial; the pair stays on UDP 443 and does not need the TCP relay |
+| `quic_only_443_rejects_no_udp_relay_next_to_an_alt_port` | UDP relays on 443 and on `47620` under the QUIC filter; the pair settles on either and the filter rejects no flow |
+| `port_443_strict_dpi_rejects_no_relay` | TCP 443 (`non_tls_443`) and UDP 443 (`quic_only_443`) filtered at once; the pair settles on a UDP relay and the filter rejects no flow |
 | `banned_remote_relay_fails_over_to_local_relay` | directional IP ban on remote relay subnet; pair fails over to a local unbanned relay |
 | `only_relay_banned_recovers_when_unbanned` | sole relay banned during startup, then unbanned; pair connects cleanly after lift |
 | `tcp_only_ban_does_not_disturb_udp_session` | TCP-only directional ban on the relay subnet leaves an active UDP relay session undisturbed |
 | `mid_session_ban_onset_and_fail_open_leaves_no_stuck_state` | live policy updates across ban onset, fail-open lift, and re-ban leave one healthy session |
-| `tcp_relay_survives_16kb_flow_budget_without_stalls` | single TCP relay under a 16 KB per-flow reply budget (known failure) |
-| `tcp_relay_under_16kb_budget_moves_to_clean_relay` | failover from a faster 16 KB budgeted TCP relay to a slower clean TCP relay (known failure) |
+| `tcp_relay_survives_16kb_flow_budget_without_stalls` | single TCP relay under a 16 KB per-flow reply budget; learns the cap on the first stall and rotates with circuit hand-over without further stalls |
+| `tcp_relay_under_16kb_budget_moves_to_clean_relay` | failover from a faster 16 KB budgeted TCP relay to a slower clean TCP relay |
 | `udp_relay_under_25_packet_budget_moves_to_local_relay` | failover from a 25-packet budgeted UDP relay to a clean local UDP relay |
-| `udp_flow_budget_recovers_by_rebinding` | single UDP relay under a 25-packet per-flow budget requiring source-port rebind (known failure) |
+| `udp_flow_budget_recovers_by_rebinding` | single UDP relay under a 25-packet per-flow budget; rebinds source port with circuit hand-over and learns the packet cap |
 | `direct_to_remote_peer_under_packet_budget_falls_back_to_relay` | direct UDP path to a remote peer frozen by a 25-packet budget falls back cleanly to a local relay |
 | `tcp_relay_accept_then_drop_is_treated_as_dead` | TCP relay that accepts SYN/SYN-ACK and drops client payload is treated as dead; pair moves to backup |
 | `udp_starvation_95pct_stays_on_tcp_relay_without_flapping` | 95% UDP starvation pushes session onto TCP relay and holds it without flapping |
 | `udp_penalty_fails_over_to_second_relay_address` | sliding UDP-triggered per-IP penalty on one relay address fails over to a second relay IP |
-| `udp_penalty_on_single_relay_recovers_after_udp_backoff` | single relay IP under sliding UDP penalty blocks TCP 443 while UDP probes continue (known failure) |
+| `udp_penalty_on_single_relay_recovers_after_udp_backoff` | any UDP to the relay address blocks that address for 8 s, TCP included; the pair holds UDP back and connects over the TCP relay |
 | `udp_hello_signature_falls_back_to_tcp_relay` | border signature filter dropping mesh UDP handshake openers falls back to TCP relay |
 | `direct_probe_signature_keeps_relay_path` | border signature filter dropping direct peer probes keeps the session stable on the relay |
 

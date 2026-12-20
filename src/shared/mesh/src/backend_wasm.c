@@ -257,12 +257,23 @@ mesh_status mesh_crypto_sign(uint8_t *sig, const uint8_t *seed, const uint8_t *m
 {
     uint8_t pk[MLDSA65_PUBLIC_KEY_BYTES];
     uint8_t sk[MLDSA65_PRIVATE_KEY_BYTES];
+    /* FIPS 204 domain separation: 0, the context length, the context. */
+    uint8_t pre[2 + sizeof mesh_sign_context];
+    uint8_t rnd[MLDSA65_SIGNATURE_SEED_BYTES];
     size_t sig_len = 0;
-    int ok = ml_dsa_65_keypair_internal(pk, sk, seed) == 1 &&
-             ml_dsa_65_sign(sk, sig, &sig_len, msg, len, mesh_sign_context,
-                            sizeof mesh_sign_context) == 1 &&
-             sig_len == MESH_SIG_SIZE;
+    int ok;
+
+    pre[0] = 0;
+    pre[1] = (uint8_t)sizeof mesh_sign_context;
+    memcpy(pre + 2, mesh_sign_context, sizeof mesh_sign_context);
+    /* ml_dsa_65_sign draws this itself and aborts when the generator fails.
+     * Draw it here, so that a failure is a rejection and not a trap. */
+    ok = RAND_bytes(rnd, sizeof rnd) == 1 &&
+         ml_dsa_65_keypair_internal(pk, sk, seed) == 1 &&
+         ml_dsa_65_sign_internal(sk, sig, &sig_len, msg, len, pre, sizeof pre, rnd) == 1 &&
+         sig_len == MESH_SIG_SIZE;
     OPENSSL_cleanse(sk, sizeof sk);
+    OPENSSL_cleanse(rnd, sizeof rnd);
     if (!ok) {
         OPENSSL_cleanse(sig, MESH_SIG_SIZE);
     }

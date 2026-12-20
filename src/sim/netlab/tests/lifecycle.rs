@@ -373,7 +373,6 @@ async fn restart_listener_reconnects() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn restart_both_reconnects() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -426,7 +425,6 @@ async fn restart_dialer_with_relay_down_uses_known_address() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn graceful_restart_reconnects() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());

@@ -26,7 +26,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.1.6"
+ncmesh = "0.2.0"
 ```
 
 ```rust
@@ -81,6 +81,36 @@ address with `handle.connect_address(address).await?` or use a common relay
 for discovery. A saved peer ID alone cannot locate a new address. The direct
 route is promoted in the peer store after the session authenticates it.
 
+## Networks that punish UDP
+
+Some networks answer a UDP datagram to an address by dropping everything to
+that address for a while, TCP included, and start the time again with each
+further datagram. A peer that kept asking the UDP relay would never reach
+the TCP relay on the same address.
+
+So while a TCP relay cannot be reached and its address has left the peer's
+UDP requests unanswered for 3 seconds, the peer sends no UDP to that
+address: for 15 seconds at first, then twice as long after each new
+failure, up to 5 minutes. After each hold the peer asks over UDP again and
+waits for the answer before it holds anything back anew, so UDP that works
+is never held back for longer than one hold. One datagram from the address
+ends this. A peer with only UDP relays, or whose TCP relay connects,
+is not affected. A relay host that was down is asked over UDP again only
+when the current hold ends; its TCP relay is redialled all the time. The Go
+peer does not do this yet.
+
+## Networks that cut off a connection
+
+Some networks let one TCP connection carry only so much and then drop
+everything on it without closing it. A new connection to the same relay
+works, and stalls the same way.
+
+When a TCP relay connection stops carrying data and has to be given up,
+that relay is a last resort for 30 seconds: no session moves to it while
+another path works. Each further stall within as long again after that
+doubles the time, up to 10 minutes. A connection that the relay closes is
+not a stall. The Go peer does not do this yet.
+
 ## Path selection
 
 Peers compare the active path and one alternate using authenticated
@@ -96,9 +126,23 @@ interval is three seconds. A first win schedules the same comparison
 250 ms after both replies arrive. A new discovery result respects this
 delay so the peer can reply to both probes again.
 
-The challenger must save at least 8 ms and 15% in two consecutive complete
+The challenger must save at least 8 ms and 15% in two consecutive
 comparisons, then pass a return-path challenge. A tie keeps the current
-path. Direct UDP and UDP or TCP relays compete under the same rule.
+path. Direct UDP and UDP or TCP relays compete under the same rule. A
+comparison in which the active path loses its probe and the alternate
+answers counts too, with the active path priced by its loss and its last
+round trip: a path that loses half of its probes would otherwise seldom
+complete two comparisons in a row.
+
+Each side keeps its own loss record and sees only some of the loss. When
+the other side moves the session to a path this side prices higher, this
+side takes its word and prices the two paths as equal, so that it does not
+move the session back at once.
+
+An outage is not packet loss. When the session has to leave a path as
+silent, or moves back to a path whose last probes were lost, the probes
+lost in that row are taken out of the path's record. Probes lost in a row
+are otherwise counted like any other, however many.
 Before a session exists, bootstrap uses configured addresses and discovery.
 If the peer lacks sampling support, keep a healthy path. A dead path can
 still fail over without waiting for two successful comparisons.
@@ -166,8 +210,15 @@ active session preserves the streams.
 
 Both ends ping a silent peer, on direct and relayed paths. With the default
 timers pings start after 2 seconds of silence and repeat every 250 ms. After
-3 seconds the peer tries another relay if it knows one. After 10 seconds it
-ends the session, which resets the streams, and redials if `auto_connect` is
+3 seconds the peer tries another relay if it knows one. After 3 seconds
+without an answer to those pings, the side that dials also offers the peer
+one new handshake over the newest path a relay reports, in case the peer
+restarted. When the silent peer enrolls again, the side that dials offers a
+handshake to where that came from at once. An enrollment is not
+authenticated, so that handshake is an extra one: the one over a relay
+still follows 3 seconds later if the peer stays silent. The
+session in use stays until the new one is complete. After 10 seconds of
+silence the peer ends the session, which resets the streams, and redials if `auto_connect` is
 set. An outage longer than that closes streams even if the peer comes back.
 Set `peer_timeout` to change the limit, and `direct_keepalive_interval` to
 ping less often. After a suspend the peer still gets time to answer.
@@ -246,7 +297,9 @@ and completed M1s by association, returning the link index in `*which` (or
 outgoing datagram (decoded back into addresses and ports with
 `mesh_path_decode`), and a route change on an active session is validated with
 `PATH_CHALLENGE` / `PATH_RESPONSE` before `MESH_LINK_MIGRATED` switches the
-active route.
+active route. For `MESH_PATH_HOLD_MS` after
+a switch a record on another route starts no challenge: the peer sent it before
+it followed, and it may arrive late on the old route.
 
 ## What is implemented
 
@@ -401,6 +454,11 @@ cookie generation. The network can change the reporting preference on a
 valid Bind because the relay issued its cookie before the client chose
 that preference. This can suppress reports or disrupt delivery to a client
 that expects fixed fields. Neither choice authenticates the peer.
+`proofs/handover.spthy` models relay circuit token hand-over (`mesh_relay_on_bind`
+and `mesh_relay_release_path`), proving return-routability for the destination
+path, off-path hijack resistance, single-use token rotation (so delayed `Bind`
+messages or observers on a previous network cannot pull a circuit back),
+post-release safety, and idempotent UDP retry recovery via `find_exact`.
 `proofs/lifecycle.spthy` models sequence-floor
 anti-rollback, node-wide multi-key AEAD verification horizons, and suspend-aware
 session expiry.
@@ -481,7 +539,7 @@ PATH=$PWD/build/tools/tamarin:$PWD/build/tools/maude:$PATH make symbolic
 | `make smoke` | The same plus the vacuity checks; this is the one to run before a push | 40 to 60 minutes |
 | `make prove-relay-reports` | Checks the C contracts and runtime guards for relay reports with smoke tests | about 20 minutes |
 | `make prove WP_FCT=mesh_slot_open,mesh_session_open` | Proves only the named functions, for work in progress | a minute or two |
-| `make symbolic` | Checks all 11 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `introduction`, `stream`, `observations`, `federation`, `trunk`, `neighbor`). Defaults to a 16 GB heap limit | Depends on proof search, especially the three-relay witness |
+| `make symbolic` | Checks all 12 Tamarin models (`handshake`, `path`, `relay`, `handover`, `lifecycle`, `enroll`, `introduction`, `stream`, `observations`, `federation`, `trunk`, `neighbor`). Defaults to a 16 GB heap limit | Depends on proof search, especially the three-relay witness |
 
 The run succeeds only if it ends with `Proved goals: N / N` and exit status
 0. Settings, all overridable on the command line:
@@ -499,7 +557,7 @@ including the AWS-LC build.
 
 ## Limits of that evidence
 
-- CI runs the introduction, enrollment, handshake, neighbor and trunk models.
+- CI runs the introduction, enrollment, handshake, neighbor, trunk and handover models.
   The other symbolic models and Frama-C proofs run separately.
 - The two kinds of proof are not connected. WP covers the C code against its
   contracts, which for the handshake are memory safety and the state it ends

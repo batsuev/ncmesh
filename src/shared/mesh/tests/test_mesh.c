@@ -2090,6 +2090,21 @@ static void test_path_validation(void)
               tx_len == lba3 && memcmp(tx, pba3, lba3) == 0);
     }
 
+    /* 7. A has just chosen route 3. A newer record that B sent before it
+       followed arrives late on route 2: it is delivered and starts no probe
+       back to route 2. Once the hold is over, such a record does. */
+    for (int late = 0; late < 2; late++) {
+        CHECK(mesh_link_send(&lb, out, sizeof out, &n, data, sizeof data,
+                             now) == MESH_OK);
+        CHECK(mesh_hub_receive(&na, &la, 1, pool_a, 2, 2, out, n, pab2, lab2,
+                               pt, sizeof pt, &pt_len, reply, &reply_len,
+                               &event, &which, now) == MESH_OK);
+        CHECK(event == MESH_LINK_DATA && la.probing == (uint8_t)late);
+        CHECK(mesh_link_route(&la, tx, &tx_len) == MESH_OK &&
+              tx_len == lab3 && memcmp(tx, pab3, lab3) == 0);
+        now += MESH_PATH_HOLD_MS;
+    }
+
     mesh_link_wipe(&la);
     mesh_link_wipe(&lb);
     CHECK(mesh_link_route(&la, tx, &tx_len) == MESH_REJECT);
@@ -3319,6 +3334,23 @@ static void test_relay_multihop(void)
     CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
                                  &charged_slot, now) == MESH_REJECT);
 
+    /* A closed connection gives up its slot: A's path can no longer charge
+       and its circuit leads nowhere, B's slot stays, and A can bind again. */
+    CHECK(mesh_relay_release_path(slots, 4, p_ra, l_ra) == 1);
+    CHECK(mesh_relay_release_path(slots, 4, p_ra, l_ra) == 0);
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                 &charged_slot, now + 10) == MESH_REJECT);
+    CHECK(mesh_relay_forward_wrap(fwd, sizeof fwd, &wlen, peers_out.self_circuit,
+                                  frag, 160) == MESH_OK);
+    CHECK(mesh_relay_receive(&relay, slots, 4, 2, fwd, wlen, p_rb, l_rb, out,
+                             &out_len, dst, &dst_len, now + 10) == MESH_REJECT);
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_rb, l_rb, 200,
+                                 &charged_slot, now + 10) == MESH_OK);
+    relay_client_bind(&relay, slots, 4, 2, p_ra, l_ra, id_a, id_b, &peers_out,
+                      now + 10);
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                 &charged_slot, now + 20) == MESH_OK);
+
     /* 4. `mesh_relay_peers_encode` <-> `mesh_relay_peers_decode` canonical round-trip. */
     memset(&peers_in, 0, sizeof peers_in);
     peers_in.nonce[0] = 0x99;
@@ -3350,6 +3382,190 @@ static void test_relay_multihop(void)
 
     peers_in.count = 5;
     CHECK(mesh_relay_peers_encode(out, &out_len, &peers_in) == MESH_REJECT);
+
+    /* 5. Circuit hand-over via 16-byte secret token moves the slot in place,
+          preserves circuit_id/slot/rate-limits, resists off-path hijacking,
+          and enforces per_ip across IP changes. */
+    {
+        uint8_t ip_c[16] = {10, 0, 0, 3};
+        uint8_t p_ra2[MESH_PATH_MAX_SIZE], p_ra3[MESH_PATH_MAX_SIZE],
+            p_rc[MESH_PATH_MAX_SIZE];
+        uint32_t l_ra2 = 0, l_ra3 = 0, l_rc = 0;
+        uint8_t ho_hello[MESH_RELAY_HELLO_SIZE], bind_buf[MESH_RELAY_BIND_MAX_SIZE];
+        uint8_t nonce[16] = {0x42, 0x01};
+        uint8_t orig_cid[MESH_RELAY_CIRCUIT_SIZE];
+        uint8_t orig_tok[MESH_RELAY_TOKEN_SIZE];
+        uint8_t bad_tok[MESH_RELAY_TOKEN_SIZE] = {0xde, 0xad};
+        uint32_t orig_slot = 0, moved_slot = 0;
+        mesh_relay_peers p_ho;
+
+        CHECK(mesh_path_encode(p_ra2, &l_ra2, sock_r, 1, 4, ip_r, 3478, ip_a,
+                               41002, NULL, 0) == MESH_OK);
+        CHECK(mesh_path_encode(p_ra3, &l_ra3, sock_r, 1, 4, ip_r, 3478, ip_a,
+                               41003, NULL, 0) == MESH_OK);
+        CHECK(mesh_path_encode(p_rc, &l_rc, sock_r, 1, 4, ip_r, 3478, ip_c,
+                               42001, NULL, 0) == MESH_OK);
+
+        /* Record A's current circuit, token, and slot, then exhaust A's rate limit. */
+        relay_client_bind(&relay, slots, 4, 2, p_ra, l_ra, id_a, id_b, &peers_out,
+                          now + 30);
+        CHECK(!mesh_is_zero(peers_out.self_token, MESH_RELAY_TOKEN_SIZE));
+        memcpy(orig_cid, peers_out.self_circuit, MESH_RELAY_CIRCUIT_SIZE);
+        memcpy(orig_tok, peers_out.self_token, MESH_RELAY_TOKEN_SIZE);
+        CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                     &orig_slot, now + 30) == MESH_OK);
+        CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                     &orig_slot, now + 30) == MESH_OK);
+        CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                     &orig_slot, now + 30) == MESH_REJECT);
+
+        /* Hand over from p_ra -> p_ra2 -> p_ra3 -> ... (4 swaps, past 2-per-IP-node). */
+        uint8_t cur_tok[MESH_RELAY_TOKEN_SIZE];
+        memcpy(cur_tok, orig_tok, MESH_RELAY_TOKEN_SIZE);
+        for (uint32_t step = 0; step < 4; step++) {
+            uint8_t p_next[MESH_PATH_MAX_SIZE];
+            uint32_t l_next = 0;
+            CHECK(mesh_path_encode(p_next, &l_next, sock_r, 1, 4, ip_r, 3478,
+                                   ip_a, (uint16_t)(41010 + step), NULL, 0) == MESH_OK);
+            nonce[1] = (uint8_t)(step + 1);
+            mesh_relay_hello_encode(ho_hello, id_a, nonce);
+            CHECK(mesh_relay_receive(&relay, slots, 4, 2, ho_hello, sizeof ho_hello,
+                                     p_next, l_next, out, &out_len, dst,
+                                     &dst_len, now + 30) == MESH_OK);
+            uint32_t blen = mesh_relay_bind_handover(
+                bind_buf, out, out_len, id_a, nonce, id_b, cur_tok);
+            CHECK(blen == MESH_RELAY_BIND_MAX_SIZE);
+            CHECK(mesh_relay_receive(&relay, slots, 4, 2, bind_buf, blen,
+                                     p_next, l_next, out, &out_len, dst,
+                                     &dst_len, now + 30) == MESH_OK);
+            CHECK(mesh_relay_peers_decode(out, out_len, nonce, &p_ho) == MESH_OK);
+            CHECK(memcmp(p_ho.self_circuit, orig_cid, MESH_RELAY_CIRCUIT_SIZE) == 0);
+            /* Token rotates on every handover so stale Binds cannot pull it back. */
+            CHECK(!mesh_is_zero(p_ho.self_token, MESH_RELAY_TOKEN_SIZE));
+            CHECK(memcmp(p_ho.self_token, cur_tok, MESH_RELAY_TOKEN_SIZE) != 0);
+            memcpy(cur_tok, p_ho.self_token, MESH_RELAY_TOKEN_SIZE);
+        }
+
+        /* Retrying Bind from the current path (e.g. after a lost UDP Peers) hits
+           find_exact and returns the rotated token idempotently. */
+        {
+            uint8_t p_last[MESH_PATH_MAX_SIZE];
+            uint32_t l_last = 0;
+            CHECK(mesh_path_encode(p_last, &l_last, sock_r, 1, 4, ip_r, 3478,
+                                   ip_a, 41013, NULL, 0) == MESH_OK);
+            nonce[1] = 0x75;
+            mesh_relay_hello_encode(ho_hello, id_a, nonce);
+            CHECK(mesh_relay_receive(&relay, slots, 4, 2, ho_hello, sizeof ho_hello,
+                                     p_last, l_last, out, &out_len, dst,
+                                     &dst_len, now + 30) == MESH_OK);
+            uint32_t blen = mesh_relay_bind_handover(
+                bind_buf, out, out_len, id_a, nonce, id_b, orig_tok);
+            CHECK(mesh_relay_receive(&relay, slots, 4, 2, bind_buf, blen,
+                                     p_last, l_last, out, &out_len, dst,
+                                     &dst_len, now + 30) == MESH_OK);
+            CHECK(mesh_relay_peers_decode(out, out_len, nonce, &p_ho) == MESH_OK);
+            CHECK(memcmp(p_ho.self_circuit, orig_cid, MESH_RELAY_CIRCUIT_SIZE) == 0);
+            CHECK(memcmp(p_ho.self_token, cur_tok, MESH_RELAY_TOKEN_SIZE) == 0);
+        }
+
+        /* Stale orig_tok from an old path cannot pull the circuit back from p_last. */
+        {
+            nonce[1] = 0x76;
+            mesh_relay_hello_encode(ho_hello, id_a, nonce);
+            CHECK(mesh_relay_receive(&relay, slots, 4, 2, ho_hello, sizeof ho_hello,
+                                     p_ra, l_ra, out, &out_len, dst,
+                                     &dst_len, now + 30) == MESH_OK);
+            uint32_t blen = mesh_relay_bind_handover(
+                bind_buf, out, out_len, id_a, nonce, id_b, orig_tok);
+            CHECK(mesh_relay_receive(&relay, slots, 4, 2, bind_buf, blen,
+                                     p_ra, l_ra, out, &out_len, dst,
+                                     &dst_len, now + 30) == MESH_OK);
+            CHECK(mesh_relay_peers_decode(out, out_len, nonce, &p_ho) == MESH_OK);
+            CHECK(memcmp(p_ho.self_circuit, orig_cid, MESH_RELAY_CIRCUIT_SIZE) != 0);
+            /* Release the fresh fallback slot on p_ra so p_ra stays unbound below. */
+            CHECK(mesh_relay_release_path(slots, 4, p_ra, l_ra) == 1);
+        }
+
+        /* Rate limit bucket stayed exhausted on the moved slot in the same ms! */
+        {
+            uint8_t p_last[MESH_PATH_MAX_SIZE];
+            uint32_t l_last = 0;
+            CHECK(mesh_path_encode(p_last, &l_last, sock_r, 1, 4, ip_r, 3478,
+                                   ip_a, 41013, NULL, 0) == MESH_OK);
+            CHECK(mesh_relay_charge_path(&relay, slots, 4, p_last, l_last, 200,
+                                         &moved_slot, now + 30) == MESH_REJECT);
+            CHECK(mesh_relay_charge_path(&relay, slots, 4, p_last, l_last, 200,
+                                         &moved_slot, now + 40) == MESH_OK);
+            CHECK(moved_slot == orig_slot);
+
+            /* Old path p_ra is no longer bound; B's Forward to orig_cid lands on p_last. */
+            CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                         &charged_slot, now + 40) == MESH_REJECT);
+            CHECK(mesh_relay_forward_wrap(fwd, sizeof fwd, &wlen, orig_cid,
+                                          frag, 160) == MESH_OK);
+            CHECK(mesh_relay_receive(&relay, slots, 4, 2, fwd, wlen, p_rb, l_rb,
+                                     out, &out_len, dst, &dst_len, now + 40) == MESH_OK);
+            CHECK(dst_len == l_last && memcmp(dst, p_last, l_last) == 0);
+        }
+
+        /* Off-path attacker with id_b and A's token (or id_a and wrong token)
+           cannot steal A's circuit. */
+        nonce[1] = 0x77;
+        mesh_relay_hello_encode(ho_hello, id_b, nonce);
+        CHECK(mesh_relay_receive(&relay, slots, 4, 2, ho_hello, sizeof ho_hello,
+                                 p_rc, l_rc, out, &out_len, dst, &dst_len,
+                                 now + 40) == MESH_OK);
+        uint32_t blen = mesh_relay_bind_handover(
+            bind_buf, out, out_len, id_b, nonce, id_a, cur_tok);
+        CHECK(blen == MESH_RELAY_BIND_MAX_SIZE);
+        CHECK(mesh_relay_receive(&relay, slots, 4, 2, bind_buf, blen,
+                                 p_rc, l_rc, out, &out_len, dst, &dst_len,
+                                 now + 40) == MESH_OK);
+        CHECK(mesh_relay_peers_decode(out, out_len, nonce, &p_ho) == MESH_OK);
+        CHECK(memcmp(p_ho.self_circuit, orig_cid, MESH_RELAY_CIRCUIT_SIZE) != 0);
+
+        /* Wrong token for id_a falls back to a fresh slot instead of stealing orig_cid. */
+        nonce[1] = 0x78;
+        mesh_relay_hello_encode(ho_hello, id_a, nonce);
+        CHECK(mesh_relay_receive(&relay, slots, 4, 2, ho_hello, sizeof ho_hello,
+                                 p_ra2, l_ra2, out, &out_len, dst, &dst_len,
+                                 now + 40) == MESH_OK);
+        blen = mesh_relay_bind_handover(
+            bind_buf, out, out_len, id_a, nonce, id_b, bad_tok);
+        CHECK(blen == MESH_RELAY_BIND_MAX_SIZE);
+        CHECK(mesh_relay_receive(&relay, slots, 4, 2, bind_buf, blen,
+                                 p_ra2, l_ra2, out, &out_len, dst, &dst_len,
+                                 now + 40) == MESH_OK);
+        CHECK(mesh_relay_peers_decode(out, out_len, nonce, &p_ho) == MESH_OK);
+        CHECK(memcmp(p_ho.self_circuit, orig_cid, MESH_RELAY_CIRCUIT_SIZE) != 0);
+
+        /* Cross-IP handover enforces per_ip on the destination IP (per_ip=1 already occupied by p_rc). */
+        nonce[1] = 0x79;
+        mesh_relay_hello_encode(ho_hello, id_a, nonce);
+        CHECK(mesh_relay_receive(&relay, slots, 4, 1, ho_hello, sizeof ho_hello,
+                                 p_rc, l_rc, out, &out_len, dst, &dst_len,
+                                 now + 40) == MESH_OK);
+        blen = mesh_relay_bind_handover(
+            bind_buf, out, out_len, id_a, nonce, id_b, cur_tok);
+        CHECK(blen == MESH_RELAY_BIND_MAX_SIZE);
+        CHECK(mesh_relay_receive(&relay, slots, 4, 1, bind_buf, blen,
+                                 p_rc, l_rc, out, &out_len, dst, &dst_len,
+                                 now + 40) == MESH_REJECT);
+
+        /* Older relay without bit 62 in Challenge.generation gets no token in Bind. */
+        {
+            mesh_relay old_relay = relay;
+            old_relay.cookies.generation[0][0] &= (uint8_t)~0x40u;
+            nonce[1] = 0x7a;
+            mesh_relay_hello_encode(ho_hello, id_a, nonce);
+            CHECK(mesh_relay_receive(&old_relay, slots, 4, 2, ho_hello, sizeof ho_hello,
+                                     p_ra3, l_ra3, out, &out_len, dst, &dst_len,
+                                     now + 40) == MESH_OK);
+            blen = mesh_relay_bind_handover(
+                bind_buf, out, out_len, id_a, nonce, id_b, orig_tok);
+            CHECK(blen == MESH_RELAY_BIND_REPORT_SIZE);
+        }
+    }
 }
 
 static void test_crypto_backend(void)

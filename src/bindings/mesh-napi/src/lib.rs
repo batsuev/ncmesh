@@ -1,6 +1,7 @@
 mod napi_sys;
 mod settings;
 
+use ncmesh::cover;
 use ncmesh::dns::Hosts;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -951,17 +952,28 @@ unsafe extern "C" fn napi_start_local_relay_json(
                 relay.set_trace_hop(ncmesh::RelayHop::ephemeral_udp().map_err(|e| e.to_string())?);
                 let sock_id = [7u8; 16];
                 let t = tokio::spawn(async move {
-                    let mut in_buf = [0u8; UDP_CAP + 1];
+                    let mut raw = [0u8; cover::UDP_DATAGRAM_CAP + 1];
                     let mut out_buf = [0u8; UDP_CAP];
+                    let mut wire = [0u8; cover::OUT_CAP];
+                    // Peers reach this relay under a QUIC shape, like any other.
+                    let mut shape = cover::Cover::new(settings::local_relay_flows());
                     loop {
-                        let (n, peer) = match sock.recv_from(&mut in_buf).await {
-                            Ok((n, peer)) if n <= UDP_CAP => (n, peer),
-                            Ok(_) => continue,
+                        let (n, peer) = match sock.recv_from(&mut raw).await {
+                            Ok(got) => got,
                             Err(_) => {
                                 tokio::time::sleep(settings::local_relay_retry_delay()).await;
                                 continue;
                             }
                         };
+                        let in_buf = match shape.incoming(peer, &raw[..n], clock.now_ms()) {
+                            cover::Incoming::Packet(packet) if packet.len() <= UDP_CAP => packet,
+                            cover::Incoming::Reply(reply) => {
+                                let _ = sock.send_to(&reply[..], peer).await;
+                                continue;
+                            }
+                            _ => continue,
+                        };
+                        let n = in_buf.len();
                         let Ok(in_path) = EncodedPath::from_sockets(&sock_id, 1, local, peer, &[])
                         else {
                             continue;
@@ -970,7 +982,15 @@ unsafe extern "C" fn napi_start_local_relay_json(
                             relay.receive(&in_buf[..n], &in_path, &mut out_buf, clock.now_ms())
                             && let Ok(dec) = dst_path.decode()
                         {
-                            let _ = sock.send_to(&out_buf[..out_len], dec.remote).await;
+                            let out = shape.outgoing(
+                                dec.remote,
+                                &out_buf[..out_len],
+                                clock.now_ms(),
+                                &mut wire,
+                            );
+                            for datagram in out.datagrams(&wire) {
+                                let _ = sock.send_to(datagram, dec.remote).await;
+                            }
                         }
                     }
                 });

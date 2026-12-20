@@ -29,6 +29,33 @@ impl SeedStore {
     }
 }
 
+/// Holding back UDP to an address whose TCP relay cannot be reached.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct UdpHold;
+
+#[cfg(not(target_family = "wasm"))]
+impl UdpHold {
+    /// Addresses with a TCP relay that are watched.
+    pub(crate) const fn capacity() -> usize {
+        64
+    }
+
+    /// An address that leaves a UDP request unanswered for this long counts as silent.
+    pub(crate) const fn silence_ms() -> u64 {
+        3_000
+    }
+
+    /// The first hold. It must outlast a block of several seconds and leave
+    /// the TCP relay time for a new dial.
+    pub(crate) const fn first_ms() -> u64 {
+        15_000
+    }
+
+    pub(crate) const fn longest_ms() -> u64 {
+        300_000
+    }
+}
+
 /// Peer pings on direct and relayed paths. Keep in step with Go's `Timers`.
 pub(crate) struct Liveness;
 
@@ -45,6 +72,13 @@ impl Liveness {
     /// when a mobile peer changes networks. Leave room for a slow recovery.
     pub(crate) const fn peer_timeout() -> Duration {
         Duration::from_secs(10)
+    }
+
+    /// How long pings go unanswered before a silent peer is offered a new
+    /// handshake. Longer than a failover or single TCP relay stall recovery
+    /// takes, shorter than the timeout.
+    pub(crate) const fn redial() -> Duration {
+        Duration::from_secs(4)
     }
 
     /// Retry quickly so that ordinary packet loss cannot end a session.
@@ -91,11 +125,144 @@ impl TcpRelay {
     pub(crate) const fn write_timeout() -> Duration {
         Duration::from_secs(5)
     }
+
+    /// Smallest estimated server->client byte count at a stall that we treat as
+    /// a per-flow cap rather than a dead or blocked connection.
+    pub(crate) const fn budget_min_learn_bytes() -> u64 {
+        4_096
+    }
+
+    /// Minimum byte threshold for proactive replacement (must exceed the
+    /// largest TLS server handshake flight plus framing).
+    pub(crate) const fn budget_min_replace_bytes() -> u64 {
+        5_120
+    }
+
+    /// Proactive replacement starts at `ratio_num / ratio_den` of the learned cap.
+    pub(crate) const fn budget_replace_num() -> u64 {
+        5
+    }
+
+    pub(crate) const fn budget_replace_den() -> u64 {
+        8
+    }
+
+    /// Estimated IP+TCP header bytes per relay frame / pure ACK from the relay.
+    pub(crate) const fn ip_overhead_per_frame() -> u64 {
+        52
+    }
+
+    /// Estimated IP+TCP header bytes for SYN-ACK and the server's TLS flight.
+    pub(crate) const fn handshake_ip_overhead() -> u64 {
+        216
+    }
+
+    /// Backoff before retrying a failed proactive replacement attempt.
+    pub(crate) const fn proactive_retry_delay() -> Duration {
+        Duration::from_millis(500)
+    }
+
+    /// How long an old TCP reader drains in-flight frames after a proactive swap.
+    pub(crate) const fn drain_timeout() -> Duration {
+        Duration::from_millis(250)
+    }
+
+    /// Maximum concurrent draining old TCP readers per connector.
+    pub(crate) const fn max_draining() -> usize {
+        4
+    }
+}
+
+/// UDP relay socket rebinding and learned packet-budget replacement.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct UdpRelay;
+
+#[cfg(not(target_family = "wasm"))]
+impl UdpRelay {
+    /// Maximum UDP relays whose flow counters / rebound sockets are tracked.
+    pub(crate) const fn max_tracked() -> usize {
+        64
+    }
+
+    /// Smallest observed wire packet count at a confirmed 5-tuple stall to learn.
+    pub(crate) const fn budget_min_learn_packets() -> u64 {
+        10
+    }
+
+    /// Minimum wire packet count before starting a proactive UDP socket swap
+    /// (must leave headroom above the 6-datagram greeting + Hello/Bind handover).
+    pub(crate) const fn budget_min_replace_packets() -> u64 {
+        12
+    }
+
+    pub(crate) const fn budget_replace_num() -> u64 {
+        5
+    }
+
+    pub(crate) const fn budget_replace_den() -> u64 {
+        8
+    }
+
+    /// Silence on the active UDP relay before sending a Hello liveness probe.
+    pub(crate) const fn stall_probe_idle_ms() -> u64 {
+        500
+    }
+
+    /// Spacing between Hello probes on a suspect UDP relay 5-tuple.
+    pub(crate) const fn stall_probe_interval_ms() -> u64 {
+        300
+    }
+
+    /// Unanswered Hello probes on the current UDP 5-tuple before rebinding.
+    pub(crate) const fn stall_probes() -> u8 {
+        2
+    }
+
+    /// Overall timeout for a new UDP socket to complete Hello/Challenge/Bind/Peers.
+    pub(crate) const fn handover_timeout() -> Duration {
+        Duration::from_millis(1_500)
+    }
+
+    /// Retry spacing for Hello/Bind inside a UDP handover attempt.
+    pub(crate) const fn handover_step_retry() -> Duration {
+        Duration::from_millis(300)
+    }
+
+    /// Backoff after a failed UDP rebind attempt.
+    pub(crate) const fn handover_retry_ms() -> u64 {
+        1_500
+    }
+
+    /// How long a superseded UDP relay socket stays alive to drain in-flight datagrams.
+    pub(crate) const fn drain_timeout_ms() -> u64 {
+        250
+    }
+
+    /// Bounded channel capacity for inbound frames from rebound UDP relay sockets.
+    pub(crate) const fn inbound_capacity() -> usize {
+        512
+    }
 }
 
 impl TcpRelay {
+    /// How long a dial over a TCP relay waits for the UDP relays to answer
+    /// about the same peer. An answer takes two round trips to the relay.
+    pub(crate) fn dial_grace() -> Duration {
+        Duration::from_secs(1)
+    }
+
     pub(crate) const fn queue_capacity() -> usize {
         64
+    }
+
+    /// How long a TCP relay whose connection stalled is a last resort only.
+    /// Each further stall within as long again doubles it, up to the longest.
+    pub(crate) const fn standby_first_ms() -> u64 {
+        30_000
+    }
+
+    pub(crate) const fn standby_longest_ms() -> u64 {
+        600_000
     }
 
     pub(crate) fn read_timeout(keepalive: Duration) -> Duration {
@@ -164,4 +331,112 @@ pub(crate) const fn udp_retry_delay() -> Duration {
 
 pub(crate) fn accept_retry_delay(previous: Duration) -> Duration {
     (previous * 2).clamp(Duration::from_millis(50), Duration::from_secs(1))
+}
+
+/// The QUIC and TLS shape given to mesh traffic. Keep in step with Go's `cover.go`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct Cover;
+
+#[cfg(not(target_family = "wasm"))]
+impl Cover {
+    /// The server name in a ClientHello.
+    pub(crate) const fn server_name() -> &'static str {
+        "mesh.normacore.dev"
+    }
+
+    /// A flow that carried nothing for this long opens with a new greeting.
+    /// Filters and NATs forget an idle UDP flow after about 30 seconds.
+    pub(crate) const fn flow_idle() -> Duration {
+        Duration::from_secs(25)
+    }
+
+    /// Addresses a peer remembers the last form and activity of.
+    pub(crate) const fn peer_flows() -> usize {
+        1024
+    }
+
+    /// Greetings built in one second, 1,200 bytes each. Replies to
+    /// greetings have a budget of their own of the same size, so that a
+    /// flood of greetings from outside cannot keep this side from opening
+    /// its own flows.
+    pub(crate) const fn greetings_per_second() -> u32 {
+        256
+    }
+
+    /// How long a greeting waits for anything from the address before it
+    /// goes again. Twice as long each time, up to `flow_idle`.
+    pub(crate) const fn greeting_retry() -> Duration {
+        Duration::from_secs(1)
+    }
+
+    /// Addresses that sent something before this side sent them anything.
+    /// They are not authenticated, so their flows are kept apart from the
+    /// ones this side opened and cannot push those out.
+    pub(crate) const fn strangers(flows: usize) -> usize {
+        let wanted = flows / 4;
+        if wanted < 64 { 64 } else { wanted }
+    }
+
+    /// How long a pair of probes waits for any answer.
+    pub(crate) const fn probe_wait() -> Duration {
+        Duration::from_secs(1)
+    }
+
+    /// The longest wait between pairs to an address that answers neither probe.
+    pub(crate) const fn probe_wait_max() -> Duration {
+        Duration::from_secs(15)
+    }
+
+    /// How often a path that carries full datagrams is probed again while
+    /// large packets go over it. A path can become narrower.
+    pub(crate) const fn probe_again() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    /// The wait before the next pair when a pair was answered only as short.
+    pub(crate) const fn probe_retry() -> Duration {
+        Duration::from_millis(250)
+    }
+
+    /// Pairs in a row answered only as short that make a path narrow.
+    pub(crate) const fn narrow_pairs() -> u32 {
+        2
+    }
+
+    /// How long a large datagram from an address shows that its path to
+    /// here carries them.
+    pub(crate) const fn large_seen() -> Duration {
+        Duration::from_secs(3)
+    }
+
+    /// How long the first part of a packet waits for the second.
+    pub(crate) const fn part_wait() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    /// First parts kept for a table of `flows` addresses, 600 bytes each.
+    pub(crate) const fn halves(flows: usize) -> usize {
+        let wanted = flows / 16;
+        if wanted < 16 {
+            16
+        } else if wanted > 4096 {
+            4096
+        } else {
+            wanted
+        }
+    }
+
+    /// The largest ClientHello or ServerHello record read.
+    pub(crate) const fn tls_hello_max() -> usize {
+        2048
+    }
+
+    /// Bounds for the record that stands for a server's encrypted flight.
+    pub(crate) const fn tls_flight_min() -> usize {
+        2400
+    }
+
+    pub(crate) const fn tls_flight_max() -> usize {
+        4096
+    }
 }

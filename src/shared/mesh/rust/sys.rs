@@ -63,10 +63,13 @@ pub const MESH_RELAY_KIND_FORWARD: u8 = 5;
 pub const MESH_RELAY_KIND_TRUNK_FORWARD: u8 = 6;
 
 pub const MESH_RELAY_CIRCUIT_SIZE: usize = 16;
+pub const MESH_RELAY_TOKEN_SIZE: usize = 16;
 pub const MESH_RELAY_NONCE_SIZE: usize = 16;
 pub const MESH_RELAY_HELLO_SIZE: usize = 131;
 pub const MESH_RELAY_BIND_SIZE: usize = 181;
 pub const MESH_RELAY_BIND_REPORT_SIZE: usize = 183;
+pub const MESH_RELAY_BIND_TOKEN_SIZE: usize = 199;
+pub const MESH_RELAY_BIND_MAX_SIZE: usize = 201;
 pub const MESH_RELAY_MAX_CANDIDATES: usize = 4;
 pub const MESH_RELAY_PEERS_MAX_SIZE: usize = 320;
 pub const MESH_RELAY_FORWARD_HEADER_SIZE: usize = 26;
@@ -372,6 +375,7 @@ pub struct mesh_relay_candidate {
 pub struct mesh_relay_peers {
     pub nonce: [u8; MESH_RELAY_NONCE_SIZE],
     pub self_circuit: [u8; MESH_RELAY_CIRCUIT_SIZE],
+    pub self_token: [u8; MESH_RELAY_TOKEN_SIZE],
     pub self_family: u8,
     pub self_ip: [u8; 16],
     pub self_port: u16,
@@ -399,6 +403,7 @@ pub struct mesh_relay_slot {
     pub expires: u64,
     pub ip: [u8; 16],
     pub circuit_id: [u8; MESH_RELAY_CIRCUIT_SIZE],
+    pub token: [u8; MESH_RELAY_TOKEN_SIZE],
     pub node_id: [u8; MESH_ID_SIZE],
     pub path: [u8; MESH_PATH_MAX_SIZE],
     pub fwd_pkts: mesh_rate_bucket,
@@ -671,6 +676,16 @@ unsafe extern "C" {
         peer_id: *const u8,
     ) -> u32;
 
+    pub fn mesh_relay_bind_handover(
+        out: *mut u8,
+        challenge: *const u8,
+        challenge_len: u32,
+        node_id: *const u8,
+        nonce: *const u8,
+        peer_id: *const u8,
+        token: *const u8,
+    ) -> u32;
+
     pub fn mesh_relay_peers_decode(
         d: *const u8,
         len: u32,
@@ -796,6 +811,13 @@ unsafe extern "C" {
         out_slot_idx: *mut u32,
         now: u64,
     ) -> mesh_status;
+
+    pub fn mesh_relay_release_path(
+        slots: *mut mesh_relay_slot,
+        slot_count: u32,
+        path: *const u8,
+        path_len: u32,
+    ) -> u32;
 
     pub fn mesh_enroll_datagram_kind(d: *const u8, len: u32) -> u8;
 

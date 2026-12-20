@@ -1656,6 +1656,7 @@ mesh_status mesh_session_open(mesh_session *s, mesh_aggregate *aggregate,
 #define MESH_READY_WAIT_MS 250u
 #define MESH_PATH_MS 3000u        /* validation of a post-handshake route */
 #define MESH_PATH_WAIT_MS 250u    /* first wait before PATH_CHALLENGE resend */
+#define MESH_PATH_HOLD_MS 3000u   /* after a route change, no following a peer */
 #define MESH_REKEY_WAIT_MS 1000u  /* first wait before REKEY_REQUEST resend */
 #define MESH_DEFAULT_COOKIE_CAP 4096u
 #define MESH_DEFAULT_COOKIE_PER_MS 50u /* 50,000 cookie HMACs/sec (~1.5% of 1 core) */
@@ -2188,10 +2189,13 @@ mesh_status mesh_hub_receive(mesh_node *n, mesh_link *links, uint32_t count,
 #define MESH_RELAY_KIND_TRUNK_FORWARD 6u
 
 #define MESH_RELAY_CIRCUIT_SIZE 16u
+#define MESH_RELAY_TOKEN_SIZE 16u
 #define MESH_RELAY_NONCE_SIZE 16u
 #define MESH_RELAY_HELLO_SIZE 131u
 #define MESH_RELAY_BIND_SIZE 181u
 #define MESH_RELAY_BIND_REPORT_SIZE 183u
+#define MESH_RELAY_BIND_TOKEN_SIZE 199u
+#define MESH_RELAY_BIND_MAX_SIZE 201u
 #define MESH_RELAY_MAX_CANDIDATES 4u
 #define MESH_RELAY_PEERS_MAX_SIZE 320u
 #define MESH_RELAY_FORWARD_HEADER_SIZE 26u
@@ -2223,6 +2227,7 @@ typedef struct {
 typedef struct {
     uint8_t nonce[MESH_RELAY_NONCE_SIZE];
     uint8_t self_circuit[MESH_RELAY_CIRCUIT_SIZE];
+    uint8_t self_token[MESH_RELAY_TOKEN_SIZE];
     uint8_t self_family;
     uint8_t self_ip[16];
     uint16_t self_port;
@@ -2241,6 +2246,7 @@ typedef struct {
     uint64_t expires;
     uint8_t ip[16];
     uint8_t circuit_id[MESH_RELAY_CIRCUIT_SIZE];
+    uint8_t token[MESH_RELAY_TOKEN_SIZE];
     uint8_t node_id[MESH_ID_SIZE];
     uint8_t path[MESH_PATH_MAX_SIZE];
     mesh_rate_bucket fwd_pkts;
@@ -2357,6 +2363,35 @@ uint32_t mesh_relay_bind_request_reports(uint8_t *out, const uint8_t *challenge,
                                          const uint8_t *node_id,
                                          const uint8_t *nonce,
                                          const uint8_t *peer_id);
+
+/* Requests inbound hop reports and, when `token` is non-NULL and non-zero,
+   hands over that circuit onto the new path on relays that advertise support.
+   Returns the actual BIND datagram size, or zero on an invalid CHALLENGE. */
+/*@ requires \valid(out + (0 .. MESH_RELAY_BIND_MAX_SIZE - 1));
+    requires \valid_read(challenge + (0 .. challenge_len - 1));
+    requires \valid_read(node_id + (0 .. MESH_ID_SIZE - 1));
+    requires \valid_read(nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
+    requires \valid_read(peer_id + (0 .. MESH_ID_SIZE - 1));
+    requires token == \null || \valid_read(token + (0 .. MESH_RELAY_TOKEN_SIZE - 1));
+    requires \separated(out + (0 .. MESH_RELAY_BIND_MAX_SIZE - 1),
+                        challenge + (0 .. challenge_len - 1),
+                        node_id + (0 .. MESH_ID_SIZE - 1),
+                        nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1),
+                        peer_id + (0 .. MESH_ID_SIZE - 1));
+    requires token == \null ||
+             \separated(out + (0 .. MESH_RELAY_BIND_MAX_SIZE - 1),
+                        token + (0 .. MESH_RELAY_TOKEN_SIZE - 1));
+    assigns out[0 .. MESH_RELAY_BIND_MAX_SIZE - 1];
+    ensures \result == 0 || \result == MESH_RELAY_BIND_SIZE ||
+            \result == MESH_RELAY_BIND_REPORT_SIZE ||
+            \result == MESH_RELAY_BIND_TOKEN_SIZE ||
+            \result == MESH_RELAY_BIND_MAX_SIZE; */
+uint32_t mesh_relay_bind_handover(uint8_t *out, const uint8_t *challenge,
+                                  uint32_t challenge_len,
+                                  const uint8_t *node_id,
+                                  const uint8_t *nonce,
+                                  const uint8_t *peer_id,
+                                  const uint8_t *token);
 
 /* Decodes a PEERS reply matching `expected_nonce`. */
 /*@ requires \valid_read(d + (0 .. len - 1));
@@ -2627,6 +2662,23 @@ mesh_status mesh_relay_charge_path(mesh_relay *r, mesh_relay_slot *slots,
                                    uint32_t slot_count, const uint8_t *path,
                                    uint32_t path_len, uint32_t bytes,
                                    uint32_t *out_slot_idx, uint64_t now);
+
+/* Clears every slot bound from `path[0..path_len)` and returns how many
+   there were. A relay calls it when the connection behind the path is closed:
+   nothing can reach the client there any more, and the client's next
+   connection needs room under the limit of slots for one node at one
+   address. */
+/*@ requires slot_count <= MESH_RELAY_MAX_SLOTS;
+    requires mesh_relay_slots_valid(slots, slot_count);
+    requires 1 <= path_len <= MESH_PATH_MAX_SIZE;
+    requires \valid_read(path + (0 .. path_len - 1));
+    requires \separated(slots + (0 .. slot_count - 1),
+                        path + (0 .. path_len - 1));
+    assigns slots[0 .. slot_count - 1];
+    ensures mesh_relay_slots_valid(slots, slot_count);
+    ensures \result <= slot_count; */
+uint32_t mesh_relay_release_path(mesh_relay_slot *slots, uint32_t slot_count,
+                                 const uint8_t *path, uint32_t path_len);
 
 /* ------------------------------------ decentralized peer key exchange */
 

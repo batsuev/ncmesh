@@ -528,7 +528,6 @@ async fn large_messages_reported_mtu_1100() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires PLPMTUD below 1200 B MESH_UDP_CAP"]
 async fn large_messages_pmtu_blackhole_1100() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -564,7 +563,6 @@ async fn steady_traffic_has_no_gaps() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: with both relays offered a session can start on the TCP relay and stay there"]
 async fn both_relays_offered_pair_goes_direct() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -584,7 +582,6 @@ async fn both_relays_offered_pair_goes_direct() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: stale hole-punch loss carried across migration sends a fresh direct path back to the relay"]
 async fn simultaneous_dial_makes_one_session() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());

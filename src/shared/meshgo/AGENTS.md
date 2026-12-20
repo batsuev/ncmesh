@@ -15,6 +15,10 @@
   probes running until a segment on the new session answers.
 - Keep the ping and `PeerTimeout` defaults in step with Rust's `Liveness`. Count any record
   on the current session as alive, on any path.
+- `cover.go` gives every UDP datagram a QUIC shape and every TCP relay connection a
+  TLS 1.3 shape, as `rust/cover.rs` does. Size UDP buffers with `coverDatagram`. Never
+  send or read a plain packet, and never dial a relay plainly. Split, join and probe
+  as Rust does.
 - Bound TCP reads and writes. Reset registration on reconnect. Keep probes independent
   of discovery queries and test timeouts with `testing/synctest`.
 - Publish only a synced, complete seed without replacement. Follow the seed directory
@@ -29,6 +33,12 @@
   before `completeFlight` peer lookup.
 - `link.go`: `Hints` refresh overwrites `p.learned` without retaining active relays.
 - `relay.go` still has no separate cap for dynamic TCP dialers.
+- The Go peer does not hold back UDP to an address whose TCP relay cannot be reached
+  (`rust/service/hold.rs`).
+- The Go peer does not keep a TCP relay whose connection stalled as a last resort
+  (`Standby` in `rust/service.rs`), and does not yet do learned proactive replacement
+  or UDP socket rebinding (`rust/service/handover.rs`), though it echoes circuit
+  hand-over tokens on `Bind`.
 - `endpoint.go`/`stream.go`: concurrent `Endpoint.Close()` can return before `e.wg.Wait()`/
   `.store.lock` release; aborted streams stay in `l.pending` until `Accept()`.
 

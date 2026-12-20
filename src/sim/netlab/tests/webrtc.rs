@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use mesh_netlab::dpi::{DpiHandle, DpiPolicy, FlowBudgetPolicy, OpenerFilterPolicy};
 use mesh_netlab::webrtc_client::{
-    WebRtcClient, bind_udp_in_device, connect_tcp_in_device, make_ready_record, make_sized_record,
-    tcp_bind, tcp_recv_forward, tcp_send_forward, udp_bind, udp_recv_forward, udp_send_forward,
+    WebRtcClient, bind_cover_udp_in_device, bind_udp_in_device, connect_tcp_in_device,
+    make_ready_record, make_sized_record, tcp_bind, tcp_recv_forward, tcp_send_forward, udp_bind,
+    udp_recv_forward, udp_send_forward,
 };
 use mesh_netlab::{
     Kind, RELAY_TCP, RELAY_UDP, RELAY_UDP_443, RELAY_WEBRTC, SiteOpts, WEBRTC_BLOCKED_TIMEOUT,
@@ -34,7 +35,7 @@ fn init() {
 
 async fn exchange_webrtc_udp(
     webrtc: &mut WebRtcClient,
-    udp: &tokio::net::UdpSocket,
+    udp: &ncmesh::cover::Socket,
     udp_relay: std::net::SocketAddr,
     to_udp: CircuitId,
     to_webrtc: CircuitId,
@@ -94,7 +95,7 @@ async fn webrtc_nat_traversal_across_nat_kinds() -> Result<()> {
     let webrtc_vs_tcp_site = world.add_site("site-webrtc-vs-tcp", Kind::Hard).await?;
     let webrtc_vs_tcp_dev = webrtc_vs_tcp_site.add_peer(&world, "webrtc-vs-tcp").await?;
 
-    let udp_peer = bind_udp_in_device(&hard_peer_dev, false)?;
+    let udp_peer = bind_cover_udp_in_device(&hard_peer_dev, false)?;
     let udp_id = NodeId([0x20; 48]);
 
     // Verify outbound WebRTC relay connectivity, WAN address reporting, RelayTrace tags,
@@ -167,7 +168,7 @@ async fn webrtc_nat_traversal_across_nat_kinds() -> Result<()> {
     }
 
     // Also verify WebRTC (behind Hard NAT) <-> TCP-443 peer (behind UdpBlocked firewall).
-    let mut tcp_peer = connect_tcp_in_device(&blocked_dev, tcp_addr, WEBRTC_IO_TIMEOUT)?;
+    let mut tcp_peer = connect_tcp_in_device(&blocked_dev, tcp_addr, WEBRTC_IO_TIMEOUT).await?;
     let tcp_id = NodeId([0x40; 48]);
     let browser_id = NodeId([0x41; 48]);
     let mut client =
@@ -271,7 +272,7 @@ async fn webrtc_handshake_and_data_survive_loss_and_jitter() -> Result<()> {
         .set_condition(sustained_loss, LinkDirection::Both)
         .await?;
 
-    let udp_peer = bind_udp_in_device(&peer_dev, false)?;
+    let udp_peer = bind_cover_udp_in_device(&peer_dev, false)?;
     let (browser_id, udp_id) = (NodeId([0x51; 48]), NodeId([0x52; 48]));
 
     client
@@ -380,7 +381,7 @@ async fn webrtc_narrow_mtu_1100_passes_small_frames() -> Result<()> {
 
     let mut client =
         WebRtcClient::connect(&narrow_dev, webrtc_addr, WEBRTC_HANDSHAKE_TIMEOUT).await?;
-    let udp_peer = bind_udp_in_device(&clean_dev, false)?;
+    let udp_peer = bind_cover_udp_in_device(&clean_dev, false)?;
     let (browser_id, udp_id) = (NodeId([0x61; 48]), NodeId([0x62; 48]));
 
     client.bind(&browser_id, &udp_id, WEBRTC_IO_TIMEOUT).await?;
@@ -501,7 +502,7 @@ async fn webrtc_narrow_mtu_1100_full_size_datagram() -> Result<()> {
 
     let mut client =
         WebRtcClient::connect(&narrow_dev, webrtc_addr, WEBRTC_HANDSHAKE_TIMEOUT).await?;
-    let udp_peer = bind_udp_in_device(&clean_dev, false)?;
+    let udp_peer = bind_cover_udp_in_device(&clean_dev, false)?;
     let (browser_id, udp_id) = (NodeId([0x65; 48]), NodeId([0x66; 48]));
 
     client.bind(&browser_id, &udp_id, WEBRTC_IO_TIMEOUT).await?;
@@ -636,7 +637,7 @@ async fn webrtc_full_size_datagram_over_ipv6_mtu_1280() -> Result<()> {
     );
 
     let mut client = WebRtcClient::connect(&dev_a, webrtc_v6, WEBRTC_HANDSHAKE_TIMEOUT).await?;
-    let udp_peer = bind_udp_in_device(&dev_b, true)?;
+    let udp_peer = bind_cover_udp_in_device(&dev_b, true)?;
     let (browser_id, udp_id) = (NodeId([0x63; 48]), NodeId([0x64; 48]));
 
     client.bind(&browser_id, &udp_id, WEBRTC_IO_TIMEOUT).await?;
@@ -746,7 +747,7 @@ async fn webrtc_nat_rebinding_drops_pinned_port_and_recovers_on_reconnect() -> R
     let lan_ip_a = dev_a.ip().ok_or_else(|| anyhow!("dev_a has no IPv4"))?;
 
     let mut client = WebRtcClient::connect(&dev_a, webrtc_addr, WEBRTC_HANDSHAKE_TIMEOUT).await?;
-    let udp_peer = bind_udp_in_device(&dev_b, false)?;
+    let udp_peer = bind_cover_udp_in_device(&dev_b, false)?;
     let (browser_id, udp_id) = (NodeId([0x71; 48]), NodeId([0x72; 48]));
 
     let before_peers = client.bind(&browser_id, &udp_id, WEBRTC_IO_TIMEOUT).await?;
@@ -881,7 +882,7 @@ async fn webrtc_udp_blocked_fails_while_tcp_control_succeeds() -> Result<()> {
     let dev = blocked_site.add_peer(&world, "webrtc-blocked").await?;
 
     // Positive control: the same relay is reachable over TCP 443 through the corporate firewall.
-    let mut tcp_ctrl = connect_tcp_in_device(&dev, relay.tcp(), WEBRTC_IO_TIMEOUT)?;
+    let mut tcp_ctrl = connect_tcp_in_device(&dev, relay.tcp(), WEBRTC_IO_TIMEOUT).await?;
     let (ctrl_a, ctrl_b) = (NodeId([0x7a; 48]), NodeId([0x7b; 48]));
     tcp_bind(&mut tcp_ctrl, &ctrl_a, &ctrl_b, WEBRTC_IO_TIMEOUT).await?;
 
@@ -929,7 +930,7 @@ async fn webrtc_passes_plaintext_mesh_opener_dpi_filter() -> Result<()> {
     .await?;
 
     // Positive control: plaintext UDP relay HELLO from dev_a is blocked by the border DPI.
-    let plain_udp = bind_udp_in_device(&dev_a, false)?;
+    let plain_udp = bind_cover_udp_in_device(&dev_a, false)?;
     let (browser_id, udp_id) = (NodeId([0x81; 48]), NodeId([0x82; 48]));
     let plain_res = udp_bind(
         &plain_udp,
@@ -946,7 +947,7 @@ async fn webrtc_passes_plaintext_mesh_opener_dpi_filter() -> Result<()> {
 
     // WebRTC wraps relay HELLO/BIND inside DTLS, so it passes the plaintext opener DPI.
     let mut client = WebRtcClient::connect(&dev_a, webrtc_addr, WEBRTC_HANDSHAKE_TIMEOUT).await?;
-    let peer_udp = bind_udp_in_device(&dev_b, false)?;
+    let peer_udp = bind_cover_udp_in_device(&dev_b, false)?;
     client.bind(&browser_id, &udp_id, WEBRTC_IO_TIMEOUT).await?;
     let to_browser = udp_bind(&peer_udp, udp_addr, &udp_id, &browser_id, WEBRTC_IO_TIMEOUT)
         .await?
@@ -1016,7 +1017,7 @@ async fn webrtc_flow_budget_recovers_on_rebind_and_second_relay() -> Result<()> 
     )
     .await?;
 
-    let peer_udp = bind_udp_in_device(&dev_b, false)?;
+    let peer_udp = bind_cover_udp_in_device(&dev_b, false)?;
     let (browser_id, udp_id) = (NodeId([0x91; 48]), NodeId([0x92; 48]));
 
     // 1. Open WebRTC to relay_a and send packets until the 24-packet flow budget freezes it.
@@ -1161,7 +1162,7 @@ async fn webrtc_on_udp_443_blocked_by_quic_only_443_dpi_falls_back_to_alt_port()
     // WebRTC on default port 47621 passes the UDP-443-only QUIC filter.
     let mut client =
         WebRtcClient::connect(&dev_a, relay_alt.webrtc()?, WEBRTC_HANDSHAKE_TIMEOUT).await?;
-    let peer_udp = bind_udp_in_device(&dev_b, false)?;
+    let peer_udp = bind_cover_udp_in_device(&dev_b, false)?;
     let (browser_id, udp_id) = (NodeId([0xa1; 48]), NodeId([0xa2; 48]));
     client.bind(&browser_id, &udp_id, WEBRTC_IO_TIMEOUT).await?;
     let to_browser = udp_bind(

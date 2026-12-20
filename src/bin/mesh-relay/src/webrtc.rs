@@ -65,6 +65,7 @@ impl BoundWebRtcListener {
                 socket: Arc::new(socket),
                 local_addr,
                 socket_id,
+                cover: None,
             },
             tx,
             rx: Some(rx),

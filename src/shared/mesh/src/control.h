@@ -180,6 +180,7 @@ struct RawBind {
     struct gremlin_bytes tag;
     struct gremlin_bytes peer;
     uint32_t reports;
+    struct gremlin_bytes token;
 };
 struct RawForward {
     uint32_t ttl;
@@ -364,6 +365,7 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawBind, tag),
     offsetof(struct RawBind, peer),
     offsetof(struct RawBind, reports),
+    offsetof(struct RawBind, token),
     sizeof(struct RawForward), _Alignof(struct RawForward),
     offsetof(struct RawForward, ttl),
     offsetof(struct RawForward, circuit),

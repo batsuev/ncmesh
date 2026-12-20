@@ -186,11 +186,13 @@ check_path() {
     fi
     after_mobile=$(path_events "$mobile")
     after_fixed=$(path_events "$fixed")
-    if (( after_mobile <= before_mobile || after_fixed <= before_fixed )); then
+    # Mobile must confirm its replacement TCP socket; fixed keeps the same
+    # circuit in-place via token hand-over (or migrates if the old slot closed).
+    if (( after_mobile <= before_mobile || after_fixed < before_fixed )); then
         echo "Missing path events (mobile $before_mobile -> $after_mobile, fixed $before_fixed -> $after_fixed)" >&2
         exit 1
     fi
-    echo "Confirmed path updates on both peers, stable socket and 24 further messages each way"
+    echo "Confirmed mobile path update, stable socket and 24 further messages each way"
 }
 start_change
 "$engine" exec "$mobile" python3 "$handover" switch "${SIM_MOBILE_PROFILE:-mobile}"

@@ -148,16 +148,17 @@ void mesh_ffi_relay_offsets(size_t out[8])
     out[7] = offsetof(mesh_relay, trace_transport);
 }
 
-void mesh_ffi_relay_slot_offsets(size_t out[8])
+void mesh_ffi_relay_slot_offsets(size_t out[9])
 {
     out[0] = offsetof(mesh_relay_slot, active);
     out[1] = offsetof(mesh_relay_slot, expires);
     out[2] = offsetof(mesh_relay_slot, ip);
     out[3] = offsetof(mesh_relay_slot, circuit_id);
-    out[4] = offsetof(mesh_relay_slot, node_id);
-    out[5] = offsetof(mesh_relay_slot, fwd_pkts);
-    out[6] = offsetof(mesh_relay_slot, fwd_bytes);
-    out[7] = offsetof(mesh_relay_slot, report_path);
+    out[4] = offsetof(mesh_relay_slot, token);
+    out[5] = offsetof(mesh_relay_slot, node_id);
+    out[6] = offsetof(mesh_relay_slot, fwd_pkts);
+    out[7] = offsetof(mesh_relay_slot, fwd_bytes);
+    out[8] = offsetof(mesh_relay_slot, report_path);
 }
 
 void mesh_ffi_relay_trunk_offsets(size_t out[6])

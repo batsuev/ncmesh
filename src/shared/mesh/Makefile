@@ -198,7 +198,7 @@ prove-trunk:
 TAMARIN ?= tamarin-prover
 TAMARIN_RTS ?= -N8 -M16G
 TAMARIN_DERIV_TIMEOUT ?= 90
-SYMBOLIC_MODELS ?= handshake path relay lifecycle enroll introduction stream observations federation trunk neighbor
+SYMBOLIC_MODELS ?= handshake path relay handover lifecycle enroll introduction stream observations federation trunk neighbor
 
 symbolic: | $(BUILD)/tmp
 	@: > $(BUILD)/symbolic.log
@@ -222,6 +222,8 @@ symbolic: | $(BUILD)/tmp
 				witnesses="private_introduction_completes public_keys_reconstruct_contact" ;; \
 			handshake) required="session_root_secrecy directional_traffic_key_secrecy verification_key_not_sent encapsulation_key_not_sent fresh_encapsulation_per_session"; \
 				witnesses="honest_run_exists control_late_decryption_key_loss" ;; \
+			handover) required="token_secrecy token_issued_before_move handover_requires_new_path_return_routability off_path_attacker_cannot_hijack_circuit stale_token_cannot_pull_circuit_back old_network_observer_cannot_hijack_after_clean_handover released_token_cannot_be_handed_over"; \
+				witnesses="handover_preserves_circuit_and_rotates_token udp_retry_after_lost_peers_recovers_rotated_token control_on_path_observer_can_hijack_before_rotation" ;; \
 		esac; \
 		for lemma in $$required; do \
 			grep -Eq "^[[:space:]]*$$lemma \(all-traces\): verified" $(BUILD)/$$m.symbolic.log || \

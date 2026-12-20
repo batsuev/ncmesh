@@ -1,6 +1,6 @@
 {
   "name": "@normacore/mesh-browser",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "description": "Post-quantum NormaCore Mesh peer for browsers, over WebRTC relays",
   "license": "MIT",
   "private": true,

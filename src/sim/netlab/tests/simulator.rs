@@ -997,6 +997,64 @@ async fn udp_loss_fault_drops_and_restores() -> Result<()> {
     Ok(())
 }
 
+/// The bridges of `router` as `name address` lines.
+async fn bridges(router: &patchbay::Router) -> Result<Vec<String>> {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(
+            "ip -o link show type bridge | \
+             sed -n 's/^[0-9]*: \\([^:@]*\\).*link\\/ether \\([0-9a-f:]*\\).*/\\1 \\2/p'",
+        )
+        .stdout(std::process::Stdio::piped());
+    let out = router.spawn_command(cmd)?.wait_with_output().await?;
+    let text = String::from_utf8(out.stdout)?;
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
+/// Gives every bridge of `router` a port with the lowest address there is.
+/// A bridge without an address of its own would take it.
+async fn join_low_port(router: &patchbay::Router, bridges: &[String]) -> Result<()> {
+    for (index, line) in bridges.iter().enumerate() {
+        let bridge = line.split(' ').next().unwrap_or_default();
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(format!(
+            "ip link add low{index} type dummy && \
+             ip link set dev low{index} address 02:00:00:00:00:0{index} && \
+             ip link set dev low{index} master {bridge} && ip link set dev low{index} up"
+        ));
+        let status = router.as_root().spawn_command(cmd)?.wait().await?;
+        if !status.success() {
+            bail!("no port for {bridge} on {}: {status}", router.name());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_router_keeps_its_address_when_ports_join() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("sim_bridge_address").await?;
+    let isp = world.add_isp("isp").await?;
+    let site = world.add_site("site", Kind::Easy).await?;
+    for router in [&world.inet, &world.dc, &isp, &site.router] {
+        let before = bridges(router).await?;
+        if before.is_empty() {
+            bail!("{} has no bridge", router.name());
+        }
+        join_low_port(router, &before).await?;
+        let after = bridges(router).await?;
+        if after != before {
+            bail!(
+                "{} changed its bridge address: {before:?} then {after:?}",
+                router.name()
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn run_nft(router: &patchbay::Router, script: &str) -> Result<()> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
@@ -1780,9 +1838,12 @@ async fn dpi_flow_budget_udp_penalty_and_ip_ban_self_test() -> Result<()> {
         bail!("5-packet UDP budget delivered {pkts1} and {pkts2} (expected 5 each)");
     }
 
-    // 3. UDP penalty blocks TCP to the same IP for 2 s, then recovers after silence.
+    // 3. UDP penalty blocks TCP to the same IP, then recovers after silence.
+    // The TCP attempt starts about 1 s after the datagram and gives up 2 s
+    // later, with a second SYN in between. The penalty must outlast all of
+    // that with room to spare, and be over after the wait that follows.
     dpi.set_policy(
-        DpiPolicy::for_subnet(net.0, net.1).with_udp_penalty(Duration::from_secs(2), true),
+        DpiPolicy::for_subnet(net.0, net.1).with_udp_penalty(Duration::from_secs(5), true),
     );
     let _ = udp_send_sequence(&remote_srv, &client, 4442, vec![b"trigger".to_vec()])?;
     if tcp_echo_chunks(

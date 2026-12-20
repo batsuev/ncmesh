@@ -1297,6 +1297,7 @@ pub struct Bind<'a> {
     pub tag: &'a [u8],
     pub peer: &'a [u8],
     pub reports: u32,
+    pub token: &'a [u8],
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1307,6 +1308,7 @@ struct RawBind {
     tag: Span,
     peer: Span,
     reports: u32,
+    token: Span,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Bind(m: *mut RawBind, dst: *mut u8, cap: usize) -> usize;
@@ -1321,6 +1323,7 @@ impl<'a> Bind<'a> {
             tag: self.tag.into(),
             peer: self.peer.into(),
             reports: self.reports,
+            token: self.token.into(),
         };
         write_message(&mut raw, mesh_pb_write_Bind)
     }
@@ -1336,6 +1339,7 @@ impl<'a> Bind<'a> {
             tag: raw.tag.borrow(input)?,
             peer: raw.peer.borrow(input)?,
             reports: raw.reports,
+            token: raw.token.borrow(input)?,
         })
     }
 }
@@ -1685,6 +1689,7 @@ fn check_control_layouts() {
         offset_of!(RawBind, tag),
         offset_of!(RawBind, peer),
         offset_of!(RawBind, reports),
+        offset_of!(RawBind, token),
         size_of::<RawForward>(),
         align_of::<RawForward>(),
         offset_of!(RawForward, ttl),

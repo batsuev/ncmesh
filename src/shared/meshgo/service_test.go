@@ -397,8 +397,9 @@ func TestLoss(t *testing.T) {
 	go func() {
 		var f faults
 		defer func() { result <- f }()
+		seen := newCover(Timers{})
 		for {
-			var raw [mtu]byte
+			var raw [coverDatagram]byte
 			n, from, err := proxy.ReadFromUDPAddrPort(raw[:])
 			if err != nil {
 				return
@@ -407,10 +408,17 @@ func TestLoss(t *testing.T) {
 			if from == dst {
 				dst = b.LocalAddr()
 			}
-			v := packet(raw[:n])
+			// Look inside a short header, and join the two parts of a
+			// packet: losing the second part loses the packet. Greetings,
+			// first parts, probes and their answers pass as they are.
+			inner, _ := seen.incoming(from, raw[:n], time.Now())
+			v := packet(inner)
 			if v == nil {
+				proxy.WriteToUDPAddrPort(raw[:n], dst)
 				continue
 			}
+			size := n
+			n = len(inner)
 			if !f.flight && v.Fragment != nil && v.Fragment.Flight == 2 {
 				f.flight = true
 				continue
@@ -421,11 +429,11 @@ func TestLoss(t *testing.T) {
 					continue
 				}
 				if !f.duplicate {
-					proxy.WriteToUDPAddrPort(raw[:n], dst)
+					proxy.WriteToUDPAddrPort(raw[:size], dst)
 					f.duplicate = true
 				}
 			}
-			proxy.WriteToUDPAddrPort(raw[:n], dst)
+			proxy.WriteToUDPAddrPort(raw[:size], dst)
 		}
 	}()
 	roundTrip(t, a, b, 1, proxy.LocalAddr().String())
@@ -741,7 +749,7 @@ func delayedUDP(t *testing.T, server string) string {
 	go func() {
 		var client netip.AddrPort
 		for {
-			var data [mtu]byte
+			var data [coverDatagram]byte
 			n, from, err := sock.ReadFromUDPAddrPort(data[:])
 			if err != nil {
 				return

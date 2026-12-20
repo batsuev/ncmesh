@@ -63,6 +63,7 @@ type Endpoint struct {
 	local             credentials
 	store             *store
 	socket            *net.UDPConn
+	cover             *cover
 	ctx               context.Context
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
@@ -175,7 +176,7 @@ func Open(cfg Config) (*Endpoint, error) {
 		relayOnly: cfg.RelayOnly,
 		names:     names, dnsWake: make(chan struct{}, 1), answers: make(map[string][]netip.Addr),
 		events: make(chan Event, 256),
-		local:  local, store: store, socket: socket, ctx: ctx, cancel: cancel,
+		local:  local, store: store, socket: socket, cover: newCover(cfg.Timers), ctx: ctx, cancel: cancel,
 		changed: make(chan struct{}), cookieKey: random(48),
 		peers: make(map[ID]*peer), listeners: make(map[uint16]*listener),
 		relays: make(map[route]*relay), fragments: make(map[assemblyKey]*assembly),
@@ -413,7 +414,7 @@ func (e *Endpoint) receive() {
 
 func (e *Endpoint) receiveUDP(read func([]byte) (int, netip.AddrPort, error)) {
 	for {
-		var b [mtu + 1]byte
+		var b [coverDatagram + 1]byte
 		n, addr, err := read(b[:])
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
@@ -426,12 +427,18 @@ func (e *Endpoint) receiveUDP(read func([]byte) (int, netip.AddrPort, error)) {
 				continue
 			}
 		}
-		if n == 0 || n > mtu {
-			continue
-		}
 		// A socket for both families reports IPv4 senders as ::ffff:a.b.c.d.
 		addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
-		e.ingest(route{addr: addr}, b[:n])
+		// Take the mesh packet out of its QUIC short header.
+		raw, reply := e.cover.incoming(addr, b[:n], time.Now())
+		if reply != nil {
+			// Answer a greeting like a QUIC server, or a probe.
+			e.socket.WriteToUDPAddrPort(reply, addr)
+		}
+		if len(raw) == 0 || len(raw) > mtu {
+			continue
+		}
+		e.ingest(route{addr: addr}, raw)
 	}
 }
 
@@ -552,6 +559,18 @@ func (e *Endpoint) transmit(r route, raw []byte) bool {
 		}
 		return false
 	}
-	_, err := e.socket.WriteToUDPAddrPort(raw, r.addr)
-	return err == nil
+	// Every datagram leaves under a QUIC short header, after a greeting when
+	// the flow is new, and in two parts while the path is not known to carry
+	// a full one.
+	greeting, packets := e.cover.outgoing(r.addr, raw, time.Now())
+	if greeting != nil {
+		e.socket.WriteToUDPAddrPort(greeting, r.addr)
+	}
+	sent := len(packets) > 0
+	for _, packet := range packets {
+		if _, err := e.socket.WriteToUDPAddrPort(packet, r.addr); err != nil {
+			sent = false
+		}
+	}
+	return sent
 }

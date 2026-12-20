@@ -13,15 +13,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
+use ncmesh::cover;
 use ncmesh::dns::{Dns, Hosts};
 use ncmesh::store::DurableStore;
 use ncmesh::{
     EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT, RelayCandidate,
     RelayDatagramKind, RelayHop, RelayLink, RelayPeers, RelayRateLimits, RelayState,
     RelayTransport, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes,
-    read_relay_tcp_frame, relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode,
-    relay_peers_encode, relay_trunk_decode, relay_trunk_encode, relay_trunk_step,
-    write_relay_tcp_frame,
+    relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode, relay_peers_encode,
+    relay_trunk_decode, relay_trunk_encode, relay_trunk_step,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
@@ -196,7 +196,31 @@ struct BoundUdpSocket {
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
     socket_id: [u8; 16],
+    /// Set on a mesh UDP listener. A WebRTC socket carries real DTLS.
+    cover: Option<Arc<SocketCover>>,
 }
+
+/// The QUIC shape of one UDP listener's traffic.
+struct SocketCover {
+    state: Mutex<cover::Cover>,
+    started: std::time::Instant,
+}
+
+impl SocketCover {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(cover::Cover::new(settings::Cover::flows())),
+            started: std::time::Instant::now(),
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+}
+
+/// Room for one covered datagram and a byte that shows it was too long.
+const UDP_RX_BUF: usize = cover::UDP_DATAGRAM_CAP + 1;
 
 impl BoundUdpSocket {
     fn encode_client_path(&self, peer_addr: SocketAddr) -> Result<EncodedPath, ncmesh::MeshError> {
@@ -210,7 +234,56 @@ impl BoundUdpSocket {
             }
             (_, dst) => dst,
         };
-        self.socket.send_to(payload, target).await
+        let Some(shape) = &self.cover else {
+            return self.socket.send_to(payload, target).await;
+        };
+        let mut wire = [0u8; cover::OUT_CAP];
+        let out = shape
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outgoing(dst_remote, payload, shape.now_ms(), &mut wire);
+        let mut sent = Ok(0);
+        for datagram in out.datagrams(&wire) {
+            sent = self.socket.send_to(datagram, target).await;
+        }
+        sent
+    }
+
+    /// Takes the mesh packet out of a received datagram and moves it to the
+    /// front of `buf`. Answers a greeting. Returns `None` when the datagram
+    /// carried no mesh packet.
+    async fn uncover(
+        &self,
+        peer_addr: SocketAddr,
+        buf: &mut [u8; UDP_RX_BUF],
+        len: usize,
+    ) -> Option<usize> {
+        let Some(shape) = &self.cover else {
+            return Some(len);
+        };
+        let seen = shape
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .incoming(peer_addr, &buf[..len], shape.now_ms());
+        match seen {
+            cover::Incoming::Packet(std::borrow::Cow::Borrowed(packet)) => {
+                let (at, n) = (len - packet.len(), packet.len());
+                buf.copy_within(at..at + n, 0);
+                Some(n)
+            }
+            // A packet that arrived in two parts.
+            cover::Incoming::Packet(std::borrow::Cow::Owned(packet)) => {
+                buf[..packet.len()].copy_from_slice(&packet);
+                Some(packet.len())
+            }
+            cover::Incoming::Reply(reply) => {
+                let _ = self.socket.send_to(&reply[..], peer_addr).await;
+                None
+            }
+            cover::Incoming::Ignore => None,
+        }
     }
 }
 
@@ -260,7 +333,7 @@ enum InboundEvent {
         sock_idx: usize,
         peer_addr: SocketAddr,
         len: usize,
-        buf: [u8; UDP_CAP + 1],
+        buf: [u8; UDP_RX_BUF],
     },
     TcpConnected {
         tcp_idx: usize,
@@ -414,10 +487,10 @@ async fn write_tcp_packets(
     let mut writer = BufWriter::with_capacity(32 * 1024, writer);
     while let Some(first) = out_rx.recv().await {
         tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
-            write_relay_tcp_frame(&mut writer, &first).await?;
+            cover::write_tls_frame(&mut writer, &first).await?;
             for _ in 0..31 {
                 let Ok(more) = out_rx.try_recv() else { break };
-                write_relay_tcp_frame(&mut writer, &more).await?;
+                cover::write_tls_frame(&mut writer, &more).await?;
             }
             writer.flush().await
         })
@@ -428,7 +501,7 @@ async fn write_tcp_packets(
 
 async fn tcp_client_worker(
     tcp_idx: usize,
-    stream: TcpStream,
+    mut stream: TcpStream,
     peer_addr: SocketAddr,
     conn_id: u64,
     ip_permit: TcpIpPermit,
@@ -437,14 +510,24 @@ async fn tcp_client_worker(
 ) {
     use tokio::io::BufReader;
 
+    let _ip_permit = ip_permit;
+    let _permit = permit;
     let peer_canon = canonicalize_socket_addr(peer_addr);
     let _ = stream.set_nodelay(true);
+    // A client opens like a TLS client, inside a timeout. Anything else is
+    // dropped.
+    let accepted = tokio::time::timeout(
+        settings::Cover::handshake_timeout(),
+        cover::tls_accept(&mut stream),
+    )
+    .await;
+    if !matches!(accepted, Ok(Ok(()))) {
+        return;
+    }
     let (raw_reader, raw_writer) = stream.into_split();
 
     let (out_tx, mut out_rx) = mpsc::channel::<Box<[u8]>>(TCP_CLIENT_TX_QUEUE);
 
-    let _ip_permit = ip_permit;
-    let _permit = permit;
     if ev_tx
         .send(InboundEvent::TcpConnected {
             tcp_idx,
@@ -463,7 +546,7 @@ async fn tcp_client_worker(
         let mut buf = [0u8; UDP_CAP];
         while let Ok(Ok(Some(len))) = tokio::time::timeout(
             RELAY_TCP_IDLE_TIMEOUT,
-            read_relay_tcp_frame(&mut reader, &mut buf),
+            cover::read_tls_frame(&mut reader, &mut buf),
         )
         .await
         {
@@ -507,12 +590,13 @@ fn spawn_outbound_tcp_trunk(
             if out_rx.is_closed() {
                 return;
             }
-            let stream = match tokio::time::timeout(
+            // A trunk opens like a TLS client too, inside the connect timeout.
+            let dialed = tokio::time::timeout(
                 TCP_TRUNK_CONNECT_TIMEOUT,
-                TcpStream::connect(peer_addr),
+                cover::connect(peer_addr, cover::server_name()),
             )
-            .await
-            {
+            .await;
+            let stream = match dialed {
                 Ok(Ok(s)) => s,
                 _ => {
                     tokio::time::sleep(TCP_TRUNK_RECONNECT_DELAY).await;
@@ -531,7 +615,7 @@ fn spawn_outbound_tcp_trunk(
                 let mut rx_buf = [0u8; UDP_CAP];
                 while let Ok(Ok(Some(len))) = tokio::time::timeout(
                     RELAY_TCP_IDLE_TIMEOUT,
-                    read_relay_tcp_frame(&mut reader, &mut rx_buf),
+                    cover::read_tls_frame(&mut reader, &mut rx_buf),
                 )
                 .await
                 {
@@ -616,6 +700,7 @@ impl RelayServer {
                 socket: Arc::new(sock),
                 local_addr,
                 socket_id,
+                cover: Some(SocketCover::new()),
             });
         }
 
@@ -1028,6 +1113,7 @@ impl RelayServer {
             let msg = RelayPeers {
                 nonce: pending.bind_nonce,
                 self_circuit: pending.self_circuit,
+                self_token: pending.self_token,
                 self_addr: pending.client_addr,
                 peer_id: pending.target_peer_id,
                 candidates: cands,
@@ -1295,6 +1381,14 @@ impl RelayServer {
         } else {
             None
         };
+        let handover_prev = if bind_nonce_opt.is_some()
+            && self.state.find_slot_by_path(&client_path, now).is_none()
+        {
+            ncmesh::relay_bind_token(datagram)
+                .and_then(|tok| self.state.find_slot_by_token(&tok, now))
+        } else {
+            None
+        };
 
         self.state.set_trace_hop(ingress);
         let Ok((mut out_len, dst_path)) = self.state.receive(datagram, &client_path, tx_buf, now)
@@ -1314,8 +1408,21 @@ impl RelayServer {
 
         // 5. On successful client BIND: publish presence to HRW Rendezvous shards and augment
         //    PEERS with remote multi-hop Virtual Bridge Circuits (or initiate an async HRW query).
+        //    Any superseded TCP connection from a circuit hand-over is retired AFTER Peers is
+        //    queued on the new socket so the old FIN does not race ahead of Peers.
+        let mut retire_tcp = None;
         if let Some(bind_nonce) = bind_nonce_opt {
             if let Some(slot_snap) = self.state.find_slot_by_path(&client_path, now) {
+                if let Some((prev_slot, prev_path)) = handover_prev
+                    && prev_slot == slot_snap.slot_idx
+                    && prev_path != client_path
+                    && self.state.find_slot_by_path(&prev_path, now).is_none()
+                    && let Ok(prev_dec) = prev_path.decode()
+                    && let Some(ListenerRef::Tcp(old_tcp_idx)) =
+                        self.resolve_listener_by_id(&prev_dec.socket_id)
+                {
+                    retire_tcp = Some((old_tcp_idx, canonicalize_socket_addr(prev_dec.remote)));
+                }
                 // Only a UDP client's observed address can accept direct packets.
                 let direct_opt =
                     matches!(src_listener, ListenerRef::Udp(_)).then_some(slot_snap.direct_addr);
@@ -1346,10 +1453,18 @@ impl RelayServer {
                         client_listener: target_listener,
                         client_addr: decoded_dst.remote,
                         self_circuit: peers_msg.self_circuit,
+                        self_token: peers_msg.self_token,
                         bind_nonce,
                         target_peer_id: peers_msg.peer_id,
                         deadline_ms: now.saturating_add(PENDING_BIND_LOOKUP_TIMEOUT_MS),
                     });
+                    if let Some(old_key) = retire_tcp
+                        && self.tcp_clients.remove(&old_key).is_some()
+                    {
+                        self.stats
+                            .active_tcp_conns
+                            .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
+                    }
                     self.flush_federation_io(now).await;
                     return;
                 }
@@ -1364,6 +1479,13 @@ impl RelayServer {
             kind,
         )
         .await;
+        if let Some(old_key) = retire_tcp
+            && self.tcp_clients.remove(&old_key).is_some()
+        {
+            self.stats
+                .active_tcp_conns
+                .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
+        }
     }
 
     async fn refresh_seeds(&mut self) {
@@ -1516,7 +1638,8 @@ impl RelayServer {
             && self.config.peer_tcp_relays.is_empty()
         {
             let sock = Arc::clone(&self.sockets[0].socket);
-            let mut rx_buf = [0u8; UDP_CAP + 1];
+            let mut rx_buf = [0u8; UDP_RX_BUF];
+            let listener = self.sockets[0].clone();
             let mut udp_retry = None;
             loop {
                 tokio::select! {
@@ -1527,12 +1650,14 @@ impl RelayServer {
                     res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
                         match res {
                             Ok((len, peer_addr)) => {
-                                self.handle_datagram(
-                                    ListenerRef::Udp(0),
-                                    peer_addr,
-                                    &rx_buf[..len],
-                                    &mut tx_buf,
-                                ).await;
+                                if let Some(len) = listener.uncover(peer_addr, &mut rx_buf, len).await {
+                                    self.handle_datagram(
+                                        ListenerRef::Udp(0),
+                                        peer_addr,
+                                        &rx_buf[..len],
+                                        &mut tx_buf,
+                                    ).await;
+                                }
                             }
                             Err(err) => {
                                 warn!("UDP recv_from error: {err}");
@@ -1564,12 +1689,17 @@ impl RelayServer {
 
             for (idx, bound) in self.sockets.iter().enumerate() {
                 let sock = Arc::clone(&bound.socket);
+                let listener = bound.clone();
                 let sender = ev_tx.clone();
                 tasks.spawn(async move {
-                    let mut buf = [0u8; UDP_CAP + 1];
+                    let mut buf = [0u8; UDP_RX_BUF];
                     loop {
                         match sock.recv_from(&mut buf).await {
                             Ok((len, peer_addr)) => {
+                                let Some(len) = listener.uncover(peer_addr, &mut buf, len).await
+                                else {
+                                    continue;
+                                };
                                 let ev = InboundEvent::UdpPacket {
                                     sock_idx: idx,
                                     peer_addr,
@@ -1716,6 +1846,14 @@ impl RelayServer {
                                     && existing.conn_id == conn_id
                                 {
                                     self.tcp_clients.remove(&(tcp_idx, peer_addr));
+                                    // Nothing reaches the client on this
+                                    // connection any more, and its next one
+                                    // needs the room.
+                                    if let Ok(path) =
+                                        self.tcp_listeners[tcp_idx].encode_client_path(peer_addr)
+                                    {
+                                        self.state.release_path(&path);
+                                    }
                                     self.stats
                                         .active_tcp_conns
                                         .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
@@ -1874,6 +2012,7 @@ mod tests {
             sem.clone().try_acquire_owned().unwrap(),
             tx,
         ));
+        cover::tls_connect(&mut client, "").await.unwrap();
         let Some(InboundEvent::TcpConnected { tx: out, .. }) = rx.recv().await else {
             panic!()
         };
@@ -1899,12 +2038,13 @@ mod tests {
         let (otx, mut orx) = mpsc::channel(10);
         let task = spawn_outbound_tcp_trunk(l.local_addr().unwrap(), rx, otx);
         let (mut client, _) = l.accept().await.unwrap();
+        cover::tls_accept(&mut client).await.unwrap();
         tx.send(vec![1; 5].into_boxed_slice()).await.unwrap();
         let mut buf = [0; UDP_CAP];
         assert_eq!(
             timeout(
                 Duration::from_secs(2),
-                read_relay_tcp_frame(&mut client, &mut buf)
+                cover::read_tls_frame(&mut client, &mut buf)
             )
             .await
             .unwrap()
@@ -1966,6 +2106,7 @@ mod tests {
         let task = tokio::spawn(server.run(std::future::pending()));
         timeout(Duration::from_secs(2), async {
             let mut client = TcpStream::connect(addr).await.unwrap();
+            cover::tls_connect(&mut client, "").await.unwrap();
             while stats.active_tcp_conns.load(Ordering::Relaxed) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -1994,6 +2135,7 @@ mod tests {
             let _ = rx.await;
         }));
         let mut client = TcpStream::connect(addr).await.unwrap();
+        cover::tls_connect(&mut client, "").await.unwrap();
         timeout(Duration::from_secs(2), async {
             while stats.active_tcp_conns.load(Ordering::Relaxed) == 0 {
                 tokio::task::yield_now().await;

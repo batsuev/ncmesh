@@ -27,6 +27,10 @@ pub const DPI_MAX_PENALTIES: usize = 1024;
 pub const DPI_TCP_REASSEMBLY_CAP: usize = 8192;
 /// Maximum QUIC CRYPTO frame bytes reassembled per Initial packet for TLS ClientHello inspection.
 pub const DPI_QUIC_CRYPTO_CAP: usize = 4096;
+/// Bytes of QUIC short header that a mesh peer puts in front of each mesh packet.
+pub const DPI_MESH_SHORT_HEADER: usize = 9;
+/// Bytes of TLS record header in front of each run of mesh frames on TCP.
+pub const DPI_TLS_RECORD_HEADER: usize = 5;
 /// Idle flow eviction TTL inside the stateful DPI engine.
 pub const DPI_FLOW_IDLE_TTL: Duration = Duration::from_secs(180);
 /// Default NFQUEUE queue number used by the border DPI thread.

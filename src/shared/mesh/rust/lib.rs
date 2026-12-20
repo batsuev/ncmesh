@@ -5,6 +5,8 @@ pub mod address;
 #[cfg(target_family = "wasm")]
 pub mod browser;
 pub mod chunk;
+#[cfg(not(target_family = "wasm"))]
+pub mod cover;
 pub mod dns;
 mod introduction;
 #[cfg(any(test, target_family = "wasm"))]
@@ -40,6 +42,9 @@ pub const DATA_HEADER_SIZE: usize = sys::MESH_DATA_HEADER_SIZE;
 pub const RELAY_HELLO_SIZE: usize = sys::MESH_RELAY_HELLO_SIZE;
 pub const RELAY_BIND_SIZE: usize = sys::MESH_RELAY_BIND_SIZE;
 pub const RELAY_BIND_REPORT_SIZE: usize = sys::MESH_RELAY_BIND_REPORT_SIZE;
+pub const RELAY_BIND_TOKEN_SIZE: usize = sys::MESH_RELAY_BIND_TOKEN_SIZE;
+pub const RELAY_BIND_MAX_SIZE: usize = sys::MESH_RELAY_BIND_MAX_SIZE;
+pub const RELAY_TOKEN_SIZE: usize = sys::MESH_RELAY_TOKEN_SIZE;
 pub const RELAY_FORWARD_HEADER_SIZE: usize = sys::MESH_RELAY_FORWARD_HEADER_SIZE;
 pub const RELAY_MAX_INNER: usize = sys::MESH_RELAY_MAX_INNER;
 pub const RELAY_MAX_HOPS: u8 = sys::MESH_RELAY_MAX_HOPS;
@@ -734,6 +739,14 @@ pub fn relay_bind_nonce(d: &[u8]) -> Option<[u8; 16]> {
     (rc == sys::MESH_OK).then_some(nonce)
 }
 
+/// Extracts the 16-byte circuit hand-over token from a syntactically valid `Bind`,
+/// if present and non-zero.
+pub fn relay_bind_token(d: &[u8]) -> Option<[u8; RELAY_TOKEN_SIZE]> {
+    let bind = protobuf::Bind::read(d)?;
+    let tok: [u8; RELAY_TOKEN_SIZE] = bind.token.try_into().ok()?;
+    (tok != [0; RELAY_TOKEN_SIZE]).then_some(tok)
+}
+
 fn relay_peers_nonce(d: &[u8]) -> Option<[u8; 16]> {
     let mut nonce = [0; 16];
     let len = u32::try_from(d.len()).ok()?;
@@ -788,6 +801,7 @@ pub struct RelayCandidate {
 pub struct RelayPeers {
     pub nonce: [u8; sys::MESH_RELAY_NONCE_SIZE],
     pub self_circuit: CircuitId,
+    pub self_token: Option<[u8; sys::MESH_RELAY_TOKEN_SIZE]>,
     pub self_addr: SocketAddr,
     pub peer_id: NodeId,
     pub candidates: Vec<RelayCandidate>,
@@ -876,6 +890,37 @@ pub fn relay_bind_request_reports<'a>(
     }
 }
 
+/// Requests inbound hop reports and, when `token` is `Some`, hands over that
+/// circuit onto the new path on relays that advertise support in `Challenge`.
+pub fn relay_bind_handover<'a>(
+    challenge: &[u8],
+    node_id: &NodeId,
+    nonce: &[u8; sys::MESH_RELAY_NONCE_SIZE],
+    peer_id: &NodeId,
+    token: Option<&[u8; RELAY_TOKEN_SIZE]>,
+    out: &'a mut [u8; RELAY_BIND_MAX_SIZE],
+) -> Result<&'a [u8], MeshError> {
+    let len = u32::try_from(challenge.len()).map_err(|_| MeshError::Rejected)?;
+    let tok_ptr = token.map_or(std::ptr::null(), |t| t.as_ptr());
+    let written = unsafe {
+        sys::mesh_relay_bind_handover(
+            out.as_mut_ptr(),
+            challenge.as_ptr(),
+            len,
+            node_id.0.as_ptr(),
+            nonce.as_ptr(),
+            peer_id.0.as_ptr(),
+            tok_ptr,
+        )
+    } as usize;
+    match written {
+        RELAY_BIND_SIZE | RELAY_BIND_REPORT_SIZE | RELAY_BIND_TOKEN_SIZE | RELAY_BIND_MAX_SIZE => {
+            Ok(&out[..written])
+        }
+        _ => Err(MeshError::Rejected),
+    }
+}
+
 pub fn relay_peers_decode(
     datagram: &[u8],
     expected_nonce: &[u8; sys::MESH_RELAY_NONCE_SIZE],
@@ -907,9 +952,11 @@ pub fn relay_peers_decode(
             direct_addr,
         });
     }
+    let self_token = (raw.self_token != [0; sys::MESH_RELAY_TOKEN_SIZE]).then_some(raw.self_token);
     Ok(RelayPeers {
         nonce: raw.nonce,
         self_circuit: CircuitId(raw.self_circuit),
+        self_token,
         self_addr,
         peer_id: NodeId(raw.peer_id),
         candidates,
@@ -939,6 +986,7 @@ pub fn relay_peers_encode(msg: &RelayPeers, out: &mut [u8; UDP_CAP]) -> Result<u
     let raw = sys::mesh_relay_peers {
         nonce: msg.nonce,
         self_circuit: msg.self_circuit.0,
+        self_token: msg.self_token.unwrap_or([0; sys::MESH_RELAY_TOKEN_SIZE]),
         self_family,
         self_ip,
         self_port,
@@ -1460,6 +1508,35 @@ impl RelayState {
             .any(|s| s.active != 0 && now_ms < s.expires && s.circuit_id == cid.0)
     }
 
+    /// Finds the live slot owning `token` (in constant time) and returns its
+    /// `(slot_idx, client_path)`. Used by `mesh-relay` to retire a superseded
+    /// TCP connection after a circuit hand-over moves the slot.
+    pub fn find_slot_by_token(
+        &self,
+        token: &[u8; RELAY_TOKEN_SIZE],
+        now_ms: u64,
+    ) -> Option<(u16, EncodedPath)> {
+        if *token == [0; RELAY_TOKEN_SIZE] {
+            return None;
+        }
+        for (idx, s) in self.slots.iter().enumerate() {
+            if s.active != 0
+                && now_ms < s.expires
+                && unsafe {
+                    sys::mesh_crypto_equal(
+                        s.token.as_ptr(),
+                        token.as_ptr(),
+                        RELAY_TOKEN_SIZE as u32,
+                    ) != 0
+                }
+            {
+                let snap = self.decode_live_slot(idx, now_ms)?;
+                return Some((snap.slot_idx, snap.client_path));
+            }
+        }
+        None
+    }
+
     pub fn charge_path(
         &mut self,
         client_path: &EncodedPath,
@@ -1483,6 +1560,20 @@ impl RelayState {
             return Err(MeshError::Rejected);
         }
         u16::try_from(slot_idx).map_err(|_| MeshError::Rejected)
+    }
+
+    /// Clears every circuit bound from `client_path` and returns how many
+    /// there were. For a connection that is closed: nothing reaches the
+    /// client there any more.
+    pub fn release_path(&mut self, client_path: &EncodedPath) -> u32 {
+        unsafe {
+            sys::mesh_relay_release_path(
+                self.slots.as_mut_ptr(),
+                self.slots.len() as u32,
+                client_path.as_bytes().as_ptr(),
+                client_path.as_bytes().len() as u32,
+            )
+        }
     }
 
     /// Configures open-relay per-circuit and global `FORWARD` packet and byte rate limits.

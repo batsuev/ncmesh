@@ -69,7 +69,6 @@ async fn region_plan(
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn cross_region_pair_direct() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -162,7 +161,6 @@ async fn nearest_relay_is_chosen() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn region_reroute_keeps_session() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -251,7 +249,6 @@ async fn region_reroute_keeps_session() -> Result<()> {
 const MESH_SIZE: usize = 8;
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn full_mesh_of_eight_nodes() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -487,7 +484,6 @@ async fn v6_pair(
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn dual_stack_homes_direct() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -503,7 +499,6 @@ async fn dual_stack_homes_direct() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn dual_stack_homes_with_ipv6_relay_direct() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());

@@ -30,6 +30,11 @@ class MemoryStorage {
 
 const options = { timeout: 60_000 };
 
+// A relay's UDP port takes mesh packets only under a QUIC short header: one
+// byte, then an 8-byte connection ID. A greeting is not required.
+const SHORT_HEADER = Buffer.from([0x41, 0x6d, 0x65, 0x73, 0x68, 0x74, 0x65, 0x73, 0x74]);
+const covered = (d) => (d[0] & 0xc0) === 0x40 && (d[0] & 7) !== 0 && (d[0] & 7) !== 2;
+
 /** A page-side peer that reaches one or more relays over UDP. */
 async function openPeer(t, relay, { storage = new MemoryStorage(), channels = [], name } = {}) {
   const relays = (Array.isArray(relay) ? relay : [relay]).map((r) => r.udp);
@@ -48,7 +53,7 @@ async function openPeer(t, relay, { storage = new MemoryStorage(), channels = []
         if (this.closed) return false;
         if (this.blackholed) return true;
         // The datagram is a view of WebAssembly memory.
-        socket.send(Buffer.from(datagram));
+        socket.send(Buffer.concat([SHORT_HEADER, Buffer.from(datagram)]));
         return true;
       },
       close() {
@@ -58,8 +63,33 @@ async function openPeer(t, relay, { storage = new MemoryStorage(), channels = []
         this.onclose?.();
       },
     };
+    // The relay sends a large packet in two parts until its probe is answered.
+    const halves = new Map();
+    let largest = 0;
     socket.on('message', (d) => {
-      if (!channel.blackholed) channel.ondatagram?.(new Uint8Array(d));
+      if (channel.blackholed || !covered(d)) return;
+      const inner = d.subarray(SHORT_HEADER.length);
+      largest = Math.max(largest, d.length);
+      if (inner[0] === 3) {
+        // The answer reports the largest datagram seen.
+        if (d.length >= 20) {
+          const size = Buffer.alloc(2);
+          size.writeUInt16BE(largest);
+          socket.send(Buffer.concat([d.subarray(0, 9), Buffer.from([5]), inner.subarray(1, 9), size]));
+        }
+      } else if (inner[0] === 1) {
+        const [number, index, data] = [inner.readUInt16BE(1), inner[3], inner.subarray(4)];
+        const other = halves.get(number);
+        if (other === undefined || other.index === index) {
+          halves.set(number, { index, data: Buffer.from(data) });
+          return;
+        }
+        halves.delete(number);
+        const whole = index === 1 ? [other.data, data] : [data, other.data];
+        channel.ondatagram?.(new Uint8Array(Buffer.concat(whole)));
+      } else if (inner[0] !== 5) {
+        channel.ondatagram?.(new Uint8Array(inner));
+      }
     });
     socket.on('error', () => {});
     channels.push(channel);

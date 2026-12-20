@@ -15,6 +15,13 @@ impl ProbeLoss {
             unsafe { crate::sys::mesh_path_loss_update(self.basis_points, u8::from(received)) };
     }
 
+    /// The loss that `score_ms` prices at `ms` above the round trip.
+    pub fn priced(ms: u32) -> Self {
+        Self {
+            basis_points: ms.saturating_mul(20).min(10_000),
+        }
+    }
+
     pub fn basis_points(self) -> u32 {
         self.basis_points
     }
@@ -45,5 +52,9 @@ mod tests {
             loss.observe(true);
         }
         assert_eq!(loss.score_ms(0), 0);
+        for ms in [0, 8, 40, 137, 500] {
+            assert_eq!(ProbeLoss::priced(ms).score_ms(3), ms + 3);
+        }
+        assert_eq!(ProbeLoss::priced(501).basis_points(), 10_000);
     }
 }

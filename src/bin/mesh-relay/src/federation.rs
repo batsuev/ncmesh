@@ -793,6 +793,7 @@ pub struct PendingBindLookup {
     pub(crate) client_listener: crate::ListenerRef,
     pub client_addr: SocketAddr,
     pub self_circuit: CircuitId,
+    pub self_token: Option<[u8; ncmesh::RELAY_TOKEN_SIZE]>,
     pub bind_nonce: [u8; 16],
     pub target_peer_id: NodeId,
     pub deadline_ms: u64,

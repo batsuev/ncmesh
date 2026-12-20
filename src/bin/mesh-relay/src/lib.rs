@@ -1113,6 +1113,7 @@ impl RelayServer {
             let msg = RelayPeers {
                 nonce: pending.bind_nonce,
                 self_circuit: pending.self_circuit,
+                self_token: pending.self_token,
                 self_addr: pending.client_addr,
                 peer_id: pending.target_peer_id,
                 candidates: cands,
@@ -1380,6 +1381,14 @@ impl RelayServer {
         } else {
             None
         };
+        let handover_prev = if bind_nonce_opt.is_some()
+            && self.state.find_slot_by_path(&client_path, now).is_none()
+        {
+            ncmesh::relay_bind_token(datagram)
+                .and_then(|tok| self.state.find_slot_by_token(&tok, now))
+        } else {
+            None
+        };
 
         self.state.set_trace_hop(ingress);
         let Ok((mut out_len, dst_path)) = self.state.receive(datagram, &client_path, tx_buf, now)
@@ -1397,10 +1406,30 @@ impl RelayServer {
             .unwrap_or(src_listener);
         let kind = RelayDatagramKind::classify(&tx_buf[..out_len]);
 
-        // 5. On successful client BIND: publish presence to HRW Rendezvous shards and augment
+        // 5. On successful client BIND: retire any superseded TCP connection after a
+        //    circuit hand-over, publish presence to HRW Rendezvous shards, and augment
         //    PEERS with remote multi-hop Virtual Bridge Circuits (or initiate an async HRW query).
         if let Some(bind_nonce) = bind_nonce_opt {
             if let Some(slot_snap) = self.state.find_slot_by_path(&client_path, now) {
+                if let Some((prev_slot, prev_path)) = handover_prev
+                    && prev_slot == slot_snap.slot_idx
+                    && prev_path != client_path
+                    && self.state.find_slot_by_path(&prev_path, now).is_none()
+                    && let Ok(prev_dec) = prev_path.decode()
+                    && let Some(ListenerRef::Tcp(old_tcp_idx)) =
+                        self.resolve_listener_by_id(&prev_dec.socket_id)
+                {
+                    let old_remote = canonicalize_socket_addr(prev_dec.remote);
+                    if self
+                        .tcp_clients
+                        .remove(&(old_tcp_idx, old_remote))
+                        .is_some()
+                    {
+                        self.stats
+                            .active_tcp_conns
+                            .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
+                    }
+                }
                 // Only a UDP client's observed address can accept direct packets.
                 let direct_opt =
                     matches!(src_listener, ListenerRef::Udp(_)).then_some(slot_snap.direct_addr);
@@ -1431,6 +1460,7 @@ impl RelayServer {
                         client_listener: target_listener,
                         client_addr: decoded_dst.remote,
                         self_circuit: peers_msg.self_circuit,
+                        self_token: peers_msg.self_token,
                         bind_nonce,
                         target_peer_id: peers_msg.peer_id,
                         deadline_ms: now.saturating_add(PENDING_BIND_LOOKUP_TIMEOUT_MS),

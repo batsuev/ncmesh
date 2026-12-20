@@ -145,7 +145,7 @@ pub(crate) fn check() {
             ]
         );
 
-        let mut slot_offs = [0usize; 8];
+        let mut slot_offs = [0usize; 9];
         sys::mesh_ffi_relay_slot_offsets(slot_offs.as_mut_ptr());
         assert_eq!(
             slot_offs,
@@ -154,6 +154,7 @@ pub(crate) fn check() {
                 std::mem::offset_of!(sys::mesh_relay_slot, expires),
                 std::mem::offset_of!(sys::mesh_relay_slot, ip),
                 std::mem::offset_of!(sys::mesh_relay_slot, circuit_id),
+                std::mem::offset_of!(sys::mesh_relay_slot, token),
                 std::mem::offset_of!(sys::mesh_relay_slot, node_id),
                 std::mem::offset_of!(sys::mesh_relay_slot, fwd_pkts),
                 std::mem::offset_of!(sys::mesh_relay_slot, fwd_bytes),

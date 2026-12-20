@@ -36,7 +36,9 @@
 - The Go peer does not hold back UDP to an address whose TCP relay cannot be reached
   (`rust/service/hold.rs`).
 - The Go peer does not keep a TCP relay whose connection stalled as a last resort
-  (`Standby` in `rust/service.rs`).
+  (`Standby` in `rust/service.rs`), and does not yet do learned proactive replacement
+  or UDP socket rebinding (`rust/service/handover.rs`), though it echoes circuit
+  hand-over tokens on `Bind`.
 - `endpoint.go`/`stream.go`: concurrent `Endpoint.Close()` can return before `e.wg.Wait()`/
   `.store.lock` release; aborted streams stay in `l.pending` until `Accept()`.
 

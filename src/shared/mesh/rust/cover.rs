@@ -1003,8 +1003,7 @@ where
     Ok(body)
 }
 
-/// Opens a TCP connection the way a TLS 1.3 client does.
-pub async fn tls_connect<S>(stream: &mut S, name: &str) -> io::Result<()>
+async fn tls_connect_counted<S>(stream: &mut S, name: &str) -> io::Result<usize>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1016,16 +1015,26 @@ where
     stream.write_all(&out).await?;
     stream.flush().await?;
 
-    read_record(stream, TLS_HANDSHAKE, Limits::tls_hello_max()).await?;
-    read_record(stream, TLS_CIPHER_CHANGE, 1).await?;
-    read_record(stream, TLS_DATA, Limits::tls_flight_max()).await?;
+    let sh = read_record(stream, TLS_HANDSHAKE, Limits::tls_hello_max()).await?;
+    let ccs = read_record(stream, TLS_CIPHER_CHANGE, 1).await?;
+    let flight = read_record(stream, TLS_DATA, Limits::tls_flight_max()).await?;
+    let server_bytes = (5 + sh.len()) + (5 + ccs.len()) + (5 + flight.len());
 
     let mut out = Vec::with_capacity(6 + 5 + TLS_CLIENT_FINISHED_LEN);
     record(&mut out, TLS_CIPHER_CHANGE, 3, &[1]);
     let finished = random::<TLS_CLIENT_FINISHED_LEN>().ok_or_else(failed)?;
     record(&mut out, TLS_DATA, 3, &finished);
     stream.write_all(&out).await?;
-    stream.flush().await
+    stream.flush().await?;
+    Ok(server_bytes)
+}
+
+/// Opens a TCP connection the way a TLS 1.3 client does.
+pub async fn tls_connect<S>(stream: &mut S, name: &str) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tls_connect_counted(stream, name).await.map(|_| ())
 }
 
 /// Answers a TLS 1.3 client on an accepted connection. Anything that does
@@ -1124,13 +1133,22 @@ where
     Ok(Some(len))
 }
 
+/// Connects to a TCP relay and opens the way a TLS 1.3 client does, returning
+/// the stream and the number of TLS record bytes read from the server.
+pub async fn connect_counted(
+    addr: SocketAddr,
+    name: &str,
+) -> io::Result<(tokio::net::TcpStream, usize)> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let _ = stream.set_nodelay(true);
+    let rx_bytes = tls_connect_counted(&mut stream, name).await?;
+    Ok((stream, rx_bytes))
+}
+
 /// Connects to a TCP relay and opens the way a TLS 1.3 client does. Run it
 /// inside a timeout.
 pub async fn connect(addr: SocketAddr, name: &str) -> io::Result<tokio::net::TcpStream> {
-    let mut stream = tokio::net::TcpStream::connect(addr).await?;
-    let _ = stream.set_nodelay(true);
-    tls_connect(&mut stream, name).await?;
-    Ok(stream)
+    connect_counted(addr, name).await.map(|(stream, _)| stream)
 }
 
 #[cfg(test)]

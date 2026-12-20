@@ -20,6 +20,7 @@ type relay struct {
 	next              time.Time
 	retryRegistration time.Time
 	observed          netip.AddrPort
+	token             [16]byte
 	out               chan []byte
 	health            uint8 // guarded by Endpoint.mu, zero until the first forward
 	cancel            context.CancelFunc
@@ -167,6 +168,9 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 		if c.Generation[0]&0x80 != 0 {
 			bind.Reports = w.RelayReports_RELAY_REPORTS_PATH
 		}
+		if c.Generation[0]&0x40 != 0 && r.token != ([16]byte{}) {
+			bind.Token = r.token[:]
+		}
 		e.send(r.route, &w.Packet{Bind: bind})
 		return
 	}
@@ -184,6 +188,12 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 		r.retryRegistration = time.Time{}
 	}
 	r.observed = hostPort(m.Ip, m.Port)
+	if len(m.Token) == 16 {
+		tok := [16]byte(m.Token)
+		if tok != ([16]byte{}) {
+			r.token = tok
+		}
+	}
 	p := e.peers[q.id]
 	if p == nil {
 		return

@@ -124,6 +124,123 @@ impl TcpRelay {
     pub(crate) const fn write_timeout() -> Duration {
         Duration::from_secs(5)
     }
+
+    /// Smallest estimated server->client byte count at a stall that we treat as
+    /// a per-flow cap rather than a dead or blocked connection.
+    pub(crate) const fn budget_min_learn_bytes() -> u64 {
+        4_096
+    }
+
+    /// Minimum byte threshold for proactive replacement (must exceed the
+    /// largest TLS server handshake flight plus framing).
+    pub(crate) const fn budget_min_replace_bytes() -> u64 {
+        5_120
+    }
+
+    /// Proactive replacement starts at `ratio_num / ratio_den` of the learned cap.
+    pub(crate) const fn budget_replace_num() -> u64 {
+        5
+    }
+
+    pub(crate) const fn budget_replace_den() -> u64 {
+        8
+    }
+
+    /// Estimated IP+TCP header bytes per relay frame / pure ACK from the relay.
+    pub(crate) const fn ip_overhead_per_frame() -> u64 {
+        52
+    }
+
+    /// Estimated IP+TCP header bytes for SYN-ACK and the server's TLS flight.
+    pub(crate) const fn handshake_ip_overhead() -> u64 {
+        216
+    }
+
+    /// Backoff before retrying a failed proactive replacement attempt.
+    pub(crate) const fn proactive_retry_delay() -> Duration {
+        Duration::from_millis(500)
+    }
+
+    /// How long an old TCP reader drains in-flight frames after a proactive swap.
+    pub(crate) const fn drain_timeout() -> Duration {
+        Duration::from_millis(250)
+    }
+
+    /// Maximum concurrent draining old TCP readers per connector.
+    pub(crate) const fn max_draining() -> usize {
+        4
+    }
+}
+
+/// UDP relay socket rebinding and learned packet-budget replacement.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct UdpRelay;
+
+#[cfg(not(target_family = "wasm"))]
+impl UdpRelay {
+    /// Maximum UDP relays whose flow counters / rebound sockets are tracked.
+    pub(crate) const fn max_tracked() -> usize {
+        64
+    }
+
+    /// Smallest observed wire packet count at a confirmed 5-tuple stall to learn.
+    pub(crate) const fn budget_min_learn_packets() -> u64 {
+        10
+    }
+
+    /// Minimum wire packet count before starting a proactive UDP socket swap
+    /// (must leave headroom above the 6-datagram greeting + Hello/Bind handover).
+    pub(crate) const fn budget_min_replace_packets() -> u64 {
+        12
+    }
+
+    pub(crate) const fn budget_replace_num() -> u64 {
+        5
+    }
+
+    pub(crate) const fn budget_replace_den() -> u64 {
+        8
+    }
+
+    /// Silence on the active UDP relay before sending a Hello liveness probe.
+    pub(crate) const fn stall_probe_idle_ms() -> u64 {
+        500
+    }
+
+    /// Spacing between Hello probes on a suspect UDP relay 5-tuple.
+    pub(crate) const fn stall_probe_interval_ms() -> u64 {
+        300
+    }
+
+    /// Unanswered Hello probes on the current UDP 5-tuple before rebinding.
+    pub(crate) const fn stall_probes() -> u8 {
+        2
+    }
+
+    /// Overall timeout for a new UDP socket to complete Hello/Challenge/Bind/Peers.
+    pub(crate) const fn handover_timeout() -> Duration {
+        Duration::from_millis(1_500)
+    }
+
+    /// Retry spacing for Hello/Bind inside a UDP handover attempt.
+    pub(crate) const fn handover_step_retry() -> Duration {
+        Duration::from_millis(300)
+    }
+
+    /// Backoff after a failed UDP rebind attempt.
+    pub(crate) const fn handover_retry_ms() -> u64 {
+        1_500
+    }
+
+    /// How long a superseded UDP relay socket stays alive to drain in-flight datagrams.
+    pub(crate) const fn drain_timeout_ms() -> u64 {
+        250
+    }
+
+    /// Bounded channel capacity for inbound frames from rebound UDP relay sockets.
+    pub(crate) const fn inbound_capacity() -> usize {
+        512
+    }
 }
 
 impl TcpRelay {

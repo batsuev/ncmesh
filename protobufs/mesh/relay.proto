@@ -14,9 +14,10 @@ message Hello {
 }
 
 // The client checks node and nonce, then echoes generation and tag in Bind.
-// Generation is a big-endian counter. Relays supporting path reports start
-// it at 2^63 so clients can recognize support within the 131-byte reply.
-// The cookie covers all eight bytes, including the capability bit.
+// Generation is a big-endian counter. Relays advertise capabilities in the
+// top bits of the counter within the 131-byte reply: bit 63 (2^63) for path
+// reports and bit 62 (2^62) for circuit hand-over. The cookie covers all
+// eight bytes, including the capability bits.
 message Challenge {
     bytes node       = 1;
     bytes nonce      = 2;
@@ -31,8 +32,10 @@ enum RelayReports {
     RELAY_REPORTS_PATH = 1;
 }
 
-// Bind creates or renews a 30-second circuit. Set peer to the lookup target
-// or to 48 zero bytes for registration only.
+// Bind creates, renews, or moves a 30-second circuit. Set peer to the lookup
+// target or to 48 zero bytes for registration only. Include token (from an
+// earlier Peers reply) only if bit 62 of Challenge.generation is set, to move
+// that circuit onto the new path without changing its circuit ID or slot.
 message Bind {
     bytes        node       = 1;
     bytes        nonce      = 2;
@@ -40,6 +43,7 @@ message Bind {
     bytes        tag        = 4;
     bytes        peer       = 5;
     RelayReports reports    = 6;
+    bytes        token      = 7;
 }
 
 // One way to reach the requested peer. Use circuit as the Forward destination.
@@ -50,8 +54,9 @@ message Candidate {
     uint32 port    = 3;
 }
 
-// The relay returns the requester's circuit and observed endpoint even
-// when it has no route to peer. Use one of up to four candidates for Forward.
+// The relay returns the requester's circuit, observed endpoint, and 16-byte
+// hand-over token even when it has no route to peer. Use one of up to four
+// candidates for Forward. Never include token in Candidate or Forward.
 message Peers {
     bytes              nonce      = 1;
     bytes              circuit    = 2;
@@ -59,6 +64,7 @@ message Peers {
     uint32             port       = 4;
     bytes              peer       = 5;
     repeated Candidate candidates = 6;
+    bytes              token      = 7;
 }
 
 // Only the first relay observes how the sender reached the mesh. An older

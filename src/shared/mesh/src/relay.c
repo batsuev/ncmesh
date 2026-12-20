@@ -30,9 +30,11 @@ static void mesh_ry_zero_range(uint8_t *p, uint32_t from, uint32_t to)
 
 static const uint8_t relay_zeros[58] = {0};
 
-/* Reserve the upper half of the relay-only cookie counter for the offer.
+/* Reserve the top bits of the relay-only cookie counter for capability offers:
+ * bit 63 for inbound hop reports, bit 62 for circuit hand-over.
  * All eight generation bytes are still echoed and MACed. */
 #define RELAY_REPORT_GENERATION (UINT64_C(1) << 63)
+#define RELAY_HANDOVER_GENERATION (UINT64_C(1) << 62)
 
 uint8_t mesh_relay_datagram_kind(const uint8_t *d, uint32_t len)
 {
@@ -75,27 +77,44 @@ static bool read_challenge(wire_Challenge_reader *r, const uint8_t *d, uint32_t 
     requires \separated(r, d + (0 .. len - 1));
     assigns *r;
     ensures \result ==> r->node.len == 48 && r->nonce.len == 16 &&
-            r->generation.len == 8 && r->tag.len == 48 && r->peer.len == 48;
+            r->generation.len == 8 && r->tag.len == 48 && r->peer.len == 48 &&
+            (!r->_has.token || r->token.len == 16);
     ensures \result ==> gremlin_span_in(r->node, (uint8_t *)d, len) &&
             gremlin_span_in(r->nonce, (uint8_t *)d, len) &&
             gremlin_span_in(r->generation, (uint8_t *)d, len) &&
             gremlin_span_in(r->tag, (uint8_t *)d, len) &&
-            gremlin_span_in(r->peer, (uint8_t *)d, len);
+            gremlin_span_in(r->peer, (uint8_t *)d, len) &&
+            (!r->_has.token || gremlin_span_in(r->token, (uint8_t *)d, len));
     ensures \result ==> \valid_read(r->node.data + (0 .. 47)) &&
             \valid_read(r->nonce.data + (0 .. 15)) &&
             \valid_read(r->generation.data + (0 .. 7)) &&
             \valid_read(r->tag.data + (0 .. 47)) &&
-            \valid_read(r->peer.data + (0 .. 47)); */
+            \valid_read(r->peer.data + (0 .. 47)) &&
+            (!r->_has.token || \valid_read(r->token.data + (0 .. 15))); */
 static bool read_bind(wire_Bind_reader *r, const uint8_t *d, uint32_t len)
 {
-    return packet_read_Bind(r, d, len) &&
-           r->_has.node && r->_has.nonce && r->_has.generation && r->_has.tag && r->_has.peer &&
-           ((r->reports == wire_RelayReports_RELAY_REPORTS_NONE &&
-             packet_size(r->src_len, PACKET_BIND) == MESH_RELAY_BIND_SIZE) ||
-            (r->reports == wire_RelayReports_RELAY_REPORTS_PATH &&
-             packet_size(r->src_len, PACKET_BIND) == MESH_RELAY_BIND_REPORT_SIZE)) &&
-           r->node.len == 48 && r->nonce.len == 16 && r->generation.len == 8 &&
-           r->tag.len == 48 && r->peer.len == 48;
+    if (!packet_read_Bind(r, d, len) || !r->_has.node || !r->_has.nonce || !r->_has.generation ||
+        !r->_has.tag || !r->_has.peer || r->node.len != 48 || r->nonce.len != 16 ||
+        r->generation.len != 8 || r->tag.len != 48 || r->peer.len != 48) {
+        return false;
+    }
+    if (r->reports != wire_RelayReports_RELAY_REPORTS_NONE &&
+        r->reports != wire_RelayReports_RELAY_REPORTS_PATH) {
+        return false;
+    }
+    if (r->_has.token &&
+        (r->token.len != MESH_RELAY_TOKEN_SIZE ||
+         mesh_is_zero(r->token.data, MESH_RELAY_TOKEN_SIZE))) {
+        return false;
+    }
+    uint32_t expected = MESH_RELAY_BIND_SIZE;
+    if (r->reports == wire_RelayReports_RELAY_REPORTS_PATH) {
+        expected += 2u;
+    }
+    if (r->_has.token) {
+        expected += 18u;
+    }
+    return packet_size(r->src_len, PACKET_BIND) == expected;
 }
 
 void mesh_relay_hello_encode(uint8_t *out, const uint8_t *node_id, const uint8_t *nonce)
@@ -127,20 +146,26 @@ mesh_status mesh_relay_challenge_check(const uint8_t *d, uint32_t len, const uin
     requires \valid_read(node_id + (0 .. MESH_ID_SIZE - 1));
     requires \valid_read(nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
     requires \valid_read(peer_id + (0 .. MESH_ID_SIZE - 1));
+    requires token == \null || \valid_read(token + (0 .. MESH_RELAY_TOKEN_SIZE - 1));
     requires \separated(out + (0 .. cap - 1),
                         challenge + (0 .. challenge_len - 1),
                         node_id + (0 .. MESH_ID_SIZE - 1),
                         nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1),
                         peer_id + (0 .. MESH_ID_SIZE - 1));
+    requires token == \null ||
+             \separated(out + (0 .. cap - 1),
+                        token + (0 .. MESH_RELAY_TOKEN_SIZE - 1));
     assigns out[0 .. cap - 1];
     ensures \result == 0 || \result == MESH_RELAY_BIND_SIZE ||
-            (\result == MESH_RELAY_BIND_REPORT_SIZE && cap >= MESH_RELAY_BIND_REPORT_SIZE);
+            (\result == MESH_RELAY_BIND_REPORT_SIZE && cap >= MESH_RELAY_BIND_REPORT_SIZE) ||
+            (\result == MESH_RELAY_BIND_TOKEN_SIZE && cap >= MESH_RELAY_BIND_TOKEN_SIZE) ||
+            (\result == MESH_RELAY_BIND_MAX_SIZE && cap >= MESH_RELAY_BIND_MAX_SIZE);
     ensures \result == MESH_RELAY_BIND_SIZE ==>
             out[0] == 0x6a && out[1] == 0xb2 && out[2] == 1; */
 static uint32_t relay_write_bind(uint8_t *out, uint32_t cap,
                                  const uint8_t *challenge, uint32_t challenge_len,
                                  const uint8_t *node_id, const uint8_t *nonce,
-                                 const uint8_t *peer_id)
+                                 const uint8_t *peer_id, const uint8_t *token)
 {
     wire_Challenge_reader r;
     if (!read_challenge(&r, challenge, challenge_len) || !pb_equal(r.node, node_id, 48) ||
@@ -152,9 +177,14 @@ static uint32_t relay_write_bind(uint8_t *out, uint32_t cap,
                    .tag = PB_BYTES(r.tag.data, MESH_MAC_SIZE),
                    .peer = PB_BYTES(peer_id, MESH_ID_SIZE)};
     uint32_t size = MESH_RELAY_BIND_SIZE;
-    if (cap >= MESH_RELAY_BIND_REPORT_SIZE && (r.generation.data[0] & 0x80u) != 0) {
+    if (cap >= size + 2u && (r.generation.data[0] & 0x80u) != 0) {
         m.reports = wire_RelayReports_RELAY_REPORTS_PATH;
-        size = MESH_RELAY_BIND_REPORT_SIZE;
+        size += 2u;
+    }
+    if (token != NULL && !mesh_is_zero(token, MESH_RELAY_TOKEN_SIZE) &&
+        cap >= size + 18u && (r.generation.data[0] & 0x40u) != 0) {
+        m.token = PB_BYTES(token, MESH_RELAY_TOKEN_SIZE);
+        size += 18u;
     }
     return packet_write_Bind(&m, out, cap) == size ? size : 0;
 }
@@ -164,7 +194,7 @@ mesh_status mesh_relay_bind_encode(uint8_t *out, const uint8_t *challenge,
                                    const uint8_t *nonce, const uint8_t *peer_id)
 {
     return relay_write_bind(out, MESH_RELAY_BIND_SIZE, challenge, challenge_len,
-                            node_id, nonce, peer_id) ? MESH_OK : MESH_REJECT;
+                            node_id, nonce, peer_id, NULL) ? MESH_OK : MESH_REJECT;
 }
 
 uint32_t mesh_relay_bind_request_reports(uint8_t *out, const uint8_t *challenge,
@@ -172,7 +202,16 @@ uint32_t mesh_relay_bind_request_reports(uint8_t *out, const uint8_t *challenge,
                                          const uint8_t *nonce, const uint8_t *peer_id)
 {
     return relay_write_bind(out, MESH_RELAY_BIND_REPORT_SIZE, challenge, challenge_len,
-                            node_id, nonce, peer_id);
+                            node_id, nonce, peer_id, NULL);
+}
+
+uint32_t mesh_relay_bind_handover(uint8_t *out, const uint8_t *challenge,
+                                  uint32_t challenge_len, const uint8_t *node_id,
+                                  const uint8_t *nonce, const uint8_t *peer_id,
+                                  const uint8_t *token)
+{
+    return relay_write_bind(out, MESH_RELAY_BIND_MAX_SIZE, challenge, challenge_len,
+                            node_id, nonce, peer_id, token);
 }
 
 mesh_status mesh_relay_bind_nonce(const uint8_t *d, uint32_t len, uint8_t *nonce)
@@ -219,6 +258,12 @@ mesh_status mesh_relay_peers_decode(const uint8_t *d, uint32_t len,
     if (!read_candidate(r.circuit, r.ip, r.port, out->self_circuit, &out->self_family,
                         out->self_ip, &out->self_port))
         return MESH_REJECT;
+    if (r._has.token) {
+        if (r.token.len != MESH_RELAY_TOKEN_SIZE ||
+            mesh_is_zero(r.token.data, MESH_RELAY_TOKEN_SIZE))
+            return MESH_REJECT;
+        mesh_copy(out->self_token, r.token.data, MESH_RELAY_TOKEN_SIZE);
+    }
     mesh_copy(out->nonce, r.nonce.data, 16);
     mesh_copy(out->peer_id, r.peer.data, 48);
     out->count = (uint8_t)r.candidates_count;
@@ -259,6 +304,9 @@ mesh_status mesh_relay_peers_encode(uint8_t *out, uint32_t *written,
                     .peer = PB_BYTES(msg->peer_id, 48),
                     .candidates = items,
                     .candidates_count = msg->count};
+    if (!mesh_is_zero(msg->self_token, MESH_RELAY_TOKEN_SIZE)) {
+        m.token = PB_BYTES(msg->self_token, MESH_RELAY_TOKEN_SIZE);
+    }
     uint32_t n = packet_write_Peers(&m, out, MESH_RELAY_PEERS_MAX_SIZE);
     if (!n)
         return MESH_REJECT;
@@ -480,7 +528,7 @@ void mesh_relay_init(mesh_relay *r, const uint8_t *boot_id, uint32_t work_cap,
 {
     mesh_copy(r->boot_id, boot_id, MESH_BOOT_ID_SIZE);
     mesh_cookie_keys_init(&r->cookies);
-    r->cookies.issued = RELAY_REPORT_GENERATION;
+    r->cookies.issued = RELAY_REPORT_GENERATION | RELAY_HANDOVER_GENERATION;
     mesh_bucket_init(&r->work, work_cap, work_interval_ms, now);
     mesh_rate_bucket_init(&r->total_pkts, 0, 0, now);
     mesh_rate_bucket_init(&r->total_bytes, 0, 0, now);
@@ -521,6 +569,7 @@ static void mesh_relay_slot_clear(mesh_relay_slot *s)
     s->expires = 0;
     mesh_ry_zero_range(s->ip, 0, 16);
     mesh_ry_zero_range(s->circuit_id, 0, MESH_RELAY_CIRCUIT_SIZE);
+    mesh_crypto_wipe(s->token, MESH_RELAY_TOKEN_SIZE);
     mesh_ry_zero_range(s->node_id, 0, MESH_ID_SIZE);
     mesh_ry_zero_range(s->path, 0, MESH_PATH_MAX_SIZE);
     mesh_rate_bucket_init(&s->fwd_pkts, 0, 0, 0);
@@ -719,6 +768,54 @@ static uint32_t mesh_relay_find_by_circuit(const mesh_relay_slot *slots,
     return MESH_RELAY_NO_SLOT;
 }
 
+/*@ requires slot_count <= MESH_RELAY_MAX_SLOTS;
+    requires mesh_relay_slots_valid(slots, slot_count);
+    requires \valid_read(tok + (0 .. MESH_RELAY_TOKEN_SIZE - 1));
+    requires \valid_read(node_id + (0 .. MESH_ID_SIZE - 1));
+    assigns \nothing;
+    ensures \result == MESH_RELAY_NO_SLOT || \result < slot_count; */
+static uint32_t mesh_relay_find_by_token(const mesh_relay_slot *slots,
+                                         uint32_t slot_count,
+                                         const uint8_t *tok,
+                                         const uint8_t *node_id, uint64_t now)
+{
+    /*@ loop invariant 0 <= i <= slot_count;
+        loop assigns i;
+        loop variant slot_count - i; */
+    for (uint32_t i = 0; i < slot_count; i++) {
+        if (mesh_relay_slot_live(&slots[i], now) &&
+            mesh_equal(slots[i].node_id, node_id, MESH_ID_SIZE) &&
+            !mesh_is_zero(slots[i].circuit_id, MESH_RELAY_CIRCUIT_SIZE) &&
+            !mesh_is_zero(slots[i].token, MESH_RELAY_TOKEN_SIZE) &&
+            mesh_crypto_equal(slots[i].token, tok, MESH_RELAY_TOKEN_SIZE)) {
+            return i;
+        }
+    }
+    return MESH_RELAY_NO_SLOT;
+}
+
+/*@ requires slot_count <= MESH_RELAY_MAX_SLOTS;
+    requires mesh_relay_slots_valid(slots, slot_count);
+    requires \valid_read(tok + (0 .. MESH_RELAY_TOKEN_SIZE - 1));
+    assigns \nothing;
+    ensures \result == MESH_RELAY_NO_SLOT || \result < slot_count; */
+static uint32_t mesh_relay_find_any_token(const mesh_relay_slot *slots,
+                                          uint32_t slot_count,
+                                          const uint8_t *tok, uint64_t now)
+{
+    /*@ loop invariant 0 <= i <= slot_count;
+        loop assigns i;
+        loop variant slot_count - i; */
+    for (uint32_t i = 0; i < slot_count; i++) {
+        if (mesh_relay_slot_live(&slots[i], now) &&
+            !mesh_is_zero(slots[i].token, MESH_RELAY_TOKEN_SIZE) &&
+            mesh_crypto_equal(slots[i].token, tok, MESH_RELAY_TOKEN_SIZE)) {
+            return i;
+        }
+    }
+    return MESH_RELAY_NO_SLOT;
+}
+
 /* IPv4 circuits are capped per /32; IPv6 circuits are capped per /64 prefix
    (first 8 octets) so a single host's /64 allocation cannot bypass `per_ip`. */
 /*@ assigns \nothing;
@@ -827,6 +924,7 @@ static uint32_t mesh_relay_write_peers(uint8_t *out,
     mesh_relay_peers msg = {.self_family = client->family, .self_port = client->remote_port};
     mesh_copy(msg.nonce, nonce, 16);
     mesh_copy(msg.self_circuit, slots[self_idx].circuit_id, 16);
+    mesh_copy(msg.self_token, slots[self_idx].token, MESH_RELAY_TOKEN_SIZE);
     mesh_copy(msg.self_ip, client->remote, 16);
     mesh_copy(msg.peer_id, peer_id, 48);
 
@@ -1068,40 +1166,79 @@ static mesh_status mesh_relay_on_bind(const mesh_relay *r,
         mesh_copy(slots[idx].ip, client.remote, 16);
         slots[idx].expires = mesh_ry_after(now, MESH_RELAY_TTL_MS);
     } else {
-        uint8_t cid[MESH_RELAY_CIRCUIT_SIZE];
+        uint32_t moved = MESH_RELAY_NO_SLOT;
+        if (pkt._has.token) {
+            moved = mesh_relay_find_by_token(slots, slot_count, pkt.token.data,
+                                             pkt.node.data, now);
+        }
+        if (moved < slot_count) {
+            uint32_t key_len = mesh_relay_ip_key_len(client.family);
+            int same_ip = slots[moved].family == client.family &&
+                          mesh_equal(slots[moved].ip, client.remote, key_len);
+            if (!same_ip &&
+                (per_ip == 0 ||
+                 mesh_relay_count_ip(slots, slot_count, client.family,
+                                     client.remote, now) >= per_ip ||
+                 mesh_relay_count_ip_node(slots, slot_count, client.family,
+                                          client.remote, pkt.node.data,
+                                          now) >= 2u)) {
+                return MESH_REJECT;
+            }
+            /* Move the circuit onto the verified new path in place, keeping its
+             * circuit_id, slot index, handover token, and rate-limit buckets. */
+            idx = moved;
+            slots[idx].family = client.family;
+            slots[idx].port = client.remote_port;
+            slots[idx].path_len = path_len;
+            slots[idx].expires = mesh_ry_after(now, MESH_RELAY_TTL_MS);
+            mesh_copy(slots[idx].ip, client.remote, 16);
+            mesh_copy(slots[idx].path, path, path_len);
+        } else {
+            uint8_t cid[MESH_RELAY_CIRCUIT_SIZE];
+            uint8_t tok[MESH_RELAY_TOKEN_SIZE];
 
-        if (per_ip == 0 ||
-            mesh_relay_count_ip(slots, slot_count, client.family, client.remote, now) >=
-                per_ip ||
-            mesh_relay_count_ip_node(slots, slot_count, client.family, client.remote,
-                                     pkt.node.data, now) >= 2u) {
-            return MESH_REJECT;
+            if (per_ip == 0 ||
+                mesh_relay_count_ip(slots, slot_count, client.family, client.remote, now) >=
+                    per_ip ||
+                mesh_relay_count_ip_node(slots, slot_count, client.family, client.remote,
+                                         pkt.node.data, now) >= 2u) {
+                return MESH_REJECT;
+            }
+            idx = mesh_relay_find_free(slots, slot_count, now);
+            if (idx >= slot_count ||
+                mesh_crypto_random(cid, MESH_RELAY_CIRCUIT_SIZE) != MESH_OK ||
+                mesh_crypto_random(tok, MESH_RELAY_TOKEN_SIZE) != MESH_OK) {
+                return MESH_REJECT;
+            }
+            if (cid[0] == 0) {
+                cid[0] = 1;
+            }
+            if (tok[0] == 0) {
+                tok[0] = 1;
+            }
+            if (mesh_relay_find_by_circuit(slots, slot_count, cid, now) !=
+                    MESH_RELAY_NO_SLOT ||
+                mesh_relay_find_any_token(slots, slot_count, tok, now) !=
+                    MESH_RELAY_NO_SLOT) {
+                mesh_crypto_wipe(tok, MESH_RELAY_TOKEN_SIZE);
+                return MESH_REJECT;
+            }
+            slots[idx].active = 1;
+            slots[idx].family = client.family;
+            slots[idx].port = client.remote_port;
+            slots[idx].path_len = path_len;
+            slots[idx].expires = mesh_ry_after(now, MESH_RELAY_TTL_MS);
+            /*@ assert mesh_relay_valid(r); */
+            mesh_copy(slots[idx].ip, client.remote, 16);
+            mesh_copy(slots[idx].circuit_id, cid, MESH_RELAY_CIRCUIT_SIZE);
+            mesh_copy(slots[idx].token, tok, MESH_RELAY_TOKEN_SIZE);
+            mesh_crypto_wipe(tok, MESH_RELAY_TOKEN_SIZE);
+            mesh_copy(slots[idx].node_id, pkt.node.data, MESH_ID_SIZE);
+            mesh_copy(slots[idx].path, path, path_len);
+            /*@ assert \forall integer k; 0 <= k < slot_count && k != idx ==>
+                         mesh_relay_slot_ok(&slots[k]); */
+            mesh_relay_slot_init_limits(r, slots, slot_count, idx, now);
         }
-        idx = mesh_relay_find_free(slots, slot_count, now);
-        if (idx >= slot_count ||
-            mesh_crypto_random(cid, MESH_RELAY_CIRCUIT_SIZE) != MESH_OK) {
-            return MESH_REJECT;
-        }
-        if (cid[0] == 0) {
-            cid[0] = 1;
-        }
-        if (mesh_relay_find_by_circuit(slots, slot_count, cid, now) !=
-            MESH_RELAY_NO_SLOT) {
-            return MESH_REJECT;
-        }
-        slots[idx].active = 1;
-        slots[idx].family = client.family;
-        slots[idx].port = client.remote_port;
-        slots[idx].path_len = path_len;
-        slots[idx].expires = mesh_ry_after(now, MESH_RELAY_TTL_MS);
-        /*@ assert mesh_relay_valid(r); */
-        mesh_copy(slots[idx].ip, client.remote, 16);
-        mesh_copy(slots[idx].circuit_id, cid, MESH_RELAY_CIRCUIT_SIZE);
-        mesh_copy(slots[idx].node_id, pkt.node.data, MESH_ID_SIZE);
-        mesh_copy(slots[idx].path, path, path_len);
-        /*@ assert \forall integer k; 0 <= k < slot_count && k != idx ==>
-                     mesh_relay_slot_ok(&slots[k]); */
-        mesh_relay_slot_init_limits(r, slots, slot_count, idx, now);
     }
     /* Every verified bind, including renewal and slot reuse, replaces the
      * receiving endpoint's preference. Never infer it from the sender. */

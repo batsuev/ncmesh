@@ -898,6 +898,7 @@ typedef struct wire_Bind {
 	struct gremlin_bytes	tag;
 	struct gremlin_bytes	peer;
 	wire_RelayReports	reports;
+	struct gremlin_bytes	token;
 	size_t	_size;
 } wire_Bind;
 
@@ -930,13 +931,17 @@ wire_Bind_cached_size(const wire_Bind *m)
     logic integer wire_Bind_reports_size{L}(wire_Bind *m) =
       m->reports != 0 ? 1 + varint_size(enum_wire(m->reports)) : 0;
 
+    logic integer wire_Bind_token_size{L}(wire_Bind *m) =
+      m->token.len > 0 ? 1 + varint_size(m->token.len) + m->token.len : 0;
+
     logic integer wire_Bind_tsize{L}(wire_Bind *m) =
       wire_Bind_node_size(m) +
       wire_Bind_nonce_size(m) +
       wire_Bind_generation_size(m) +
       wire_Bind_tag_size(m) +
       wire_Bind_peer_size(m) +
-      wire_Bind_reports_size(m);
+      wire_Bind_reports_size(m) +
+      wire_Bind_token_size(m);
 
     predicate wire_Bind_own{L1,L2}(wire_Bind *m) =
       \at(m->node.len, L1) == \at(m->node.len, L2) &&
@@ -949,7 +954,9 @@ wire_Bind_cached_size(const wire_Bind *m)
       \at(m->tag.data, L1) == \at(m->tag.data, L2) &&
       \at(m->peer.len, L1) == \at(m->peer.len, L2) &&
       \at(m->peer.data, L1) == \at(m->peer.data, L2) &&
-      \at(m->reports, L1) == \at(m->reports, L2);
+      \at(m->reports, L1) == \at(m->reports, L2) &&
+      \at(m->token.len, L1) == \at(m->token.len, L2) &&
+      \at(m->token.data, L1) == \at(m->token.data, L2);
 
     predicate wire_Bind_nown{L1,L2}(wire_Bind *m) =
       \at(m->node.len, L1) == \at(m->node.len, L2) &&
@@ -962,7 +969,9 @@ wire_Bind_cached_size(const wire_Bind *m)
       \at(m->tag.data, L1) == \at(m->tag.data, L2) &&
       \at(m->peer.len, L1) == \at(m->peer.len, L2) &&
       \at(m->peer.data, L1) == \at(m->peer.data, L2) &&
-      \at(m->reports, L1) == \at(m->reports, L2);
+      \at(m->reports, L1) == \at(m->reports, L2) &&
+      \at(m->token.len, L1) == \at(m->token.len, L2) &&
+      \at(m->token.data, L1) == \at(m->token.data, L2);
 
     predicate wire_Bind_dsame{L1,L2}(wire_Bind *m) =
       wire_Bind_own{L1,L2}(m);
@@ -979,7 +988,8 @@ wire_Bind_cached_size(const wire_Bind *m)
       (m->nonce.len == 0 || \valid_read(m->nonce.data + (0 .. m->nonce.len - 1))) &&
       (m->generation.len == 0 || \valid_read(m->generation.data + (0 .. m->generation.len - 1))) &&
       (m->tag.len == 0 || \valid_read(m->tag.data + (0 .. m->tag.len - 1))) &&
-      (m->peer.len == 0 || \valid_read(m->peer.data + (0 .. m->peer.len - 1)));
+      (m->peer.len == 0 || \valid_read(m->peer.data + (0 .. m->peer.len - 1))) &&
+      (m->token.len == 0 || \valid_read(m->token.data + (0 .. m->token.len - 1)));
 
     predicate wire_Bind_bufsep{L}(wire_Bind *m, uint8_t *b, integer lo, integer hi) =
       hi < lo || (\separated(b + (lo .. hi), m) &&
@@ -987,7 +997,8 @@ wire_Bind_cached_size(const wire_Bind *m)
       (m->nonce.len == 0 || \separated(b + (lo .. hi), m->nonce.data + (0 .. m->nonce.len - 1))) &&
       (m->generation.len == 0 || \separated(b + (lo .. hi), m->generation.data + (0 .. m->generation.len - 1))) &&
       (m->tag.len == 0 || \separated(b + (lo .. hi), m->tag.data + (0 .. m->tag.len - 1))) &&
-      (m->peer.len == 0 || \separated(b + (lo .. hi), m->peer.data + (0 .. m->peer.len - 1))));
+      (m->peer.len == 0 || \separated(b + (lo .. hi), m->peer.data + (0 .. m->peer.len - 1))) &&
+      (m->token.len == 0 || \separated(b + (lo .. hi), m->token.data + (0 .. m->token.len - 1))));
 
     lemma wire_Bind_node_size_frame{L1,L2}: \forall wire_Bind *m;
       wire_Bind_dsame{L1,L2}(m) ==> \at(wire_Bind_node_size(m), L1) == \at(wire_Bind_node_size(m), L2);
@@ -1006,6 +1017,9 @@ wire_Bind_cached_size(const wire_Bind *m)
 
     lemma wire_Bind_reports_size_frame{L1,L2}: \forall wire_Bind *m;
       wire_Bind_dsame{L1,L2}(m) ==> \at(wire_Bind_reports_size(m), L1) == \at(wire_Bind_reports_size(m), L2);
+
+    lemma wire_Bind_token_size_frame{L1,L2}: \forall wire_Bind *m;
+      wire_Bind_dsame{L1,L2}(m) ==> \at(wire_Bind_token_size(m), L1) == \at(wire_Bind_token_size(m), L2);
 
     lemma wire_Bind_tsize_frame{L1,L2}: \forall wire_Bind *m;
       wire_Bind_dsame{L1,L2}(m) ==> \at(wire_Bind_tsize(m), L1) == \at(wire_Bind_tsize(m), L2);
@@ -1030,6 +1044,7 @@ wire_Bind_cached_size(const wire_Bind *m)
      ensures wire_Bind_tag_size(m) >= 0;
      ensures wire_Bind_peer_size(m) >= 0;
      ensures wire_Bind_reports_size(m) >= 0;
+     ensures wire_Bind_token_size(m) >= 0;
      ensures wire_Bind_tsize(m) >= 0;
   @/
   void wire_Bind_tsize_nonneg(wire_Bind *m)
@@ -1040,6 +1055,7 @@ wire_Bind_cached_size(const wire_Bind *m)
     /@ assert wire_Bind_tag_size(m) >= 0; @/
     /@ assert wire_Bind_peer_size(m) >= 0; @/
     /@ assert wire_Bind_reports_size(m) >= 0; @/
+    /@ assert wire_Bind_token_size(m) >= 0; @/
   }
 */
 
@@ -1102,6 +1118,14 @@ wire_Bind_size(const wire_Bind *m)
 		   + gremlin_varint_size(gremlin_enum_wire(m->reports));
 	}
 	/*@ assert s == \at(s, _A5) + \at(wire_Bind_reports_size(m), Pre); */
+	/*@ ghost _A6: ; */
+	/*@ assert s + \at(wire_Bind_token_size(m), Pre) <= \at(wire_Bind_tsize(m), Pre); */
+	if (m->token.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->token.len)
+		   + m->token.len;
+	}
+	/*@ assert s == \at(s, _A6) + \at(wire_Bind_token_size(m), Pre); */
 	/*@ assert s == \at(wire_Bind_tsize(m), Pre); */
 	/*@ assert wire_Bind_dsame{Pre,Here}(m); */
 	/*@ ghost _Aw: ; */
@@ -1111,6 +1135,7 @@ wire_Bind_size(const wire_Bind *m)
 	/*@ assert \at(m->generation.len, _Aw) == m->generation.len; */
 	/*@ assert \at(m->tag.len, _Aw) == m->tag.len; */
 	/*@ assert \at(m->peer.len, _Aw) == m->peer.len; */
+	/*@ assert \at(m->token.len, _Aw) == m->token.len; */
 	/*@ assert wire_Bind_nown{_Aw,Here}((wire_Bind *)m); */
 	/*@ assert wire_Bind_own{_Aw,Here}((wire_Bind *)m); */
 	/*@ assert wire_Bind_dsame{_Aw,Here}(m); */
@@ -1239,6 +1264,26 @@ wire_Bind_encode_reports_at(const wire_Bind *m, uint8_t * __restrict__ _buf, siz
 }
 
 /*@ requires wire_Bind_valid(m) && wire_Bind_sized(m);
+    requires _off + wire_Bind_token_size(m) <= 0x7fffffffffffffff;
+    requires wire_Bind_token_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Bind_token_size(m) - 1));
+    requires wire_Bind_bufsep(m, _buf, _off, _off + wire_Bind_token_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Bind_token_size(m) - 1];
+    ensures \result == \old(_off + wire_Bind_token_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Bind_encode_token_at(const wire_Bind *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Bind_tsize_nonneg((wire_Bind *)m); */
+	/*@ ghost _A6: ; */
+	if (m->token.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 58u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->token.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->token.data, m->token.len);
+	}
+	return _off;
+}
+
+/*@ requires wire_Bind_valid(m) && wire_Bind_sized(m);
     requires _off + m->_size <= 0x7fffffffffffffff;
     requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
     requires wire_Bind_bufsep(m, _buf, _off, _off + m->_size - 1);
@@ -1278,6 +1323,11 @@ wire_Bind_encode_at(const wire_Bind *m, uint8_t * __restrict__ _buf, size_t _off
 	/*@ assert _off + \at(wire_Bind_reports_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
 	_off = wire_Bind_encode_reports_at(m, _buf, _off);
 	/*@ assert _off == \at(_off, _A5) + \at(wire_Bind_reports_size(m), Pre); */
+	/*@ ghost _A6: ; */
+	/*@ assert wire_Bind_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Bind_token_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Bind_encode_token_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A6) + \at(wire_Bind_token_size(m), Pre); */
 	/*@ assert _off == \at(_off, Pre) + \at(wire_Bind_tsize(m), Pre); */
 	return _off;
 }
@@ -1307,6 +1357,7 @@ typedef struct wire_Bind_reader {
 		unsigned	tag : 1;
 		unsigned	peer : 1;
 		unsigned	reports : 1;
+		unsigned	token : 1;
 	} _has;
 	struct gremlin_bytes	node;
 	struct gremlin_bytes	nonce;
@@ -1314,6 +1365,7 @@ typedef struct wire_Bind_reader {
 	struct gremlin_bytes	tag;
 	struct gremlin_bytes	peer;
 	wire_RelayReports	reports;
+	struct gremlin_bytes	token;
 } wire_Bind_reader;
 
 /*@ predicate wire_Bind_reader_spans{L}(wire_Bind_reader *r, uint8_t *s, integer n) =
@@ -1321,7 +1373,8 @@ typedef struct wire_Bind_reader {
       (r->_has.nonce ==> gremlin_span_at((uint8_t *)r->nonce.data, r->nonce.len, s, n)) &&
       (r->_has.generation ==> gremlin_span_at((uint8_t *)r->generation.data, r->generation.len, s, n)) &&
       (r->_has.tag ==> gremlin_span_at((uint8_t *)r->tag.data, r->tag.len, s, n)) &&
-      (r->_has.peer ==> gremlin_span_at((uint8_t *)r->peer.data, r->peer.len, s, n));
+      (r->_has.peer ==> gremlin_span_at((uint8_t *)r->peer.data, r->peer.len, s, n)) &&
+      (r->_has.token ==> gremlin_span_at((uint8_t *)r->token.data, r->token.len, s, n));
 */
 
 /*@ predicate wire_Bind_reader_ok{L}(wire_Bind_reader *r, integer n) =
@@ -1420,6 +1473,17 @@ wire_Bind_reader_init(wire_Bind_reader *r, const uint8_t *src, size_t len)
 			r->_has.reports = 1;
 			continue;
 		}
+		if (t.value == 58u /* field 7, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->token.data = d.bytes.data;
+			r->token.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->token.data, r->token.len, (uint8_t *)src, len); */
+			r->_has.token = 1;
+			continue;
+		}
 		unsigned _wt = (unsigned)(t.value % 8u);
 		if (_wt == 6u || _wt == 7u) return GREMLIN_ERROR_INVALID_WIRE_TYPE;
 		if (t.value / 8u == 0u) return GREMLIN_ERROR_INVALID_FIELD_NUM;
@@ -1502,6 +1566,18 @@ wire_Bind_reader_get_reports(const wire_Bind_reader *r)
 {
 	if (r == NULL || !r->_has.reports) return 0;
 	return r->reports;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.token ==> \result == r->token;
+    ensures !(r != \null && r->_has.token) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_Bind_reader_get_token(const wire_Bind_reader *r)
+{
+	if (r == NULL || !r->_has.token) return (struct gremlin_bytes){ NULL, 0 };
+	return r->token;
 }
 
 typedef struct wire_Candidate {
@@ -1896,6 +1972,7 @@ typedef struct wire_Peers {
 	struct gremlin_bytes	peer;
 	const wire_Candidate * const	*candidates;
 	size_t	candidates_count;
+	struct gremlin_bytes	token;
 	size_t	_size;
 } wire_Peers;
 
@@ -1943,6 +2020,11 @@ wire_Peers_size(const wire_Peers *m)
 			s += 1 + 1;
 		}
 	}
+	if (m->token.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->token.len)
+		   + m->token.len;
+	}
 	((wire_Peers *)m)->_size = s;
 	return s;
 }
@@ -1985,6 +2067,11 @@ wire_Peers_encode_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _o
 			_off = gremlin_varint_encode_at(_buf, _off, 0);
 		}
 	}
+	if (m->token.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 58u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->token.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->token.data, m->token.len);
+	}
 	return _off;
 }
 
@@ -2004,6 +2091,7 @@ typedef struct wire_Peers_reader {
 		unsigned	port : 1;
 		unsigned	peer : 1;
 		unsigned	candidates : 1;
+		unsigned	token : 1;
 	} _has;
 	struct gremlin_bytes	nonce;
 	struct gremlin_bytes	circuit;
@@ -2012,13 +2100,15 @@ typedef struct wire_Peers_reader {
 	struct gremlin_bytes	peer;
 	size_t	candidates_count;
 	size_t	candidates_first_offset;
+	struct gremlin_bytes	token;
 } wire_Peers_reader;
 
 /*@ predicate wire_Peers_reader_spans{L}(wire_Peers_reader *r, uint8_t *s, integer n) =
       (r->_has.nonce ==> gremlin_span_at((uint8_t *)r->nonce.data, r->nonce.len, s, n)) &&
       (r->_has.circuit ==> gremlin_span_at((uint8_t *)r->circuit.data, r->circuit.len, s, n)) &&
       (r->_has.ip ==> gremlin_span_at((uint8_t *)r->ip.data, r->ip.len, s, n)) &&
-      (r->_has.peer ==> gremlin_span_at((uint8_t *)r->peer.data, r->peer.len, s, n));
+      (r->_has.peer ==> gremlin_span_at((uint8_t *)r->peer.data, r->peer.len, s, n)) &&
+      (r->_has.token ==> gremlin_span_at((uint8_t *)r->token.data, r->token.len, s, n));
 */
 
 /*@ predicate wire_Peers_reader_ok{L}(wire_Peers_reader *r, integer n) =
@@ -2119,6 +2209,17 @@ wire_Peers_reader_init(wire_Peers_reader *r, const uint8_t *src, size_t len)
 				gremlin_bytes_decode(src + offset, len - offset);
 			if (d.error != GREMLIN_OK) return d.error;
 			offset += d.consumed;
+			continue;
+		}
+		if (t.value == 58u /* field 7, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->token.data = d.bytes.data;
+			r->token.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->token.data, r->token.len, (uint8_t *)src, len); */
+			r->_has.token = 1;
 			continue;
 		}
 		unsigned _wt = (unsigned)(t.value % 8u);
@@ -2287,6 +2388,18 @@ wire_Peers_reader_candidates_next(wire_Peers_reader_candidates_iter *it, wire_Ca
 		it->offset += sk.consumed;
 	}
 	return wire_Candidate_reader_init(out, d.bytes.data, d.bytes.len);
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.token ==> \result == r->token;
+    ensures !(r != \null && r->_has.token) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_Peers_reader_get_token(const wire_Peers_reader *r)
+{
+	if (r == NULL || !r->_has.token) return (struct gremlin_bytes){ NULL, 0 };
+	return r->token;
 }
 
 typedef struct wire_Forward {

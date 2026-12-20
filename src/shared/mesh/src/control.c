@@ -758,6 +758,7 @@ size_t mesh_pb_write_Bind(struct RawBind *src,uint8_t *dst,size_t cap) {
     m.tag=src->tag;
     m.peer=src->peer;
     m.reports=src->reports;
+    m.token=src->token;
     wire_Packet p={.bind=&m};
     size_t n=wire_Packet_size(&p);
     if(dst==NULL || n>cap) return n;
@@ -774,6 +775,7 @@ bool mesh_pb_read_Bind(struct RawBind *dst,const uint8_t *src,size_t len) {
     dst->tag=r.tag;
     dst->peer=r.peer;
     dst->reports=r.reports;
+    dst->token=r.token;
     return true;
 }
 /*@ requires \valid_read(src);

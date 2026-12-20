@@ -21,19 +21,23 @@ use crate::chunk::{
 #[cfg(not(target_family = "wasm"))]
 use crate::cover::{self, Cover};
 use crate::introduction::{self, Contact, Sealed};
+#[cfg(not(target_family = "wasm"))]
+use crate::settings::UdpRelay;
 use crate::settings::{self, Liveness, TcpRelay};
 use crate::store::DurableStore;
 use crate::{
     CircuitId, DEFAULT_VERIFY_HORIZON, ENROLL_HELLO_SIZE, EncodedPath, EnrollCookieBox,
     EnrollDatagramKind, Hub, LinkEvent, MIN_VERIFY_HORIZON, MeshError, MonotonicClock, NodeId,
-    PublicKey, RECORD_MAX_PLAINTEXT, RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RelayDatagramKind,
-    SigningSeed, UDP_CAP, canonicalize_socket_addr, enroll_probe_encode, random_bytes,
-    relay_bind_request_reports, relay_forward_unwrap, relay_forward_wrap, relay_hello_encode,
-    relay_peers_decode, relay_peers_nonce, sys,
+    PublicKey, RECORD_MAX_PLAINTEXT, RELAY_BIND_MAX_SIZE, RELAY_HELLO_SIZE, RELAY_TOKEN_SIZE,
+    RelayDatagramKind, SigningSeed, UDP_CAP, canonicalize_socket_addr, enroll_probe_encode,
+    random_bytes, relay_bind_handover, relay_forward_unwrap, relay_forward_wrap,
+    relay_hello_encode, relay_peers_decode, relay_peers_nonce, sys,
 };
 
 #[cfg(target_family = "wasm")]
 mod browser;
+#[cfg(not(target_family = "wasm"))]
+mod handover;
 #[cfg(not(target_family = "wasm"))]
 mod hold;
 
@@ -1236,6 +1240,121 @@ impl TcpHealth {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+struct UdpStallProbe {
+    probes_sent: u8,
+    last_probe_ms: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct ReboundUdpSocket {
+    id: u64,
+    socket: Arc<UdpSocket>,
+    cover: Arc<std::sync::Mutex<Cover>>,
+    reader: rt::JoinHandle<()>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct UdpRelayState {
+    tx_pkts: u64,
+    rx_pkts: u64,
+    last_heard_total: u64,
+    last_heard_ms: u64,
+    probe: Option<UdpStallProbe>,
+    budget: handover::FlowBudget,
+    rebound: Option<ReboundUdpSocket>,
+    handover_in_flight: bool,
+    next_handover_ms: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl UdpRelayState {
+    fn new(now: u64) -> Self {
+        Self {
+            tx_pkts: 0,
+            rx_pkts: 0,
+            last_heard_total: 0,
+            last_heard_ms: now,
+            probe: None,
+            budget: handover::FlowBudget::for_udp(),
+            rebound: None,
+            handover_in_flight: false,
+            next_handover_ms: 0,
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+enum UdpRebindEvent {
+    Packet {
+        relay_addr: SocketAddr,
+        socket_id: u64,
+        len: usize,
+        buf: [u8; UDP_CAP],
+        wire_tx_delta: u64,
+    },
+    HandoverDone {
+        relay_addr: SocketAddr,
+        stalled_total: Option<u64>,
+        result: Option<handover::ReadyUdp>,
+    },
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn spawn_rebound_udp_reader(
+    relay_addr: SocketAddr,
+    socket_id: u64,
+    socket: Arc<UdpSocket>,
+    cover: Arc<std::sync::Mutex<Cover>>,
+    clock: Arc<MonotonicClock>,
+    tx: mpsc::Sender<UdpRebindEvent>,
+) -> rt::JoinHandle<()> {
+    rt::spawn(async move {
+        let mut rx_buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];
+        loop {
+            let Ok((len, from)) = socket.recv_from(&mut rx_buf).await else {
+                rt::sleep(settings::udp_retry_delay()).await;
+                continue;
+            };
+            if canonicalize_socket_addr(from) != relay_addr {
+                continue;
+            }
+            let now = clock.now_ms();
+            let mut out_buf = [0u8; UDP_CAP];
+            let mut out_len = 0usize;
+            let mut wire_tx_delta = 0u64;
+            {
+                let mut guard = cover.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.incoming(relay_addr, &rx_buf[..len], now) {
+                    cover::Incoming::Packet(pkt) if pkt.len() <= UDP_CAP => {
+                        out_len = pkt.len();
+                        out_buf[..out_len].copy_from_slice(&pkt);
+                    }
+                    cover::Incoming::Reply(reply) => {
+                        if socket.try_send_to(&reply[..], relay_addr).is_ok() {
+                            wire_tx_delta = 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if tx
+                .send(UdpRebindEvent::Packet {
+                    relay_addr,
+                    socket_id,
+                    len: out_len,
+                    buf: out_buf,
+                    wire_tx_delta,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    })
+}
+
 struct TcpRelayConnector {
     generation: u64,
     tx: mpsc::Sender<Box<[u8]>>,
@@ -1244,6 +1363,9 @@ struct TcpRelayConnector {
     /// Whether the last dial of the relay failed.
     #[cfg(not(target_family = "wasm"))]
     failing: Arc<AtomicBool>,
+    /// Current circuit and hand-over token for this TCP relay.
+    #[cfg(not(target_family = "wasm"))]
+    slot: Arc<std::sync::Mutex<Option<handover::HandoverSlot>>>,
     /// Connections to the relay that stopped carrying data and were given up.
     stalls: Arc<AtomicU32>,
     standby: Standby,
@@ -1297,6 +1419,8 @@ impl TcpRelayConnector {
         let keepalive = config.discovery_keepalive_interval;
         #[cfg(not(target_family = "wasm"))]
         let failing = Arc::new(AtomicBool::new(false));
+        #[cfg(not(target_family = "wasm"))]
+        let slot = Arc::new(std::sync::Mutex::new(None));
         let stalls = Arc::new(AtomicU32::new(0));
         #[cfg(not(target_family = "wasm"))]
         let task = spawn_tcp_relay_connector(
@@ -1306,6 +1430,7 @@ impl TcpRelayConnector {
             keepalive,
             local_id,
             Arc::clone(&failing),
+            Arc::clone(&slot),
             Arc::clone(&stalls),
         );
         #[cfg(target_family = "wasm")]
@@ -1324,6 +1449,8 @@ impl TcpRelayConnector {
             is_global,
             #[cfg(not(target_family = "wasm"))]
             failing,
+            #[cfg(not(target_family = "wasm"))]
+            slot,
             stalls,
             standby: Standby::default(),
         }
@@ -1337,6 +1464,7 @@ impl Drop for TcpRelayConnector {
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_arguments)]
 fn spawn_tcp_relay_connector(
     relay_addr: SocketAddr,
     mut out_rx: mpsc::Receiver<Box<[u8]>>,
@@ -1344,9 +1472,18 @@ fn spawn_tcp_relay_connector(
     keepalive: Duration,
     local_id: NodeId,
     failing: Arc<AtomicBool>,
+    slot: Arc<std::sync::Mutex<Option<handover::HandoverSlot>>>,
     stalls: Arc<AtomicU32>,
 ) -> rt::JoinHandle<()> {
-    use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::Notify;
+
+    enum TcpLoopOutcome {
+        Closed,
+        Stalled,
+        Shutdown,
+        Replaced(handover::ReadyTcp),
+    }
 
     let relay_canon = canonicalize_socket_addr(relay_addr);
     // Discovery requests expect a reply even for an idle peer. A silently
@@ -1355,142 +1492,262 @@ fn spawn_tcp_relay_connector(
     let read_timeout = TcpRelay::read_timeout(keepalive);
     rt::spawn(async move {
         let mut reconnecting = false;
+        let mut budget = handover::FlowBudget::for_tcp();
+        let mut pending_stall_rx: Option<u64> = None;
+        let mut preconnected: Option<handover::ReadyTcp> = None;
+        let mut drainers = tokio::task::JoinSet::new();
+
         loop {
+            while drainers.try_join_next().is_some() {}
             if out_rx.is_closed() {
+                drainers.shutdown().await;
                 return;
             }
-            // A relay is reached like an HTTPS server: connect, then a TLS
-            // handshake, both inside the connect timeout.
-            let connect_res = rt::timeout(
-                TcpRelay::connect_timeout(),
-                cover::connect(relay_addr, settings::Cover::server_name()),
-            )
-            .await;
-            failing.store(!matches!(connect_res, Ok(Ok(_))), Ordering::Relaxed);
-            let stream = match connect_res {
-                Ok(Ok(s)) => s,
-                _ => {
-                    rt::sleep(TcpRelay::reconnect_delay()).await;
-                    if out_rx.is_closed() {
-                        return;
+            let ready = if let Some(ready) = preconnected.take() {
+                failing.store(false, Ordering::Relaxed);
+                if !ready.kept_circuit
+                    && in_tx
+                        .send(InboundTcpRelayFrame {
+                            relay_addr: relay_canon,
+                            len: 0,
+                            buf: [0; UDP_CAP],
+                        })
+                        .await
+                        .is_err()
+                {
+                    drainers.shutdown().await;
+                    return;
+                }
+                ready
+            } else {
+                let connect_res =
+                    handover::connect_and_handover_tcp(relay_addr, local_id, &slot).await;
+                failing.store(connect_res.is_err(), Ordering::Relaxed);
+                match connect_res {
+                    Ok(ready) => {
+                        if let Some(observed) = pending_stall_rx.take()
+                            && let Some(threshold) = budget.learn(observed)
+                        {
+                            info!(
+                                "TCP relay {relay_canon} learned flow cap ({observed} B); replacing at {threshold} B"
+                            );
+                        }
+                        if reconnecting {
+                            // Pending writes belong to the old registration. Re-query
+                            // immediately instead of waiting for the next refresh.
+                            while out_rx.try_recv().is_ok() {}
+                            if in_tx
+                                .send(InboundTcpRelayFrame {
+                                    relay_addr: relay_canon,
+                                    len: 0,
+                                    buf: [0; UDP_CAP],
+                                })
+                                .await
+                                .is_err()
+                            {
+                                drainers.shutdown().await;
+                                return;
+                            }
+                        }
+                        reconnecting = true;
+                        ready
                     }
-                    reconnecting = true;
-                    while out_rx.try_recv().is_ok() {}
-                    continue;
+                    Err(_) => {
+                        // A failed dial indicates an unreachable relay, not a
+                        // per-flow byte budget on the previous socket.
+                        pending_stall_rx = None;
+                        rt::sleep(TcpRelay::reconnect_delay()).await;
+                        if out_rx.is_closed() {
+                            drainers.shutdown().await;
+                            return;
+                        }
+                        reconnecting = true;
+                        while out_rx.try_recv().is_ok() {}
+                        continue;
+                    }
                 }
             };
-            if reconnecting {
-                // Pending writes belong to the old registration. Re-query
-                // immediately instead of waiting for the next refresh.
-                while out_rx.try_recv().is_ok() {}
+
+            for (buf, len) in ready.buffered_frames {
                 if in_tx
                     .send(InboundTcpRelayFrame {
                         relay_addr: relay_canon,
-                        len: 0,
-                        buf: [0; UDP_CAP],
+                        len,
+                        buf,
                     })
                     .await
                     .is_err()
                 {
+                    drainers.shutdown().await;
                     return;
                 }
             }
-            reconnecting = true;
-            let _ = stream.set_nodelay(true);
-            let (raw_reader, raw_writer) = stream.into_split();
+
+            let mut reader = ready.reader;
+            let mut writer = ready.writer;
             let health = TcpHealth::default();
-            // Own each half inside the corresponding future. A completed
-            // read or write loop drops the other half before reconnecting.
-            let read = async {
-                let mut reader = BufReader::with_capacity(TcpRelay::buffer_size(), raw_reader);
-                let mut buf = [0; UDP_CAP];
-                loop {
-                    let len = match rt::timeout(
-                        read_timeout,
-                        cover::read_tls_frame(&mut reader, &mut buf),
-                    )
-                    .await
-                    {
-                        Ok(Ok(Some(len))) => len,
-                        // The relay closed the connection: no stall.
-                        Ok(_) => break,
-                        Err(_) => {
-                            stalls.fetch_add(1, Ordering::Relaxed);
-                            break;
-                        }
-                    };
-                    health.received(&buf[..len]);
-                    if in_tx
-                        .send(InboundTcpRelayFrame {
-                            relay_addr: relay_canon,
-                            len,
-                            buf,
-                        })
+            let flow =
+                handover::TcpFlowCounter::new(ready.rx_tls_bytes, ready.rx_frames, ready.tx_frames);
+            let replace_notify = Notify::new();
+            if budget.should_replace(flow.rx_est()) {
+                replace_notify.notify_one();
+            }
+
+            let outcome = {
+                let read = async {
+                    let mut buf = [0; UDP_CAP];
+                    loop {
+                        let len = match rt::timeout(
+                            read_timeout,
+                            cover::read_tls_frame(&mut reader, &mut buf),
+                        )
                         .await
-                        .is_err()
-                    {
-                        return true;
+                        {
+                            Ok(Ok(Some(len))) => len,
+                            // The relay closed the connection: no stall.
+                            Ok(_) => return TcpLoopOutcome::Closed,
+                            Err(_) => return TcpLoopOutcome::Stalled,
+                        };
+                        health.received(&buf[..len]);
+                        let est = flow.on_rx(len);
+                        if budget.should_replace(est) {
+                            replace_notify.notify_one();
+                        }
+                        if in_tx
+                            .send(InboundTcpRelayFrame {
+                                relay_addr: relay_canon,
+                                len,
+                                buf,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return TcpLoopOutcome::Shutdown;
+                        }
                     }
-                }
-                false
-            };
-            let write = async {
-                let mut writer = BufWriter::with_capacity(TcpRelay::buffer_size(), raw_writer);
-                let mut timer = rt::interval(TcpRelay::health_interval());
-                timer.set_missed_tick_behavior(rt::MissedTickBehavior::Delay);
-                loop {
-                    let first = tokio::select! {
-                        _ = timer.tick() => {
-                            // A full inbound channel is local backpressure.
-                            if in_tx.capacity() == 0 { continue; }
-                            match health.tick() {
-                                HealthAction::Wait => continue,
-                                HealthAction::Reconnect => {
-                                    stalls.fetch_add(1, Ordering::Relaxed);
-                                    return false;
+                };
+                let write = async {
+                    let mut timer = rt::interval(TcpRelay::health_interval());
+                    timer.set_missed_tick_behavior(rt::MissedTickBehavior::Delay);
+                    loop {
+                        let first = tokio::select! {
+                            _ = timer.tick() => {
+                                // A full inbound channel is local backpressure.
+                                if in_tx.capacity() == 0 { continue; }
+                                match health.tick() {
+                                    HealthAction::Wait => continue,
+                                    HealthAction::Reconnect => return TcpLoopOutcome::Stalled,
+                                    HealthAction::Probe => {
+                                        // A HELLO elicits a challenge with no target lookup,
+                                        // Bind, or change to normal discovery schedules.
+                                        let mut nonce = [0; 16];
+                                        if random_bytes(&mut nonce).is_err() { continue; }
+                                        let mut hello = [0; RELAY_HELLO_SIZE];
+                                        relay_hello_encode(&local_id, &nonce, &mut hello);
+                                        Box::<[u8]>::from(hello)
+                                    }
                                 }
-                                HealthAction::Probe => {
-                                    // A HELLO elicits a challenge with no target lookup,
-                                    // Bind, or change to normal discovery schedules.
-                                    let mut nonce = [0;16];
-                                    if random_bytes(&mut nonce).is_err() {continue;}
-                                    let mut hello = [0;RELAY_HELLO_SIZE];
-                                    relay_hello_encode(&local_id,&nonce,&mut hello);
-                                    Box::<[u8]>::from(hello)
+                            }
+                            packet = out_rx.recv() => match packet {
+                                Some(packet) => packet,
+                                None => return TcpLoopOutcome::Shutdown,
+                            }
+                        };
+                        let batch = async {
+                            health.sending(&first);
+                            cover::write_tls_frame(&mut writer, &first).await?;
+                            flow.on_tx();
+                            for _ in 1..TcpRelay::write_batch() {
+                                let Ok(more) = out_rx.try_recv() else {
+                                    break;
+                                };
+                                health.sending(&more);
+                                cover::write_tls_frame(&mut writer, &more).await?;
+                                flow.on_tx();
+                            }
+                            writer.flush().await
+                        };
+                        match rt::timeout(TcpRelay::write_timeout(), batch).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => return TcpLoopOutcome::Closed,
+                            Err(_) => return TcpLoopOutcome::Stalled,
+                        }
+                    }
+                };
+                let proactive = async {
+                    loop {
+                        replace_notify.notified().await;
+                        if !budget.should_replace(flow.rx_est()) {
+                            continue;
+                        }
+                        if slot.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                            continue;
+                        }
+                        match handover::connect_and_handover_tcp(relay_addr, local_id, &slot).await
+                        {
+                            Ok(next) => return TcpLoopOutcome::Replaced(next),
+                            Err(_) => {
+                                rt::sleep(TcpRelay::proactive_retry_delay()).await;
+                                if budget.should_replace(flow.rx_est()) {
+                                    replace_notify.notify_one();
                                 }
                             }
                         }
-                        packet = out_rx.recv() => match packet {
-                            Some(packet) => packet,
-                            None => return true,
-                        }
-                    };
-                    let batch = async {
-                        health.sending(&first);
-                        cover::write_tls_frame(&mut writer, &first).await?;
-                        for _ in 1..TcpRelay::write_batch() {
-                            let Ok(more) = out_rx.try_recv() else {
-                                break;
-                            };
-                            health.sending(&more);
-                            cover::write_tls_frame(&mut writer, &more).await?;
-                        }
-                        writer.flush().await
-                    };
-                    match rt::timeout(TcpRelay::write_timeout(), batch).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) => return false,
-                        Err(_) => {
-                            stalls.fetch_add(1, Ordering::Relaxed);
-                            return false;
-                        }
                     }
+                };
+                tokio::select! {
+                    out = read => out,
+                    out = write => out,
+                    out = proactive => out,
                 }
             };
-            if tokio::select! { done = read => done, done = write => done } {
-                return;
+
+            match outcome {
+                TcpLoopOutcome::Shutdown => {
+                    drainers.shutdown().await;
+                    return;
+                }
+                TcpLoopOutcome::Replaced(next) => {
+                    drop(writer);
+                    if drainers.len() < TcpRelay::max_draining() {
+                        let drain_tx = in_tx.clone();
+                        drainers.spawn(async move {
+                            let deadline = rt::TimerInstant::now() + TcpRelay::drain_timeout();
+                            let mut buf = [0u8; UDP_CAP];
+                            while let Ok(Ok(Some(len))) = rt::timeout(
+                                deadline.saturating_duration_since(rt::TimerInstant::now()),
+                                cover::read_tls_frame(&mut reader, &mut buf),
+                            )
+                            .await
+                            {
+                                if drain_tx
+                                    .send(InboundTcpRelayFrame {
+                                        relay_addr: relay_canon,
+                                        len,
+                                        buf,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    preconnected = Some(next);
+                }
+                TcpLoopOutcome::Stalled => {
+                    stalls.fetch_add(1, Ordering::Relaxed);
+                    if flow.rx_frames() > 0 {
+                        pending_stall_rx = Some(flow.rx_est());
+                    }
+                    rt::sleep(TcpRelay::reconnect_delay()).await;
+                }
+                TcpLoopOutcome::Closed => {
+                    pending_stall_rx = None;
+                    rt::sleep(TcpRelay::reconnect_delay()).await;
+                }
             }
-            rt::sleep(TcpRelay::reconnect_delay()).await;
         }
     })
 }
@@ -1792,12 +2049,25 @@ pub struct MeshService {
     known_relays: Vec<SocketAddr>,
     known_tcp_relays: Vec<SocketAddr>,
     relay_rtt_ms: HashMap<RelayEndpointKey, u64>,
+    relay_slots: HashMap<RelayEndpointKey, (CircuitId, [u8; RELAY_TOKEN_SIZE])>,
     local_lan_addrs: Vec<SocketAddr>,
     last_lan_scan_ms: u64,
     tcp_in_tx: mpsc::Sender<InboundTcpRelayFrame>,
     tcp_connectors: HashMap<SocketAddr, TcpRelayConnector>,
     #[cfg(not(target_family = "wasm"))]
     udp_hold: hold::UdpHold,
+    #[cfg(not(target_family = "wasm"))]
+    udp_relays: HashMap<SocketAddr, UdpRelayState>,
+    #[cfg(not(target_family = "wasm"))]
+    udp_rebind_tx: mpsc::Sender<UdpRebindEvent>,
+    #[cfg(not(target_family = "wasm"))]
+    udp_rebind_rx: mpsc::Receiver<UdpRebindEvent>,
+    #[cfg(not(target_family = "wasm"))]
+    udp_handovers: tokio::task::JoinSet<()>,
+    #[cfg(not(target_family = "wasm"))]
+    udp_drainers: VecDeque<(u64, rt::JoinHandle<()>)>,
+    #[cfg(not(target_family = "wasm"))]
+    next_udp_socket_id: u64,
     tcp_in_rx: mpsc::Receiver<InboundTcpRelayFrame>,
     clock: Arc<MonotonicClock>,
     hub: Hub,
@@ -1911,6 +2181,9 @@ impl MeshService {
         dns.track([&config.relay_hosts]);
 
         let (tcp_in_tx, tcp_in_rx) = mpsc::channel::<InboundTcpRelayFrame>(512);
+        #[cfg(not(target_family = "wasm"))]
+        let (udp_rebind_tx, udp_rebind_rx) =
+            mpsc::channel::<UdpRebindEvent>(UdpRelay::inbound_capacity());
         let mut tcp_connectors = HashMap::new();
         for &tcp_relay_raw in &known_tcp_relays {
             let tcp_canon = canonicalize_socket_addr(tcp_relay_raw);
@@ -2126,12 +2399,25 @@ impl MeshService {
             known_relays,
             known_tcp_relays,
             relay_rtt_ms: HashMap::new(),
+            relay_slots: HashMap::new(),
             local_lan_addrs,
             last_lan_scan_ms: now_init,
             tcp_in_tx,
             tcp_connectors,
             #[cfg(not(target_family = "wasm"))]
             udp_hold: hold::UdpHold::default(),
+            #[cfg(not(target_family = "wasm"))]
+            udp_relays: HashMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            udp_rebind_tx,
+            #[cfg(not(target_family = "wasm"))]
+            udp_rebind_rx,
+            #[cfg(not(target_family = "wasm"))]
+            udp_handovers: tokio::task::JoinSet::new(),
+            #[cfg(not(target_family = "wasm"))]
+            udp_drainers: VecDeque::new(),
+            #[cfg(not(target_family = "wasm"))]
+            next_udp_socket_id: 1,
             tcp_in_rx,
             clock,
             hub,
@@ -2537,39 +2823,313 @@ impl MeshService {
         self.encode_path_with_transport(remote, label, false)
     }
 
-    async fn raw_send_udp(&self, bytes: &[u8], dst: SocketAddr) {
-        let target = match (self.local_addr, dst) {
-            (SocketAddr::V6(_), SocketAddr::V4(v4)) => {
-                SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
-            }
-            (_, d) => d,
+    #[cfg(not(target_family = "wasm"))]
+    fn ensure_udp_relay_tracked(&mut self, addr: SocketAddr, now: u64) {
+        let canon = canonicalize_socket_addr(addr);
+        if self.udp_relays.contains_key(&canon) || self.udp_relays.len() >= UdpRelay::max_tracked()
+        {
+            return;
+        }
+        self.udp_relays.insert(canon, UdpRelayState::new(now));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn start_udp_handover(&mut self, relay_addr: SocketAddr, stalled_total: Option<u64>, now: u64) {
+        let canon = canonicalize_socket_addr(relay_addr);
+        if self.udp_hold.holds(canon.ip(), now) {
+            return;
+        }
+        self.ensure_udp_relay_tracked(canon, now);
+        let Some(state) = self.udp_relays.get_mut(&canon) else {
+            return;
         };
+        if state.handover_in_flight || now < state.next_handover_ms {
+            return;
+        }
+        let ep = RelayEndpointKey {
+            addr: canon,
+            is_tcp: false,
+        };
+        let prev_slot = self
+            .relay_slots
+            .get(&ep)
+            .map(|&(circuit, token)| handover::HandoverSlot { circuit, token });
+        if prev_slot.is_none() && stalled_total.is_none() {
+            return;
+        }
+        state.handover_in_flight = true;
+        let local_id = self.hub.local_node_id();
+        let clock = Arc::clone(&self.clock);
+        let tx = self.udp_rebind_tx.clone();
+        self.udp_handovers.spawn(async move {
+            let result = handover::open_and_handover_udp(canon, local_id, prev_slot, clock).await;
+            let _ = tx
+                .send(UdpRebindEvent::HandoverDone {
+                    relay_addr: canon,
+                    stalled_total,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn check_udp_relay_stall(&mut self, relay_addr: SocketAddr, now: u64) {
+        let canon = canonicalize_socket_addr(relay_addr);
+        self.ensure_udp_relay_tracked(canon, now);
+        let action = {
+            let Some(state) = self.udp_relays.get_mut(&canon) else {
+                return;
+            };
+            if state.handover_in_flight || now < state.next_handover_ms {
+                return;
+            }
+            if now.saturating_sub(state.last_heard_ms) < UdpRelay::stall_probe_idle_ms() {
+                state.probe = None;
+                return;
+            }
+            match &mut state.probe {
+                None => {
+                    state.probe = Some(UdpStallProbe {
+                        probes_sent: 1,
+                        last_probe_ms: now,
+                    });
+                    Some(None)
+                }
+                Some(probe)
+                    if now.saturating_sub(probe.last_probe_ms)
+                        >= UdpRelay::stall_probe_interval_ms() =>
+                {
+                    if probe.probes_sent < UdpRelay::stall_probes() {
+                        probe.probes_sent += 1;
+                        probe.last_probe_ms = now;
+                        Some(None)
+                    } else {
+                        let stalled_total = state.last_heard_total;
+                        state.probe = None;
+                        Some(Some(stalled_total))
+                    }
+                }
+                Some(_) => None,
+            }
+        };
+        match action {
+            Some(None) => {
+                // Send an unqueued Hello on the current socket to distinguish a
+                // frozen 5-tuple from a silent remote peer.
+                let mut nonce = [0u8; 16];
+                if random_bytes(&mut nonce).is_ok() {
+                    let local_id = self.hub.local_node_id();
+                    let mut hello = [0u8; RELAY_HELLO_SIZE];
+                    relay_hello_encode(&local_id, &nonce, &mut hello);
+                    self.raw_send_udp(&hello, canon, true).await;
+                }
+            }
+            Some(Some(stalled_total)) => {
+                self.start_udp_handover(canon, Some(stalled_total), now);
+            }
+            None => {}
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn reap_udp_drainers(&mut self, now: u64) {
+        while let Some(&(deadline, _)) = self.udp_drainers.front() {
+            if now < deadline {
+                break;
+            }
+            if let Some((_, handle)) = self.udp_drainers.pop_front() {
+                handle.abort();
+            }
+        }
+        while self.udp_handovers.try_join_next().is_some() {}
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn handle_udp_rebind_event(&mut self, event: UdpRebindEvent) {
+        let now = self.now_ms();
+        match event {
+            UdpRebindEvent::Packet {
+                relay_addr,
+                socket_id,
+                len,
+                buf,
+                wire_tx_delta,
+            } => {
+                self.udp_hold.heard(relay_addr.ip());
+                let trigger_proactive = if let Some(state) = self.udp_relays.get_mut(&relay_addr)
+                    && state.rebound.as_ref().is_some_and(|r| r.id == socket_id)
+                {
+                    state.rx_pkts = state.rx_pkts.saturating_add(1);
+                    state.tx_pkts = state.tx_pkts.saturating_add(wire_tx_delta);
+                    state.last_heard_total = state.tx_pkts.saturating_add(state.rx_pkts);
+                    state.last_heard_ms = now;
+                    state.probe = None;
+                    !state.handover_in_flight && state.budget.should_replace(state.last_heard_total)
+                } else {
+                    false
+                };
+                if trigger_proactive {
+                    self.start_udp_handover(relay_addr, None, now);
+                }
+                if len > 0
+                    && let Some(kind) = RelayDatagramKind::classify(&buf[..len])
+                {
+                    self.handle_relay_packet(relay_addr, None, &buf[..len], kind)
+                        .await;
+                }
+            }
+            UdpRebindEvent::HandoverDone {
+                relay_addr,
+                stalled_total,
+                result,
+            } => {
+                while self.udp_handovers.try_join_next().is_some() {}
+                let Some(state) = self.udp_relays.get_mut(&relay_addr) else {
+                    return;
+                };
+                state.handover_in_flight = false;
+                let Some(ready) = result else {
+                    state.next_handover_ms = now.saturating_add(UdpRelay::handover_retry_ms());
+                    return;
+                };
+                if let Some(observed) = stalled_total
+                    && let Some(threshold) = state.budget.learn(observed)
+                {
+                    info!(
+                        "UDP relay {relay_addr} learned flow cap ({observed} pkts); replacing at {threshold} pkts"
+                    );
+                }
+                if let Some(new_slot) = ready.slot {
+                    let ep = RelayEndpointKey {
+                        addr: relay_addr,
+                        is_tcp: false,
+                    };
+                    if self.relay_slots.contains_key(&ep) || self.relay_slots.len() < 256 {
+                        self.relay_slots
+                            .insert(ep, (new_slot.circuit, new_slot.token));
+                    }
+                }
+                let socket_id = self.next_udp_socket_id;
+                self.next_udp_socket_id = self.next_udp_socket_id.wrapping_add(1).max(1);
+                let reader = spawn_rebound_udp_reader(
+                    relay_addr,
+                    socket_id,
+                    Arc::clone(&ready.socket),
+                    Arc::clone(&ready.cover),
+                    Arc::clone(&self.clock),
+                    self.udp_rebind_tx.clone(),
+                );
+                let old = state.rebound.replace(ReboundUdpSocket {
+                    id: socket_id,
+                    socket: ready.socket,
+                    cover: ready.cover,
+                    reader,
+                });
+                state.tx_pkts = ready.wire_tx;
+                state.rx_pkts = ready.wire_rx;
+                state.last_heard_total = ready.wire_tx.saturating_add(ready.wire_rx);
+                state.last_heard_ms = now;
+                state.probe = None;
+                state.next_handover_ms = 0;
+                if let Some(old) = old {
+                    if self.udp_drainers.len() >= 16
+                        && let Some((_, stale)) = self.udp_drainers.pop_front()
+                    {
+                        stale.abort();
+                    }
+                    self.udp_drainers
+                        .push_back((now.saturating_add(UdpRelay::drain_timeout_ms()), old.reader));
+                }
+                for (buf, len) in ready.buffered_frames {
+                    if let Some(kind) = RelayDatagramKind::classify(&buf[..len]) {
+                        self.handle_relay_packet(relay_addr, None, &buf[..len], kind)
+                            .await;
+                    }
+                }
+                if !ready.kept_circuit {
+                    self.send_relay_hellos(now).await;
+                }
+            }
+        }
+    }
+
+    async fn raw_send_udp(&mut self, bytes: &[u8], dst: SocketAddr, is_relay: bool) {
+        let canon = canonicalize_socket_addr(dst);
         // Every datagram leaves in a QUIC short header, after a greeting
         // when the flow is new, and in two parts while the path is not
         // known to carry a full one.
         #[cfg(not(target_family = "wasm"))]
         {
-            if self
-                .udp_hold
-                .holds(canonicalize_socket_addr(dst).ip(), self.now_ms())
-            {
+            let now = self.now_ms();
+            if self.udp_hold.holds(canon.ip(), now) {
                 return;
             }
-            let mut wire = [0u8; cover::OUT_CAP];
-            let out = self
-                .cover
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .outgoing(dst, bytes, self.now_ms(), &mut wire);
-            for datagram in out.datagrams(&wire) {
-                if let Err(err) = self.socket.send_to(datagram, target).await {
-                    debug!("UDP send_to {target} failed: {err}");
+            if is_relay {
+                self.ensure_udp_relay_tracked(canon, now);
+            }
+            let rebound = self
+                .udp_relays
+                .get(&canon)
+                .and_then(|s| s.rebound.as_ref())
+                .map(|r| (Arc::clone(&r.socket), Arc::clone(&r.cover)));
+            let mut sent_datagrams = 0u64;
+            if let Some((sock, cover)) = rebound {
+                let mut wire = [0u8; cover::OUT_CAP];
+                let out = cover
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .outgoing(canon, bytes, now, &mut wire);
+                for datagram in out.datagrams(&wire) {
+                    if let Err(err) = sock.send_to(datagram, canon).await {
+                        debug!("UDP rebound send_to {canon} failed: {err}");
+                    } else {
+                        sent_datagrams += 1;
+                    }
+                }
+            } else {
+                let target = match (self.local_addr, dst) {
+                    (SocketAddr::V6(_), SocketAddr::V4(v4)) => {
+                        SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+                    }
+                    (_, d) => d,
+                };
+                let mut wire = [0u8; cover::OUT_CAP];
+                let out = self
+                    .cover
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .outgoing(dst, bytes, now, &mut wire);
+                for datagram in out.datagrams(&wire) {
+                    if let Err(err) = self.socket.send_to(datagram, target).await {
+                        debug!("UDP send_to {target} failed: {err}");
+                    } else {
+                        sent_datagrams += 1;
+                    }
+                }
+            }
+            if sent_datagrams > 0
+                && let Some(state) = self.udp_relays.get_mut(&canon)
+            {
+                state.tx_pkts = state.tx_pkts.saturating_add(sent_datagrams);
+                let total = state.tx_pkts.saturating_add(state.rx_pkts);
+                if !state.handover_in_flight && state.budget.should_replace(total) {
+                    self.start_udp_handover(canon, None, now);
                 }
             }
         }
         #[cfg(target_family = "wasm")]
-        if let Err(err) = self.socket.send_to(bytes, target).await {
-            debug!("UDP send_to {target} failed: {err}");
+        {
+            let _ = (canon, is_relay);
+            let target = match (self.local_addr, dst) {
+                (SocketAddr::V6(_), SocketAddr::V4(v4)) => {
+                    SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+                }
+                (_, d) => d,
+            };
+            if let Err(err) = self.socket.send_to(bytes, target).await {
+                debug!("UDP send_to {target} failed: {err}");
+            }
         }
     }
 
@@ -2583,15 +3143,15 @@ impl MeshService {
         }
     }
 
-    async fn raw_send_relay(&self, bytes: &[u8], relay: RelayEndpointKey) {
+    async fn raw_send_relay(&mut self, bytes: &[u8], relay: RelayEndpointKey) {
         if relay.is_tcp {
             self.raw_send_tcp(bytes, relay.addr);
         } else {
-            self.raw_send_udp(bytes, relay.addr).await;
+            self.raw_send_udp(bytes, relay.addr, true).await;
         }
     }
 
-    async fn send_on_path(&self, inner_bytes: &[u8], tx_path: &EncodedPath) {
+    async fn send_on_path(&mut self, inner_bytes: &[u8], tx_path: &EncodedPath) {
         let Ok(dec) = tx_path.decode() else {
             return;
         };
@@ -2602,11 +3162,11 @@ impl MeshService {
                 if is_tcp {
                     self.raw_send_tcp(&wrapped[..wlen], dec.remote);
                 } else {
-                    self.raw_send_udp(&wrapped[..wlen], dec.remote).await;
+                    self.raw_send_udp(&wrapped[..wlen], dec.remote, true).await;
                 }
             }
         } else {
-            self.raw_send_udp(inner_bytes, dec.remote).await;
+            self.raw_send_udp(inner_bytes, dec.remote, false).await;
         }
     }
 
@@ -4035,6 +4595,32 @@ impl MeshService {
                         self.peers[idx].pinged(now);
                     }
 
+                    // If an active UDP relay stops answering and no alternative
+                    // path is available, probe the relay directly and rebind to
+                    // a fresh UDP 5-tuple with circuit hand-over on stall.
+                    #[cfg(not(target_family = "wasm"))]
+                    if let Some((active_ep, _)) = active_rel
+                        && !active_ep.is_tcp
+                        && idle_ms >= keepalive_ms
+                        && self.peers[idx].keepalive_unanswered >= 1
+                    {
+                        let no_alt = self.hub.route(idx).ok().flatten().is_some_and(|active| {
+                            self.alternative_paths(idx, &active, active_rel, now, false)
+                                .0
+                                .is_empty()
+                        });
+                        let alts_exhausted = self.peers[idx].failover_attempts >= 1
+                            && idle_ms
+                                >= keepalive_ms
+                                    .saturating_add(dead_ms)
+                                    .saturating_add(Liveness::failover_retry_ms());
+                        if (no_alt || alts_exhausted)
+                            && !self.udp_hold.holds(active_ep.addr.ip(), now)
+                        {
+                            self.check_udp_relay_stall(active_ep.addr, now).await;
+                        }
+                    }
+
                     // Reachability alone is insufficient to displace a healthy
                     // route. Ask again for sampling support instead of blindly
                     // promoting a direct or UDP candidate.
@@ -4089,12 +4675,14 @@ impl MeshService {
                     && !q.bound
                     && now.saturating_sub(q.sent_at_ms) < QUERY_TTL_MS
                 {
-                    let mut buf = [0u8; RELAY_BIND_REPORT_SIZE];
-                    let Ok(bind) = relay_bind_request_reports(
+                    let mut buf = [0u8; RELAY_BIND_MAX_SIZE];
+                    let token = self.relay_slots.get(&relay_ep).map(|(_, tok)| tok);
+                    let Ok(bind) = relay_bind_handover(
                         raw,
                         &local_id,
                         &nonce,
                         &q.target_peer_id,
+                        token,
                         &mut buf,
                     ) else {
                         return;
@@ -4127,6 +4715,23 @@ impl MeshService {
                         s.idle_retry = false;
                     }
                     self.pending_queries.remove(&key);
+                    if let Some(tok) = peers_msg.self_token {
+                        if self.relay_slots.contains_key(&relay_ep) || self.relay_slots.len() < 256
+                        {
+                            self.relay_slots
+                                .insert(relay_ep, (peers_msg.self_circuit, tok));
+                        }
+                        #[cfg(not(target_family = "wasm"))]
+                        if relay_ep.is_tcp
+                            && let Some(connector) = self.tcp_connectors.get(&relay_ep.addr)
+                        {
+                            *connector.slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(handover::HandoverSlot {
+                                    circuit: peers_msg.self_circuit,
+                                    token: tok,
+                                });
+                        }
+                    }
                     let offered = !peers_msg.candidates.is_empty();
                     let first_tcp_offer =
                         if let Some(&idx) = self.peer_by_id.get(&peers_msg.peer_id) {
@@ -4854,18 +5459,42 @@ impl MeshService {
                     #[cfg(not(target_family = "wasm"))]
                     let received = res.ok().and_then(|(len, from)| {
                         let now = self.now_ms();
-                        self.udp_hold.heard(canonicalize_socket_addr(from).ip());
-                        let mut cover = self.cover.lock().unwrap_or_else(|e| e.into_inner());
-                        match cover.incoming(from, &rx_buf[..len], now) {
-                            cover::Incoming::Packet(pkt) => Some((pkt, from)),
-                            cover::Incoming::Reply(reply) => {
-                                // Answer a greeting or a probe. Never wait
-                                // for the socket on the receive path.
-                                let _ = sock.try_send_to(&reply[..], from);
-                                None
+                        let canon_from = canonicalize_socket_addr(from);
+                        self.udp_hold.heard(canon_from.ip());
+                        let (result, reply_sent) = {
+                            let mut cover = self.cover.lock().unwrap_or_else(|e| e.into_inner());
+                            match cover.incoming(from, &rx_buf[..len], now) {
+                                cover::Incoming::Packet(pkt) => (Some((pkt, from)), false),
+                                cover::Incoming::Reply(reply) => {
+                                    // Answer a greeting or a probe. Never wait
+                                    // for the socket on the receive path.
+                                    let sent = sock.try_send_to(&reply[..], from).is_ok();
+                                    (None, sent)
+                                }
+                                cover::Incoming::Ignore => (None, false),
                             }
-                            cover::Incoming::Ignore => None,
+                        };
+                        let trigger_proactive =
+                            if let Some(state) = self.udp_relays.get_mut(&canon_from)
+                                && state.rebound.is_none()
+                            {
+                                state.rx_pkts = state.rx_pkts.saturating_add(1);
+                                if reply_sent {
+                                    state.tx_pkts = state.tx_pkts.saturating_add(1);
+                                }
+                                state.last_heard_total =
+                                    state.tx_pkts.saturating_add(state.rx_pkts);
+                                state.last_heard_ms = now;
+                                state.probe = None;
+                                !state.handover_in_flight
+                                    && state.budget.should_replace(state.last_heard_total)
+                            } else {
+                                false
+                            };
+                        if trigger_proactive {
+                            self.start_udp_handover(canon_from, None, now);
                         }
+                        result
                     });
                     if let Some((pkt, from)) = &received
                         && pkt.len() <= UDP_CAP
@@ -4884,6 +5513,23 @@ impl MeshService {
                             }
                         }
                     }
+                }
+                maybe_rebind = async {
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        self.udp_rebind_rx.recv().await
+                    }
+                    #[cfg(target_family = "wasm")]
+                    {
+                        std::future::pending::<Option<()>>().await
+                    }
+                } => {
+                    #[cfg(not(target_family = "wasm"))]
+                    if let Some(ev) = maybe_rebind {
+                        self.handle_udp_rebind_event(ev).await;
+                    }
+                    #[cfg(target_family = "wasm")]
+                    let _ = maybe_rebind;
                 }
                 maybe_tcp = self.tcp_in_rx.recv() => {
                     let now = self.clock.now_ms();
@@ -4915,6 +5561,8 @@ impl MeshService {
                 }
                 _ = ticker.tick() => {
                     let t = self.now_ms();
+                    #[cfg(not(target_family = "wasm"))]
+                    self.reap_udp_drainers(t);
                     self.poll_all_peers(t).await;
                     self.maybe_refresh_discovery(t).await;
                     self.drive_connects_and_upgrades(t).await;
@@ -4923,6 +5571,20 @@ impl MeshService {
             }
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.udp_handovers.shutdown().await;
+            for (_, handle) in self.udp_drainers {
+                handle.abort();
+                let _ = handle.await;
+            }
+            for (_, state) in self.udp_relays {
+                if let Some(rebound) = state.rebound {
+                    rebound.reader.abort();
+                    let _ = rebound.reader.await;
+                }
+            }
+        }
         for (_, mut conn) in self.tcp_connectors {
             conn.task.abort();
             let _ = (&mut conn.task).await;
@@ -5538,6 +6200,7 @@ mod tests {
         let msg = crate::RelayPeers {
             nonce,
             self_circuit: CircuitId([1; 16]),
+            self_token: None,
             self_addr: addr,
             peer_id: NodeId::ZERO,
             candidates: vec![],
@@ -5645,6 +6308,7 @@ mod tests {
         let mut msg = crate::RelayPeers {
             nonce,
             self_circuit: CircuitId([1; 16]),
+            self_token: None,
             self_addr: addr,
             peer_id: NodeId::ZERO,
             candidates: vec![],

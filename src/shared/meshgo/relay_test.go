@@ -187,3 +187,36 @@ func TestDiscoveryChallengeConsumedOnce(t *testing.T) {
 		t.Fatal("accepted expired challenge between refreshes")
 	}
 }
+
+func TestRelayHandoverTokenEcho(t *testing.T) {
+	e, r := discoveryEndpoint(t)
+	e.refresh(r, time.Now())
+	h := packet(<-r.out).Hello
+	tok := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	gen := []byte{0xc0, 0, 0, 0, 0, 0, 0, 1}
+	e.relayPacket(r, &w.Packet{Challenge: &w.Challenge{Node: h.Node, Nonce: h.Nonce, Generation: gen, Tag: make([]byte, 48)}})
+	first := packet(<-r.out).Bind
+	if first == nil || len(first.Token) != 0 {
+		t.Fatal("initial bind must not include a token")
+	}
+	e.relayPacket(r, &w.Packet{Peers: &w.Peers{Nonce: h.Nonce, Peer: make([]byte, 48), Circuit: make([]byte, 16), Token: tok}})
+	if r.token != [16]byte(tok) {
+		t.Fatal("did not retain handover token from Peers")
+	}
+	// Next bind includes token when bit 62 is set, and omits it on older relays.
+	n2 := [16]byte{0x22}
+	r.pending[n2] = lookup{start: time.Now()}
+	e.relayPacket(r, &w.Packet{Challenge: &w.Challenge{Node: h.Node, Nonce: n2[:], Generation: gen, Tag: make([]byte, 48)}})
+	second := packet(<-r.out).Bind
+	if second == nil || string(second.Token) != string(tok) {
+		t.Fatal("did not echo handover token when relay advertised support")
+	}
+	n3 := [16]byte{0x33}
+	r.pending[n3] = lookup{start: time.Now()}
+	oldGen := []byte{0x80, 0, 0, 0, 0, 0, 0, 1}
+	e.relayPacket(r, &w.Packet{Challenge: &w.Challenge{Node: h.Node, Nonce: n3[:], Generation: oldGen, Tag: make([]byte, 48)}})
+	third := packet(<-r.out).Bind
+	if third == nil || len(third.Token) != 0 {
+		t.Fatal("sent handover token to relay without bit 62")
+	}
+}

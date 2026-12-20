@@ -2189,10 +2189,13 @@ mesh_status mesh_hub_receive(mesh_node *n, mesh_link *links, uint32_t count,
 #define MESH_RELAY_KIND_TRUNK_FORWARD 6u
 
 #define MESH_RELAY_CIRCUIT_SIZE 16u
+#define MESH_RELAY_TOKEN_SIZE 16u
 #define MESH_RELAY_NONCE_SIZE 16u
 #define MESH_RELAY_HELLO_SIZE 131u
 #define MESH_RELAY_BIND_SIZE 181u
 #define MESH_RELAY_BIND_REPORT_SIZE 183u
+#define MESH_RELAY_BIND_TOKEN_SIZE 199u
+#define MESH_RELAY_BIND_MAX_SIZE 201u
 #define MESH_RELAY_MAX_CANDIDATES 4u
 #define MESH_RELAY_PEERS_MAX_SIZE 320u
 #define MESH_RELAY_FORWARD_HEADER_SIZE 26u
@@ -2224,6 +2227,7 @@ typedef struct {
 typedef struct {
     uint8_t nonce[MESH_RELAY_NONCE_SIZE];
     uint8_t self_circuit[MESH_RELAY_CIRCUIT_SIZE];
+    uint8_t self_token[MESH_RELAY_TOKEN_SIZE];
     uint8_t self_family;
     uint8_t self_ip[16];
     uint16_t self_port;
@@ -2242,6 +2246,7 @@ typedef struct {
     uint64_t expires;
     uint8_t ip[16];
     uint8_t circuit_id[MESH_RELAY_CIRCUIT_SIZE];
+    uint8_t token[MESH_RELAY_TOKEN_SIZE];
     uint8_t node_id[MESH_ID_SIZE];
     uint8_t path[MESH_PATH_MAX_SIZE];
     mesh_rate_bucket fwd_pkts;
@@ -2358,6 +2363,35 @@ uint32_t mesh_relay_bind_request_reports(uint8_t *out, const uint8_t *challenge,
                                          const uint8_t *node_id,
                                          const uint8_t *nonce,
                                          const uint8_t *peer_id);
+
+/* Requests inbound hop reports and, when `token` is non-NULL and non-zero,
+   hands over that circuit onto the new path on relays that advertise support.
+   Returns the actual BIND datagram size, or zero on an invalid CHALLENGE. */
+/*@ requires \valid(out + (0 .. MESH_RELAY_BIND_MAX_SIZE - 1));
+    requires \valid_read(challenge + (0 .. challenge_len - 1));
+    requires \valid_read(node_id + (0 .. MESH_ID_SIZE - 1));
+    requires \valid_read(nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1));
+    requires \valid_read(peer_id + (0 .. MESH_ID_SIZE - 1));
+    requires token == \null || \valid_read(token + (0 .. MESH_RELAY_TOKEN_SIZE - 1));
+    requires \separated(out + (0 .. MESH_RELAY_BIND_MAX_SIZE - 1),
+                        challenge + (0 .. challenge_len - 1),
+                        node_id + (0 .. MESH_ID_SIZE - 1),
+                        nonce + (0 .. MESH_RELAY_NONCE_SIZE - 1),
+                        peer_id + (0 .. MESH_ID_SIZE - 1));
+    requires token == \null ||
+             \separated(out + (0 .. MESH_RELAY_BIND_MAX_SIZE - 1),
+                        token + (0 .. MESH_RELAY_TOKEN_SIZE - 1));
+    assigns out[0 .. MESH_RELAY_BIND_MAX_SIZE - 1];
+    ensures \result == 0 || \result == MESH_RELAY_BIND_SIZE ||
+            \result == MESH_RELAY_BIND_REPORT_SIZE ||
+            \result == MESH_RELAY_BIND_TOKEN_SIZE ||
+            \result == MESH_RELAY_BIND_MAX_SIZE; */
+uint32_t mesh_relay_bind_handover(uint8_t *out, const uint8_t *challenge,
+                                  uint32_t challenge_len,
+                                  const uint8_t *node_id,
+                                  const uint8_t *nonce,
+                                  const uint8_t *peer_id,
+                                  const uint8_t *token);
 
 /* Decodes a PEERS reply matching `expected_nonce`. */
 /*@ requires \valid_read(d + (0 .. len - 1));

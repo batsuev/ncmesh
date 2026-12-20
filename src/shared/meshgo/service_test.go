@@ -443,6 +443,61 @@ func TestLoss(t *testing.T) {
 	}
 }
 
+// Losing an EnrollPush while the initiator already started M1 must retry
+// enrollment within ~700 ms rather than waiting 12 s for the handshake to expire.
+func TestEnrollPushLossRecoversWhileInitiating(t *testing.T) {
+	a := testPeer(t, Config{DisableDirectUpgrade: true})
+	b := testPeer(t, Config{DisableDirectUpgrade: true})
+	for !initiator(a.ID(), b.ID()) {
+		b.Close()
+		b = testPeer(t, Config{DisableDirectUpgrade: true})
+	}
+	proxy, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	dropped := make(chan bool, 1)
+	go func() {
+		lost, sawM1 := false, false
+		defer func() { dropped <- lost && sawM1 }()
+		seen := newCover(Timers{})
+		for {
+			var raw [coverDatagram]byte
+			n, from, err := proxy.ReadFromUDPAddrPort(raw[:])
+			if err != nil {
+				return
+			}
+			dst := a.LocalAddr()
+			if from == dst {
+				dst = b.LocalAddr()
+			}
+			inner, _ := seen.incoming(from, raw[:n], time.Now())
+			if v := packet(inner); v != nil {
+				if v.Fragment != nil && v.Fragment.Flight == w.Flight_FLIGHT_M1 {
+					sawM1 = true
+				}
+				// Drop the first chunk of every initial EnrollPush until M1 is
+				// already in flight, so the peer lacks our key while p.hs != nil.
+				if !sawM1 && v.EnrollPush != nil && v.EnrollPush.Part == firstSealed {
+					lost = true
+					continue
+				}
+			}
+			proxy.WriteToUDPAddrPort(raw[:n], dst)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := a.Connect(ctx, testShare(t, b), proxy.LocalAddr().String()); err != nil {
+		t.Fatal(err)
+	}
+	proxy.Close()
+	if !<-dropped {
+		t.Fatal("EnrollPush drop not triggered")
+	}
+}
+
 func TestRuntimeRelays(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()

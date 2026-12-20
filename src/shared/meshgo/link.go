@@ -57,9 +57,9 @@ func (e *Endpoint) tick(p *peer, now time.Time) {
 		if !p.auto && p.waiters == 0 && p.hs == nil {
 			return
 		}
-		if now.Sub(p.lastEnroll) > 700*time.Millisecond && p.hs == nil {
+		if now.Sub(p.lastEnroll) > 700*time.Millisecond && (p.hs == nil || p.hs.outgoing == w.Flight_FLIGHT_M1) {
 			e.enroll(p)
-			if p.key != nil && initiator(e.ID(), p.id) {
+			if p.hs == nil && p.key != nil && initiator(e.ID(), p.id) {
 				e.startHandshake(p, p.primary)
 			}
 		}

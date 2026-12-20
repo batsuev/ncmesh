@@ -1299,8 +1299,7 @@ enum UdpRebindEvent {
     Packet {
         relay_addr: SocketAddr,
         socket_id: u64,
-        len: usize,
-        buf: [u8; UDP_CAP],
+        payload: Box<[u8]>,
         wire_tx_delta: u64,
     },
     HandoverDone {
@@ -1330,20 +1329,18 @@ fn spawn_rebound_udp_reader(
                 continue;
             }
             let now = clock.now_ms();
-            let mut out_buf = [0u8; UDP_CAP];
-            let mut out_len = 0usize;
+            let mut payload: Box<[u8]> = Box::new([]);
             let mut wire_tx_delta = 0u64;
             {
                 let mut guard = cover.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.incoming(relay_addr, &rx_buf[..len], now) {
                     cover::Incoming::Packet(pkt) if pkt.len() <= UDP_CAP => {
-                        out_len = pkt.len();
-                        out_buf[..out_len].copy_from_slice(&pkt);
+                        payload = Box::from(&pkt[..]);
                     }
-                    cover::Incoming::Reply(reply) => {
-                        if socket.try_send_to(&reply[..], relay_addr).is_ok() {
-                            wire_tx_delta = 1;
-                        }
+                    cover::Incoming::Reply(reply)
+                        if socket.try_send_to(&reply[..], relay_addr).is_ok() =>
+                    {
+                        wire_tx_delta = 1;
                     }
                     _ => {}
                 }
@@ -1352,8 +1349,7 @@ fn spawn_rebound_udp_reader(
                 .send(UdpRebindEvent::Packet {
                     relay_addr,
                     socket_id,
-                    len: out_len,
-                    buf: out_buf,
+                    payload,
                     wire_tx_delta,
                 })
                 .await
@@ -1503,6 +1499,7 @@ fn spawn_tcp_relay_connector(
     rt::spawn(async move {
         let mut reconnecting = false;
         let mut budget = handover::FlowBudget::for_tcp();
+        let mut last_local_ip: Option<std::net::IpAddr> = None;
         let mut pending_stall_rx: Option<u64> = None;
         let mut preconnected: Option<handover::ReadyTcp> = None;
         let mut drainers = tokio::task::JoinSet::new();
@@ -1515,6 +1512,12 @@ fn spawn_tcp_relay_connector(
             }
             let ready = if let Some(ready) = preconnected.take() {
                 failing.store(false, Ordering::Relaxed);
+                if let (Some(prev), Some(curr)) = (last_local_ip, ready.local_ip)
+                    && prev != curr
+                {
+                    budget = handover::FlowBudget::for_tcp();
+                }
+                last_local_ip = ready.local_ip;
                 if !ready.kept_circuit
                     && in_tx
                         .send(InboundTcpRelayFrame {
@@ -1535,13 +1538,23 @@ fn spawn_tcp_relay_connector(
                 failing.store(connect_res.is_err(), Ordering::Relaxed);
                 match connect_res {
                     Ok(ready) => {
-                        if let Some(observed) = pending_stall_rx.take()
+                        let same_interface = match (last_local_ip, ready.local_ip) {
+                            (Some(prev), Some(curr)) => prev == curr,
+                            _ => true,
+                        };
+                        if !same_interface {
+                            // A route or interface change explains the previous stall;
+                            // reset any learned per-flow cap from the old network.
+                            pending_stall_rx = None;
+                            budget = handover::FlowBudget::for_tcp();
+                        } else if let Some(observed) = pending_stall_rx.take()
                             && let Some(threshold) = budget.learn(observed)
                         {
                             info!(
                                 "TCP relay {relay_canon} learned flow cap ({observed} B); replacing at {threshold} B"
                             );
                         }
+                        last_local_ip = ready.local_ip;
                         if reconnecting {
                             // Pending writes belong to the old registration. Re-query
                             // immediately instead of waiting for the next refresh.
@@ -2989,8 +3002,7 @@ impl MeshService {
             UdpRebindEvent::Packet {
                 relay_addr,
                 socket_id,
-                len,
-                buf,
+                payload,
                 wire_tx_delta,
             } => {
                 self.udp_hold.heard(relay_addr.ip());
@@ -3009,10 +3021,10 @@ impl MeshService {
                 if trigger_proactive {
                     self.start_udp_handover(relay_addr, None, now);
                 }
-                if len > 0
-                    && let Some(kind) = RelayDatagramKind::classify(&buf[..len])
+                if !payload.is_empty()
+                    && let Some(kind) = RelayDatagramKind::classify(&payload)
                 {
-                    self.handle_relay_packet(relay_addr, None, &buf[..len], kind)
+                    self.handle_relay_packet(relay_addr, None, &payload, kind)
                         .await;
                 }
             }

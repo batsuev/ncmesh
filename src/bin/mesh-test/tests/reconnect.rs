@@ -226,8 +226,8 @@ async fn tcp_handover(keepalive: Option<Duration>) -> anyhow::Result<()> {
         .await?
         .unwrap();
     assert_eq!(id, client.local_node_id());
-    let mut last_client = None;
-    let mut last_host = None;
+    let mut last_client: Option<ncmesh::service::PeerStatus> = None;
+    let mut last_host: Option<ncmesh::service::PeerStatus> = None;
     for (i, silent) in [None, Some(false), Some(true)].into_iter().enumerate() {
         let start = std::time::Instant::now();
         if let Some(silent) = silent {
@@ -267,6 +267,7 @@ async fn tcp_handover(keepalive: Option<Duration>) -> anyhow::Result<()> {
             (&host, id, &mut host_events, &mut last_host, false),
         ] {
             let current = peer.peer_status(remote).await.unwrap();
+            let prev_transport = previous.as_ref().and_then(|s| s.transport.clone());
             let mut active = 0;
             while let Ok(event) = changes.try_recv() {
                 let PeerEvent::Active(status) = event else {
@@ -283,10 +284,25 @@ async fn tcp_handover(keepalive: Option<Duration>) -> anyhow::Result<()> {
                 active += 1;
                 *previous = Some(status);
             }
-            assert!(
-                active > 0,
-                "missing path confirmation at handover {i}, TCP side {tcp}"
-            );
+            if tcp || i == 0 {
+                assert!(
+                    active > 0,
+                    "missing path confirmation at handover {i}, TCP side {tcp}"
+                );
+            } else if silent == Some(true) {
+                // Silent TCP handover moves the live relay slot in-place via its
+                // token, so the remote peer keeps the same circuit without migrating.
+                assert_eq!(
+                    active, 0,
+                    "silent TCP handover should keep the remote circuit at handover {i}"
+                );
+                assert_eq!(current.transport, prev_transport);
+            } else if current.transport != prev_transport {
+                assert!(
+                    active > 0,
+                    "missing path confirmation after circuit change at handover {i}"
+                );
+            }
             let last = previous.as_ref().expect("missing initial connection event");
             assert!(current.connected && current.floor == last.floor);
             assert!(current.transport == last.transport && current.relay_trace == last.relay_trace);

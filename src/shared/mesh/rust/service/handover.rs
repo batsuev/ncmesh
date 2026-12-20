@@ -155,6 +155,7 @@ impl TcpFlowCounter {
 pub(super) struct ReadyTcp {
     pub(super) reader: BufReader<OwnedReadHalf>,
     pub(super) writer: BufWriter<OwnedWriteHalf>,
+    pub(super) local_ip: Option<IpAddr>,
     pub(super) rx_tls_bytes: u64,
     pub(super) rx_frames: u64,
     pub(super) tx_frames: u64,
@@ -180,6 +181,10 @@ pub(super) async fn connect_and_handover_tcp(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP relay connect timed out"))??;
 
     let _ = stream.set_nodelay(true);
+    let local_ip = stream
+        .local_addr()
+        .ok()
+        .map(|addr| canonicalize_socket_addr(addr).ip());
     let (raw_reader, raw_writer) = stream.into_split();
     let mut reader = BufReader::with_capacity(TcpRelay::buffer_size(), raw_reader);
     let mut writer = BufWriter::with_capacity(TcpRelay::buffer_size(), raw_writer);
@@ -193,6 +198,7 @@ pub(super) async fn connect_and_handover_tcp(
         return Ok(ReadyTcp {
             reader,
             writer,
+            local_ip,
             rx_tls_bytes,
             rx_frames,
             tx_frames,
@@ -274,6 +280,7 @@ pub(super) async fn connect_and_handover_tcp(
     Ok(ReadyTcp {
         reader,
         writer,
+        local_ip,
         rx_tls_bytes,
         rx_frames,
         tx_frames,
@@ -423,12 +430,10 @@ pub(super) async fn open_and_handover_udp(
                     });
                 }
             }
-            Some(RelayDatagramKind::Forward) => {
-                if buffered_frames.len() < 16 {
-                    let mut frame = [0u8; UDP_CAP];
-                    frame[..pkt.len()].copy_from_slice(&pkt);
-                    buffered_frames.push((frame, pkt.len()));
-                }
+            Some(RelayDatagramKind::Forward) if buffered_frames.len() < 16 => {
+                let mut frame = [0u8; UDP_CAP];
+                frame[..pkt.len()].copy_from_slice(&pkt);
+                buffered_frames.push((frame, pkt.len()));
             }
             _ => {}
         }

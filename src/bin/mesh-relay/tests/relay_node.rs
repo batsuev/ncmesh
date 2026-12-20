@@ -668,13 +668,15 @@ async fn circuit_handover_moves_tcp_and_udp_circuits_in_place() {
     let mut kept_tcp = Vec::new();
     let (s0, p0) = tcp_bind(tcp, &id_a, &id_b, None).await;
     let orig_cid = p0.self_circuit;
-    let orig_tok = p0.self_token.expect("relay must issue a handover token");
+    let mut cur_tok = p0.self_token.expect("relay must issue a handover token");
     kept_tcp.push(s0);
 
     for _ in 0..4 {
-        let (s_next, p_next) = tcp_bind(tcp, &id_a, &id_b, Some(&orig_tok)).await;
+        let (s_next, p_next) = tcp_bind(tcp, &id_a, &id_b, Some(&cur_tok)).await;
         assert_eq!(p_next.self_circuit, orig_cid);
-        assert_eq!(p_next.self_token, Some(orig_tok));
+        let next_tok = p_next.self_token.expect("handover must rotate token");
+        assert_ne!(next_tok, cur_tok);
+        cur_tok = next_tok;
         kept_tcp.push(s_next);
     }
     let retired = async {
@@ -749,18 +751,38 @@ async fn circuit_handover_moves_tcp_and_udp_circuits_in_place() {
     let u0 = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
     let up0 = udp_bind_ho(&u0, udp, &id_a, &id_b, None).await;
     let udp_cid = up0.self_circuit;
-    let udp_tok = up0
+    let first_udp_tok = up0
         .self_token
         .expect("UDP relay must issue a handover token");
+    let mut udp_tok = first_udp_tok;
     kept_udp.push(u0);
 
     for _ in 0..4 {
         let u_next = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
         let up_next = udp_bind_ho(&u_next, udp, &id_a, &id_b, Some(&udp_tok)).await;
         assert_eq!(up_next.self_circuit, udp_cid);
-        assert_eq!(up_next.self_token, Some(udp_tok));
+        let next_tok = up_next.self_token.expect("UDP handover must rotate token");
+        assert_ne!(next_tok, udp_tok);
+        udp_tok = next_tok;
         kept_udp.push(u_next);
     }
+
+    // Stale token on the old UDP socket cannot pull `udp_cid` back off `latest_u`.
+    let stale_up = udp_bind_ho(&kept_udp[0], udp, &id_a, &id_b, Some(&first_udp_tok)).await;
+    assert_ne!(stale_up.self_circuit, udp_cid);
+
+    // Retrying Bind on the newest UDP socket with a stale token hits find_exact
+    // and idempotently returns the current rotated token.
+    let retry_up = udp_bind_ho(
+        kept_udp.last().unwrap(),
+        udp,
+        &id_a,
+        &id_b,
+        Some(&first_udp_tok),
+    )
+    .await;
+    assert_eq!(retry_up.self_circuit, udp_cid);
+    assert_eq!(retry_up.self_token, Some(udp_tok));
 
     let flen = ncmesh::relay_forward_wrap(&udp_cid, &probe, &mut fwd).unwrap();
     sock_b.send_to(&fwd[..flen], udp).await.unwrap();

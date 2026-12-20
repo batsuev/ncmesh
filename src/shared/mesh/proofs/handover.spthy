@@ -1,0 +1,353 @@
+theory Mesh_Relay_Handover
+begin
+
+/*
+  Symbolic model of Layer-2 relay circuit token hand-over (`mesh_relay_on_bind`
+  and `mesh_relay_release_path` in src/shared/mesh/src/relay.c).
+
+  Each live relay slot holds a public circuit_id (~cid, exposed in Peers.candidates
+  and Forward headers) and a secret 16-byte handover token (~tok, returned only
+  in Peers to the slot's own path and wiped on slot clear).
+
+  In-place hand-over moves a live slot from $p_old to a cookie-verified new path
+  $p_new when node_id and token match, preserving ~cid and rotating ~tok to a
+  fresh ~tok_next. Retrying Bind on the current path hits find_exact and returns
+  the active token idempotently (covering lost UDP Peers replies). Closing a TCP
+  connection releases the slot and prevents any further hand-over of ~cid.
+
+  Threat model: Dolev-Yao network attacker who knows all public node_ids ($id)
+  and circuit_ids (~cid), can spoof arbitrary source paths, and can optionally
+  observe individual paths $P (recorded as ObservePath($P)) to capture
+  challenges or Peers replies sent to $P.
+*/
+
+builtins: hashing
+functions: mac/2
+
+tactic: slot_first
+presort: S
+prio:
+  regex "last\("
+prio:
+  regex "RelaySlot\("
+  regex "TapPeers\("
+  regex "TapRChal\("
+  regex "!SlotAt\("
+  regex "!HonestRelay\("
+deprio:
+  regex "PendingHandover\("
+  regex "PendingRetry\("
+  regex "ClientSlot\("
+
+tactic: hijack_first
+presort: S
+prio:
+  regex "!KU\( ~tok \)"
+prio:
+  regex "RelaySlot\(.*#i$"
+prio:
+  regex "TapPeers\("
+  regex "!SlotAt\("
+  regex "!HonestRelay\("
+
+tactic: token_first
+presort: S
+prio:
+  regex "!KU\( ~tok_next"
+prio:
+  regex "!KU\( ~tok \)"
+prio:
+  regex "TapPeers\("
+  regex "!SlotAt\("
+  regex "!HonestRelay\("
+
+tactic: mac_first
+presort: S
+prio:
+  regex "!KU\( mac\("
+prio:
+  regex "WireRChal\("
+  regex "TapRChal\("
+  regex "!HonestRelay\("
+deprio:
+  regex "RelaySlot\("
+  regex "!KU\( ~tok"
+
+tactic: witness_first
+presort: S
+prio:
+  regex "RelaySlot\("
+prio:
+  regex "WirePeers\("
+  regex "WireRChal\("
+  regex "TapPeers\("
+  regex "TapRChal\("
+prio:
+  regex "Wait.*Peers\("
+  regex "Pending.*\("
+  regex "ClientSlot\("
+  regex "!SlotAt\("
+  regex "!HonestRelay\("
+
+restriction Equality:
+  "All x y #i. Eq(x, y) @i ==> x = y"
+
+restriction Distinct:
+  "All x #i. Neq(x, x) @i ==> F"
+
+restriction Renew_Only_While_Active:
+  "All r id cid p tok #i #j.
+      SlotRenewed(r, id, cid, p, tok) @i & SlotLeft(cid, p, tok) @j ==> i < j"
+
+// ----------------------------------------------------------------- setup
+
+rule Bind_Path:
+  [ ]
+  --[ PeerBound($id, $p) ]->
+  [ !At($id, $p) ]
+
+rule Setup_Honest_Relay:
+  [ Fr(~ckey), Fr(~rboot) ]
+  --[ RelayAt($p_r) ]->
+  [ !HonestRelay(~ckey, ~rboot, $p_r, $gen), Out(~rboot) ]
+
+// ------------------------------------------------ return-routability & taps
+
+rule Relay_Answer_Hello:
+  [ !HonestRelay(~ckey, ~rboot, $p_r, $gen)
+  , In(<$p_cli, $p_r, <'relay_hello', $id, rn>>) ]
+  --[ RelayChallengeIssued($p_r, $p_cli, $id, rn, $gen) ]->
+  [ WireRChal($p_r, $p_cli, $id, rn, ~ckey, ~rboot, $gen)
+  , TapRChal($p_r, $p_cli, $id, rn, ~ckey, ~rboot, $gen) ]
+
+// An observer on $p_cli learns the challenge MAC tag (all other fields came
+// from Hello and are already public).
+rule Observe_Relay_Challenge:
+  let tag = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $gen, $p_cli, $id, rn>) in
+  [ TapRChal($p_r, $p_cli, $id, rn, ~ckey, ~rboot, $gen) ]
+  --[ ObservePath($p_cli) ]->
+  [ Out(<'relay_challenge_tag', tag>) ]
+
+// An observer on $p_cli learns the handover token returned in Peers.
+// (circuit_id is already public via Out(~cid) on slot creation.)
+rule Observe_Peers:
+  [ TapPeers($p_r, $p_cli, ~tok) ]
+  --[ ObservePath($p_cli) ]->
+  [ Out(<'relay_peers_tok', ~tok>) ]
+
+// ------------------------------------------------ client initial bind
+
+rule Client_Send_Hello:
+  [ !At($id, $p), Fr(~rn) ]
+  -->
+  [ PendingInit($id, $p, $p_r, ~rn)
+  , Out(<$p, $p_r, <'relay_hello', $id, ~rn>>) ]
+
+rule Client_Bind_First:
+  let tag = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $gen, $p, $id, ~rn>) in
+  [ PendingInit($id, $p, $p_r, ~rn)
+  , WireRChal($p_r, $p, $id, ~rn, ~ckey, ~rboot, $gen) ]
+  --[ InitBindSent($p_r, $id, $p, ~rn) ]->
+  [ WaitInitPeers($p_r, $id, $p, ~rn)
+  , Out(<$p, $p_r, <'relay_bind_init', $id, ~rn, $gen, tag>>) ]
+
+rule Client_Recv_Init_Peers:
+  [ WaitInitPeers($p_r, $id, $p, ~rn)
+  , WirePeers($p_r, $p, $id, ~rn, ~cid, ~tok) ]
+  --[ ClientGotSlot($p_r, $id, $p, ~cid, ~tok) ]->
+  [ ClientSlot($p_r, $id, $p, ~cid, ~tok) ]
+
+// ------------------------------------------------ relay initial bind
+
+rule Relay_Accept_Init_Bind:
+  let expected = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $gen, $p_cli, $id, rn>) in
+  [ !HonestRelay(~ckey, ~rboot, $p_r, $gen)
+  , In(<$p_cli, $p_r, <'relay_bind_init', $id, rn, $gen, expected>>)
+  , Fr(~cid), Fr(~tok) ]
+  --[ SlotCreated($p_r, $id, ~cid, $p_cli, ~tok)
+    , TokenIssued($p_r, $id, ~cid, $p_cli, ~tok) ]->
+  [ RelaySlot($p_r, $id, $p_cli, ~cid, ~tok)
+  , !SlotAt($p_r, $id, $p_cli, ~cid, ~tok)
+  , WirePeers($p_r, $p_cli, $id, rn, ~cid, ~tok)
+  , TapPeers($p_r, $p_cli, ~tok)
+  // circuit_id is public (exposed in Peers.candidates and Forward); ~tok is not.
+  , Out(~cid) ]
+
+// ------------------------------------------------ client handover & retry
+
+rule Client_Start_Handover:
+  [ ClientSlot($p_r, $id, $p_old, ~cid, ~tok)
+  , !At($id, $p_new)
+  , Fr(~rn) ]
+  --[ Neq($p_old, $p_new) ]->
+  [ PendingHandover($p_r, $id, $p_old, $p_new, ~cid, ~tok, ~rn)
+  , Out(<$p_new, $p_r, <'relay_hello', $id, ~rn>>) ]
+
+rule Client_Send_Handover_Bind:
+  let tag = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $gen, $p_new, $id, ~rn>) in
+  [ PendingHandover($p_r, $id, $p_old, $p_new, ~cid, ~tok, ~rn)
+  , WireRChal($p_r, $p_new, $id, ~rn, ~ckey, ~rboot, $gen) ]
+  --[ ClientHandoverSent($p_r, $id, ~cid, $p_new, ~tok)
+    , ClientSentToken(~tok) ]->
+  [ WaitHandoverPeers($p_r, $id, $p_new, ~cid, ~tok, ~rn)
+  , Out(<$p_new, $p_r, <'relay_bind_ho', $id, ~rn, $gen, tag, ~tok>>) ]
+
+rule Client_Recv_Handover_Peers:
+  [ WaitHandoverPeers($p_r, $id, $p_new, ~cid, ~old_tok, ~rn)
+  , WirePeers($p_r, $p_new, $id, ~rn, ~cid, ~new_tok) ]
+  --[ ClientCompletedHandover($p_r, $id, $p_new, ~cid, ~old_tok, ~new_tok) ]->
+  [ ClientSlot($p_r, $id, $p_new, ~cid, ~new_tok) ]
+
+// Models UDP Peers loss after handover: client retries Hello/Bind on the same
+// $p_new carrying ~old_tok, hitting find_exact on the relay to recover ~new_tok.
+rule Client_Retry_After_Lost_Peers:
+  [ WaitHandoverPeers($p_r, $id, $p_new, ~cid, ~old_tok, ~rn_lost)
+  , Fr(~rn2) ]
+  --[ ClientRetryOnPath($p_r, $id, $p_new, ~cid, ~old_tok) ]->
+  [ PendingRetry($p_r, $id, $p_new, ~cid, ~old_tok, ~rn2)
+  , Out(<$p_new, $p_r, <'relay_hello', $id, ~rn2>>) ]
+
+rule Client_Send_Retry_Bind:
+  let tag = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $gen, $p_new, $id, ~rn2>) in
+  [ PendingRetry($p_r, $id, $p_new, ~cid, ~old_tok, ~rn2)
+  , WireRChal($p_r, $p_new, $id, ~rn2, ~ckey, ~rboot, $gen) ]
+  --[ ClientSentToken(~old_tok) ]->
+  [ WaitRetryPeers($p_r, $id, $p_new, ~cid, ~old_tok, ~rn2)
+  , Out(<$p_new, $p_r, <'relay_bind_ho', $id, ~rn2, $gen, tag, ~old_tok>>) ]
+
+rule Client_Recv_Retry_Peers:
+  [ WaitRetryPeers($p_r, $id, $p_new, ~cid, ~old_tok, ~rn2)
+  , WirePeers($p_r, $p_new, $id, ~rn2, ~cid, ~new_tok) ]
+  --[ ClientCompletedHandover($p_r, $id, $p_new, ~cid, ~old_tok, ~new_tok) ]->
+  [ ClientSlot($p_r, $id, $p_new, ~cid, ~new_tok) ]
+
+// ------------------------------------------------ relay renew, handover, release
+
+// find_exact branch: Bind from the slot's current path renews in place and
+// returns the current token without checking tok_in.
+rule Relay_Renew_Exact:
+  let expected = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $gen, $p, $id, rn>) in
+  [ !HonestRelay(~ckey, ~rboot, $p_r, $gen)
+  , !SlotAt($p_r, $id, $p, ~cid, ~tok)
+  , In(<$p, $p_r, <'relay_bind_ho', $id, rn, $gen, expected, tok_in>>) ]
+  --[ SlotRenewed($p_r, $id, ~cid, $p, ~tok) ]->
+  [ WirePeers($p_r, $p, $id, rn, ~cid, ~tok)
+  , TapPeers($p_r, $p, ~tok) ]
+
+// find_by_token branch: verified Bind on a new path with matching id and ~tok
+// moves the slot in-place, preserves ~cid, and rotates ~tok -> ~tok_next.
+rule Relay_Handover_Bind:
+  let expected = mac(~ckey, <'mesh_relay_cookie_v1', ~rboot, $gen, $p_new, $id, rn>) in
+  [ !HonestRelay(~ckey, ~rboot, $p_r, $gen)
+  , RelaySlot($p_r, $id, $p_old, ~cid, ~tok)
+  , In(<$p_new, $p_r, <'relay_bind_ho', $id, rn, $gen, expected, ~tok>>)
+  , Fr(~tok_next) ]
+  --[ Neq($p_old, $p_new)
+    , SlotLeft(~cid, $p_old, ~tok)
+    , TokenIssued($p_r, $id, ~cid, $p_new, ~tok_next)
+    , CircuitMoved($p_r, $id, ~cid, $p_old, $p_new, ~tok, ~tok_next) ]->
+  [ RelaySlot($p_r, $id, $p_new, ~cid, ~tok_next)
+  , !SlotAt($p_r, $id, $p_new, ~cid, ~tok_next)
+  , WirePeers($p_r, $p_new, $id, rn, ~cid, ~tok_next)
+  , TapPeers($p_r, $p_new, ~tok_next) ]
+
+// mesh_relay_release_path: closing the transport clears the slot and wipes ~tok.
+rule Relay_Release_Path:
+  [ RelaySlot($p_r, $id, $p, ~cid, ~tok) ]
+  --[ SlotLeft(~cid, $p, ~tok)
+    , SlotReleased($p_r, $id, ~cid, $p, ~tok) ]->
+  [ ]
+
+// ------------------------------------------------ helper invariants
+
+lemma token_secrecy [reuse, heuristic={token_first}]:
+  "All r id cid p tok #i #k.
+      (TokenIssued(r, id, cid, p, tok) @i & K(tok) @k) ==>
+      (Ex #o. ObservePath(p) @o & o < k)
+    | (Ex #h. ClientSentToken(tok) @h & h < k)"
+
+lemma token_issued_before_move [heuristic={slot_first}]:
+  "All r id cid p_old p_new tok tok_next #i.
+      CircuitMoved(r, id, cid, p_old, p_new, tok, tok_next) @i ==>
+      Ex #c. TokenIssued(r, id, cid, p_old, tok) @c & c < i"
+
+// ------------------------------------------------ security properties
+
+// Witness 1: Two consecutive honest hand-overs preserve cid and rotate tokens
+// without any attacker observation.
+lemma handover_preserves_circuit_and_rotates_token [heuristic={witness_first}]:
+  exists-trace
+  "Ex r id cid p1 p2 p3 t1 t2 t3 #c #m1 #m2.
+      SlotCreated(r, id, cid, p1, t1) @c
+    & CircuitMoved(r, id, cid, p1, p2, t1, t2) @m1
+    & CircuitMoved(r, id, cid, p2, p3, t2, t3) @m2
+    & c < m1 & m1 < m2
+    & not (t1 = t2) & not (t2 = t3) & not (t1 = t3)
+    & not (Ex P #o. ObservePath(P) @o)"
+
+// Witness 2: When UDP Peers is lost after handover p1 -> p2, retrying Bind on
+// p2 recovers t2 via find_exact and enables a subsequent handover p2 -> p3.
+lemma udp_retry_after_lost_peers_recovers_rotated_token [heuristic={witness_first}]:
+  exists-trace
+  "Ex r id cid p1 p2 p3 t1 t2 t3 #c #m1 #ret #ren #m2.
+      SlotCreated(r, id, cid, p1, t1) @c
+    & CircuitMoved(r, id, cid, p1, p2, t1, t2) @m1
+    & ClientRetryOnPath(r, id, p2, cid, t1) @ret
+    & SlotRenewed(r, id, cid, p2, t2) @ren
+    & CircuitMoved(r, id, cid, p2, p3, t2, t3) @m2
+    & c < m1 & m1 < ret & ret < ren & ren < m2
+    & not (Ex P #o. ObservePath(P) @o)"
+
+// Property 1: Hand-over still requires return-routability for the destination
+// path p_new (prevents off-path redirection to an arbitrary victim path).
+lemma handover_requires_new_path_return_routability [heuristic={mac_first}]:
+  "All r id cid p_old p_new tok tok_next #i.
+      CircuitMoved(r, id, cid, p_old, p_new, tok, tok_next) @i ==>
+      (Ex id2 #b. PeerBound(id2, p_new) @b & b < i)
+    | (Ex #o. ObservePath(p_new) @o & o < i)"
+
+// Property 2: An off-path attacker who knows public cid cannot hijack or move
+// the slot without either the honest owner sending its handover token or observing p_old.
+lemma off_path_attacker_cannot_hijack_circuit [heuristic={hijack_first}]:
+  "All r id cid p_old p_new tok tok_next #i.
+      CircuitMoved(r, id, cid, p_old, p_new, tok, tok_next) @i ==>
+      (Ex #h. ClientSentToken(tok) @h & h < i)
+    | (Ex #o. ObservePath(p_old) @o & o < i)"
+
+// Property 3: Once a slot moves with tok -> tok_next, no later hand-over can
+// ever reuse tok (delayed Bind on p_old cannot pull the circuit back).
+lemma stale_token_cannot_pull_circuit_back [heuristic={slot_first}]:
+  "All r id cid p1 p2 p3 p4 tok tok2 tok3 #i #j.
+      CircuitMoved(r, id, cid, p1, p2, tok, tok2) @i
+    & CircuitMoved(r, id, cid, p3, p4, tok, tok3) @j ==> #i = #j"
+
+// Property 4: Post-handover forward secrecy: an observer who only saw p1
+// (before the client moved cleanly to p2) cannot hijack the circuit away from p2.
+lemma old_network_observer_cannot_hijack_after_clean_handover [heuristic={token_first}]:
+  "All r id cid p1 p2 p3 t1 t2 t3 #m1 #m2.
+      CircuitMoved(r, id, cid, p1, p2, t1, t2) @m1
+    & CircuitMoved(r, id, cid, p2, p3, t2, t3) @m2
+    & m1 < m2 ==>
+      (Ex #h. ClientSentToken(t2) @h & h < m2)
+    | (Ex #o. ObservePath(p2) @o & o < m2)"
+
+// Property 5: Once a slot holding (cid, tok) is released (e.g. TCP close),
+// tok can never be used for hand-over (and stale earlier tokens are already
+// ruled out by stale_token_cannot_pull_circuit_back).
+lemma released_token_cannot_be_handed_over [heuristic={slot_first}]:
+  "All r id cid p p_old p_new tok tok_next #rel #m.
+      SlotReleased(r, id, cid, p, tok) @rel
+    & CircuitMoved(r, id, cid, p_old, p_new, tok, tok_next) @m ==> F"
+
+// Positive control: An on-path observer of p1 CAN capture t1 before rotation
+// and move cid to an attacker-observed path (confirming the threat boundary).
+lemma control_on_path_observer_can_hijack_before_rotation [heuristic={witness_first}]:
+  exists-trace
+  "Ex r id cid p1 p_att t1 t2 #c #o1 #o2 #m.
+      SlotCreated(r, id, cid, p1, t1) @c
+    & ObservePath(p1) @o1
+    & ObservePath(p_att) @o2
+    & CircuitMoved(r, id, cid, p1, p_att, t1, t2) @m
+    & not (Ex #h. ClientSentToken(t1) @h)"
+
+end

@@ -454,6 +454,11 @@ cookie generation. The network can change the reporting preference on a
 valid Bind because the relay issued its cookie before the client chose
 that preference. This can suppress reports or disrupt delivery to a client
 that expects fixed fields. Neither choice authenticates the peer.
+`proofs/handover.spthy` models relay circuit token hand-over (`mesh_relay_on_bind`
+and `mesh_relay_release_path`), proving return-routability for the destination
+path, off-path hijack resistance, single-use token rotation (so delayed `Bind`
+messages or observers on a previous network cannot pull a circuit back),
+post-release safety, and idempotent UDP retry recovery via `find_exact`.
 `proofs/lifecycle.spthy` models sequence-floor
 anti-rollback, node-wide multi-key AEAD verification horizons, and suspend-aware
 session expiry.
@@ -534,7 +539,7 @@ PATH=$PWD/build/tools/tamarin:$PWD/build/tools/maude:$PATH make symbolic
 | `make smoke` | The same plus the vacuity checks; this is the one to run before a push | 40 to 60 minutes |
 | `make prove-relay-reports` | Checks the C contracts and runtime guards for relay reports with smoke tests | about 20 minutes |
 | `make prove WP_FCT=mesh_slot_open,mesh_session_open` | Proves only the named functions, for work in progress | a minute or two |
-| `make symbolic` | Checks all 11 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `introduction`, `stream`, `observations`, `federation`, `trunk`, `neighbor`). Defaults to a 16 GB heap limit | Depends on proof search, especially the three-relay witness |
+| `make symbolic` | Checks all 12 Tamarin models (`handshake`, `path`, `relay`, `handover`, `lifecycle`, `enroll`, `introduction`, `stream`, `observations`, `federation`, `trunk`, `neighbor`). Defaults to a 16 GB heap limit | Depends on proof search, especially the three-relay witness |
 
 The run succeeds only if it ends with `Proved goals: N / N` and exit status
 0. Settings, all overridable on the command line:
@@ -552,7 +557,7 @@ including the AWS-LC build.
 
 ## Limits of that evidence
 
-- CI runs the introduction, enrollment, handshake, neighbor and trunk models.
+- CI runs the introduction, enrollment, handshake, neighbor, trunk and handover models.
   The other symbolic models and Frama-C proofs run separately.
 - The two kinds of proof are not connected. WP covers the C code against its
   contracts, which for the handshake are memory safety and the state it ends

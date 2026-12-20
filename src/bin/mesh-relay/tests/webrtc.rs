@@ -975,17 +975,21 @@ async fn handshake_admission_limit_protects_open_channels_and_recovers() {
     let relay = Relay::start(RelayConfig::default()).await;
     let mut established = Client::open(&relay).await;
 
-    // Pre-bind all 96 std sockets and pre-build all 96 STUN packets before the burst so
-    // sending completes synchronously in < 1 ms even on a loaded CI runner.
-    let mut burst = Vec::with_capacity(96);
-    for i in 0..96u32 {
+    // Pre-bind all 128 std sockets and pre-build all 128 STUN packets before the burst,
+    // yielding every 32 packets so small loopback receive buffers (e.g. macOS) never drop
+    // datagrams before the worker sees them while still exhausting the 64/s admission bucket.
+    let mut burst = Vec::with_capacity(128);
+    for i in 0..128u32 {
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let ufrag = format!("ufrag{i:020}");
         let req = build_stun_packet(0x0001, &format!("{ufrag}:peer"), ufrag.as_bytes(), false);
         burst.push((sock, req));
     }
-    for (sock, req) in &burst {
+    for (idx, (sock, req)) in burst.iter().enumerate() {
         sock.send_to(req, relay.webrtc).unwrap();
+        if idx % 32 == 31 {
+            tokio::task::yield_now().await;
+        }
     }
 
     // Existing open session stays responsive through the burst.

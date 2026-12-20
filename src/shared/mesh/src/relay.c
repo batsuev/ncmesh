@@ -1172,6 +1172,7 @@ static mesh_status mesh_relay_on_bind(const mesh_relay *r,
                                              pkt.node.data, now);
         }
         if (moved < slot_count) {
+            uint8_t next_tok[MESH_RELAY_TOKEN_SIZE];
             uint32_t key_len = mesh_relay_ip_key_len(client.family);
             int same_ip = slots[moved].family == client.family &&
                           mesh_equal(slots[moved].ip, client.remote, key_len);
@@ -1184,14 +1185,29 @@ static mesh_status mesh_relay_on_bind(const mesh_relay *r,
                                           now) >= 2u)) {
                 return MESH_REJECT;
             }
+            if (mesh_crypto_random(next_tok, MESH_RELAY_TOKEN_SIZE) != MESH_OK) {
+                return MESH_REJECT;
+            }
+            if (next_tok[0] == 0) {
+                next_tok[0] = 1;
+            }
+            if (mesh_relay_find_any_token(slots, slot_count, next_tok, now) !=
+                MESH_RELAY_NO_SLOT) {
+                mesh_crypto_wipe(next_tok, MESH_RELAY_TOKEN_SIZE);
+                return MESH_REJECT;
+            }
             /* Move the circuit onto the verified new path in place, keeping its
-             * circuit_id, slot index, handover token, and rate-limit buckets. */
+             * circuit_id, slot index, and rate-limit buckets, and rotate the
+             * handover token so stale Binds or observers on the old path cannot
+             * pull the circuit back. */
             idx = moved;
             slots[idx].family = client.family;
             slots[idx].port = client.remote_port;
             slots[idx].path_len = path_len;
             slots[idx].expires = mesh_ry_after(now, MESH_RELAY_TTL_MS);
             mesh_copy(slots[idx].ip, client.remote, 16);
+            mesh_copy(slots[idx].token, next_tok, MESH_RELAY_TOKEN_SIZE);
+            mesh_crypto_wipe(next_tok, MESH_RELAY_TOKEN_SIZE);
             mesh_copy(slots[idx].path, path, path_len);
         } else {
             uint8_t cid[MESH_RELAY_CIRCUIT_SIZE];

@@ -41,8 +41,8 @@ jobs:
       - name: Prove enrollment and session properties
         run: make -C src/shared/mesh symbolic SYMBOLIC_MODELS="enroll introduction handshake" TAMARIN_RTS="-N2 -M5G"
 
-      - name: Prove relay neighbor authentication
-        run: make -C src/shared/mesh symbolic SYMBOLIC_MODELS="neighbor trunk" TAMARIN_RTS="-N2 -M5G"
+      - name: Prove relay neighbor authentication and circuit hand-over
+        run: make -C src/shared/mesh symbolic SYMBOLIC_MODELS="neighbor trunk handover" TAMARIN_RTS="-N2 -M5G"
 
   test:
     name: ${{ matrix.platform }} (Rust ${{ matrix.rust }})

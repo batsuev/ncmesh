@@ -56,7 +56,7 @@ framing and transit step.
 For changes to the protocol models, run
 `make -C src/shared/mesh symbolic`. The [core guide](src/shared/mesh/README.md#running-the-checks)
 lists the proof tools and expected runtimes. Run the PR proofs with
-`make -C src/shared/mesh symbolic SYMBOLIC_MODELS="enroll introduction handshake neighbor trunk" TAMARIN_RTS="-N2 -M5G"`. These proofs run
+`make -C src/shared/mesh symbolic SYMBOLIC_MODELS="enroll introduction handshake neighbor trunk handover" TAMARIN_RTS="-N2 -M5G"`. These proofs run
 separately from `make check`.
 
 ## GitHub checks

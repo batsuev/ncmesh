@@ -484,7 +484,6 @@ async fn v6_pair(
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "quarantined: a late packet on the old path pulls the session back"]
 async fn dual_stack_homes_direct() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());

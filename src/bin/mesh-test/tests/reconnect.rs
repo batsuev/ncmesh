@@ -444,13 +444,20 @@ async fn silent_peer(relayed: bool) -> anyhow::Result<()> {
             }
             _ => {
                 blocked.store(true, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_secs(7)).await;
+                // Long enough for keepalive pings and failover, shorter than
+                // redial (2s keepalive + 4s) so the session stays on this floor.
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 blocked.store(false, Ordering::Relaxed);
             }
         }
+        // Two-way exchange so both peers record inbound activity and clear
+        // unanswered-ping state before the next clock jump or outage.
         tx.write_u8(step).await?;
         let got = tokio::time::timeout(Duration::from_secs(3), rx.read_u8()).await??;
         assert_eq!(got, step);
+        rx.write_u8(step).await?;
+        let echoed = tokio::time::timeout(Duration::from_secs(3), tx.read_u8()).await??;
+        assert_eq!(echoed, step);
     }
     assert_eq!(host.peer_status(id).await.unwrap().floor, floor);
 

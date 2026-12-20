@@ -1445,7 +1445,9 @@ impl MuxWorker {
         for (&key, st) in &mut self.streams {
             let mut rto_fired = false;
             for inf in st.tx_inflight.values_mut() {
-                if now.saturating_sub(inf.first_sent_ms) >= MAX_UNACKED_STALL_MS {
+                if inf.retransmits >= crate::settings::Stream::min_stall_retransmits()
+                    && now.saturating_sub(inf.first_sent_ms) >= MAX_UNACKED_STALL_MS
+                {
                     timed_out_keys.push(key);
                     break;
                 }
@@ -2992,6 +2994,56 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         h.shutdown().await;
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clock_jump_retries_inflight_segment_before_timing_out() {
+        let (_dir, task, mut m, mut writer, mut reply) =
+            connected_test_stream(MAX_WINDOW_SEGS).await;
+        let peer_id = writer.peer_id;
+        let key = (peer_id, writer.stream_id);
+        writer.write_all(&[1]).await.unwrap();
+        m.flush_all();
+        assert_eq!(m.streams[&key].tx_inflight[&1].retransmits, 0);
+
+        // Simulate a suspend right after sending, before the peer's ACK lands.
+        m.handle.clock().advance_by_ms(MAX_UNACKED_STALL_MS * 2);
+        m.on_tick();
+        assert!(m.streams.contains_key(&key));
+        assert!(m.streams[&key].tx_inflight[&1].needs_send);
+        m.flush_all();
+        assert_eq!(m.streams[&key].tx_inflight[&1].retransmits, 1);
+
+        // Even another tick right away must wait for the retry to be answered.
+        m.on_tick();
+        assert!(m.streams.contains_key(&key));
+
+        // When the peer's ACK arrives, the stream stays alive.
+        reply.ack_next = 2;
+        m.on_wire_segment(peer_id, reply, Some((1, 1)));
+        writer.flush().await.unwrap();
+        assert!(m.streams[&key].tx_inflight.is_empty());
+
+        // A genuinely silent peer still times out once retries are exhausted.
+        writer.write_all(&[2]).await.unwrap();
+        m.flush_all();
+        m.handle.clock().advance_by_ms(MAX_UNACKED_STALL_MS);
+        for attempt in 1..=crate::settings::Stream::min_stall_retransmits() {
+            m.on_tick();
+            assert!(m.streams.contains_key(&key));
+            m.flush_all();
+            assert_eq!(m.streams[&key].tx_inflight[&2].retransmits, attempt);
+            m.handle.clock().advance_by_ms(MAX_RTO_MS);
+        }
+        m.on_tick();
+        assert!(!m.streams.contains_key(&key));
+        assert_eq!(m.immediate_ctrl.last().unwrap().1.flags, FLAG_RST);
+        assert_eq!(
+            writer.flush().await.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        m.handle.shutdown().await;
         task.await.unwrap();
     }
 }

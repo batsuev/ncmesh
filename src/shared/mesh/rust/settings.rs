@@ -101,6 +101,18 @@ impl Liveness {
     }
 }
 
+/// Stream retransmit and stall settings.
+pub(crate) struct Stream;
+
+impl Stream {
+    /// Minimum retransmissions before an unacknowledged segment can time out
+    /// the stream. After a suspend the clock can jump past the stall timeout
+    /// while an ACK is still in flight, so the peer gets retries first.
+    pub(crate) const fn min_stall_retransmits() -> u32 {
+        3
+    }
+}
+
 pub(crate) struct TcpRelay;
 
 /// Only for the TCP socket itself.

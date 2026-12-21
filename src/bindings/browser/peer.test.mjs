@@ -568,11 +568,8 @@ test('killing the active relay fails over to a second relay mid-stream', options
 test('browser auto-chooses webrtc over wss and fails over to wss mid-stream', options, async (t) => {
   const relayWebRtc = await startRelay(t);
   const relayWss = await startRelay(t, ['--tcp-listen', '127.0.0.1:0']);
-  // Give the native peer relayWebRtc as Tier-2 UDP and relayWss as Tier-3 TCP so
-  // both sides agree on tier ranking regardless of which random NodeId initiates M1.
-  const { address } = await openNative(t, relayWebRtc, relayWss);
 
-  const dialUdp = async (url, prefix, onMessage) => {
+  const dialUdp = async (url, prefix, onDeliver) => {
     const [addr, port] = url.slice(prefix.length).split(':');
     const socket = createSocket('udp4');
     socket.connect(Number(port), addr);
@@ -593,6 +590,10 @@ test('browser auto-chooses webrtc over wss and fails over to wss mid-stream', op
         socket.close();
         this.onclose?.();
       },
+    };
+    const deliver = (bytes) => {
+      if (onDeliver) onDeliver(channel, bytes);
+      else channel.ondatagram?.(bytes);
     };
     const halves = new Map();
     let largest = 0;
@@ -615,37 +616,69 @@ test('browser auto-chooses webrtc over wss and fails over to wss mid-stream', op
         }
         halves.delete(number);
         const whole = index === 1 ? [other.data, data] : [data, other.data];
-        onMessage?.();
-        channel.ondatagram?.(new Uint8Array(Buffer.concat(whole)));
+        deliver(new Uint8Array(Buffer.concat(whole)));
       } else if (inner[0] !== 5) {
-        onMessage?.();
-        channel.ondatagram?.(new Uint8Array(inner));
+        deliver(new Uint8Array(inner));
       }
     });
     socket.on('error', () => {});
     return channel;
   };
 
-  // List wss:// first and hold WebRTC until wss:// has already answered a
-  // relay packet, so this deterministically exercises dial_grace and tier
-  // preference (WebRTC beats WSS) instead of racing on channel startup.
-  let markWssReady;
-  const wssReady = new Promise((resolve) => { markWssReady = resolve; });
+  // Let the browser register on both relays first so the native peer (when its
+  // random NodeId is lower and initiates) always finds the browser on
+  // relayWebRtc instead of seeing an empty UDP PEERS reply during startup.
+  let webrtcIdle = 0;
+  let wssIdle = 0;
+  let markWebRtcRegistered;
+  let markWssRegistered;
+  const webrtcRegistered = new Promise((resolve) => { markWebRtcRegistered = resolve; });
+  const wssRegistered = new Promise((resolve) => { markWssRegistered = resolve; });
+
+  // Once connect() begins, hold inbound webrtc:// datagrams until wss:// has
+  // delivered its CHALLENGE + PEERS pair, deterministically exercising
+  // dial_grace and tier preference (WebRTC beats WSS) on the browser side too.
+  let gateWebRtc = false;
+  let wssAfterConnect = 0;
+  const heldWebRtc = [];
+  const flushWebRtc = () => {
+    gateWebRtc = false;
+    while (heldWebRtc.length > 0) {
+      const [ch, bytes] = heldWebRtc.shift();
+      ch.ondatagram?.(bytes);
+    }
+  };
+
   const host = new Host(new MemoryStorage(), {
-    connect: async (url) => {
-      await wssReady;
-      return dialUdp(url, 'webrtc://');
-    },
-    connectWs: (url) => dialUdp(url, 'wss://', markWssReady),
+    connect: (url) => dialUdp(url, 'webrtc://', (ch, bytes) => {
+      if (gateWebRtc) {
+        heldWebRtc.push([ch, bytes]);
+        return;
+      }
+      ch.ondatagram?.(bytes);
+      if (++webrtcIdle >= 2) markWebRtcRegistered();
+    }),
+    connectWs: (url) => dialUdp(url, 'wss://', (ch, bytes) => {
+      ch.ondatagram?.(bytes);
+      if (++wssIdle >= 2) markWssRegistered();
+      if (gateWebRtc && ++wssAfterConnect >= 2) flushWebRtc();
+    }),
   });
   const peer = new MeshPeer(
     await Peer.open(host, [`wss://${relayWss.udp}`, `webrtc://${relayWebRtc.udp}`], undefined),
     host,
   );
   t.after(() => peer.close());
+  await Promise.all([webrtcRegistered, wssRegistered]);
+
+  // Give the native peer relayWebRtc as Tier-2 UDP and relayWss as Tier-3 TCP so
+  // both sides agree on tier ranking regardless of which random NodeId initiates M1.
+  const { address } = await openNative(t, relayWebRtc, relayWss);
   const lost = [];
   peer.ondisconnect = (id) => lost.push(id);
+  gateWebRtc = true;
   const id = await peer.connect(address);
+  flushWebRtc();
 
   const [before] = await peer.peers();
   assert.equal(before.connected, true);

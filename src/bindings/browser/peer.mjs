@@ -3,6 +3,7 @@
 // `make browser`, which puts this file next to ncmesh.js.
 import init, { Peer as Core } from './ncmesh.js';
 import { connectRelay, DEFAULT_PORT, parseRelayUrl } from './webrtc-relay.mjs';
+import { connectWsRelay, parseWsRelayUrl } from './ws-relay.mjs';
 
 const CONNECT_TIMEOUT_MS = 30_000;
 
@@ -81,10 +82,11 @@ export class MeshPeer {
 
   /**
    * Open this page's peer.
-   * - `relays`: one or more `webrtc://host` URLs. The default port is 47621.
-   * - `lookup`: required if a relay URL has a hostname. A page cannot query
-   *   DNS, so this takes a hostname and resolves to all its IP addresses. It
-   *   runs again every minute, so that relays can come and go.
+   * - `relays`: one or more `webrtc://host` or `wss://host[:port][/path]` URLs.
+   *   The default ports are 47621 (`webrtc://`) and 443 (`wss://`).
+   * - `lookup`: required if a `webrtc://` relay URL has a hostname. A page
+   *   cannot query DNS, so this takes a hostname and resolves to all its IP
+   *   addresses. `wss://` URLs use the browser's own DNS and TLS.
    * - `storage`: where the app keeps this peer's identity, paired peers and
    *   replay counters, as `{ load(), put(name, bytes) }`. `load` resolves to
    *   every `[name, Uint8Array]` stored so far. `put` must resolve only once
@@ -94,7 +96,18 @@ export class MeshPeer {
    */
   static async open({ relays, lookup, storage = new MemoryStorage(), name, module } = {}) {
     if (!relays?.length) throw new TypeError('expected at least one relay URL');
+    const wsRelays = new Map();
+    let wsIndex = 0;
     const addresses = relays.map((url) => {
+      if (typeof url === 'string' && /^wss:\/\//i.test(url)) {
+        const ws = parseWsRelayUrl(url);
+        wsIndex += 1;
+        // Internal key for MeshService (always relay_only in browsers, never
+        // advertised). Host intercepts this key and dials the real wss:// URL.
+        const synth = `[2001:db8:4d53::${wsIndex.toString(16)}]:${ws.port}`;
+        wsRelays.set(`webrtc://${synth}`, ws.url);
+        return synth;
+      }
       const name = /^webrtc:\/\/([a-z0-9.-]*[a-z][a-z0-9.-]*)(?::(\d{1,5}))?$/i.exec(url);
       if (name) {
         if (!lookup) throw new TypeError(`${url} needs the lookup option`);
@@ -104,7 +117,7 @@ export class MeshPeer {
       return family === 6 ? `[${ip}]:${port}` : `${ip}:${port}`;
     });
     await init(module && { module_or_path: module });
-    const host = new Host(storage, { lookup });
+    const host = new Host(storage, { lookup, wsRelays });
     try {
       return new MeshPeer(await Core.open(host, addresses, name), host);
     } catch (err) {
@@ -153,8 +166,14 @@ export class MeshPeer {
   }
 
   /** State of every known peer: `{ id, connected, relay, relayHops, rttMs, loss }`. */
-  peers() {
-    return this.#core.peers();
+  async peers() {
+    const statuses = await this.#core.peers();
+    for (const status of statuses) {
+      if (status.relay) {
+        status.relay = this.#host.displayRelay(status.relay);
+      }
+    }
+    return statuses;
   }
 
   disconnect(peer) {
@@ -204,18 +223,32 @@ class MemoryStorage {
 export class Host {
   #storage;
   #connect;
+  #connectWs;
   #lookup;
+  #wsRelays;
   #abort = new AbortController();
 
-  constructor(storage, { connect = connectRelay, lookup } = {}) {
+  constructor(
+    storage,
+    { connect = connectRelay, connectWs = connectWsRelay, lookup, wsRelays = new Map() } = {},
+  ) {
     this.#storage = storage;
     this.#connect = connect;
+    this.#connectWs = connectWs;
     this.#lookup = lookup;
+    this.#wsRelays = wsRelays;
+  }
+
+  displayRelay(url) {
+    return this.#wsRelays.get(url) ?? url;
   }
 
   async openRelay(url, onDatagram, onClose) {
     const { signal } = this.#abort;
-    const channel = await this.#connect(url, { signal });
+    const wsUrl = this.#wsRelays.get(url);
+    const channel = wsUrl
+      ? await this.#connectWs(wsUrl, { signal })
+      : await this.#connect(url, { signal });
     if (signal.aborted) {
       channel.close();
       throw signal.reason;

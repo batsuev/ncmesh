@@ -336,6 +336,29 @@ test('relay names follow the answers of the app', options, async (t) => {
 test('relay names need a lookup', async () => {
   await assert.rejects(MeshPeer.open({ relays: ['webrtc://relay.test'] }), /lookup/);
   await assert.rejects(MeshPeer.open({ relays: ['https://relay.test'] }), TypeError);
+  await assert.rejects(MeshPeer.open({ relays: ['ws://relay.test'] }), TypeError);
+});
+
+test('Host routes wss:// relays through connectWs and restores display URLs', async () => {
+  const dialed = [];
+  const wsRelays = new Map([['webrtc://[2001:db8:4d53::1]:443', 'wss://mesh.normacore.dev/ws']]);
+  const fakeChannel = () => ({ ondatagram: null, onclose: null, send: () => true, close: () => {} });
+  const host = new Host(new MemoryStorage(), {
+    connect: async (url) => { dialed.push(['webrtc', url]); return fakeChannel(); },
+    connectWs: async (url) => { dialed.push(['wss', url]); return fakeChannel(); },
+    wsRelays,
+  });
+  const wsCh = await host.openRelay('webrtc://[2001:db8:4d53::1]:443', () => {}, () => {});
+  const rtcCh = await host.openRelay('webrtc://192.0.2.1:47621', () => {}, () => {});
+  wsCh.close();
+  rtcCh.close();
+  host.close();
+  assert.deepEqual(dialed, [
+    ['wss', 'wss://mesh.normacore.dev/ws'],
+    ['webrtc', 'webrtc://192.0.2.1:47621'],
+  ]);
+  assert.equal(host.displayRelay('webrtc://[2001:db8:4d53::1]:443'), 'wss://mesh.normacore.dev/ws');
+  assert.equal(host.displayRelay('webrtc://192.0.2.1:47621'), 'webrtc://192.0.2.1:47621');
 });
 
 test('closing ends everything that waits', options, async (t) => {

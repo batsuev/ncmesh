@@ -13,6 +13,12 @@ import {
   relayAnswer,
   RelayChannel,
 } from './webrtc-relay.mjs';
+import {
+  connectWsRelay,
+  DEFAULT_PORT as WS_DEFAULT_PORT,
+  parseWsRelayUrl,
+  WsRelayChannel,
+} from './ws-relay.mjs';
 
 test('relay URLs carry an address', () => {
   const v4 = parseRelayUrl('webrtc://192.0.2.1:47621');
@@ -273,4 +279,119 @@ test('connectRelay handles timeout, mid-handshake abort, and client close in a b
     closed: true,
     sendAfterClose: false,
   });
+});
+
+test('parseWsRelayUrl validates wss:// URLs and rejects invalid forms', () => {
+  assert.deepEqual(parseWsRelayUrl('wss://mesh.normacore.dev'), {
+    url: 'wss://mesh.normacore.dev/',
+    host: 'mesh.normacore.dev',
+    port: WS_DEFAULT_PORT,
+    path: '/',
+  });
+  assert.deepEqual(parseWsRelayUrl('wss://mesh.normacore.dev:8443/ws'), {
+    url: 'wss://mesh.normacore.dev:8443/ws',
+    host: 'mesh.normacore.dev',
+    port: 8443,
+    path: '/ws',
+  });
+  assert.deepEqual(parseWsRelayUrl('WSS://[2001:db8::1]:443/relay'), {
+    url: 'wss://[2001:db8::1]/relay',
+    host: '[2001:db8::1]',
+    port: 443,
+    path: '/relay',
+  });
+  for (const bad of [
+    'ws://mesh.normacore.dev',
+    'https://mesh.normacore.dev',
+    'webrtc://192.0.2.1:47621',
+    'wss://user:pass@mesh.normacore.dev/',
+    'wss://mesh.normacore.dev:0/',
+    'wss://mesh.normacore.dev:65536/',
+    'wss://mesh.normacore.dev:443/#frag',
+    'wss://mesh.normacore.dev/\r\n',
+    'wss://',
+    '',
+  ]) {
+    assert.throws(() => parseWsRelayUrl(bad), TypeError);
+  }
+});
+
+test('WsRelayChannel and connectWsRelay enforce bounds, backpressure, timeout, and abort', async () => {
+  const sent = [];
+  let wsClosed = 0;
+  const fakeWs = {
+    readyState: 1,
+    bufferedAmount: 0,
+    binaryType: '',
+    onmessage: null,
+    onclose: null,
+    onerror: null,
+    send(d) { sent.push(d); },
+    close() { wsClosed++; },
+  };
+  const ch = new WsRelayChannel(fakeWs);
+  assert.equal(fakeWs.binaryType, 'arraybuffer');
+  const received = [];
+  let closes = 0;
+  ch.ondatagram = (d) => received.push(d);
+  ch.onclose = () => { closes++; };
+
+  assert.throws(() => ch.send(new Uint8Array(4)), RangeError);
+  assert.throws(() => ch.send(new Uint8Array(MAX_DATAGRAM + 1)), RangeError);
+  assert.equal(ch.send(new Uint8Array(5)), true);
+  assert.equal(ch.send(new Uint8Array(MAX_DATAGRAM)), true);
+  assert.equal(sent.length, 2);
+
+  fakeWs.bufferedAmount = 64 * 1024;
+  assert.equal(ch.send(new Uint8Array(5)), true);
+  fakeWs.bufferedAmount = 64 * 1024 + 1;
+  assert.equal(ch.send(new Uint8Array(5)), false);
+  fakeWs.bufferedAmount = 0;
+
+  // Non-binary or out-of-bounds inbound frames are ignored.
+  fakeWs.onmessage({ data: 'text' });
+  fakeWs.onmessage({ data: new Uint8Array(4).buffer });
+  fakeWs.onmessage({ data: new Uint8Array(MAX_DATAGRAM + 1).buffer });
+  fakeWs.onmessage({ data: new Uint8Array([1, 2, 3, 4, 5]).buffer });
+  assert.equal(received.length, 1);
+  assert.deepEqual([...received[0]], [1, 2, 3, 4, 5]);
+
+  ch.close();
+  ch.close();
+  assert.equal(ch.closed, true);
+  assert.equal(wsClosed, 1);
+  assert.equal(closes, 1);
+  assert.equal(ch.send(new Uint8Array(5)), false);
+
+  // connectWsRelay resolves on open, rejects on timeout/abort.
+  class OpeningWs {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.bufferedAmount = 0;
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  const opened = await connectWsRelay('wss://mesh.normacore.dev/ws', { WebSocket: OpeningWs });
+  opened.close();
+
+  class HangingWs {
+    constructor() { this.closed = false; }
+    close() { this.closed = true; }
+  }
+  await assert.rejects(
+    connectWsRelay('wss://mesh.normacore.dev', { timeoutMs: 25, WebSocket: HangingWs }),
+    /timed out/,
+  );
+  const ac = new AbortController();
+  ac.abort(new Error('ws-aborted'));
+  await assert.rejects(
+    connectWsRelay('wss://mesh.normacore.dev', { signal: ac.signal, WebSocket: HangingWs }),
+    /ws-aborted/,
+  );
 });

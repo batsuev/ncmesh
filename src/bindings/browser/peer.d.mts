@@ -7,11 +7,12 @@ export interface PeerStorage {
 }
 
 export interface PeerOptions {
-  /** One or more `webrtc://host` URLs. The default port is 47621. */
+  /** One or more `webrtc://host` or `wss://host[:port][/path]` URLs. */
   relays: string[];
   /**
-   * Resolves a relay's hostname to all its IP addresses. Required if a relay
-   * URL has one. Runs again every minute.
+   * Resolves a `webrtc://` relay's hostname to all its IP addresses. Required
+   * if a `webrtc://` relay URL has a hostname. `wss://` relays use the browser's
+   * own DNS and TLS.
    */
   lookup?: (hostname: string) => Promise<Iterable<string>>;
   /** Without it, the identity ends with the page. */

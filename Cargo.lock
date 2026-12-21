@@ -1486,12 +1486,17 @@ name = "mesh-relay"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "clap",
  "env_logger",
  "log",
  "ncmesh",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "str0m",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

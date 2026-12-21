@@ -62,6 +62,7 @@ const (
 	tlsCipherSpec  = 0x14
 	tlsData        = 0x17
 	tlsFinishedLen = 53
+	tcpCoverTagKey = "ncmesh-tcp-cover-v1"
 )
 
 // Limits of the cover. Keep in step with Rust's settings::Cover.
@@ -492,9 +493,20 @@ func extension(out []byte, kind uint16, body []byte) []byte {
 	return block(binary.BigEndian.AppendUint16(out, kind), 2, body)
 }
 
+// tcpCoverTag derives the 32-byte ClientHello.legacy_session_id tag
+// (HMAC-SHA256) that distinguishes native TCP cover clients from real TLS
+// clients on the same port.
+func tcpCoverTag(clientRandom []byte) []byte {
+	tag, err := hkdf.Extract(sha256.New, clientRandom, []byte(tcpCoverTagKey))
+	if err != nil {
+		panic(err)
+	}
+	return tag
+}
+
 // clientHello builds a TLS 1.3 ClientHello handshake message. quic carries
 // the source connection ID for the QUIC transport parameters.
-func clientHello(name string, session, quic []byte) []byte {
+func clientHello(name string, clientRandom, session, quic []byte) []byte {
 	var ext []byte
 	if name != "" {
 		entry := block([]byte{0}, 2, []byte(name))
@@ -534,7 +546,7 @@ func clientHello(name string, session, quic []byte) []byte {
 		fixed := 4 + 2 + 32 + 1 + len(session) + 2 + len(tlsCipherSuites) + 2 + 2
 		ext = extension(ext, 0x0015, make([]byte, max(0, 512-fixed-len(ext)-4)))
 	}
-	body := append([]byte{3, 3}, random(32)...)
+	body := append([]byte{3, 3}, clientRandom...)
 	body = block(body, 1, session)
 	body = block(body, 2, tlsCipherSuites)
 	body = append(body, 1, 0)
@@ -617,7 +629,7 @@ func cryptoFrame(message []byte) []byte {
 func quicGreeting(dcid []byte, name string) []byte {
 	scid := random(coverCID)
 	key, iv, hp := initialKeys(dcid, false)
-	return initialPacket(key, iv, hp, dcid, scid, cryptoFrame(clientHello(name, nil, scid)))
+	return initialPacket(key, iv, hp, dcid, scid, cryptoFrame(clientHello(name, random(32), nil, scid)))
 }
 
 // serverHello builds a TLS 1.3 ServerHello handshake message.
@@ -674,7 +686,8 @@ func readTLSRecord(r io.Reader, kind byte, limit int) ([]byte, error) {
 
 // tlsConnect opens a TCP connection the way a TLS 1.3 client does.
 func tlsConnect(conn io.ReadWriter, t Timers) error {
-	hello := clientHello(t.coverServerName(), random(32), nil)
+	clientRandom := random(32)
+	hello := clientHello(t.coverServerName(), clientRandom, tcpCoverTag(clientRandom), nil)
 	if _, err := conn.Write(tlsRecord(nil, tlsHandshake, 1, hello)); err != nil {
 		return err
 	}

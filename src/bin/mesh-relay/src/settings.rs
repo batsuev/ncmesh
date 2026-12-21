@@ -133,3 +133,28 @@ impl Cover {
         Duration::from_secs(5)
     }
 }
+
+/// Real TLS 1.3 + RFC 6455 WebSocket multiplexing on `--tcp-listen`.
+pub(crate) struct WebSocket;
+
+impl WebSocket {
+    /// Maximum bytes read for an HTTP/1.1 WebSocket upgrade header block.
+    pub(crate) const fn max_http_header_bytes() -> usize {
+        4096
+    }
+
+    /// RFC 6455 control frame payload limit (Ping, Pong, Close).
+    pub(crate) const fn max_control_payload() -> usize {
+        125
+    }
+
+    /// Bounded queue of outbound Pong replies per WebSocket connection.
+    pub(crate) const fn pong_queue() -> usize {
+        8
+    }
+
+    /// Maximum outbound relay frames batched before flushing one TLS write.
+    pub(crate) const fn write_batch() -> usize {
+        32
+    }
+}

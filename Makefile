@@ -50,7 +50,7 @@ browser:
 	rm -rf target/browser
 	target/tools/bin/wasm-bindgen --target web --no-typescript --out-name ncmesh --out-dir target/browser \
 		target/wasm32-unknown-unknown/wasm/mesh_wasm.wasm
-	cp LICENSE $(addprefix src/bindings/browser/,package.json README.md peer.mjs peer.d.mts webrtc-relay.mjs webrtc-relay.d.mts) target/browser/
+	cp LICENSE $(addprefix src/bindings/browser/,package.json README.md peer.mjs peer.d.mts webrtc-relay.mjs webrtc-relay.d.mts ws-relay.mjs ws-relay.d.mts) target/browser/
 
 # The C suite on the WebAssembly crypto backend, then the browser peer against
 # native peers.

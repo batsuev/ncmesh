@@ -249,6 +249,9 @@ func acceptTLS(conn io.ReadWriter) error {
 	if len(hello) != 512 || hello[0] != 1 || hello[38] != 32 {
 		return errInvalid
 	}
+	if !bytes.Equal(hello[39:71], tcpCoverTag(hello[6:38])) {
+		return errInvalid
+	}
 	out := tlsRecord(nil, tlsHandshake, 3, append([]byte{2, 0, 0, 40}, random(40)...))
 	out = tlsRecord(out, tlsCipherSpec, 3, []byte{1})
 	if _, err = conn.Write(tlsRecord(out, tlsData, 3, random(2500))); err != nil {
@@ -262,6 +265,10 @@ func acceptTLS(conn io.ReadWriter) error {
 }
 
 func TestTLSFrames(t *testing.T) {
+	wantTag := "d4c2d69eedb5590cf678b558653dbf220e19c6f66d1fbef0e58d59f6ee55052f"
+	if got := hex.EncodeToString(tcpCoverTag(bytes.Repeat([]byte{0x42}, 32))); got != wantTag {
+		t.Fatalf("tcpCoverTag mismatch: got %s want %s", got, wantTag)
+	}
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()

@@ -4,7 +4,7 @@ A page can be a full mesh peer. It pairs with native peers or other pages,
 opens streams in both directions and has the same post-quantum sessions. The
 peer is the C core and the Rust service compiled to WebAssembly. All its
 traffic goes through a [mesh-relay](../../bin/mesh-relay/README.md#webrtc-for-browsers)
-over WebRTC, because a page cannot use UDP directly.
+over WebRTC (`webrtc://`) or WebSocket (`wss://`, multiplexed with native cover TCP on port 443).
 
 ## Build
 
@@ -31,7 +31,10 @@ themselves, as Vite does. Otherwise pass its URL or bytes as `module`.
 ```js
 import { MeshPeer } from '@normacore/mesh-browser'; // or './peer.mjs'
 
-const peer = await MeshPeer.open({ relays: ['webrtc://203.0.113.10'], storage });
+const peer = await MeshPeer.open({
+  relays: ['webrtc://203.0.113.10', 'wss://mesh.normacore.dev'],
+  storage,
+});
 const id = await peer.connect('ncmesh://…'); // the other side's private address
 
 const stream = await peer.openStream(id, 2);
@@ -66,6 +69,12 @@ await MeshPeer.open({
 Your server is the best place to resolve it. The peer asks again every minute,
 connects to new addresses and leaves the ones that are gone. A failed or empty
 answer keeps the last good one. At most eight addresses per name are used.
+
+`wss://` relays (`wss://mesh.normacore.dev` or `wss://mesh.normacore.dev:443/path`)
+use the browser's own DNS and TLS directly, so they do not need a `lookup` function
+and work behind firewalls that block UDP/WebRTC. On the relay side, pass
+`--tls-cert` and `--tls-key` (and optionally `--ws-path`) to `mesh-relay --tcp-listen 0.0.0.0:443`:
+native TCP peers keep their cover handshake on port 443 while browsers upgrade to `wss://`.
 
 ## Storage belongs to the app
 

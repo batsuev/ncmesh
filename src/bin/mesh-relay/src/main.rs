@@ -2,9 +2,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Parser;
-use mesh_relay::{RelayConfig, RelayServer};
+use mesh_relay::{RelayConfig, RelayServer, TlsConfig};
 use ncmesh::{NodeId, RelayRateLimits};
 
 /// Standalone Mesh UDP/TCP relay, reflexive endpoint discovery,
@@ -23,6 +23,18 @@ struct Cli {
     /// UDP address(es) accepting WebRTC data channels from browsers (repeatable). Without a value: 0.0.0.0:47621.
     #[arg(short = 'w', long = "webrtc-listen", num_args = 0..=1, default_missing_value = "0.0.0.0:47621")]
     webrtc_listen: Vec<SocketAddr>,
+
+    /// PEM certificate chain enabling real TLS 1.3 + WebSocket (`wss://`) on `--tcp-listen`.
+    #[arg(long = "tls-cert")]
+    tls_cert: Option<PathBuf>,
+
+    /// PEM private key matching `--tls-cert`.
+    #[arg(long = "tls-key")]
+    tls_key: Option<PathBuf>,
+
+    /// HTTP request path accepted for WebSocket upgrade on `--tcp-listen` (requires `--tls-cert`/`--tls-key`).
+    #[arg(long = "ws-path", default_value = "/")]
+    ws_path: String,
 
     /// Optional directory storing this relay's persistent ML-DSA-65 federation identity.
     #[arg(long)]
@@ -126,6 +138,12 @@ async fn main() -> Result<()> {
         }
     }
 
+    let tls = match (&cli.tls_cert, &cli.tls_key) {
+        (Some(cert), Some(key)) => Some(TlsConfig::from_files(cert, key, cli.ws_path)?),
+        (None, None) => None,
+        _ => bail!("--tls-cert and --tls-key must be provided together"),
+    };
+
     let config = RelayConfig {
         listen_addrs: cli.listen,
         tcp_listen_addrs: cli.tcp_listen,
@@ -149,6 +167,7 @@ async fn main() -> Result<()> {
         peer_hosts,
         allowed_relay_ids,
         enable_gossip: !cli.no_relay_gossip,
+        tls,
     };
 
     let server = RelayServer::bind(config).await?;

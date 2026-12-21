@@ -1,6 +1,7 @@
 pub mod federation;
 mod settings;
 mod webrtc;
+mod ws;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -32,6 +33,8 @@ use crate::federation::{
 };
 use crate::webrtc::BoundWebRtcListener;
 pub use crate::webrtc::WEBRTC_CERT_SHA256;
+pub use crate::ws::TlsConfig;
+use crate::ws::WsServer;
 
 const MAX_TCP_RELAY_CONNECTIONS: usize = 1024;
 const TCP_CLIENT_TX_QUEUE: usize = 128;
@@ -72,6 +75,8 @@ pub struct RelayConfig {
     pub allowed_relay_ids: Vec<NodeId>,
     /// Enable automatic transitive relay discovery and peering via gossip.
     pub enable_gossip: bool,
+    /// Optional real TLS 1.3 + WebSocket (`wss://`) configuration multiplexed on `--tcp-listen`.
+    pub tls: Option<TlsConfig>,
 }
 
 impl Default for RelayConfig {
@@ -95,6 +100,7 @@ impl Default for RelayConfig {
             peer_tcp_relays: Vec::new(),
             allowed_relay_ids: Vec::new(),
             enable_gossip: true,
+            tls: None,
         }
     }
 }
@@ -118,6 +124,12 @@ impl RelayConfig {
         }
         if self.work_interval_ms == 0 {
             bail!("--work-interval-ms must be >= 1");
+        }
+        if let Some(tls) = &self.tls {
+            if self.tcp_listen_addrs.is_empty() {
+                bail!("--tls-cert/--tls-key requires at least one --tcp-listen address");
+            }
+            tls.validate()?;
         }
         Ok(())
     }
@@ -384,6 +396,7 @@ pub struct RelayServer {
     sockets: Vec<BoundUdpSocket>,
     tcp_listeners: Vec<BoundTcpListener>,
     tcp_clients: HashMap<(usize, SocketAddr), TcpClientHandle>,
+    ws_server: Option<Arc<WsServer>>,
     webrtc_listeners: Vec<BoundWebRtcListener>,
     /// Connection ID of each open data channel.
     webrtc_clients: HashMap<(usize, SocketAddr), u64>,
@@ -499,6 +512,7 @@ async fn write_tcp_packets(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tcp_client_worker(
     tcp_idx: usize,
     mut stream: TcpStream,
@@ -507,6 +521,8 @@ async fn tcp_client_worker(
     ip_permit: TcpIpPermit,
     permit: tokio::sync::OwnedSemaphorePermit,
     ev_tx: mpsc::Sender<InboundEvent>,
+    ws_server: Option<Arc<WsServer>>,
+    stats: Arc<AtomicRelayStats>,
 ) {
     use tokio::io::BufReader;
 
@@ -514,17 +530,40 @@ async fn tcp_client_worker(
     let _permit = permit;
     let peer_canon = canonicalize_socket_addr(peer_addr);
     let _ = stream.set_nodelay(true);
-    // A client opens like a TLS client, inside a timeout. Anything else is
-    // dropped.
-    let accepted = tokio::time::timeout(
-        settings::Cover::handshake_timeout(),
-        cover::tls_accept(&mut stream),
-    )
-    .await;
-    if !matches!(accepted, Ok(Ok(()))) {
-        return;
+
+    enum AcceptedTcp {
+        Cover(TcpStream),
+        WebSocket(ws::WsReader, ws::WsWriter),
     }
-    let (raw_reader, raw_writer) = stream.into_split();
+
+    // A client opens like a TLS client, inside a timeout. When real TLS +
+    // WebSocket is enabled on this listener, ClientHellos carrying the native
+    // cover tag enter the cover frame loop and all others fall through to real
+    // TLS 1.3 + HTTP/WebSocket.
+    let accepted = tokio::time::timeout(settings::Cover::handshake_timeout(), async {
+        match ws_server {
+            None => {
+                cover::tls_accept(&mut stream).await?;
+                Ok::<_, io::Error>(Some(AcceptedTcp::Cover(stream)))
+            }
+            Some(ws) => {
+                let peek = cover::tls_peek_hello(&mut stream).await?;
+                if peek.is_cover() {
+                    cover::tls_accept_hello(&mut stream, peek).await?;
+                    Ok(Some(AcceptedTcp::Cover(stream)))
+                } else {
+                    match ws::accept_websocket(stream, peek.into_raw(), &ws).await? {
+                        Some((reader, writer)) => Ok(Some(AcceptedTcp::WebSocket(reader, writer))),
+                        None => Ok(None),
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    let Ok(Ok(Some(accepted))) = accepted else {
+        return;
+    };
 
     let (out_tx, mut out_rx) = mpsc::channel::<Box<[u8]>>(TCP_CLIENT_TX_QUEUE);
 
@@ -541,32 +580,72 @@ async fn tcp_client_worker(
         return;
     }
 
-    let read_packets = async {
-        let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
-        let mut buf = [0u8; UDP_CAP];
-        while let Ok(Ok(Some(len))) = tokio::time::timeout(
-            RELAY_TCP_IDLE_TIMEOUT,
-            cover::read_tls_frame(&mut reader, &mut buf),
-        )
-        .await
-        {
-            if ev_tx
-                .send(InboundEvent::TcpPacket {
-                    tcp_idx,
-                    peer_addr: peer_canon,
-                    len,
-                    buf,
-                })
+    match accepted {
+        AcceptedTcp::Cover(stream) => {
+            let (raw_reader, raw_writer) = stream.into_split();
+            let read_packets = async {
+                let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
+                let mut buf = [0u8; UDP_CAP];
+                while let Ok(Ok(Some(len))) = tokio::time::timeout(
+                    RELAY_TCP_IDLE_TIMEOUT,
+                    cover::read_tls_frame(&mut reader, &mut buf),
+                )
                 .await
-                .is_err()
-            {
-                break;
+                {
+                    if ev_tx
+                        .send(InboundEvent::TcpPacket {
+                            tcp_idx,
+                            peer_addr: peer_canon,
+                            len,
+                            buf,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = read_packets => {},
+                _ = write_tcp_packets(raw_writer, &mut out_rx) => {},
             }
         }
-    };
-    tokio::select! {
-        _ = read_packets => {},
-        _ = write_tcp_packets(raw_writer, &mut out_rx) => {},
+        AcceptedTcp::WebSocket(mut reader, writer) => {
+            let (pong_tx, mut pong_rx) =
+                mpsc::channel::<Vec<u8>>(settings::WebSocket::pong_queue());
+            let read_packets = async {
+                let mut buf = [0u8; UDP_CAP];
+                while let Ok(Ok(Some(len))) = tokio::time::timeout(
+                    RELAY_TCP_IDLE_TIMEOUT,
+                    ws::read_ws_frame(&mut reader, &mut buf, &pong_tx),
+                )
+                .await
+                {
+                    // WebSocket only carries client traffic, never inter-relay federation.
+                    if is_federation_packet(&buf[..len]) {
+                        stats.rejected.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if ev_tx
+                        .send(InboundEvent::TcpPacket {
+                            tcp_idx,
+                            peer_addr: peer_canon,
+                            len,
+                            buf,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = read_packets => {},
+                _ = ws::write_ws_packets(writer, &mut out_rx, &mut pong_rx, TCP_WRITE_TIMEOUT) => {},
+            }
+        }
     }
     let _ = ev_tx
         .send(InboundEvent::TcpDisconnected {
@@ -704,6 +783,12 @@ impl RelayServer {
             });
         }
 
+        let ws_server = config
+            .tls
+            .as_ref()
+            .map(|tls| WsServer::new(tls).map(Arc::new))
+            .transpose()?;
+
         let mut tcp_listeners = Vec::with_capacity(config.tcp_listen_addrs.len());
         for addr in &config.tcp_listen_addrs {
             let listener = TcpListener::bind(addr)
@@ -763,6 +848,7 @@ impl RelayServer {
             sockets,
             tcp_listeners,
             tcp_clients: HashMap::new(),
+            ws_server,
             webrtc_listeners,
             webrtc_clients: HashMap::new(),
             outbound_tcp_trunks: HashMap::new(),
@@ -1730,6 +1816,7 @@ impl RelayServer {
                     let ip_lim = Arc::clone(&tcp_ip_limiter);
                     let id_gen = Arc::clone(&next_conn_id);
                     let stats_ref = Arc::clone(&self.stats);
+                    let ws_ref = self.ws_server.clone();
                     acceptors.spawn(async move {
                         let mut workers = tokio::task::JoinSet::new();
                         let mut delay = Duration::ZERO;
@@ -1761,6 +1848,8 @@ impl RelayServer {
                                                 ip_permit,
                                                 permit,
                                                 sender.clone(),
+                                                ws_ref.clone(),
+                                                Arc::clone(&stats_ref),
                                             ));
                                         }
                                         Err(_) => {
@@ -2011,6 +2100,8 @@ mod tests {
             lim.try_acquire(addr).unwrap(),
             sem.clone().try_acquire_owned().unwrap(),
             tx,
+            None,
+            Arc::new(AtomicRelayStats::default()),
         ));
         cover::tls_connect(&mut client, "").await.unwrap();
         let Some(InboundEvent::TcpConnected { tx: out, .. }) = rx.recv().await else {

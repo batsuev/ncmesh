@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -102,3 +103,31 @@ class Streams(unittest.IsolatedAsyncioTestCase):
             await self.client.open_stream(self.host.address, 1, direct_addrs=[self.host.local_addr])
         with self.assertRaises(TimeoutError):
             await self.client.open_stream(self.contact, 1, timeout=0.1)
+
+    async def test_cancellation_and_clean_process_exit(self):
+        left, right = await self.pair(105)
+        pending = asyncio.create_task(right.read(1))
+        await asyncio.sleep(0)
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        await left.write_all(b"ok")
+        self.assertEqual(await asyncio.wait_for(right.readexactly(2), 2), b"ok")
+
+        script = (
+            "import asyncio, tempfile\n"
+            "from ncmesh import MeshClient\n"
+            "async def main():\n"
+            "    with tempfile.TemporaryDirectory() as d:\n"
+            "        async with await MeshClient.start(d, listen='127.0.0.1:0') as c:\n"
+            "            await c.private_address()\n"
+            "asyncio.run(main())\n"
+        )
+        for _ in range(5):
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", script,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), 15)
+            self.assertEqual(proc.returncode, 0, stderr.decode(errors="replace"))

@@ -438,9 +438,15 @@ impl Cover {
         }
     }
 
-    /// The largest ClientHello or ServerHello record read.
+    /// The largest ClientHello or ServerHello record read for the cover handshake.
     pub(crate) const fn tls_hello_max() -> usize {
         2048
+    }
+
+    /// Maximum TLSPlaintext fragment size (RFC 8446) accepted when peeking a
+    /// ClientHello before routing real TLS connections (e.g., PQ browser handshakes).
+    pub(crate) const fn tls_record_max() -> usize {
+        16_384
     }
 
     /// Bounds for the record that stands for a server's encrypted flight.

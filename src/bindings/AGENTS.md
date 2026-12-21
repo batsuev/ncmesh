@@ -28,8 +28,10 @@
   `rx.blocking_recv()` (no TSFN bridge).
 - `mesh-napi/src/lib.rs`: `extern "C"` entrypoints lack `catch_unwind`; no
   `napi_add_env_cleanup_hook` is registered for Worker/Electron reloads.
-- `python/src/lib.rs` / `python/ncmesh/__init__.py`: `future_into_py` tasks are not
-  cancelled on `CancelledError`; `MeshStream.close()` only clears `self._stream = None`.
+- `python/src/lib.rs` / `python/ncmesh/__init__.py`: `MeshStream.close()` only clears
+  `self._stream = None`. `_native` registers an `atexit` hook (`_shutdown_runtime`) that
+  detaches the GIL and drains the Tokio runtime before `Py_FinalizeEx()` so background
+  worker threads cannot race interpreter teardown.
 
 ## Local Verification
 

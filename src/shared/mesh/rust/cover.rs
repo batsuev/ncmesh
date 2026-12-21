@@ -67,6 +67,7 @@ const TLS_HANDSHAKE: u8 = 0x16;
 const TLS_CIPHER_CHANGE: u8 = 0x14;
 const TLS_DATA: u8 = 0x17;
 const TLS_CLIENT_FINISHED_LEN: usize = 53;
+const TCP_COVER_TAG_KEY: &[u8] = b"ncmesh-tcp-cover-v1";
 
 /// The server name a client puts in its ClientHello.
 pub const fn server_name() -> &'static str {
@@ -721,7 +722,12 @@ fn random<const N: usize>() -> Option<[u8; N]> {
 
 /// A TLS 1.3 ClientHello handshake message. `quic` carries the source
 /// connection ID for the QUIC transport parameters.
-fn client_hello(name: &str, session: &[u8], quic: Option<&[u8]>) -> Option<Vec<u8>> {
+fn client_hello(
+    name: &str,
+    client_random: &[u8; 32],
+    session: &[u8],
+    quic: Option<&[u8]>,
+) -> Option<Vec<u8>> {
     let mut ext = Vec::with_capacity(512);
     if !name.is_empty() {
         let mut entry = vec![0];
@@ -778,7 +784,7 @@ fn client_hello(name: &str, session: &[u8], quic: Option<&[u8]>) -> Option<Vec<u
     }
 
     let mut body = vec![3, 3];
-    body.extend_from_slice(&random::<32>()?);
+    body.extend_from_slice(client_random);
     block(&mut body, 1, session);
     block(&mut body, 2, CIPHER_SUITES);
     body.extend_from_slice(&[1, 0]);
@@ -948,10 +954,58 @@ fn crypto_frame(message: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// Derives the 32-byte `ClientHello.legacy_session_id` tag (`HMAC-SHA256`) that
+/// distinguishes native cover TCP clients from real TLS clients on the same port.
+fn tcp_cover_tag(client_random: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    let mut len = 0usize;
+    let ok = unsafe {
+        lc::HKDF_extract(
+            out.as_mut_ptr(),
+            &mut len,
+            lc::EVP_sha256(),
+            client_random.as_ptr(),
+            client_random.len(),
+            TCP_COVER_TAG_KEY.as_ptr(),
+            TCP_COVER_TAG_KEY.len(),
+        ) == 1
+    };
+    (ok && len == out.len()).then_some(out)
+}
+
+fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
+    if a.len() != 32 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_cover_client_hello(record: &[u8]) -> bool {
+    if record.len() < 5 + 43 || record[..3] != [TLS_HANDSHAKE, 3, 1] {
+        return false;
+    }
+    let body = &record[5..];
+    if body.len() > Limits::tls_hello_max() || body[0] != 1 || body[38] != 32 || body.len() < 71 {
+        return false;
+    }
+    let Ok(client_random) = <&[u8; 32]>::try_from(&body[6..38]) else {
+        return false;
+    };
+    let Some(expected) = tcp_cover_tag(client_random) else {
+        return false;
+    };
+    ct_eq_32(&body[39..71], &expected)
+}
+
 /// The Initial packet that opens a flow, as a QUIC client sends it.
 pub fn greeting(dcid: &[u8; CID_LEN], name: &str) -> Option<Box<[u8; GREETING_LEN]>> {
     let scid = random::<CID_LEN>()?;
-    let hello = client_hello(name, &[], Some(&scid))?;
+    let client_random = random::<32>()?;
+    let hello = client_hello(name, &client_random, &[], Some(&scid))?;
     initial_packet(
         &initial_keys(dcid, false)?,
         dcid,
@@ -1008,8 +1062,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let failed = || io::Error::other("random bytes unavailable");
-    let session = random::<32>().ok_or_else(failed)?;
-    let hello = client_hello(name, &session, None).ok_or_else(failed)?;
+    let client_random = random::<32>().ok_or_else(failed)?;
+    let session = tcp_cover_tag(&client_random).ok_or_else(failed)?;
+    let hello = client_hello(name, &client_random, &session, None).ok_or_else(failed)?;
     let mut out = Vec::with_capacity(hello.len() + 5);
     record(&mut out, TLS_HANDSHAKE, 1, &hello);
     stream.write_all(&out).await?;
@@ -1037,25 +1092,55 @@ where
     tls_connect_counted(stream, name).await.map(|_| ())
 }
 
-/// Answers a TLS 1.3 client on an accepted connection. Anything that does
-/// not open with a ClientHello is an error.
-pub async fn tls_accept<S>(stream: &mut S) -> io::Result<()>
+/// A buffered first TLS `ClientHello` record read before deciding whether a
+/// TCP connection speaks the native cover or real TLS (e.g. WebSocket).
+pub struct ClientHelloPeek {
+    raw: Vec<u8>,
+    is_cover: bool,
+}
+
+impl ClientHelloPeek {
+    /// Returns true if the `ClientHello` carries the native TCP cover tag.
+    pub fn is_cover(&self) -> bool {
+        self.is_cover
+    }
+
+    /// Consumes the peek and returns the exact raw TLS record bytes to replay
+    /// into a real TLS acceptor.
+    pub fn into_raw(self) -> Vec<u8> {
+        self.raw
+    }
+}
+
+/// Reads the initial TLS `ClientHello` record from `stream` and classifies
+/// whether it carries the native TCP cover tag.
+pub async fn tls_peek_hello<S>(stream: &mut S) -> io::Result<ClientHelloPeek>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut header = [0u8; 5];
+    stream.read_exact(&mut header).await?;
+    if header[0] != TLS_HANDSHAKE || header[1] != 3 || !matches!(header[2], 1 | 3) {
+        return Err(invalid("not a ClientHello"));
+    }
+    let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    if !(43..=Limits::tls_record_max()).contains(&len) {
+        return Err(invalid("unexpected ClientHello length"));
+    }
+    let mut raw = vec![0u8; 5 + len];
+    raw[..5].copy_from_slice(&header);
+    stream.read_exact(&mut raw[5..]).await?;
+    let is_cover = is_cover_client_hello(&raw);
+    Ok(ClientHelloPeek { raw, is_cover })
+}
+
+async fn finish_tls_accept<S>(stream: &mut S, hello: &[u8]) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut start = [0u8; 3];
-    stream.read_exact(&mut start).await?;
-    if start != [TLS_HANDSHAKE, 3, 1] {
-        return Err(invalid("not a ClientHello"));
-    }
-    let mut len = [0u8; 2];
-    stream.read_exact(&mut len).await?;
-    let len = usize::from(u16::from_be_bytes(len));
-    if !(43..=Limits::tls_hello_max()).contains(&len) {
+    if !(43..=Limits::tls_hello_max()).contains(&hello.len()) {
         return Err(invalid("unexpected ClientHello length"));
     }
-    let mut hello = vec![0; len];
-    stream.read_exact(&mut hello).await?;
     // Handshake header, version and random come before the session ID.
     let session_len = usize::from(hello[38]);
     let session = hello
@@ -1080,6 +1165,39 @@ where
     read_record(stream, TLS_CIPHER_CHANGE, 1).await?;
     read_record(stream, TLS_DATA, Limits::tls_flight_max()).await?;
     Ok(())
+}
+
+/// Completes the native cover handshake after [`tls_peek_hello`] matched.
+pub async fn tls_accept_hello<S>(stream: &mut S, peek: ClientHelloPeek) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !peek.is_cover {
+        return Err(invalid("ClientHello missing cover tag"));
+    }
+    finish_tls_accept(stream, &peek.raw[5..]).await
+}
+
+/// Answers a TLS 1.3 client on an accepted connection. Anything that does
+/// not open with a ClientHello is an error.
+pub async fn tls_accept<S>(stream: &mut S) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut start = [0u8; 3];
+    stream.read_exact(&mut start).await?;
+    if start != [TLS_HANDSHAKE, 3, 1] {
+        return Err(invalid("not a ClientHello"));
+    }
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len).await?;
+    let len = usize::from(u16::from_be_bytes(len));
+    if !(43..=Limits::tls_hello_max()).contains(&len) {
+        return Err(invalid("unexpected ClientHello length"));
+    }
+    let mut hello = vec![0; len];
+    stream.read_exact(&mut hello).await?;
+    finish_tls_accept(stream, &hello).await
 }
 
 /// Writes one relay frame (`5..=1200` B) as an application-data record that
@@ -1845,5 +1963,44 @@ mod tests {
         big.resize(4096, 0);
         client.write_all(&big).await.unwrap();
         assert!(tls_accept(&mut server).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tls_peek_distinguishes_cover_tag_from_browser_hellos() {
+        assert_eq!(
+            tcp_cover_tag(&[0x42; 32]).unwrap().to_vec(),
+            hex("d4c2d69eedb5590cf678b558653dbf220e19c6f66d1fbef0e58d59f6ee55052f")
+        );
+
+        // Native cover ClientHello matches the tag and completes via tls_accept_hello.
+        let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+        let accept = tokio::spawn(async move {
+            let peek = tls_peek_hello(&mut server).await.unwrap();
+            assert!(peek.is_cover());
+            tls_accept_hello(&mut server, peek).await.unwrap();
+            server
+        });
+        tls_connect(&mut client, "relay.example").await.unwrap();
+        let mut server = accept.await.unwrap();
+        write_tls_frame(&mut client, b"hello").await.unwrap();
+        let mut buf = [0u8; UDP_CAP];
+        let n = read_tls_frame(&mut server, &mut buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello");
+
+        // An untagged (real browser) ClientHello — including a large PQ one —
+        // is classified as non-cover and its exact raw bytes are preserved.
+        let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+        let mut pq_hello = vec![0u8; 4096];
+        pq_hello[0] = 1;
+        pq_hello[38] = 32;
+        let mut raw_sent = Vec::new();
+        record(&mut raw_sent, TLS_HANDSHAKE, 1, &pq_hello);
+        client.write_all(&raw_sent).await.unwrap();
+        let peek = tls_peek_hello(&mut server).await.unwrap();
+        assert!(!peek.is_cover());
+        assert_eq!(peek.into_raw(), raw_sent);
     }
 }

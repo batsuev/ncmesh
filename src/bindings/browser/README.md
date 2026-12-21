@@ -4,7 +4,7 @@ A page can be a full mesh peer. It pairs with native peers or other pages,
 opens streams in both directions and has the same post-quantum sessions. The
 peer is the C core and the Rust service compiled to WebAssembly. All its
 traffic goes through a [mesh-relay](../../bin/mesh-relay/README.md#webrtc-for-browsers)
-over WebRTC, because a page cannot use UDP directly.
+over WebRTC (`webrtc://`) or WebSocket (`wss://`, multiplexed with native cover TCP on port 443).
 
 ## Build
 
@@ -18,8 +18,8 @@ the files in `target/browser` together, or install them as an npm package. The
 WebAssembly file is about 270 KB compressed.
 
 ```sh
-npm pack ./target/browser   # normacore-mesh-browser-0.2.1.tgz
-npm install ./normacore-mesh-browser-0.2.1.tgz
+npm pack ./target/browser   # normacore-mesh-browser-0.2.2.tgz
+npm install ./normacore-mesh-browser-0.2.2.tgz
 ```
 
 The package is not on the npm registry. It has types and no dependencies.
@@ -31,7 +31,10 @@ themselves, as Vite does. Otherwise pass its URL or bytes as `module`.
 ```js
 import { MeshPeer } from '@normacore/mesh-browser'; // or './peer.mjs'
 
-const peer = await MeshPeer.open({ relays: ['webrtc://203.0.113.10'], storage });
+const peer = await MeshPeer.open({
+  relays: ['webrtc://203.0.113.10', 'wss://mesh.normacore.dev'],
+  storage,
+});
 const id = await peer.connect('ncmesh://…'); // the other side's private address
 
 const stream = await peer.openStream(id, 2);
@@ -66,6 +69,18 @@ await MeshPeer.open({
 Your server is the best place to resolve it. The peer asks again every minute,
 connects to new addresses and leaves the ones that are gone. A failed or empty
 answer keeps the last good one. At most eight addresses per name are used.
+
+`wss://` relays (`wss://mesh.normacore.dev` or `wss://mesh.normacore.dev:443/path`)
+use the browser's own DNS and TLS directly, so they do not need a `lookup` function
+and work behind firewalls that block UDP/WebRTC. When both `webrtc://` and `wss://`
+relays are configured, the peer automatically chooses between them using the same rules
+as native peers: WebRTC is preferred on first dial (with a 1-second grace window when
+WebRTC is reachable, or immediate `wss://` dial when UDP/WebRTC is blocked), paired
+RTT/loss sampling migrates to the healthier transport, silent relays fail over within
+the session, and stalled `wss://` connections are demoted to standby. On the relay side,
+pass `--tls-cert` and `--tls-key` to
+`mesh-relay --tcp-listen 0.0.0.0:443`: native TCP peers keep their cover handshake on
+port 443 while browsers upgrade to `wss://`.
 
 ## Storage belongs to the app
 

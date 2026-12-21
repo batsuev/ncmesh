@@ -1424,7 +1424,7 @@ checksum = "f52b00d39961fc5b2736ea853c9cc86238e165017a493d1d5c8eac6bdc4cc273"
 
 [[package]]
 name = "mesh-bench"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "aws-lc-sys",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-napi"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ncmesh",
  "serde",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-netlab"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-node"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1483,20 +1483,25 @@ dependencies = [
 
 [[package]]
 name = "mesh-relay"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "clap",
  "env_logger",
  "log",
  "ncmesh",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "str0m",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
 name = "mesh-test"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1510,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-wasm"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "js-sys",
  "ncmesh",
@@ -1538,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aws-lc-sys",
  "cc",
@@ -1555,11 +1560,10 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-python"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ncmesh",
  "pyo3",
- "pyo3-async-runtimes",
  "tokio",
 ]
 
@@ -2039,20 +2043,6 @@ dependencies = [
  "pyo3-build-config",
  "pyo3-ffi",
  "pyo3-macros",
-]
-
-[[package]]
-name = "pyo3-async-runtimes"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b877331c7817ccb6379e9d19a06993160141f1d0a386e55276128717df85e3fc"
-dependencies = [
- "futures-channel",
- "futures-util",
- "once_cell",
- "pin-project-lite",
- "pyo3",
- "tokio",
 ]
 
 [[package]]

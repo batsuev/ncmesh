@@ -30,7 +30,10 @@
   Send every datagram `Outgoing::datagrams` yields: a packet may leave in two parts.
   Drop a plain datagram before it touches the flow table. Close a TCP client that does
   not open with a ClientHello. A client counts as connected after its handshake, inside
-  a timeout.
+  a timeout. When `--tls-cert`/`--tls-key` are configured on `--tcp-listen`, peek the
+  `ClientHello`: connections carrying the native cover HMAC tag enter `cover::tls_accept_hello`,
+  and all other TLS clients fall through to real TLS 1.3 + HTTP/WebSocket (`src/ws.rs`,
+  answering non-WS HTTPS requests with `404` and rejecting federation packets on WS).
 - Run DTLS and SCTP only in the `src/webrtc.rs` worker. WebRTC clients choose the ICE
   password, so STUN proves nothing about the source. Keep the admission rate and the
   send allowance until SCTP opens, pin one address before SCTP sends its cookie, and never

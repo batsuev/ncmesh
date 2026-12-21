@@ -1,11 +1,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+#[cfg(not(target_family = "wasm"))]
+use std::net::SocketAddrV6;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(not(target_family = "wasm"))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::dns::{Dns, Endpoints, Hosts};
@@ -285,8 +285,9 @@ impl MeshServiceConfig {
         Ok(())
     }
 
-    /// A browser peer. It reaches others only through relays. Put the WebRTC
-    /// addresses of those relays in `tcp_relays` and names in `relay_hosts.tcp`.
+    /// A browser peer. It reaches others only through relays. Put WebRTC
+    /// addresses in `relays` / `relay_hosts.udp` (Tier 2) and WebSocket (`wss://`)
+    /// addresses in `tcp_relays` / `relay_hosts.tcp` (Tier 3).
     #[cfg(target_family = "wasm")]
     pub fn browser(host: crate::browser::Host) -> Self {
         Self {
@@ -1201,6 +1202,8 @@ struct QuerySchedule {
 
 struct InboundTcpRelayFrame {
     relay_addr: SocketAddr,
+    #[cfg(target_family = "wasm")]
+    is_tcp: bool,
     // TCP framing requires at least five bytes. Zero signals a replacement
     // connection and triggers a new registration for just this relay.
     len: usize,
@@ -1367,7 +1370,6 @@ struct TcpRelayConnector {
     task: rt::JoinHandle<()>,
     is_global: bool,
     /// Whether the last dial of the relay failed.
-    #[cfg(not(target_family = "wasm"))]
     failing: Arc<AtomicBool>,
     /// Current circuit and hand-over token for this TCP relay.
     #[cfg(not(target_family = "wasm"))]
@@ -1417,13 +1419,13 @@ impl TcpRelayConnector {
     fn open(
         config: &MeshServiceConfig,
         relay: SocketAddr,
+        #[cfg(target_family = "wasm")] is_tcp: bool,
         inbound: mpsc::Sender<InboundTcpRelayFrame>,
         local_id: NodeId,
         is_global: bool,
     ) -> Self {
         let (tx, outbound) = mpsc::channel(TcpRelay::queue_capacity());
         let keepalive = config.discovery_keepalive_interval;
-        #[cfg(not(target_family = "wasm"))]
         let failing = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_family = "wasm"))]
         let slot = Arc::new(std::sync::Mutex::new(None));
@@ -1443,17 +1445,19 @@ impl TcpRelayConnector {
         let task = browser::spawn_relay_connector(
             config.host.clone(),
             relay,
+            is_tcp,
             outbound,
             inbound,
             keepalive,
             local_id,
+            Arc::clone(&failing),
+            Arc::clone(&stalls),
         );
         Self {
             generation: 0,
             tx,
             task,
             is_global,
-            #[cfg(not(target_family = "wasm"))]
             failing,
             #[cfg(not(target_family = "wasm"))]
             slot,
@@ -2102,6 +2106,8 @@ pub struct MeshService {
     last_lan_scan_ms: u64,
     tcp_in_tx: mpsc::Sender<InboundTcpRelayFrame>,
     tcp_connectors: HashMap<SocketAddr, TcpRelayConnector>,
+    #[cfg(target_family = "wasm")]
+    webrtc_connectors: HashMap<SocketAddr, TcpRelayConnector>,
     #[cfg(not(target_family = "wasm"))]
     udp_hold: hold::UdpHold,
     #[cfg(not(target_family = "wasm"))]
@@ -2239,6 +2245,24 @@ impl MeshService {
                 v.insert(TcpRelayConnector::open(
                     &config,
                     tcp_canon,
+                    #[cfg(target_family = "wasm")]
+                    true,
+                    tcp_in_tx.clone(),
+                    local_id,
+                    true,
+                ));
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        let mut webrtc_connectors = HashMap::new();
+        #[cfg(target_family = "wasm")]
+        for &webrtc_raw in &known_relays {
+            let canon = canonicalize_socket_addr(webrtc_raw);
+            if let std::collections::hash_map::Entry::Vacant(v) = webrtc_connectors.entry(canon) {
+                v.insert(TcpRelayConnector::open(
+                    &config,
+                    canon,
+                    false,
                     tcp_in_tx.clone(),
                     local_id,
                     true,
@@ -2454,6 +2478,8 @@ impl MeshService {
             last_lan_scan_ms: now_init,
             tcp_in_tx,
             tcp_connectors,
+            #[cfg(target_family = "wasm")]
+            webrtc_connectors,
             #[cfg(not(target_family = "wasm"))]
             udp_hold: hold::UdpHold::default(),
             #[cfg(not(target_family = "wasm"))]
@@ -2522,6 +2548,28 @@ impl MeshService {
                 v.insert(TcpRelayConnector::open(
                     &self.config,
                     canon,
+                    #[cfg(target_family = "wasm")]
+                    true,
+                    self.tcp_in_tx.clone(),
+                    self.hub.local_node_id(),
+                    true,
+                ));
+            }
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn ensure_configured_webrtc(&mut self, addr: SocketAddr) {
+        let canon = canonicalize_socket_addr(addr);
+        match self.webrtc_connectors.entry(canon) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().is_global = true;
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(TcpRelayConnector::open(
+                    &self.config,
+                    canon,
+                    false,
                     self.tcp_in_tx.clone(),
                     self.hub.local_node_id(),
                     true,
@@ -2531,7 +2579,10 @@ impl MeshService {
     }
 
     fn apply_dns(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
         let family = Some(self.local_addr);
+        #[cfg(target_family = "wasm")]
+        let family = None;
         let global = self.dns.endpoints(&self.config.relay_hosts, family);
         self.known_relays.clone_from(&self.config.relays);
         self.known_tcp_relays.clone_from(&self.config.tcp_relays);
@@ -2543,6 +2594,20 @@ impl MeshService {
         }
         for (hosts, ips) in self.peer_hosts.values_mut() {
             *ips = self.dns.endpoints(hosts, family);
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let webrtc: std::collections::HashSet<_> = self
+                .known_relays
+                .iter()
+                .copied()
+                .map(canonicalize_socket_addr)
+                .collect();
+            self.webrtc_connectors
+                .retain(|addr, _| webrtc.contains(addr));
+            for addr in webrtc {
+                self.ensure_configured_webrtc(addr);
+            }
         }
         let tcp: std::collections::HashSet<_> = self
             .known_tcp_relays
@@ -2646,6 +2711,8 @@ impl MeshService {
         let connector = TcpRelayConnector::open(
             &self.config,
             canon,
+            #[cfg(target_family = "wasm")]
+            true,
             self.tcp_in_tx.clone(),
             self.hub.local_node_id(),
             false,
@@ -3169,15 +3236,12 @@ impl MeshService {
         }
         #[cfg(target_family = "wasm")]
         {
-            let _ = (canon, is_relay);
-            let target = match (self.local_addr, dst) {
-                (SocketAddr::V6(_), SocketAddr::V4(v4)) => {
-                    SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+            let _ = is_relay;
+            if let Some(conn) = self.webrtc_connectors.get(&canon) {
+                let boxed: Box<[u8]> = bytes.into();
+                if let Err(err) = conn.tx.try_send(boxed) {
+                    debug!("WebRTC relay queue full/disconnected for {canon}: {err}");
                 }
-                (_, d) => d,
-            };
-            if let Err(err) = self.socket.send_to(bytes, target).await {
-                debug!("UDP send_to {target} failed: {err}");
             }
         }
     }
@@ -3799,11 +3863,30 @@ impl MeshService {
         Ok(idx)
     }
 
+    /// Whether any Tier-2 (UDP / browser WebRTC) relay is answering or still
+    /// completing its initial browser channel open, so a Tier-3 (TCP / WSS)
+    /// first dial should wait out `dial_grace()`.
+    fn has_live_udp_relay(&self) -> bool {
+        #[cfg(target_family = "wasm")]
+        {
+            self.relay_rtt_ms.keys().any(|relay| !relay.is_tcp)
+                || self
+                    .webrtc_connectors
+                    .values()
+                    .any(|conn| !conn.failing.load(Ordering::Relaxed))
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.relay_rtt_ms.keys().any(|relay| !relay.is_tcp)
+        }
+    }
+
     async fn drive_outbound_enrolls(&mut self, now: u64) {
         if self.outbound_enrolls.is_empty() {
             return;
         }
         let local_id = self.hub.local_node_id();
+        let has_live_udp = self.has_live_udp_relay();
         let relay_rtts = &self.relay_rtt_ms;
         let mut to_send: Vec<(SocketAddr, Option<CircuitId>, bool, [u8; ENROLL_HELLO_SIZE])> =
             Vec::new();
@@ -3837,10 +3920,7 @@ impl MeshService {
             routes.sort_by_key(|(tier, rtt, _, _, _)| (*tier, *rtt));
             let pick = enroll.attempt_step % routes.len();
             // This turn stays with the TCP relay until the UDP relays answer.
-            if routes[pick].0 == 2
-                && relay_rtts.keys().any(|relay| !relay.is_tcp)
-                && enroll.tcp_wait.waits(now)
-            {
+            if routes[pick].0 == 2 && has_live_udp && enroll.tcp_wait.waits(now) {
                 continue;
             }
             enroll.attempt_step = enroll.attempt_step.wrapping_add(1);
@@ -4083,6 +4163,7 @@ impl MeshService {
     /// UDP relays always win over slower relays and Tier-3 TCP relays.
     fn select_connect_path(&mut self, peer_idx: usize, now: u64) -> Option<EncodedPath> {
         let local_id = self.hub.local_node_id();
+        let has_live_udp = self.has_live_udp_relay();
         let relay_rtts = &self.relay_rtt_ms;
 
         let (chosen_target, chosen_relay_meta) = {
@@ -4123,7 +4204,7 @@ impl MeshService {
             // Only when a UDP relay answers this node at all: a network that
             // blocks UDP dials over TCP at once.
             if ranked_relays.first().is_some_and(|(score, _, _)| score.1)
-                && relay_rtts.keys().any(|relay| !relay.is_tcp)
+                && has_live_udp
                 && p.tcp_wait.waits(now)
             {
                 return None;
@@ -5430,7 +5511,12 @@ impl MeshService {
                         self.send_on_path(&out[..n], &route).await;
                     }
                 }
-                if !self.tcp_connectors.is_empty() {
+                #[cfg(not(target_family = "wasm"))]
+                let has_connectors = !self.tcp_connectors.is_empty();
+                #[cfg(target_family = "wasm")]
+                let has_connectors =
+                    !self.tcp_connectors.is_empty() || !self.webrtc_connectors.is_empty();
+                if has_connectors {
                     rt::sleep(Duration::from_millis(15)).await;
                 }
                 let _ = self.store.flush_leases_async().await;
@@ -5583,37 +5669,52 @@ impl MeshService {
                 }
                 maybe_tcp = self.tcp_in_rx.recv() => {
                     let now = self.clock.now_ms();
-                    if let Some(frame) = maybe_tcp
-                        && let Some(connector) = self.tcp_connectors.get_mut(&frame.relay_addr)
-                    {
-                        if frame.len == 0 {
-                            connector.generation = connector.generation.wrapping_add(1);
-                            let stalls = connector.stalls.load(Ordering::Relaxed);
-                            if let Some(delay) = connector.standby.observe(stalls, now) {
-                                info!(
-                                    "TCP relay {} stalled: a last resort for {delay} ms",
-                                    frame.relay_addr
-                                );
-                            }
-                            let ep = RelayEndpointKey { addr: frame.relay_addr, is_tcp: true };
-                            for idx in 0..self.peers.len() {
-                                if self
-                                    .active_relay_endpoint(idx)
-                                    .is_some_and(|(active, _)| active == ep)
-                                {
-                                    self.peers[idx].tcp_reconnected_ms = Some(now);
+                    if let Some(frame) = maybe_tcp {
+                        #[cfg(target_family = "wasm")]
+                        let is_tcp = frame.is_tcp;
+                        #[cfg(not(target_family = "wasm"))]
+                        let is_tcp = true;
+                        #[cfg(target_family = "wasm")]
+                        let connector = if is_tcp {
+                            self.tcp_connectors.get_mut(&frame.relay_addr)
+                        } else {
+                            self.webrtc_connectors.get_mut(&frame.relay_addr)
+                        };
+                        #[cfg(not(target_family = "wasm"))]
+                        let connector = self.tcp_connectors.get_mut(&frame.relay_addr);
+                        if let Some(connector) = connector {
+                            if frame.len == 0 {
+                                connector.generation = connector.generation.wrapping_add(1);
+                                if is_tcp {
+                                    let stalls = connector.stalls.load(Ordering::Relaxed);
+                                    if let Some(delay) = connector.standby.observe(stalls, now) {
+                                        info!(
+                                            "TCP relay {} stalled: a last resort for {delay} ms",
+                                            frame.relay_addr
+                                        );
+                                    }
                                 }
+                                let ep = RelayEndpointKey { addr: frame.relay_addr, is_tcp };
+                                for idx in 0..self.peers.len() {
+                                    if is_tcp
+                                        && self
+                                            .active_relay_endpoint(idx)
+                                            .is_some_and(|(active, _)| active == ep)
+                                    {
+                                        self.peers[idx].tcp_reconnected_ms = Some(now);
+                                    }
+                                }
+                                self.pending_queries.retain(|(relay, _), _| *relay != ep);
+                                self.discovery_retries.retain(|(relay, _), _| *relay != ep);
+                                self.relay_rtt_ms.remove(&ep);
+                                self.send_relay_hellos(self.now_ms()).await;
+                                continue;
                             }
-                            self.pending_queries.retain(|(relay, _), _| *relay != ep);
-                            self.discovery_retries.retain(|(relay, _), _| *relay != ep);
-                            self.relay_rtt_ms.remove(&ep);
-                            self.send_relay_hellos(self.now_ms()).await;
-                            continue;
-                        }
-                        let pkt = &frame.buf[..frame.len];
-                        if let Some(kind) = RelayDatagramKind::classify(pkt) {
-                            let generation = connector.generation;
-                            self.handle_relay_packet(frame.relay_addr, Some(generation), pkt, kind).await;
+                            let pkt = &frame.buf[..frame.len];
+                            if let Some(kind) = RelayDatagramKind::classify(pkt) {
+                                let generation = is_tcp.then_some(connector.generation);
+                                self.handle_relay_packet(frame.relay_addr, generation, pkt, kind).await;
+                            }
                         }
                     }
                 }
@@ -5642,6 +5743,11 @@ impl MeshService {
                     let _ = rebound.reader.await;
                 }
             }
+        }
+        #[cfg(target_family = "wasm")]
+        for (_, mut conn) in self.webrtc_connectors {
+            conn.task.abort();
+            let _ = (&mut conn.task).await;
         }
         for (_, mut conn) in self.tcp_connectors {
             conn.task.abort();

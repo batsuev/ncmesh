@@ -1,6 +1,6 @@
 {
   "name": "@normacore/mesh-node",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "ABI-stable Node-API (Node.js & Electron) bindings for NormaCore post-quantum Mesh streams",
   "license": "MIT",
   "private": true,

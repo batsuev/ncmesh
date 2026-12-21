@@ -420,6 +420,13 @@ func (e *Endpoint) receiveUDP(read func([]byte) (int, netip.AddrPort, error)) {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
+			if datagramError(err) {
+				// Only that datagram failed and it is consumed. Read the next one.
+				if e.ctx.Err() != nil {
+					return
+				}
+				continue
+			}
 			select {
 			case <-e.ctx.Done():
 				return

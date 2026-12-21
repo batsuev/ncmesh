@@ -952,6 +952,9 @@ struct PeerRuntime {
     extra_tcp_relays: Vec<SocketAddr>,
     candidates: Vec<DiscoveredCandidate>,
     pending_attempt_relay: Option<(RelayEndpointKey, CircuitId)>,
+    /// Set when the relay of an in-flight handshake reports the target
+    /// circuit is gone and offers a replacement circuit.
+    replace_dead_attempt: bool,
     reassembler: MessageReassembler,
     attempt_counter: usize,
     direct_attempt: usize,
@@ -998,6 +1001,7 @@ impl PeerRuntime {
         self.redialed = false;
         self.redialed_enrolled_ms = None;
         self.tcp_reconnected_ms = None;
+        self.replace_dead_attempt = false;
     }
 
     fn pinged(&mut self, now: u64) {
@@ -1048,6 +1052,7 @@ impl PeerRuntime {
     fn session_closed(&mut self, now: u64) {
         self.reassembler.clear();
         self.pending_attempt_relay = None;
+        self.replace_dead_attempt = false;
         self.last_hints_update_ms = 0;
         self.last_hints_save_ms = 0;
         self.trace = None;
@@ -1200,6 +1205,13 @@ impl TcpHealth {
         }
     }
 
+    #[cfg(target_family = "wasm")]
+    fn arm_idle_probe(&self) {
+        if self.0.load(Ordering::Relaxed) < 2 {
+            self.0.store(2, Ordering::Relaxed);
+        }
+    }
+
     fn tick(&self) -> HealthAction {
         let age = self.0.load(Ordering::Relaxed);
         if age == 0 {
@@ -1285,9 +1297,13 @@ fn spawn_rebound_udp_reader(
     rt::spawn(async move {
         let mut rx_buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];
         loop {
-            let Ok((len, from)) = socket.recv_from(&mut rx_buf).await else {
-                rt::sleep(settings::udp_retry_delay()).await;
-                continue;
+            let (len, from) = match socket.recv_from(&mut rx_buf).await {
+                Ok(got) => got,
+                Err(err) if crate::stream::udp_datagram_error(&err) => continue,
+                Err(_) => {
+                    rt::sleep(settings::udp_retry_delay()).await;
+                    continue;
+                }
             };
             if canonicalize_socket_addr(from) != relay_addr {
                 continue;
@@ -2288,6 +2304,7 @@ impl MeshService {
                 extra_tcp_relays: Vec::new(),
                 candidates: Vec::new(),
                 pending_attempt_relay: None,
+                replace_dead_attempt: false,
                 reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
                 attempt_counter: 0,
                 tcp_wait: TcpDialWait::default(),
@@ -2374,6 +2391,7 @@ impl MeshService {
                     extra_tcp_relays: tcp_relays_sanitized,
                     candidates: Vec::new(),
                     pending_attempt_relay: None,
+                    replace_dead_attempt: false,
                     reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
                     attempt_counter: 0,
                     tcp_wait: TcpDialWait::default(),
@@ -3424,12 +3442,17 @@ impl MeshService {
         self.watch_udp_holds(now);
         let mut targets = std::collections::HashSet::new();
         let mut retries = std::collections::HashSet::new();
+        let mut silent_connected = std::collections::HashSet::new();
         for (idx, p) in self.peers.iter().enumerate() {
+            let connected = self.hub.link_is_connected(idx).unwrap_or(false);
             // A silent peer may have restarted and registered anew: its old
             // circuits then lead nowhere.
             let silent = p.keepalive_unanswered >= Liveness::min_pings();
-            if silent || !self.hub.link_is_connected(idx).unwrap_or(false) {
+            if silent || !connected {
                 retries.insert(p.peer_id);
+            }
+            if connected && silent {
+                silent_connected.insert(p.peer_id);
             }
             targets.insert(p.peer_id);
         }
@@ -3537,10 +3560,16 @@ impl MeshService {
             if !retries.contains(&pair.1) {
                 schedule.delay_ms = 0;
             }
+            let factor = if silent_connected.contains(&pair.1) {
+                settings::Discovery::silent_backoff_factor()
+            } else {
+                settings::Discovery::retry_backoff_factor()
+            };
+            let cap = fast.saturating_mul(factor.max(1));
             let age = now.saturating_sub(schedule.last_ms.unwrap_or(0));
             let regular = schedule.last_ms.is_none() || age >= keepalive;
             let retry = (retries.contains(&pair.1) || schedule.idle_retry)
-                && age >= schedule.delay_ms.max(fast);
+                && age >= schedule.delay_ms.min(cap).max(fast);
             if regular || retry {
                 due.push((schedule.last_ms, pair, regular));
             }
@@ -3572,10 +3601,13 @@ impl MeshService {
                 .unwrap();
             schedule.idle_retry = target_peer_id == NodeId::ZERO && regular;
             if retries.contains(&target_peer_id) {
-                schedule.delay_ms = schedule
-                    .delay_ms
-                    .saturating_mul(2)
-                    .clamp(fast, fast.saturating_mul(8));
+                let factor = if silent_connected.contains(&target_peer_id) {
+                    settings::Discovery::silent_backoff_factor()
+                } else {
+                    settings::Discovery::retry_backoff_factor()
+                };
+                let cap = fast.saturating_mul(factor.max(1));
+                schedule.delay_ms = schedule.delay_ms.saturating_mul(2).clamp(fast, cap);
             }
             if regular || target_peer_id != NodeId::ZERO {
                 schedule.last_ms = Some(now);
@@ -3800,6 +3832,7 @@ impl MeshService {
             extra_tcp_relays,
             candidates,
             pending_attempt_relay: None,
+            replace_dead_attempt: false,
             reassembler: MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS),
             attempt_counter: 0,
             tcp_wait: TcpDialWait::default(),
@@ -4302,9 +4335,10 @@ impl MeshService {
         Some((*relay, *cid))
     }
 
-    /// Look for a working path to a silent peer. Ping every known path at once
-    /// and let `handle_session_packet` probe the first one that answers. Also
-    /// probe one backup directly, for a peer that does not answer path pings.
+    /// Look for a working path to a silent peer. Ping every known alternative
+    /// at once and let `handle_session_packet` probe the first one that answers
+    /// (unless the active path recovers first). Fall back to probing one backup
+    /// directly only for peers that do not answer path pings.
     async fn fail_over(
         &mut self,
         idx: usize,
@@ -4312,12 +4346,6 @@ impl MeshService {
         now: u64,
     ) -> bool {
         let mut started = false;
-        if let Some((relay, cid)) = self.failover_candidate(idx, active_relay, now)
-            && let Ok(path) =
-                self.encode_path_with_transport(relay.addr, cid.as_bytes(), relay.is_tcp)
-        {
-            started = self.hub.probe_path(idx, &path, now).is_ok();
-        }
         if self.peers[idx].measurements.supported == Some(true)
             && let Some(active) = self.hub.route(idx).ok().flatten()
         {
@@ -4334,6 +4362,11 @@ impl MeshService {
                 }
                 started = true;
             }
+        } else if let Some((relay, cid)) = self.failover_candidate(idx, active_relay, now)
+            && let Ok(path) =
+                self.encode_path_with_transport(relay.addr, cid.as_bytes(), relay.is_tcp)
+        {
+            started = self.hub.probe_path(idx, &path, now).is_ok();
         }
         if started {
             let peer = &mut self.peers[idx];
@@ -4561,6 +4594,11 @@ impl MeshService {
             let mut should_connect =
                 self.config.auto_connect && self.hub.connect_due(idx, now).unwrap_or(false);
 
+            if self.config.auto_connect && !connected && self.peers[idx].replace_dead_attempt {
+                self.peers[idx].replace_dead_attempt = false;
+                should_connect = true;
+            }
+
             if self.config.auto_connect
                 && !connected
                 && !should_connect
@@ -4644,17 +4682,18 @@ impl MeshService {
                     let failover_ready = self.peers[idx].last_failover_ms == 0
                         || now.saturating_sub(self.peers[idx].last_failover_ms)
                             >= Liveness::failover_retry_ms();
+                    if probe_ready
+                        && idle_ms >= keepalive_ms
+                        && self.send_endpoint_hints_with_ping(idx, true, now).await
+                    {
+                        self.peers[idx].pinged(now);
+                    }
                     if failover_ready
                         && idle_ms >= keepalive_ms.saturating_add(dead_ms)
                         && self.peers[idx].keepalive_unanswered >= 2
                         && self.fail_over(idx, None, now).await
                     {
                         continue;
-                    } else if probe_ready
-                        && idle_ms >= keepalive_ms
-                        && self.send_endpoint_hints_with_ping(idx, true, now).await
-                    {
-                        self.peers[idx].pinged(now);
                     }
                 }
                 Some(TransportKind::Relayed { .. } | TransportKind::RelayedTcp { .. }) => {
@@ -4686,6 +4725,12 @@ impl MeshService {
                     let failover_ready = self.peers[idx].last_failover_ms == 0
                         || now.saturating_sub(self.peers[idx].last_failover_ms)
                             >= Liveness::failover_retry_ms();
+                    if probe_ready
+                        && idle_ms >= keepalive_ms
+                        && self.send_endpoint_hints_with_ping(idx, true, now).await
+                    {
+                        self.peers[idx].pinged(now);
+                    }
                     if failover_ready
                         && idle_ms >= keepalive_ms.saturating_add(dead_ms)
                         && self.peers[idx].keepalive_unanswered >= 2
@@ -4700,11 +4745,6 @@ impl MeshService {
                             dead_cand.failures = dead_cand.failures.saturating_add(1);
                         }
                         continue;
-                    } else if probe_ready
-                        && idle_ms >= keepalive_ms
-                        && self.send_endpoint_hints_with_ping(idx, true, now).await
-                    {
-                        self.peers[idx].pinged(now);
                     }
 
                     // If an active UDP relay stops answering and no alternative
@@ -4827,6 +4867,7 @@ impl MeshService {
                         s.idle_retry = false;
                     }
                     self.pending_queries.remove(&key);
+                    let mut wan_moved_for_silent = false;
                     if !relay_ep.is_tcp && !self.config.relay_only {
                         #[cfg(not(target_family = "wasm"))]
                         let is_rebound = self
@@ -4841,6 +4882,10 @@ impl MeshService {
                                 relay_ep.addr,
                             );
                             if !obs.ip().is_unspecified() && obs.port() != 0 {
+                                let wan_moved = matches!(
+                                    self.observed_udp_addrs.get(&relay_ep.addr),
+                                    Some(&prev) if prev != obs
+                                );
                                 let changed = match self.observed_udp_addrs.get(&relay_ep.addr) {
                                     Some(&prev) => prev != obs,
                                     None => {
@@ -4855,6 +4900,15 @@ impl MeshService {
                                         .collect();
                                     for i in connected_peers {
                                         self.send_endpoint_hints_with_ping(i, false, now).await;
+                                        if wan_moved && self.peers[i].unanswered_since_ms.is_some()
+                                        {
+                                            // Our UDP relay binding moved to a new WAN address.
+                                            // Retry failover immediately and grant a redial grace
+                                            // window like a TCP relay reconnect.
+                                            self.peers[i].last_failover_ms = 0;
+                                            self.peers[i].tcp_reconnected_ms = Some(now);
+                                            wan_moved_for_silent = true;
+                                        }
                                     }
                                 }
                             }
@@ -4891,12 +4945,41 @@ impl MeshService {
                         self.ask_udp_relays_again(peers_msg.peer_id);
                         self.send_relay_hellos(now).await;
                     }
+                    let mut drove = false;
                     if peers_msg.peer_id != NodeId::ZERO && !peers_msg.candidates.is_empty() {
                         if let Some(&peer_idx) = self.peer_by_id.get(&peers_msg.peer_id) {
+                            let connected = self.hub.link_is_connected(peer_idx).unwrap_or(false);
+                            let active_rel = self.active_relay_endpoint(peer_idx);
                             let p = &mut self.peers[peer_idx];
                             let mut changed = false;
                             for cand in &peers_msg.candidates {
                                 if p.upsert_candidate(relay_ep, cand.circuit_id, now) {
+                                    changed = true;
+                                }
+                            }
+                            if peers_msg.candidates.len() < sys::MESH_RELAY_MAX_CANDIDATES {
+                                if let Some((pending_relay, pending_cid)) = p.pending_attempt_relay
+                                    && pending_relay == relay_ep
+                                    && !peers_msg
+                                        .candidates
+                                        .iter()
+                                        .any(|c| c.circuit_id == pending_cid)
+                                {
+                                    p.pending_attempt_relay = None;
+                                    if !connected {
+                                        p.replace_dead_attempt = true;
+                                    }
+                                }
+                                let before = p.candidates.len();
+                                p.candidates.retain(|c| {
+                                    c.relay != relay_ep
+                                        || active_rel == Some((c.relay, c.circuit_id))
+                                        || peers_msg
+                                            .candidates
+                                            .iter()
+                                            .any(|live| live.circuit_id == c.circuit_id)
+                                });
+                                if p.candidates.len() != before {
                                     changed = true;
                                 }
                             }
@@ -4922,6 +5005,11 @@ impl MeshService {
                             }
                             out_e.last_probe_ms = 0;
                         }
+                        self.drive_connects_and_upgrades(now).await;
+                        self.poll_all_peers(now).await;
+                        drove = true;
+                    }
+                    if wan_moved_for_silent && !drove {
                         self.drive_connects_and_upgrades(now).await;
                         self.poll_all_peers(now).await;
                     }
@@ -5602,7 +5690,9 @@ impl MeshService {
                 }
                 _ = async { rt::sleep_until(udp_retry.unwrap()).await }, if udp_retry.is_some() => udp_retry = None,
                 res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
-                    if let Err(err) = &res {
+                    if let Err(err) = &res
+                        && !crate::stream::udp_datagram_error(err)
+                    {
                         warn!("UDP receive failed: {err}");
                         udp_retry = Some(rt::TimerInstant::now() + settings::udp_retry_delay());
                     }
@@ -7346,5 +7436,235 @@ mod tests {
         // Relay-only peers never emit any direct hints.
         svc.config.relay_only = true;
         assert!(svc.direct_hint_addrs().is_empty());
+    }
+
+    async fn prepare_linked_pair(
+        relay: SocketAddr,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        MeshService,
+        MeshService,
+    ) {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let store1 = DurableStore::open(dir1.path()).unwrap();
+        let store2 = DurableStore::open(dir2.path()).unwrap();
+        let (_, pk1) = store1.load_or_generate_identity().unwrap();
+        let (_, pk2) = store2.load_or_generate_identity().unwrap();
+        drop(store1);
+        drop(store2);
+
+        let mut cfg1 = MeshServiceConfig::new(dir1.path(), "127.0.0.1:0".parse().unwrap());
+        cfg1.relays.push(relay);
+        cfg1.peers.push(PeerConfig {
+            name: Some("peer-2".into()),
+            public_key: pk2,
+            direct_addr: None,
+        });
+        let mut cfg2 = MeshServiceConfig::new(dir2.path(), "127.0.0.1:0".parse().unwrap());
+        cfg2.relays.push(relay);
+        cfg2.peers.push(PeerConfig {
+            name: Some("peer-1".into()),
+            public_key: pk1,
+            direct_addr: None,
+        });
+        let (_, _, svc1) = MeshService::prepare(cfg1).await.unwrap();
+        let (_, _, svc2) = MeshService::prepare(cfg2).await.unwrap();
+        if svc1.hub.link_is_a(0).unwrap() {
+            (dir1, dir2, svc1, svc2)
+        } else {
+            (dir2, dir1, svc2, svc1)
+        }
+    }
+
+    #[tokio::test]
+    async fn peers_replaces_in_flight_handshake_when_circuit_expires() {
+        let relay: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let relay_ep = RelayEndpointKey {
+            addr: relay,
+            is_tcp: false,
+        };
+        let (_dir_a, _dir_b, mut svc_a, mut svc_b) = prepare_linked_pair(relay).await;
+        let now = svc_a.now_ms();
+        let old_cid = CircuitId([0x11; 16]);
+        let new_cid = CircuitId([0x22; 16]);
+        let peer_b_id = svc_a.peers[0].peer_id;
+        svc_a.peers[0].upsert_candidate(relay_ep, old_cid, now);
+
+        svc_a.drive_connects_and_upgrades(now).await;
+        assert_eq!(
+            svc_a.peers[0].pending_attempt_relay,
+            Some((relay_ep, old_cid))
+        );
+        assert!(svc_a.hub.link_probing_started_ms(0).unwrap().is_some());
+
+        // Advance side A past PROBING into MESH_LINK_HANDSHAKE via side B's COOKIE.
+        let mut tx = [0u8; UDP_CAP];
+        let (probe_len, probe_path) = svc_a.hub.poll_to(0, &mut tx, now).unwrap().unwrap();
+        let mut pt = [0u8; RECORD_MAX_PLAINTEXT];
+        let mut cookie = [0u8; 160];
+        let b_in_path = svc_b
+            .encode_path_with_transport(relay, &[0x33; 16], false)
+            .unwrap();
+        let b_out = svc_b
+            .hub
+            .receive(&tx[..probe_len], &b_in_path, &mut pt, &mut cookie, now)
+            .unwrap();
+        assert!(b_out.reply_len > 0);
+        let mut a_reply = [0u8; 160];
+        svc_a
+            .hub
+            .receive(
+                &cookie[..b_out.reply_len],
+                &probe_path,
+                &mut pt,
+                &mut a_reply,
+                now,
+            )
+            .unwrap();
+        assert!(
+            svc_a.hub.link_probing_started_ms(0).unwrap().is_none(),
+            "side A must be in MESH_LINK_HANDSHAKE after COOKIE"
+        );
+        assert!(!svc_a.hub.connect_due(0, now).unwrap());
+
+        // Relay reports that old_cid is gone and peer-b now has new_cid.
+        let nonce = [0x44; 16];
+        svc_a.pending_queries.insert(
+            (relay_ep, nonce),
+            PendingRelayQuery {
+                target_peer_id: peer_b_id,
+                sent_at_ms: now,
+                bound: true,
+            },
+        );
+        let msg = crate::RelayPeers {
+            nonce,
+            self_circuit: CircuitId([0x33; 16]),
+            self_token: None,
+            self_addr: "203.0.113.10:40000".parse().unwrap(),
+            peer_id: peer_b_id,
+            candidates: vec![crate::RelayCandidate {
+                circuit_id: new_cid,
+            }],
+        };
+        let mut encoded = [0u8; UDP_CAP];
+        let n = crate::relay_peers_encode(&msg, &mut encoded).unwrap();
+        svc_a
+            .handle_relay_packet(relay, None, &encoded[..n], RelayDatagramKind::Peers)
+            .await;
+
+        assert_eq!(svc_a.peers[0].candidates.len(), 1);
+        assert_eq!(svc_a.peers[0].candidates[0].circuit_id, new_cid);
+        assert_eq!(
+            svc_a.peers[0].pending_attempt_relay,
+            Some((relay_ep, new_cid))
+        );
+        assert!(
+            svc_a.hub.link_probing_started_ms(0).unwrap().is_some(),
+            "doomed handshake on expired circuit must be replaced immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_connected_peer_keeps_fast_discovery_and_resets_failover_on_wan_move() {
+        let relay: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let (_dir_a, _dir_b, mut svc_a, mut svc_b) = prepare_linked_pair(relay).await;
+        let now = svc_a.now_ms();
+        let peer_b_id = svc_a.peers[0].peer_id;
+        let direct_a = svc_a
+            .encode_path("203.0.113.20:50000".parse().unwrap(), &[])
+            .unwrap();
+        let direct_b = svc_b
+            .encode_path("203.0.113.10:50000".parse().unwrap(), &[])
+            .unwrap();
+        svc_a.hub.connect(0, 1, &direct_a, now).unwrap();
+
+        let mut tx = [0u8; UDP_CAP];
+        let mut pt = [0u8; RECORD_MAX_PLAINTEXT];
+        let mut reply = [0u8; 160];
+        let mut reply2 = [0u8; 160];
+        for _ in 0..32 {
+            while let Ok(Some((n, _))) = svc_a.hub.poll_to(0, &mut tx, now) {
+                let out = svc_b
+                    .hub
+                    .receive(&tx[..n], &direct_b, &mut pt, &mut reply, now)
+                    .unwrap();
+                if out.reply_len > 0 {
+                    let _ = svc_a.hub.receive(
+                        &reply[..out.reply_len],
+                        &direct_a,
+                        &mut pt,
+                        &mut reply2,
+                        now,
+                    );
+                }
+            }
+            while let Ok(Some((n, _))) = svc_b.hub.poll_to(0, &mut tx, now) {
+                let out = svc_a
+                    .hub
+                    .receive(&tx[..n], &direct_a, &mut pt, &mut reply, now)
+                    .unwrap();
+                if out.reply_len > 0 {
+                    let _ = svc_b.hub.receive(
+                        &reply[..out.reply_len],
+                        &direct_b,
+                        &mut pt,
+                        &mut reply2,
+                        now,
+                    );
+                }
+            }
+            if svc_a.hub.link_is_connected(0).unwrap() && svc_b.hub.link_is_connected(0).unwrap() {
+                break;
+            }
+        }
+        assert!(svc_a.hub.link_is_connected(0).unwrap());
+
+        // Mark peer silent and verify discovery does not back off past fast_interval.
+        for ping in 0..Liveness::min_pings() {
+            svc_a.peers[0].pinged(now + u64::from(ping) * Liveness::retry_ms());
+        }
+        svc_a.peers[0].last_failover_ms = now;
+        svc_a
+            .observed_udp_addrs
+            .insert(relay, "203.0.113.4:50000".parse().unwrap());
+        let fast = svc_a.config.discovery_fast_interval.as_millis() as u64;
+        svc_a.send_relay_hellos(now).await;
+        assert_eq!(svc_a.pending_queries.len(), 1);
+        svc_a.send_relay_hellos(now + fast).await;
+        assert_eq!(svc_a.pending_queries.len(), 2);
+        svc_a.send_relay_hellos(now + 2 * fast).await;
+        assert_eq!(
+            svc_a.pending_queries.len(),
+            3,
+            "silent connected peer must keep fast relay discovery instead of backing off"
+        );
+
+        // When the relay reports a new WAN address, failover resets and redial gets a grace window.
+        let nonce = *svc_a.pending_queries.keys().next().map(|(_, n)| n).unwrap();
+        let msg = crate::RelayPeers {
+            nonce,
+            self_circuit: CircuitId([0x55; 16]),
+            self_token: None,
+            self_addr: "203.0.113.5:50000".parse().unwrap(),
+            peer_id: peer_b_id,
+            candidates: vec![crate::RelayCandidate {
+                circuit_id: CircuitId([0x66; 16]),
+            }],
+        };
+        let mut encoded = [0u8; UDP_CAP];
+        let n = crate::relay_peers_encode(&msg, &mut encoded).unwrap();
+        svc_a
+            .handle_relay_packet(relay, None, &encoded[..n], RelayDatagramKind::Peers)
+            .await;
+
+        assert_eq!(
+            svc_a.observed_udp_addrs[&relay],
+            "203.0.113.5:50000".parse().unwrap()
+        );
+        assert!(svc_a.peers[0].tcp_reconnected_ms.is_some());
+        assert_eq!(svc_a.peers[0].last_failover_ms, 0);
     }
 }

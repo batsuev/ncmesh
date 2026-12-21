@@ -169,9 +169,25 @@ enum Stage {
     },
 }
 
+enum RtcState {
+    /// Pre-DTLS ICE-lite STUN staging. Answers STUN Binding Requests directly
+    /// without constructing `Rtc`, `dimpl` DTLS, or SCTP state until the client
+    /// proves return-routability by sending its first DTLS packet.
+    PendingStun {
+        local: String,
+        remote: String,
+        /// Latest valid STUN Binding Request per probed path (capped at
+        /// `WebRtc::max_paths()`), preferring one carrying `USE-CANDIDATE`.
+        stuns: Vec<(SocketAddr, bool, Box<[u8]>)>,
+    },
+    Active {
+        rtc: Box<Rtc>,
+        channel: ChannelId,
+    },
+}
+
 struct Conn {
-    rtc: Rtc,
-    channel: ChannelId,
+    state: RtcState,
     user: String,
     stage: Stage,
     pinned: Option<SocketAddr>,
@@ -184,6 +200,21 @@ struct Conn {
 impl Conn {
     fn is_open(&self) -> bool {
         matches!(self.stage, Stage::Open { .. })
+    }
+
+    fn record_stun(&mut self, from: SocketAddr, use_candidate: bool, datagram: &[u8]) {
+        let RtcState::PendingStun { stuns, .. } = &mut self.state else {
+            return;
+        };
+        if let Some((_, had_use_cand, saved)) = stuns.iter_mut().find(|(addr, _, _)| *addr == from)
+        {
+            if !*had_use_cand || use_candidate {
+                *had_use_cand = use_candidate;
+                *saved = datagram.into();
+            }
+        } else if stuns.len() < WebRtc::max_paths() {
+            stuns.push((from, use_candidate, datagram.into()));
+        }
     }
 }
 
@@ -225,10 +256,14 @@ impl Worker {
                     Ok((len, from)) => {
                         self.receive(from, &buf[..len]).await;
                         for _ in 1..WebRtc::batch() {
-                            let Ok((len, from)) = socket.try_recv_from(&mut buf) else { break };
-                            self.receive(from, &buf[..len]).await;
+                            match socket.try_recv_from(&mut buf) {
+                                Ok((len, from)) => self.receive(from, &buf[..len]).await,
+                                Err(err) if ncmesh::stream::udp_datagram_error(&err) => continue,
+                                Err(_) => break,
+                            }
                         }
                     }
+                    Err(err) if ncmesh::stream::udp_datagram_error(&err) => {}
                     Err(err) => {
                         warn!("WebRTC recv_from error on listener {}: {err}", self.idx);
                         retry = Some(tokio::time::Instant::now() + settings::socket_retry_delay());
@@ -271,10 +306,13 @@ impl Worker {
         let from = canonicalize_socket_addr(from);
         let now = Instant::now();
         // RFC 7983 first byte: 0..=3 STUN, 20..=63 DTLS. No media here.
-        let id = match datagram.first() {
-            Some(0..=3) => self.route_stun(from, datagram, now),
-            Some(20..=63) => self.by_addr.get(&from).copied(),
-            _ => None,
+        let (id, stun_meta) = match datagram.first() {
+            Some(0..=3) => match self.route_stun(from, datagram, now) {
+                Some((id, trans_id, use_cand)) => (Some(id), Some((trans_id, use_cand))),
+                None => (None, None),
+            },
+            Some(20..=63) => (self.by_addr.get(&from).copied(), None),
+            _ => (None, None),
         };
         let Some(id) = id else {
             self.reject();
@@ -283,6 +321,37 @@ impl Worker {
         let Some(mut conn) = self.take(id) else {
             return;
         };
+        if let Some((trans_id, use_cand)) = stun_meta
+            && matches!(conn.state, RtcState::PendingStun { .. })
+        {
+            conn.allowance.received(datagram.len());
+            conn.record_stun(from, use_cand, datagram);
+            let local = match &conn.state {
+                RtcState::PendingStun { local, .. } => local.as_bytes(),
+                RtcState::Active { .. } => unreachable!(),
+            };
+            let mut reply = [0u8; 256];
+            let Ok(n) = StunMessage::binding_reply(trans_id, from).to_bytes(
+                Some(local),
+                &mut reply,
+                |key, parts| self.crypto.sha1_hmac_provider.sha1_hmac(key, parts),
+            ) else {
+                self.close(id, conn).await;
+                return;
+            };
+            self.transmit(&mut conn, from, reply[..n].to_vec().into())
+                .await;
+            self.flush_held(&mut conn).await;
+            self.timers.insert((conn.timer, id));
+            self.conns.insert(id, conn);
+            return;
+        }
+        if matches!(conn.state, RtcState::PendingStun { .. })
+            && !self.promote_to_rtc(&mut conn, from, now)
+        {
+            self.close(id, conn).await;
+            return;
+        }
         if conn.pinned.is_none_or(|addr| addr == from) {
             if !conn.is_open() {
                 conn.allowance.received(datagram.len());
@@ -298,8 +367,11 @@ impl Worker {
                     },
                 )
             });
+            let RtcState::Active { rtc, .. } = &mut conn.state else {
+                unreachable!();
+            };
             if let Ok(input) = input
-                && let Err(err) = conn.rtc.handle_input(input)
+                && let Err(err) = rtc.handle_input(input)
             {
                 debug!("closing WebRTC client {from}: {err}");
                 self.close(id, conn).await;
@@ -311,16 +383,33 @@ impl Worker {
 
     /// Find or admit the connection for a STUN request. Check the request
     /// before recording its address or creating any state.
-    fn route_stun(&mut self, from: SocketAddr, datagram: &[u8], now: Instant) -> Option<u64> {
+    fn route_stun(
+        &mut self,
+        from: SocketAddr,
+        datagram: &[u8],
+        now: Instant,
+    ) -> Option<(u64, str0m::ice::TransId, bool)> {
         let message = StunMessage::parse(datagram).ok()?;
-        if !message.is_binding_request() {
+        if !message.is_binding_request() || message.prio().is_none() {
             return None;
         }
+        let trans_id = message.trans_id();
+        let use_cand = message.use_candidate();
         let user = message.username()?;
         let known = self.by_user.get(user).copied();
         let owner = self.by_addr.get(&from).copied();
-        if known.is_some() && known == owner {
-            return known;
+        if let Some(id) = known
+            && known == owner
+        {
+            if let Some(conn) = self.conns.get(&id)
+                && let RtcState::PendingStun { local, .. } = &conn.state
+                && !message.verify(local.as_bytes(), |key, parts| {
+                    self.crypto.sha1_hmac_provider.sha1_hmac(key, parts)
+                })
+            {
+                return None;
+            }
+            return Some((id, trans_id, use_cand));
         }
         // Another connection owns this address until it closes.
         if owner.is_some() {
@@ -350,23 +439,55 @@ impl Worker {
                     debug!("dropping WebRTC client {from}: handshake limit reached");
                     return None;
                 }
-                self.admit(from, user, local, remote, now)
-                    .inspect_err(|err| warn!("cannot start a WebRTC connection: {err}"))
-                    .ok()?
+                self.admit_stun(from, user, local, remote, use_cand, datagram, now)
             }
         };
         self.by_addr.insert(from, id);
-        Some(id)
+        Some((id, trans_id, use_cand))
     }
 
-    fn admit(
+    #[allow(clippy::too_many_arguments)]
+    fn admit_stun(
         &mut self,
         from: SocketAddr,
         user: &str,
         local: &str,
         remote: &str,
+        use_cand: bool,
+        datagram: &[u8],
         now: Instant,
-    ) -> Result<u64, str0m::RtcError> {
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.by_user.insert(user.into(), id);
+        let deadline = now + WebRtc::handshake_timeout();
+        self.timers.insert((deadline, id));
+        self.conns.insert(
+            id,
+            Box::new(Conn {
+                state: RtcState::PendingStun {
+                    local: local.into(),
+                    remote: remote.into(),
+                    stuns: vec![(from, use_cand, datagram.into())],
+                },
+                user: user.into(),
+                stage: Stage::Handshake,
+                pinned: None,
+                paths: vec![from],
+                allowance: Allowance::default(),
+                deadline,
+                timer: deadline,
+            }),
+        );
+        id
+    }
+
+    fn build_rtc(
+        &self,
+        local: &str,
+        remote: &str,
+        now: Instant,
+    ) -> Result<(Rtc, ChannelId), str0m::RtcError> {
         let creds = |ufrag: &str, pass: &str| IceCreds {
             ufrag: ufrag.into(),
             pass: pass.into(),
@@ -413,26 +534,53 @@ impl Worker {
             negotiated: Some(0),
             protocol: String::new(),
         });
-        let id = self.next_id;
-        self.next_id += 1;
-        self.by_user.insert(user.into(), id);
-        let deadline = now + WebRtc::handshake_timeout();
-        self.timers.insert((deadline, id));
-        self.conns.insert(
-            id,
-            Box::new(Conn {
-                rtc,
-                channel,
-                user: user.into(),
-                stage: Stage::Handshake,
-                pinned: None,
-                paths: vec![from],
-                allowance: Allowance::default(),
-                deadline,
-                timer: deadline,
-            }),
-        );
-        Ok(id)
+        Ok((rtc, channel))
+    }
+
+    fn promote_to_rtc(&self, conn: &mut Conn, from: SocketAddr, now: Instant) -> bool {
+        let RtcState::PendingStun {
+            local,
+            remote,
+            stuns,
+        } = &conn.state
+        else {
+            return true;
+        };
+        let Ok((mut rtc, channel)) = self
+            .build_rtc(local, remote, now)
+            .inspect_err(|err| warn!("cannot start a WebRTC connection: {err}"))
+        else {
+            return false;
+        };
+        if let Some((_, _, stun)) = stuns.iter().find(|(addr, _, _)| *addr == from)
+            && let Ok(contents) = stun.as_ref().try_into()
+        {
+            let input = Input::Receive(
+                now,
+                Receive {
+                    proto: Protocol::Udp,
+                    source: from,
+                    destination: self.local_for(from),
+                    contents,
+                },
+            );
+            if rtc.handle_input(input).is_err() {
+                return false;
+            }
+            // Discard the duplicate STUN response; we already replied during staging.
+            loop {
+                match rtc.poll_output() {
+                    Ok(Output::Timeout(_)) => break,
+                    Ok(Output::Transmit(_) | Output::Event(_)) => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+        conn.state = RtcState::Active {
+            rtc: Box::new(rtc),
+            channel,
+        };
+        true
     }
 
     /// The local candidate for a client. ICE only needs a stable address of
@@ -455,20 +603,21 @@ impl Worker {
             self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let channel = conn.channel;
-        let sent = conn
-            .rtc
+        let RtcState::Active { rtc, channel } = &mut conn.state else {
+            self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+            self.timers.insert((conn.timer, id));
+            self.conns.insert(id, conn);
+            return;
+        };
+        let channel = *channel;
+        let sent = rtc
             .channel(channel)
             .is_some_and(|mut channel| matches!(channel.write(true, &payload), Ok(true)));
         if !sent {
             // The client reads too slowly. Drop the datagram, as UDP would.
             self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
         }
-        if conn
-            .rtc
-            .handle_input(Input::Timeout(Instant::now()))
-            .is_err()
-        {
+        if rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
             self.close(id, conn).await;
             return;
         }
@@ -489,10 +638,22 @@ impl Worker {
                 continue;
             };
             let expired = !conn.is_open() && now >= conn.deadline;
-            if expired || conn.rtc.handle_input(Input::Timeout(now)).is_err() {
+            if expired {
                 self.close(id, conn).await;
-            } else {
-                self.drive(id, conn).await;
+                continue;
+            }
+            match &mut conn.state {
+                RtcState::PendingStun { .. } => {
+                    self.timers.insert((conn.timer, id));
+                    self.conns.insert(id, conn);
+                }
+                RtcState::Active { rtc, .. } => {
+                    if rtc.handle_input(Input::Timeout(now)).is_err() {
+                        self.close(id, conn).await;
+                    } else {
+                        self.drive(id, conn).await;
+                    }
+                }
             }
         }
     }
@@ -500,7 +661,11 @@ impl Worker {
     /// Send what the connection produced, then put it back or close it.
     async fn drive(&mut self, id: u64, mut conn: Box<Conn>) {
         let next = self.poll(id, &mut conn).await;
-        if next == Next::Close || !conn.rtc.is_alive() {
+        let alive = match &conn.state {
+            RtcState::Active { rtc, .. } => rtc.is_alive(),
+            RtcState::PendingStun { .. } => true,
+        };
+        if next == Next::Close || !alive {
             self.close(id, conn).await;
             return;
         }
@@ -511,7 +676,11 @@ impl Worker {
     async fn poll(&mut self, id: u64, conn: &mut Conn) -> Next {
         loop {
             self.flush_held(conn).await;
-            match conn.rtc.poll_output() {
+            let out = match &mut conn.state {
+                RtcState::Active { rtc, .. } => rtc.poll_output(),
+                RtcState::PendingStun { .. } => return Next::Keep,
+            };
+            match out {
                 Ok(Output::Timeout(at)) => {
                     conn.timer = if conn.is_open() {
                         at
@@ -538,14 +707,20 @@ impl Worker {
     }
 
     async fn on_event(&mut self, id: u64, conn: &mut Conn, event: Event) -> Next {
+        let expected_channel = match &conn.state {
+            RtcState::Active { channel, .. } => Some(*channel),
+            RtcState::PendingStun { .. } => None,
+        };
         match event {
             Event::Connected if matches!(conn.stage, Stage::Handshake) => {
                 conn.stage = Stage::Connected;
             }
-            Event::ChannelOpen(channel, _) if channel == conn.channel && !conn.is_open() => {
+            Event::ChannelOpen(channel, _)
+                if Some(channel) == expected_channel && !conn.is_open() =>
+            {
                 return self.open_channel(id, conn).await;
             }
-            Event::ChannelData(message) if message.id == conn.channel => {
+            Event::ChannelData(message) if Some(message.id) == expected_channel => {
                 let Stage::Open { addr, .. } = conn.stage else {
                     return Next::Keep;
                 };
@@ -564,7 +739,9 @@ impl Worker {
                 };
                 let _ = self.events.send(event).await;
             }
-            Event::ChannelClose(channel) if channel == conn.channel => return Next::Close,
+            Event::ChannelClose(channel) if Some(channel) == expected_channel => {
+                return Next::Close;
+            }
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) | Event::Closed => {
                 return Next::Close;
             }
@@ -647,10 +824,11 @@ impl Worker {
             self.by_addr.remove(path);
         }
         if let Some(to) = conn.pinned
-            && conn.rtc.close().is_ok()
+            && let RtcState::Active { rtc, .. } = &mut conn.state
+            && rtc.close().is_ok()
         {
             for _ in 0..WebRtc::batch() {
-                match conn.rtc.poll_output() {
+                match rtc.poll_output() {
                     Ok(Output::Transmit(packet)) if packet.destination == to => {
                         self.write(to, &packet.contents).await;
                     }

@@ -160,7 +160,11 @@ impl Socket {
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let mut raw = [0u8; UDP_DATAGRAM_CAP];
         loop {
-            let (n, from) = self.inner.recv_from(&mut raw).await?;
+            let (n, from) = match self.inner.recv_from(&mut raw).await {
+                Ok(got) => got,
+                Err(err) if crate::stream::udp_datagram_error(&err) => continue,
+                Err(err) => return Err(err),
+            };
             let now_ms = self.started.elapsed().as_millis() as u64;
             let seen = self
                 .cover

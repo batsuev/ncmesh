@@ -5,15 +5,10 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 )
-
-// wsaEMsgSize is WSAEMSGSIZE: Windows fails a UDP read for a datagram larger
-// than the buffer. The datagram is consumed, so the next read must follow at once.
-const wsaEMsgSize = syscall.Errno(10040)
 
 func TestWindowsDatagramErrorSkipsRetryDelay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

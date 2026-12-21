@@ -1732,6 +1732,7 @@ impl RelayServer {
                                     ).await;
                                 }
                             }
+                            Err(err) if ncmesh::stream::udp_datagram_error(&err) => {}
                             Err(err) => {
                                 warn!("UDP recv_from error: {err}");
                                 udp_retry=Some(tokio::time::Instant::now()+settings::socket_retry_delay());
@@ -1783,6 +1784,7 @@ impl RelayServer {
                                     break;
                                 }
                             }
+                            Err(err) if ncmesh::stream::udp_datagram_error(&err) => {}
                             Err(err) => {
                                 warn!("UDP recv_from error on socket {idx}: {err}");
                                 tokio::time::sleep(settings::socket_retry_delay()).await;

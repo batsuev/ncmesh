@@ -960,6 +960,7 @@ unsafe extern "C" fn napi_start_local_relay_json(
                     loop {
                         let (n, peer) = match sock.recv_from(&mut raw).await {
                             Ok(got) => got,
+                            Err(err) if ncmesh::stream::udp_datagram_error(&err) => continue,
                             Err(_) => {
                                 tokio::time::sleep(settings::local_relay_retry_delay()).await;
                                 continue;

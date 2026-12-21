@@ -100,11 +100,13 @@ pub(super) fn spawn_relay_connector(
             let mut timer = rt::interval(TcpRelay::health_interval());
             let read_timeout = TcpRelay::read_timeout(keepalive);
             let mut last_heard = rt::Instant::now();
+            let mut pending_since: Option<rt::Instant> = None;
             loop {
                 let packet = tokio::select! {
                     datagram = datagrams.recv() => {
                         let Some(datagram) = datagram else { break };
                         last_heard = rt::Instant::now();
+                        pending_since = None;
                         // A relay may accept a channel only to close it.
                         delay = WebRtcRelay::reconnect_min();
                         health.received(&datagram);
@@ -118,9 +120,15 @@ pub(super) fn spawn_relay_connector(
                         None => return,
                     },
                     _ = timer.tick() => {
-                        if last_heard.elapsed() > read_timeout {
+                        if pending_since.is_some_and(|since| since.elapsed() > read_timeout) {
                             stalls.fetch_add(1, Ordering::Relaxed);
                             break;
+                        }
+                        if pending_since.is_none() && last_heard.elapsed() > read_timeout {
+                            // A throttled background tab can wake well past
+                            // read_timeout on an idle, healthy channel; send
+                            // one probe before declaring it dead.
+                            health.arm_idle_probe();
                         }
                         match health.tick() {
                             HealthAction::Wait => continue,
@@ -142,6 +150,7 @@ pub(super) fn spawn_relay_connector(
                     _ = closed.recv() => break,
                 };
                 health.sending(&packet);
+                pending_since.get_or_insert_with(rt::Instant::now);
                 if channel.0.send(&packet).is_err() {
                     break;
                 }

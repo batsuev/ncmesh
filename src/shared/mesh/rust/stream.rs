@@ -562,6 +562,24 @@ pub fn accept_retry_delay(error: io::Error, delay: Duration) -> io::Result<Durat
     }
 }
 
+/// True when a UDP receive error concerns one datagram and not the socket. The
+/// datagram is already consumed, so the caller reads the next one without a pause.
+/// Only Windows reports such errors; elsewhere the answer is always false.
+pub fn udp_datagram_error(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(code) if crate::settings::UDP_DATAGRAM_ERRORS.contains(&code)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// Bridges an accepted local `TcpListener` (such as `127.0.0.1:8888` for NormFS TCP clients
 /// or `127.0.0.1:8889` for Station HTTP + WebSocket UI) onto `remote_port` of `target_peer`
 /// over `mux`, enforcing `max_connections` concurrent local sockets.

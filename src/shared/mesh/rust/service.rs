@@ -1200,6 +1200,13 @@ impl TcpHealth {
         }
     }
 
+    #[cfg(target_family = "wasm")]
+    fn arm_idle_probe(&self) {
+        if self.0.load(Ordering::Relaxed) < 2 {
+            self.0.store(2, Ordering::Relaxed);
+        }
+    }
+
     fn tick(&self) -> HealthAction {
         let age = self.0.load(Ordering::Relaxed);
         if age == 0 {
@@ -1285,9 +1292,13 @@ fn spawn_rebound_udp_reader(
     rt::spawn(async move {
         let mut rx_buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];
         loop {
-            let Ok((len, from)) = socket.recv_from(&mut rx_buf).await else {
-                rt::sleep(settings::udp_retry_delay()).await;
-                continue;
+            let (len, from) = match socket.recv_from(&mut rx_buf).await {
+                Ok(got) => got,
+                Err(err) if crate::stream::udp_datagram_error(&err) => continue,
+                Err(_) => {
+                    rt::sleep(settings::udp_retry_delay()).await;
+                    continue;
+                }
             };
             if canonicalize_socket_addr(from) != relay_addr {
                 continue;
@@ -4302,9 +4313,10 @@ impl MeshService {
         Some((*relay, *cid))
     }
 
-    /// Look for a working path to a silent peer. Ping every known path at once
-    /// and let `handle_session_packet` probe the first one that answers. Also
-    /// probe one backup directly, for a peer that does not answer path pings.
+    /// Look for a working path to a silent peer. Ping every known alternative
+    /// at once and let `handle_session_packet` probe the first one that answers
+    /// (unless the active path recovers first). Fall back to probing one backup
+    /// directly only for peers that do not answer path pings.
     async fn fail_over(
         &mut self,
         idx: usize,
@@ -4312,12 +4324,6 @@ impl MeshService {
         now: u64,
     ) -> bool {
         let mut started = false;
-        if let Some((relay, cid)) = self.failover_candidate(idx, active_relay, now)
-            && let Ok(path) =
-                self.encode_path_with_transport(relay.addr, cid.as_bytes(), relay.is_tcp)
-        {
-            started = self.hub.probe_path(idx, &path, now).is_ok();
-        }
         if self.peers[idx].measurements.supported == Some(true)
             && let Some(active) = self.hub.route(idx).ok().flatten()
         {
@@ -4334,6 +4340,11 @@ impl MeshService {
                 }
                 started = true;
             }
+        } else if let Some((relay, cid)) = self.failover_candidate(idx, active_relay, now)
+            && let Ok(path) =
+                self.encode_path_with_transport(relay.addr, cid.as_bytes(), relay.is_tcp)
+        {
+            started = self.hub.probe_path(idx, &path, now).is_ok();
         }
         if started {
             let peer = &mut self.peers[idx];
@@ -4644,17 +4655,18 @@ impl MeshService {
                     let failover_ready = self.peers[idx].last_failover_ms == 0
                         || now.saturating_sub(self.peers[idx].last_failover_ms)
                             >= Liveness::failover_retry_ms();
+                    if probe_ready
+                        && idle_ms >= keepalive_ms
+                        && self.send_endpoint_hints_with_ping(idx, true, now).await
+                    {
+                        self.peers[idx].pinged(now);
+                    }
                     if failover_ready
                         && idle_ms >= keepalive_ms.saturating_add(dead_ms)
                         && self.peers[idx].keepalive_unanswered >= 2
                         && self.fail_over(idx, None, now).await
                     {
                         continue;
-                    } else if probe_ready
-                        && idle_ms >= keepalive_ms
-                        && self.send_endpoint_hints_with_ping(idx, true, now).await
-                    {
-                        self.peers[idx].pinged(now);
                     }
                 }
                 Some(TransportKind::Relayed { .. } | TransportKind::RelayedTcp { .. }) => {
@@ -4686,6 +4698,12 @@ impl MeshService {
                     let failover_ready = self.peers[idx].last_failover_ms == 0
                         || now.saturating_sub(self.peers[idx].last_failover_ms)
                             >= Liveness::failover_retry_ms();
+                    if probe_ready
+                        && idle_ms >= keepalive_ms
+                        && self.send_endpoint_hints_with_ping(idx, true, now).await
+                    {
+                        self.peers[idx].pinged(now);
+                    }
                     if failover_ready
                         && idle_ms >= keepalive_ms.saturating_add(dead_ms)
                         && self.peers[idx].keepalive_unanswered >= 2
@@ -4700,11 +4718,6 @@ impl MeshService {
                             dead_cand.failures = dead_cand.failures.saturating_add(1);
                         }
                         continue;
-                    } else if probe_ready
-                        && idle_ms >= keepalive_ms
-                        && self.send_endpoint_hints_with_ping(idx, true, now).await
-                    {
-                        self.peers[idx].pinged(now);
                     }
 
                     // If an active UDP relay stops answering and no alternative
@@ -5602,7 +5615,9 @@ impl MeshService {
                 }
                 _ = async { rt::sleep_until(udp_retry.unwrap()).await }, if udp_retry.is_some() => udp_retry = None,
                 res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
-                    if let Err(err) = &res {
+                    if let Err(err) = &res
+                        && !crate::stream::udp_datagram_error(err)
+                    {
                         warn!("UDP receive failed: {err}");
                         udp_retry = Some(rt::TimerInstant::now() + settings::udp_retry_delay());
                     }

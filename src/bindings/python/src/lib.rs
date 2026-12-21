@@ -3,16 +3,186 @@ use ncmesh::dns::Hosts;
 use ncmesh::service::{MeshService, MeshServiceConfig, TransportKind};
 use ncmesh::stream::{MeshStream, MeshStreamListener, MeshStreamMux, PORT_NORMFS, PORT_WEB};
 use ncmesh::{MeshAddress, MeshError, NodeId};
-use pyo3::exceptions::{PyConnectionError, PyTimeoutError, PyValueError};
+use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::{PyConnectionError, PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{Mutex, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
+
+mod settings {
+    use std::time::Duration;
+
+    pub(crate) const fn max_read_chunk() -> usize {
+        256 * 1024
+    }
+
+    pub(crate) const fn runtime_shutdown_timeout() -> Duration {
+        Duration::from_secs(5)
+    }
+}
+
+enum RuntimeState {
+    Idle,
+    Running(Runtime),
+    Stopped,
+}
+
+static RUNTIME: StdMutex<RuntimeState> = StdMutex::new(RuntimeState::Idle);
+
+fn runtime_handle() -> PyResult<Handle> {
+    let mut state = RUNTIME
+        .lock()
+        .map_err(|_| PyRuntimeError::new_err("ncmesh runtime lock poisoned"))?;
+    match &*state {
+        RuntimeState::Running(rt) => Ok(rt.handle().clone()),
+        RuntimeState::Stopped => Err(PyRuntimeError::new_err("ncmesh runtime has shut down")),
+        RuntimeState::Idle => {
+            let rt = Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+            let handle = rt.handle().clone();
+            *state = RuntimeState::Running(rt);
+            Ok(handle)
+        }
+    }
+}
+
+fn spawn_if_running<F>(fut: F) -> Option<JoinHandle<()>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let state = RUNTIME.lock().ok()?;
+    match &*state {
+        RuntimeState::Running(rt) => Some(rt.spawn(fut)),
+        RuntimeState::Idle | RuntimeState::Stopped => None,
+    }
+}
+
+#[pyclass]
+struct CheckedCompletor;
+
+#[pymethods]
+impl CheckedCompletor {
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        future: &Bound<'_, PyAny>,
+        complete: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        if !future
+            .call_method0(pyo3::intern!(py, "done"))?
+            .is_truthy()?
+        {
+            complete.call1((value,))?;
+        }
+        Ok(())
+    }
+}
+
+#[pyclass]
+struct CancelOnDone {
+    handle: Option<AbortHandle>,
+}
+
+#[pymethods]
+impl CancelOnDone {
+    fn __call__(&mut self, py: Python<'_>, future: &Bound<'_, PyAny>) -> PyResult<()> {
+        if let Some(handle) = self.handle.take()
+            && future
+                .call_method0(pyo3::intern!(py, "cancelled"))?
+                .is_truthy()?
+        {
+            handle.abort();
+        }
+        Ok(())
+    }
+}
+
+/// Bridges a Tokio future to a Python `asyncio.Future` without spawning detached
+/// blocking threads that can race with `Py_FinalizeEx()`. All `Py<PyAny>` handles
+/// are dropped while attached to Python, and `atexit` drains the Tokio runtime
+/// before interpreter finalization begins.
+fn future_into_py<'py, F, T>(py: Python<'py>, fut: F) -> PyResult<Bound<'py, PyAny>>
+where
+    F: Future<Output = PyResult<T>> + Send + 'static,
+    T: for<'a> IntoPyObject<'a> + Send + 'static,
+{
+    let handle = runtime_handle()?;
+    let event_loop = py
+        .import(pyo3::intern!(py, "asyncio"))?
+        .call_method0(pyo3::intern!(py, "get_running_loop"))?;
+    let py_fut = event_loop.call_method0(pyo3::intern!(py, "create_future"))?;
+    let py_loop: Py<PyAny> = event_loop.unbind();
+    let py_fut_bg: Py<PyAny> = py_fut.clone().unbind();
+
+    let task = handle.spawn(async move {
+        let result = fut.await;
+        Python::attach(move |py| {
+            let bound_fut = py_fut_bg.bind(py);
+            let is_done = bound_fut
+                .call_method0(pyo3::intern!(py, "done"))
+                .and_then(|v| v.is_truthy())
+                .unwrap_or(true);
+            if !is_done {
+                let bound_loop = py_loop.bind(py);
+                let outcome = match result {
+                    Ok(val) => match val.into_bound_py_any(py) {
+                        Ok(obj) => bound_fut
+                            .getattr(pyo3::intern!(py, "set_result"))
+                            .map(|cb| (cb, obj)),
+                        Err(err) => bound_fut
+                            .getattr(pyo3::intern!(py, "set_exception"))
+                            .map(|cb| (cb, err.into_value(py).into_any().into_bound(py))),
+                    },
+                    Err(err) => bound_fut
+                        .getattr(pyo3::intern!(py, "set_exception"))
+                        .map(|cb| (cb, err.into_value(py).into_any().into_bound(py))),
+                };
+                if let Ok((complete, value)) = outcome {
+                    let _ = bound_loop.call_method1(
+                        pyo3::intern!(py, "call_soon_threadsafe"),
+                        (CheckedCompletor, bound_fut, complete, value),
+                    );
+                }
+            }
+            drop(py_fut_bg);
+            drop(py_loop);
+        });
+    });
+
+    py_fut.call_method1(
+        pyo3::intern!(py, "add_done_callback"),
+        (CancelOnDone {
+            handle: Some(task.abort_handle()),
+        },),
+    )?;
+    Ok(py_fut)
+}
+
+#[pyfunction]
+fn _shutdown_runtime(py: Python<'_>) {
+    let runtime = RUNTIME.lock().ok().and_then(|mut state| {
+        let prev = std::mem::replace(&mut *state, RuntimeState::Stopped);
+        match prev {
+            RuntimeState::Running(rt) => Some(rt),
+            RuntimeState::Idle | RuntimeState::Stopped => None,
+        }
+    });
+    if let Some(rt) = runtime {
+        // Release the GIL so any completing Tokio task can finish `Python::attach`
+        // and drop its `Py<PyAny>` handles before `Py_FinalizeEx()` tears down CPython.
+        py.detach(move || rt.shutdown_timeout(settings::runtime_shutdown_timeout()));
+    }
+}
 
 fn mesh_error(error: MeshError) -> PyErr {
     match error {
@@ -54,11 +224,11 @@ impl Endpoint {
     fn begin_shutdown(&mut self) -> Option<JoinHandle<()>> {
         let worker = self.worker.take()?;
         let mux = self.mux.clone();
-        Some(get_runtime().spawn(async move {
+        spawn_if_running(async move {
             mux.shutdown().await;
             mux.handle().shutdown().await;
             let _ = worker.await;
-        }))
+        })
     }
 }
 
@@ -275,7 +445,7 @@ impl Stream {
         let rx = self.rx.clone();
         let mut closed = self.lifetime.subscribe();
         future_into_py(py, async move {
-            let mut buf = vec![0; size.min(256 * 1024)];
+            let mut buf = vec![0; size.min(settings::max_read_chunk())];
             let n = tokio::select! {
                 result = async { rx.lock().await.read(&mut buf).await } => result?,
                 _ = closed.changed() => 0,
@@ -299,10 +469,13 @@ impl Stream {
 }
 
 #[pymodule]
-fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("PORT_NORMFS", PORT_NORMFS)?;
     module.add("PORT_WEB", PORT_WEB)?;
     module.add_function(wrap_pyfunction!(start, module)?)?;
     module.add_function(wrap_pyfunction!(parse_address, module)?)?;
+    let shutdown_fn = wrap_pyfunction!(_shutdown_runtime, module)?;
+    py.import(pyo3::intern!(py, "atexit"))?
+        .call_method1(pyo3::intern!(py, "register"), (shutdown_fn,))?;
     Ok(())
 }

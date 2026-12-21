@@ -57,12 +57,16 @@ pub const DIRECT_RETURN: Duration = Duration::from_secs(90);
 /// Two-relay return to direct (e.g. UDP + TCP relays): WAN gets a turn every
 /// 12 s, so 2-3 timed-out samples while UDP is blocked need ~130-160 s.
 pub const DIRECT_RETURN_TWO_RELAYS: Duration = Duration::from_secs(180);
+/// Return to a faster relay after a ban on it is lifted: its probes timed out
+/// during the ban, and like `DIRECT_RETURN` the smoothed loss has to decay
+/// before it wins again over the slower relay the pair moved to.
+pub const RELAY_RETURN: Duration = Duration::from_secs(90);
 pub const LOSS_MOVE: Duration = Duration::from_secs(60);
 /// Heavy-loss return to direct: smoothed loss leaves the 30% drop phase at
 /// 25-60% and needs ~22-35 clean samples at 6 s each (132-210 s) to fall below
 /// ~6% so direct wins over the 40 ms relay.
 pub const LOSS_RETURN: Duration = Duration::from_secs(240);
-/// Handshake + first message budget over a 10% bidirectional-loss relay: leaves
+/// Handshake + first message budget over a 10% egress-loss relay: leaves
 /// room for one `MESH_ATTEMPT_MS` (10 s) or `discovery_keepalive_interval` (10 s)
 /// retry across a 14-fragment PQ handshake.
 pub const LOSSY_HANDSHAKE_LIMIT: Duration = Duration::from_secs(25);
@@ -85,6 +89,8 @@ pub const STEADY_MIN_RATIO: f64 = 0.9;
 pub const TAIL_LINES: usize = 40;
 pub const MAX_STORED_LINES: usize = 512;
 
+/// MTU of every lab link that no site option narrows.
+pub const LAB_LINK_MTU: u32 = 1500;
 pub const RELAY_DELAY_MS: u32 = 20;
 pub const REGION_DELAY_MS: [u32; 3] = [8, 32, 88];
 pub const PUBLIC_BLOCKS: u8 = 8;

@@ -12,7 +12,8 @@ use patchbay::{
 
 use crate::proc::{Node, NodeArgs, Relay};
 use crate::settings::{
-    DEFAULT_SEND_INTERVAL_MS, PUBLIC_BLOCKS, REGION_DELAY_MS, RELAY_DELAY_MS, STATE_FS_KIB,
+    DEFAULT_SEND_INTERVAL_MS, LAB_LINK_MTU, PUBLIC_BLOCKS, REGION_DELAY_MS, RELAY_DELAY_MS,
+    STATE_FS_KIB,
 };
 use crate::statefs::StateFs;
 
@@ -532,6 +533,36 @@ impl Site {
             .iface("eth0", self.router.id())
             .build()
             .await
+    }
+
+    /// Makes a `transit_mtu` hop report its MTU to inbound traffic, as a real
+    /// narrow hop does. patchbay 0.8.0 lowers only the transit router's own
+    /// end of its uplink veth; the parent's end stays at `LAB_LINK_MTU`, so an
+    /// inbound packet over the transit MTU is dropped on receive with no ICMP.
+    /// Widening the transit uplink lets such a packet reach the transit
+    /// router's IP layer, which then sends ICMP Fragmentation Needed for its
+    /// narrow downlink bridge. Outbound traffic is unaffected.
+    pub fn report_transit_mtu_inbound(&self) -> Result<()> {
+        let transit = self
+            .outer
+            .as_ref()
+            .ok_or_else(|| anyhow!("{} has no transit hop", self.router.name()))?;
+        transit.run_sync(|| {
+            let status = std::process::Command::new("ip")
+                .args([
+                    "link",
+                    "set",
+                    "dev",
+                    "wan",
+                    "mtu",
+                    &LAB_LINK_MTU.to_string(),
+                ])
+                .status()?;
+            if !status.success() {
+                bail!("ip link set dev wan mtu {LAB_LINK_MTU} failed: {status}");
+            }
+            Ok(())
+        })
     }
 }
 

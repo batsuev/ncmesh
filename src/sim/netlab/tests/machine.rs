@@ -5,15 +5,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use mesh_netlab::{
     Checks, EXPECT_TIMEOUT, IdleVm, Kind, Node, NodeArgs, POLL_INTERVAL, Pair, PairOpts, Path,
-    Plan, Vm, World, disk_file_len,
+    Plan, SETTLE_WINDOW, Vm, World, disk_file, disk_file_len,
 };
+use ncmesh::PublicKey;
+use patchbay::Device;
 
 const ROLE_ATTEMPTS: usize = 16;
 const CUT_OFFSETS_MS: [u64; 5] = [0, 50, 200, 1000, 3000];
 const KEYGEN_CUT_STEP_MS: u64 = 3;
+const KEYGEN_MAX_CUT_STEP_MS: u64 = 50;
 const KEYGEN_CUTS: u64 = 20;
 const KEYGEN_FILES: [&str; 3] = [".crypto_seed", "identity.pub", "own.contact"];
 const KEYGEN_COMMAND: &str =
+    "/bin/mesh-node keygen --state-dir /state --out-contact /state/own.contact";
+const KEYGEN_BG_COMMAND: &str =
     "/bin/mesh-node keygen --state-dir /state --out-contact /state/own.contact >/dev/null 2>&1 &";
 const STALE_FRAMES: Duration = Duration::from_secs(1);
 const SHORT_SUSPEND_HOLD: Duration = Duration::from_secs(5);
@@ -122,8 +127,6 @@ async fn vm_pair_goes_direct() -> Result<()> {
     })
     .await?;
     let mut checks = Checks::new();
-    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
-        .await?;
     pair.check_held(&mut checks, Path::Direct, Path::Direct)
         .await;
     checks.check("output", pair.a.check_parse_error());
@@ -142,8 +145,6 @@ async fn vm_node_and_process_node_go_direct() -> Result<()> {
     })
     .await?;
     let mut checks = Checks::new();
-    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
-        .await?;
     pair.check_held(&mut checks, Path::Direct, Path::Direct)
         .await;
     pair.finish(checks).await
@@ -221,16 +222,39 @@ async fn power_cut_during_keygen_leaves_a_usable_state() -> Result<()> {
     }
     let world = World::new("power_cut_keygen").await?;
     let site = world.add_site("a", Kind::Easy).await?;
+    let control_dev = site.add_peer(&world, "keygen-control").await?;
+    let control_dir = tempfile::tempdir()?;
+    let control = IdleVm::boot(&control_dev, control_dir.path(), None).await?;
+    let started = Instant::now();
+    control
+        .vm
+        .guest_ok(KEYGEN_COMMAND)
+        .await
+        .context("control keygen run failed")?;
+    let keygen_elapsed = started.elapsed();
+    control
+        .vm
+        .guest_ok(
+            "for f in .crypto_seed identity.pub own.contact; do test -s \"/state/$f\" || exit 1; done",
+        )
+        .await
+        .context("control keygen run did not leave all three key files non-empty")?;
+    control.power_cut().await?;
+    let step_ms = KEYGEN_CUT_STEP_MS.max(
+        (keygen_elapsed.as_millis().div_ceil(u128::from(KEYGEN_CUTS)))
+            .min(u128::from(KEYGEN_MAX_CUT_STEP_MS)) as u64,
+    );
     let mut landed = Vec::new();
     for index in 0..KEYGEN_CUTS {
-        let offset = index * KEYGEN_CUT_STEP_MS;
+        let offset = index * step_ms;
         let name = format!("peer-{index}");
         let dev = site.add_peer(&world, &name).await?;
         let dir = tempfile::tempdir()?;
         let keygen = IdleVm::boot(&dev, dir.path(), None).await?;
-        keygen.vm.guest_ok(KEYGEN_COMMAND).await?;
+        keygen.vm.guest_ok(KEYGEN_BG_COMMAND).await?;
         tokio::time::sleep(Duration::from_millis(offset)).await;
         keygen.power_cut().await?;
+        // Inspects a temporary copy so Node::start below boots on the raw crash image.
         let mut present = 0;
         for file in KEYGEN_FILES {
             if disk_file_len(dir.path(), file)?.is_some_and(|len| len > 0) {
@@ -238,30 +262,118 @@ async fn power_cut_during_keygen_leaves_a_usable_state() -> Result<()> {
             }
         }
         landed.push((offset, present));
-        let node = Node::start(
-            &dev,
-            dir.path(),
-            NodeArgs {
-                name,
-                relays: vec![world.relay.udp()],
-                print_address: true,
-                message: "from-a".to_string(),
-                vm: true,
-                ..Default::default()
-            },
-        )
-        .await?;
-        node.private_address().await.with_context(|| {
-            format!("keygen cut after {offset} ms left {present} of 3 files and an unusable state")
-        })?;
-        let errors = node.errors();
-        if !errors.is_empty() {
-            bail!(
-                "node logged errors on the state left by a keygen cut after {offset} ms: {errors:?}"
-            );
+        let what = format!("keygen cut after {offset} ms, leaving {present} of 3 files");
+        let kept_id = surviving_identity(dir.path(), &what)?;
+        boot_on_keygen_state(&world, &dev, dir.path(), name, &what, kept_id).await?;
+    }
+    eprintln!(
+        "keygen control finished in {keygen_elapsed:?} (step {step_ms} ms); \
+         cuts (offset ms, files of 3 on disk): {landed:?}"
+    );
+    if !landed.iter().any(|&(_, present)| present > 0) {
+        bail!("keygen never wrote any key file across {KEYGEN_CUTS} cuts: {landed:?}");
+    }
+    if !landed
+        .iter()
+        .any(|&(_, present)| present < KEYGEN_FILES.len())
+    {
+        bail!(
+            "no cut landed before all {} key files were written: {landed:?}",
+            KEYGEN_FILES.len()
+        );
+    }
+
+    // Each key file is published atomically, in KEYGEN_FILES order, so a cut can only
+    // leave a prefix of them. The timed cuts above may miss the torn prefixes, so build
+    // each one on purpose and cut power on it: both run on every test run.
+    for kept in 1..KEYGEN_FILES.len() {
+        let name = format!("peer-torn-{kept}");
+        let dev = site.add_peer(&world, &name).await?;
+        let dir = tempfile::tempdir()?;
+        let guest = IdleVm::boot(&dev, dir.path(), None).await?;
+        guest.vm.guest_ok(KEYGEN_COMMAND).await?;
+        let key_hex = guest
+            .vm
+            .guest_ok("od -An -v -tx1 /state/identity.pub")
+            .await?;
+        let key = key_hex
+            .split_whitespace()
+            .map(|byte| u8::from_str_radix(byte, 16))
+            .collect::<Result<Vec<u8>, _>>()
+            .context("parse the guest's identity.pub dump")?;
+        let generated_id = PublicKey::try_from_slice(&key)?.node_id().to_string();
+        let removed: Vec<String> = KEYGEN_FILES[kept..]
+            .iter()
+            .map(|file| format!("/state/{file}"))
+            .collect();
+        guest
+            .vm
+            .guest_ok(&format!("rm -f {} && sync", removed.join(" ")))
+            .await?;
+        guest.power_cut().await?;
+        let what = format!("a power cut with only {:?} on disk", &KEYGEN_FILES[..kept]);
+        for (index, file) in KEYGEN_FILES.iter().enumerate() {
+            let on_disk = disk_file_len(dir.path(), file)?.is_some_and(|len| len > 0);
+            if on_disk != (index < kept) {
+                bail!(
+                    "{what}: {file} is {} on disk",
+                    if on_disk { "still" } else { "not" }
+                );
+            }
+        }
+        // The seed survived, so the node must keep the identity generated from it.
+        boot_on_keygen_state(&world, &dev, dir.path(), name, &what, Some(generated_id)).await?;
+    }
+    Ok(())
+}
+
+/// The node ID of the `identity.pub` left on the state disk, if one survived.
+fn surviving_identity(state_dir: &std::path::Path, what: &str) -> Result<Option<String>> {
+    let Some(key) = disk_file(state_dir, "identity.pub")?.filter(|key| !key.is_empty()) else {
+        return Ok(None);
+    };
+    let key = PublicKey::try_from_slice(&key)
+        .with_context(|| format!("{what}: identity.pub on disk is torn ({} B)", key.len()))?;
+    Ok(Some(key.node_id().to_string()))
+}
+
+/// Boots a node on the key state a power cut left in `state_dir`. It must come up
+/// usable and without errors and, if a key survived, keep the identity of that key
+/// instead of generating a new one.
+async fn boot_on_keygen_state(
+    world: &World,
+    dev: &Device,
+    state_dir: &std::path::Path,
+    name: String,
+    what: &str,
+    kept_id: Option<String>,
+) -> Result<()> {
+    let node = Node::start(
+        dev,
+        state_dir,
+        NodeArgs {
+            name,
+            relays: vec![world.relay.udp()],
+            print_address: true,
+            message: "from-a".to_string(),
+            vm: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    node.private_address()
+        .await
+        .with_context(|| format!("{what} left an unusable state"))?;
+    let errors = node.errors();
+    if !errors.is_empty() {
+        bail!("node logged errors on the state left by {what}: {errors:?}");
+    }
+    if let Some(kept_id) = kept_id {
+        let id = node.node_id()?;
+        if id != kept_id {
+            bail!("{what}: node came up as {id}, not as {kept_id} whose key survived on disk");
         }
     }
-    eprintln!("keygen cuts (offset ms, files of 3 on disk): {landed:?}");
     Ok(())
 }
 
@@ -384,10 +496,9 @@ async fn wall_clock_step_does_not_disturb_session() -> Result<()> {
         ("two days back", SystemTime::now() - DAY),
     ] {
         guest(&pair.a)?.set_clock(target).await?;
-        for _ in 0..2 {
-            pair.check_held(&mut checks, Path::Direct, Path::Direct)
-                .await;
-        }
+        let phase = format!("{label}, after the clock moved {what}");
+        pair.hold_from(&mut checks, &phase, SETTLE_WINDOW * 2).await;
+        pair.check_paths(&mut checks, &phase, Path::Direct, Path::Direct);
         for node in [&pair.a, &pair.b] {
             let closed = node.closed_since(since);
             checks.require(closed.is_empty(), || {
@@ -398,6 +509,8 @@ async fn wall_clock_step_does_not_disturb_session() -> Result<()> {
             });
         }
     }
+    // pair.finish checks ERROR lines only; a clock step must not cause warnings either.
+    pair.check_logs(&mut checks, &format!("{label}, after both clock steps"));
     pair.finish(checks).await
 }
 
@@ -415,8 +528,6 @@ async fn nodes_with_skewed_clocks_connect() -> Result<()> {
     })
     .await?;
     let mut checks = Checks::new();
-    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
-        .await?;
     pair.check_held(&mut checks, Path::Direct, Path::Direct)
         .await;
     pair.finish(checks).await

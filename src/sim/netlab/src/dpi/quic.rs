@@ -337,3 +337,46 @@ pub fn build_quic_v1_initial(dcid: &[u8], sni: &str, alpn: &[&str]) -> Vec<u8> {
     }
     packet
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 9001 Appendix A.1 client Initial keys for DCID 0x8394c8f03e515708, and the
+    /// Appendix A.2 header protection mask for its sample: an external known answer for
+    /// the salt, HKDF labels and header protection, which a build-then-decrypt round trip
+    /// through this module cannot catch, since both directions share them.
+    #[test]
+    fn client_initial_keys_match_rfc9001_appendix_a() {
+        let keys = derive_client_initial_keys(&[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08])
+            .expect("RFC 9001 sample DCID must derive keys");
+        assert_eq!(
+            keys.key,
+            [
+                0x1f, 0x36, 0x96, 0x13, 0xdd, 0x76, 0xd5, 0x46, 0x77, 0x30, 0xef, 0xcb, 0xe3, 0xb1,
+                0xa2, 0x2d
+            ]
+        );
+        assert_eq!(
+            keys.iv,
+            [
+                0xfa, 0x04, 0x4b, 0x2f, 0x42, 0xa3, 0xfd, 0x3b, 0x46, 0xfb, 0x25, 0x5c
+            ]
+        );
+        assert_eq!(
+            keys.hp,
+            [
+                0x9f, 0x50, 0x44, 0x9e, 0x04, 0xa0, 0xe8, 0x10, 0x28, 0x3a, 0x1e, 0x99, 0x33, 0xad,
+                0xed, 0xd2
+            ]
+        );
+        let sample = [
+            0xd1, 0xb1, 0xc9, 0x8d, 0xd7, 0x68, 0x9f, 0xb8, 0xec, 0x11, 0xd2, 0x42, 0xb1, 0x23,
+            0xdc, 0x9b,
+        ];
+        assert_eq!(
+            hp_mask(&keys.hp, &sample)[..5],
+            [0x43, 0x7b, 0x9a, 0xec, 0x36]
+        );
+    }
+}

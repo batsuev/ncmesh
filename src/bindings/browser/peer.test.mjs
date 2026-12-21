@@ -580,15 +580,33 @@ test('lookup timeout, address cap, and unspecified or duplicate IPs are handled'
   });
 
   // Pass 2 (at exact 10 s): unspecified filtered, duplicate collapsed to the single valid IP.
-  const pass2 = new Set(opened.filter(([, s]) => s < 70).map(([u]) => u));
-  assert.deepEqual([...pass2], ['webrtc://192.0.2.1:47621']);
+  // Match exact timestamp (s === 10) so later reconnects before pass 3 do not hide duplicates.
+  const pass2 = opened.filter(([, s]) => s === 10).map(([u]) => u);
+  assert.deepEqual(pass2, ['webrtc://192.0.2.1:47621']);
   assert.equal(opened[0][1], 10);
 
   // Pass 3 (at exact 70 s): 12 distinct valid IPs capped at exact Lookup::max_addresses() === 8.
-  const pass3 = new Set(opened.filter(([, s]) => s >= 70).map(([u]) => u));
-  const expected8 = Array.from({ length: 8 }, (_, i) => `webrtc://192.0.2.${i + 1}:47621`);
-  assert.deepEqual([...pass3].sort(), expected8);
+  // 192.0.2.1 is already tracked from pass 2, so pass 3 opens exactly 192.0.2.2..8 once each.
+  const pass3 = opened.filter(([, s]) => s === 70).map(([u]) => u);
+  const expectedNew7 = Array.from({ length: 7 }, (_, i) => `webrtc://192.0.2.${i + 2}:47621`);
+  assert.deepEqual([...pass3].sort(), expectedNew7);
   assert.equal(opened.find(([u]) => u === 'webrtc://192.0.2.2:47621')?.[1], 70);
+
+  // Every instant, including reconnects between and after the lookups: only the 8 capped
+  // addresses are ever opened, only 192.0.2.1 before pass 3 offered the others, and no
+  // address is opened twice at the same instant.
+  const capped = new Set(Array.from({ length: 8 }, (_, i) => `webrtc://192.0.2.${i + 1}:47621`));
+  const byInstant = new Map();
+  for (const [url, s] of opened) {
+    assert.ok(capped.has(url), `opened ${url} at ${s} s, outside the 8 capped addresses`);
+    if (s < 70) {
+      assert.equal(url, 'webrtc://192.0.2.1:47621', `opened ${url} at ${s} s, before pass 3 offered it`);
+    }
+    byInstant.set(s, [...(byInstant.get(s) ?? []), url]);
+  }
+  for (const [s, urls] of byInstant) {
+    assert.equal(new Set(urls).size, urls.length, `opened the same address twice at ${s} s: ${urls.join(', ')}`);
+  }
 });
 
 test('browser clock stays monotonic on backward wall-clock jumps and advances across sleep', options, async (t) => {
@@ -706,43 +724,66 @@ test('storage validates every peer record and ignores unrelated app keys', optio
 
 test('storage write failure aborts handshake and stale counter snapshots are rejected', options, async (t) => {
   const relay = await startRelay(t);
-  const { address } = await openNative(t, relay);
 
-  // 1. Mid-session put() failure on seq/floor counter write aborts connect
-  // regardless of which side initiates; re-enabling put() lets the same peer connect.
-  const failing = new MemoryStorage();
-  const realPut = failing.put.bind(failing);
-  const blockedWrites = [];
-  let failCounters = true;
-  failing.put = async (name, bytes) => {
-    if (failCounters && /\.(seq|floor)$/.test(name)) {
-      blockedWrites.push(name);
-      throw new Error('disk full');
-    }
-    return realPut(name, bytes);
-  };
-  const blocked = await openPeer(t, relay, { storage: failing });
-  await assert.rejects(blocked.connect(address, { timeoutMs: 2500 }), /timed out/);
-  assert.ok(blockedWrites.length > 0, 'expected handshake to attempt a counter write');
-  assert.ok(
-    ![...failing.records.keys()].some((k) => /\.(seq|floor)$/.test(k)),
-    'failed counter write must not be committed',
-  );
-  // Restore storage on the same peer: it must now complete pairing cleanly.
-  failCounters = false;
-  const nativeId = await blocked.connect(address, { timeoutMs: 10_000 });
-  await echo(blocked, nativeId, pattern(256));
-  await blocked.close();
+  // 1. A failed seq/floor counter write aborts the handshake in either role, and
+  // re-enabling put() lets the same peer connect. The role follows node-ID order: the
+  // lower ID initiates and writes `.seq`, the responder writes `.floor`. Sorting four
+  // peers by ID gives a pair for each role without retries: the lowest initiates
+  // towards the second lowest, the highest responds to the third. IDs are base64url,
+  // whose text order is not byte order: compare them as hex.
+  const idHex = (id) => Buffer.from(id, 'base64url').toString('hex');
+  const peers = [];
+  for (let i = 0; i < 4; i++) {
+    const storage = new MemoryStorage();
+    const realPut = storage.put.bind(storage);
+    const writes = [];
+    const state = { fail: false };
+    storage.put = async (name, bytes) => {
+      if (state.fail && /\.(seq|floor)$/.test(name)) {
+        writes.push(name);
+        throw new Error('disk full');
+      }
+      return realPut(name, bytes);
+    };
+    peers.push({ peer: await openPeer(t, relay, { storage }), storage, writes, state });
+  }
+  peers.sort((x, y) => (idHex(x.peer.id) < idHex(y.peer.id) ? -1 : 1));
+  for (const [blocked, partner, role, suffix] of [
+    [peers[0], peers[1], 'initiator', '.seq'],
+    [peers[3], peers[2], 'responder', '.floor'],
+  ]) {
+    const counterKey = `peers/${idHex(partner.peer.id)}${suffix}`;
+    const partnerAddress = await partner.peer.privateAddress();
+    blocked.state.fail = true;
+    await assert.rejects(blocked.peer.connect(partnerAddress, { timeoutMs: 2500 }), /timed out/, role);
+    assert.ok(blocked.writes.length > 0, `${role}: expected the handshake to attempt a counter write`);
+    assert.ok(
+      blocked.writes.every((k) => k === counterKey),
+      `${role}: expected only ${counterKey} writes, got ${[...new Set(blocked.writes)].join(', ')}`,
+    );
+    // Restore storage on the same peer: it must now pair cleanly, persist the counter,
+    // and carry data on the new session.
+    blocked.state.fail = false;
+    assert.equal(await blocked.peer.connect(partnerAddress, { timeoutMs: 10_000 }), partner.peer.id, role);
+    assert.ok(blocked.storage.records.has(counterKey), `${role}: expected ${counterKey} to persist after connect`);
+    const received = new Promise((resolve) => {
+      partner.peer.onmessage = (from, data) => resolve([from, data]);
+    });
+    await blocked.peer.send(partner.peer.id, pattern(256));
+    assert.deepEqual(await received, [blocked.peer.id, pattern(256)], role);
+    await blocked.peer.close();
+    await partner.peer.close();
+  }
 
   // 2. Restoring a rolled-back initiator storage snapshot is rejected by the
-  // responder's persisted replay floor, while the live storage still connects.
-  // Use a second relay for the post-rollback positive control so loopback
-  // per-(ip, node_id) UDP relay slots (cap 2) from earlier sockets never interfere.
-  const relay2 = await startRelay(t);
+  // responder's persisted replay floor, while the live storage still connects
+  // over the exact same relay. Pair and advance counters on `relay`, then move
+  // the reopened responder to a fresh `verifyRelay` so both `stalePeer` and
+  // `liveAfter` share one relay without exceeding the per-(ip, node_id) slot cap (2).
   const storageA = new MemoryStorage();
   const storageB = new MemoryStorage();
-  const peerA = await openPeer(t, [relay, relay2], { storage: storageA });
-  const peerB = await openPeer(t, [relay, relay2], { storage: storageB });
+  const peerA = await openPeer(t, relay, { storage: storageA });
+  const peerB = await openPeer(t, relay, { storage: storageB });
   assert.equal(await peerA.connect(await peerB.privateAddress()), peerB.id);
 
   // Determine which side initiated (holds a .seq record) vs responded (holds .floor).
@@ -768,6 +809,8 @@ test('storage write failure aborts handshake and stale counter snapshots are rej
   const initGone = new Promise((resolve) => { respPeer.ondisconnect = resolve; });
   await initPeer.close();
   await initGone;
+  const respId = respPeer.id;
+  await respPeer.close();
 
   const readCounter = (store, suffix) => Buffer.from(
     [...store.records].find(([k]) => k.endsWith(suffix))[1],
@@ -779,16 +822,22 @@ test('storage write failure aborts handshake and stale counter snapshots are rej
     `expected responder floor (${floorBeforeStale}) >= stale seq + 4 (${staleSeq + 4n})`,
   );
 
+  // Reopen the responder on a fresh relay so stale rejection and positive control share it.
+  const verifyRelay = await startRelay(t);
+  const respVerify = await openPeer(t, verifyRelay, { storage: respLive });
+  assert.equal(respVerify.id, respId);
+
   // Reopen the initiator from the rolled-back snapshot: the responder silently rejects it
   // and its replay floor must not move.
-  const stalePeer = await openPeer(t, relay, { storage: stale });
-  await assert.rejects(stalePeer.connect(`ncmesh://${respPeer.id}`, { timeoutMs: 2500 }), /timed out/);
+  const stalePeer = await openPeer(t, verifyRelay, { storage: stale });
+  await assert.rejects(stalePeer.connect(`ncmesh://${respId}`, { timeoutMs: 2500 }), /timed out/);
   await stalePeer.close();
   assert.equal(readCounter(respLive, '.floor'), floorBeforeStale);
 
-  // Positive control: the un-rolled-back storage still reconnects promptly to the same responder.
-  const liveAfter = await openPeer(t, relay2, { storage: initLive });
-  assert.equal(await liveAfter.connect(`ncmesh://${respPeer.id}`, { timeoutMs: 5000 }), respPeer.id);
+  // Positive control: the un-rolled-back storage still reconnects promptly to the same
+  // responder over the exact same relay used for the stale-snapshot rejection above.
+  const liveAfter = await openPeer(t, verifyRelay, { storage: initLive });
+  assert.equal(await liveAfter.connect(`ncmesh://${respId}`, { timeoutMs: 5000 }), respId);
 });
 
 test('streams support concurrency, half-close, BYOB reads, BufferSource views, and abort', options, async (t) => {
@@ -874,9 +923,12 @@ test('peer API validates inputs, isolates handler errors, and handles disconnect
   listener.close();
   assert.deepEqual(await iterDone, []);
 
-  // Connect timeout to unreachable peer ID rejects without breaking the peer.
+  // Bare peer ID without prior pairing rejects cleanly without breaking the peer.
   const unreachable = `ncmesh://${Buffer.alloc(48, 0xaa).toString('base64url')}`;
-  await assert.rejects(a.connect(unreachable, { timeoutMs: 400 }));
+  await assert.rejects(
+    a.connect(unreachable, { timeoutMs: 400 }),
+    /first pairing requires a private address/,
+  );
 
   // Handler error isolation: throwing inside onmessage must not kill #dispatch().
   const reported = [];

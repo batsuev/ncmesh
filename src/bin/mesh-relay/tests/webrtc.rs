@@ -672,52 +672,67 @@ async fn handshake_timeout_expires_stalled_handshake_and_frees_address() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stalled_addr = socket.local_addr().unwrap();
 
-    // Send valid STUN Binding Requests every 2 s (keeping ICE alive so str0m's
-    // ~15 s ICE disconnect timeout cannot fire) without ever starting DTLS.
+    // Send one valid STUN Binding Request at t=0 without ever starting DTLS, then
+    // stay silent until t=6 s so a regressed shorter timeout (e.g., 2 s) cannot be
+    // masked by periodic keepalives silently re-admitting the address.
     let ufrag = "a".repeat(32);
     let check = build_stun_packet(0x0001, &format!("{ufrag}:peer1"), ufrag.as_bytes(), false);
     let mut buf = [0u8; 256];
     let started = tokio::time::Instant::now();
 
-    for step in 0..4u64 {
-        if step > 0 {
-            tokio::time::sleep_until(started + Duration::from_secs(step * 2)).await;
-        }
-        socket.send_to(&check, relay.webrtc).await.unwrap();
-        let (n, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
-            .await
-            .expect("expected STUN reply while stalled handshake is alive")
-            .unwrap();
-        assert!(n >= 20, "expected STUN Binding Response");
-        if step < 2 {
-            assert_eq!(relay.stats.active_webrtc_conns.load(Ordering::Relaxed), 0);
-        }
+    socket.send_to(&check, relay.webrtc).await.unwrap();
+    let (n, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+        .await
+        .expect("expected STUN reply while stalled handshake is alive")
+        .unwrap();
+    assert!(n >= 20, "expected STUN Binding Response");
+    assert_eq!(relay.stats.active_webrtc_conns.load(Ordering::Relaxed), 0);
 
-        if step == 2 {
-            // At t=4 s the stalled handshake still owns the address; a competing user is rejected.
-            let before_reject = relay.stats.rejected.load(Ordering::Relaxed);
-            let other_ufrag = "b".repeat(32);
-            let competing = build_stun_packet(
-                0x0001,
-                &format!("{other_ufrag}:peer2"),
-                other_ufrag.as_bytes(),
-                false,
-            );
-            socket.send_to(&competing, relay.webrtc).await.unwrap();
-            let mut barrier = Client::open(&relay).await;
-            barrier.close_gracefully().await;
-            assert!(socket.try_recv_from(&mut buf).is_err());
-            assert!(relay.stats.rejected.load(Ordering::Relaxed) > before_reject);
+    // At t=6 s (with no keepalives since t=0) the original stalled handshake must still
+    // own the address; send the competing user BEFORE refreshing with a keepalive.
+    tokio::time::sleep_until(started + Duration::from_secs(6)).await;
+    let before_reject = relay.stats.rejected.load(Ordering::Relaxed);
+    let other_ufrag = "b".repeat(32);
+    let competing = build_stun_packet(
+        0x0001,
+        &format!("{other_ufrag}:peer2"),
+        other_ufrag.as_bytes(),
+        false,
+    );
+    socket.send_to(&competing, relay.webrtc).await.unwrap();
+    let mut barrier = Client::open(&relay).await;
+    barrier.close_gracefully().await;
+    assert!(socket.try_recv_from(&mut buf).is_err());
+    assert!(relay.stats.rejected.load(Ordering::Relaxed) > before_reject);
+    // The barrier counted as an open connection until the relay processes its close,
+    // which happens on another task: wait for that instead of assuming an order.
+    timeout(Duration::from_secs(1), async {
+        while relay.stats.active_webrtc_conns.load(Ordering::Relaxed) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }
+    })
+    .await
+    .expect("relay did not release the barrier connection");
+
+    // Refreshing at t=6 s must still get a reply from the original handshake and must
+    // NOT push its fixed 8 s deadline past t=8 s.
+    socket.send_to(&check, relay.webrtc).await.unwrap();
+    let (n, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+        .await
+        .expect("expected STUN reply while stalled handshake is alive")
+        .unwrap();
+    assert!(n >= 20, "expected STUN Binding Response");
+    assert_eq!(relay.stats.active_webrtc_conns.load(Ordering::Relaxed), 0);
 
     // Wait just past WebRtc::handshake_timeout() (8 s from t=0, only 2.4 s after the last STUN
-    // keepalive) and verify the address is immediately free within 2 s (well before ICE timeout).
+    // keepalive) and verify the address is free at once. A new handshake takes well under
+    // 100 ms on loopback, so the 600 ms budget bounds the timeout at about 9 s: a timeout
+    // regressed to 10 s would still hold the address and fail here.
     tokio::time::sleep_until(started + Duration::from_millis(8_400)).await;
     let mut recovered = Client::from_socket(socket, relay.webrtc);
-    let opened = timeout(Duration::from_secs(2), recovered.next())
+    let opened = timeout(Duration::from_millis(600), recovered.next())
         .await
-        .expect("handshake_timeout did not free stalled address within 8.4s + 2s");
+        .expect("handshake_timeout did not free stalled address within 8.4s + 0.6s");
     assert!(matches!(opened, Happened::Open));
     let peers = recovered.bind(&NodeId([3; 48]), &NodeId::ZERO).await;
     assert_eq!(peers.self_addr, stalled_addr);
@@ -1092,10 +1107,14 @@ async fn channel_rejects_text_and_out_of_range_frames_without_closing() {
     let mut client = Client::open(&relay).await;
     let before = relay.stats.rejected.load(Ordering::Relaxed);
 
-    // Text (non-binary) frame of valid length, plus 1 B and 4 B (< MIN_FRAME = 5) binary frames.
+    // Valid relay HELLO sent as a text (non-binary) frame so only the binary check in
+    // webrtc.rs rejects it (otherwise relay core would answer with a CHALLENGE), plus
+    // 1 B and 4 B (< MIN_FRAME = 5) binary frames.
+    let mut hello = [0u8; RELAY_HELLO_SIZE];
+    relay_hello_encode(&NodeId([9; 48]), &nonce(), &mut hello);
     {
         let mut ch = client.rtc.channel(client.channel).unwrap();
-        assert!(ch.write(false, b"hello world").unwrap());
+        assert!(ch.write(false, &hello).unwrap());
         assert!(ch.write(true, &[1]).unwrap());
         assert!(ch.write(true, &[1, 2, 3, 4]).unwrap());
     }
@@ -1114,6 +1133,30 @@ async fn channel_rejects_text_and_out_of_range_frames_without_closing() {
         "expected at least 3 rejected frames, got {}",
         after - before
     );
+
+    // An oversized (UDP_CAP + 1 = 1201 B) binary frame exceeds the relay's SCTP
+    // max_message_size(UDP_CAP) and closes the channel rather than being delivered.
+    let oversize = [0u8; UDP_CAP + 1];
+    {
+        let mut ch = client.rtc.channel(client.channel).unwrap();
+        assert!(ch.write(true, &oversize).unwrap());
+    }
+    client
+        .rtc
+        .handle_input(Input::Timeout(Instant::now()))
+        .unwrap();
+    client.flush().await;
+    assert!(
+        matches!(client.next().await, Happened::Closed),
+        "expected UDP_CAP + 1 binary frame to close the channel"
+    );
+    timeout(Duration::from_secs(2), async {
+        while relay.stats.active_webrtc_conns.load(Ordering::Relaxed) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("relay did not release connection after oversized frame closed SCTP");
     relay.stop().await;
 }
 

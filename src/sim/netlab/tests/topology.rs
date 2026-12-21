@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use mesh_netlab::{
-    Checks, DEFAULT_SEND_INTERVAL_MS, DIRECT_RETURN, EXPECT_TIMEOUT, Kind, Node, NodeArgs, Pair,
-    PairOpts, Path, Plan, REGION_DELAY_MS, SECOND, SETTLE_WINDOW, STEADY_MIN_RATIO, SiteOpts,
-    Transport, World, min_messages, watch_health,
+    Checks, DEFAULT_SEND_INTERVAL_MS, EXPECT_TIMEOUT, Kind, Node, NodeArgs, Pair, PairOpts, Path,
+    Plan, REGION_DELAY_MS, SECOND, SETTLE_WINDOW, STEADY_MIN_RATIO, SiteOpts, Transport, World,
+    min_messages, watch_health,
 };
 use patchbay::{Router, RouterPreset};
 
@@ -102,26 +102,19 @@ async fn cross_region_pair_relayed() -> Result<()> {
     pair.hold(Path::Relay, Path::Relay).await
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn nearest_relay_is_chosen() -> Result<()> {
-    if !mesh_netlab::enabled() {
-        return Ok(());
-    }
-    let plan = region_plan(
-        "nearest_relay_is_chosen",
-        Kind::Hard,
-        Place::Eu,
-        Kind::Hard,
-        Place::Eu,
-    )
-    .await?;
+async fn nearest_relay_with_order(label: &str, near_first: bool) -> Result<()> {
+    let plan = region_plan(label, Kind::Hard, Place::Eu, Kind::Hard, Place::Eu).await?;
     let near = plan
         .world
         .add_relay_at("relay-eu", &region(&plan.world, Place::Eu)?)
         .await?;
     let far_addr = plan.world.relay.udp();
     let near_addr = near.udp();
-    let relays = vec![far_addr, near_addr];
+    let relays = if near_first {
+        vec![near_addr, far_addr]
+    } else {
+        vec![far_addr, near_addr]
+    };
     let pair = plan
         .connect(PairOpts {
             relays_a: Some(relays.clone()),
@@ -161,6 +154,22 @@ async fn nearest_relay_is_chosen() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn nearest_relay_is_chosen() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    nearest_relay_with_order("nearest_relay_is_chosen", false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nearest_relay_is_chosen_near_first() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    nearest_relay_with_order("nearest_relay_is_chosen_near_first", true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn region_reroute_keeps_session() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
@@ -192,9 +201,11 @@ async fn region_reroute_keeps_session() -> Result<()> {
         Duration::from_secs(2),
     )
     .await;
-    checks.check(
-        "both sides are direct on the longer route",
-        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+    pair.check_paths(
+        &mut checks,
+        "after the route between the regions got longer",
+        Path::Direct,
+        Path::Direct,
     );
     for (node, peer_ip) in [(&pair.a, pair.ip_b), (&pair.b, pair.ip_a)] {
         let steps = node.steps_since(before_longer, peer_ip);
@@ -223,9 +234,11 @@ async fn region_reroute_keeps_session() -> Result<()> {
         Duration::from_secs(2),
     )
     .await;
-    checks.check(
-        "both sides are direct on the short route",
-        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+    pair.check_paths(
+        &mut checks,
+        "after the short route came back",
+        Path::Direct,
+        Path::Direct,
     );
     for (node, peer_ip) in [(&pair.a, pair.ip_b), (&pair.b, pair.ip_a)] {
         let steps = node.steps_since(before_restore, peer_ip);

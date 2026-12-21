@@ -1090,6 +1090,9 @@ async fn direct_upgrade_holds_after_direct_outage_and_rebind() -> Result<()> {
     // direct target with zero ProbeLoss and immediately upgrades both ends,
     // while peer-b keeps its stale ProbeLoss entry for peer-a's unchanged WAN.
     let site_z = pair.world.add_site("site-z", Kind::Public).await?;
+    // Taken before the cut is lifted: a Direct event between lifting it and the replug
+    // is still a new upgrade and must count.
+    let moved = Instant::now();
     remove_udp_cut(&pair.site_b.router).await?;
     pair.b
         .dev
@@ -1097,12 +1100,12 @@ async fn direct_upgrade_holds_after_direct_outage_and_rebind() -> Result<()> {
         .ok_or_else(|| anyhow!("peer-b has no default iface"))?
         .replug(site_z.router.id())
         .await?;
-    let moved = Instant::now();
+    // Both sides fell back to Path::Relay above, so both must emit a new Direct event.
     let (res_a, res_b) = tokio::join!(
         pair.a
             .wait_new_path(Path::Direct, pair.ip_b, moved, DIRECT_RETURN),
         pair.b
-            .wait_path_within(Path::Direct, pair.ip_a, DIRECT_RETURN)
+            .wait_new_path(Path::Direct, pair.ip_a, moved, DIRECT_RETURN)
     );
     checks.check("peer-a upgrades to peer-b's new direct address", res_a);
     checks.check("peer-b upgrades to direct after moving networks", res_b);

@@ -307,6 +307,63 @@ fn native_and_wasm_crypto_backends_have_full_bidirectional_parity() {
         };
         assert_eq!(rc, MESH_OK);
         assert_eq!(native_pt, pt);
+
+        // Tampered tag, ciphertext, and AAD must reject and wipe output on both backends.
+        let mut tampered_tag = native_ct.clone();
+        tampered_tag[pt_len + 15] ^= 0x01;
+        let mut tamper_cases: Vec<(&'static str, Vec<u8>, Vec<u8>)> =
+            vec![("tampered tag", aad.clone(), tampered_tag)];
+        if pt_len > 0 {
+            let mut tampered_ct = native_ct.clone();
+            tampered_ct[0] ^= 0x01;
+            tamper_cases.push(("tampered ct", aad.clone(), tampered_ct));
+        }
+        if aad_len > 0 {
+            let mut tampered_aad = aad.clone();
+            tampered_aad[0] ^= 0x01;
+            tamper_cases.push(("tampered aad", tampered_aad, native_ct.clone()));
+        }
+        for (label, bad_aad, bad_ct) in tamper_cases {
+            let mut native_bad = vec![0x55_u8; pt_len];
+            let rc = unsafe {
+                mesh_crypto_aead_open(
+                    native_bad.as_mut_ptr(),
+                    key.as_ptr(),
+                    nonce.as_ptr(),
+                    bad_aad.as_ptr(),
+                    bad_aad.len() as u32,
+                    bad_ct.as_ptr(),
+                    pt_len as u32,
+                )
+            };
+            assert_eq!(
+                rc, MESH_REJECT,
+                "Native accepted {label} (aad={aad_len}, pt={pt_len})"
+            );
+            assert_eq!(
+                native_bad,
+                vec![0u8; pt_len],
+                "Native did not wipe output on {label} (aad={aad_len}, pt={pt_len})"
+            );
+
+            let wasm_bad = wasm.call(&format!(
+                r#"{{"op":"aead_open","key":"{}","nonce":"{}","aad":"{}","ct":"{}"}}"#,
+                hex_encode(&key),
+                hex_encode(&nonce),
+                hex_encode(&bad_aad),
+                hex_encode(&bad_ct)
+            ));
+            assert_eq!(
+                json_u32(&wasm_bad, "rc"),
+                MESH_REJECT,
+                "WASM accepted {label} (aad={aad_len}, pt={pt_len})"
+            );
+            assert_eq!(
+                hex_decode(json_str(&wasm_bad, "out")),
+                vec![0u8; pt_len],
+                "WASM did not wipe output on {label} (aad={aad_len}, pt={pt_len})"
+            );
+        }
     }
 
     // 4. ML-KEM-768 deterministic identity parity, bidirectional encaps/decaps,

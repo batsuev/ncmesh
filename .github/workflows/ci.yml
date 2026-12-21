@@ -286,7 +286,6 @@ jobs:
         env:
           SUITES: ${{ matrix.suites }}
           NETLAB_THREADS: ${{ matrix.threads }}
-          MESH_NETLAB_VM: ${{ matrix.vm && '1' || '' }}
           REPORT: ${{ matrix.report && 'true' || 'false' }}
         run: |
           [ -d netlab-bin ] || tar -xf netlab-bin.tar
@@ -308,7 +307,11 @@ jobs:
             echo "## ${{ matrix.name }}"
             echo ""
             echo '```'
-            grep -E '^test .* \.\.\. (FAILED|ok|ignored)|^test result' netlab.log | grep -v ' ok$' || true
+            grep -E '^test .* \.\.\. (FAILED|ignored)|(^| )FAILED$|^test result' netlab.log || true
+            # libtest prints each failed test's output under the first "failures:"
+            # header and their names under a second one; keep both. The summary is
+            # capped at 1 MiB per step.
+            awk '/^failures:$/ && !inb {inb=1} inb && /^test result:/ {inb=0; next} inb' netlab.log | head -n 4000 || true
             echo '```'
             if [ -f target/mesh-netlab/grid.md ]; then
               echo ""

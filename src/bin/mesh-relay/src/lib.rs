@@ -36,15 +36,6 @@ pub use crate::webrtc::WEBRTC_CERT_SHA256;
 pub use crate::ws::TlsConfig;
 use crate::ws::WsServer;
 
-const MAX_TCP_RELAY_CONNECTIONS: usize = 1024;
-const TCP_CLIENT_TX_QUEUE: usize = 128;
-const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const TCP_TRUNK_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
-const TCP_TRUNK_RECONNECT_DELAY: Duration = Duration::from_millis(800);
-const FEDERATION_TICK_INTERVAL: Duration = Duration::from_millis(100);
-const PENDING_BIND_LOOKUP_TIMEOUT_MS: u64 = 90;
-const MAX_PENDING_BIND_LOOKUPS: usize = 128;
-
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
     /// Tier-2 UDP listener addresses (e.g. `0.0.0.0:47620` or `0.0.0.0:443`).
@@ -499,7 +490,7 @@ async fn write_tcp_packets(
     use tokio::io::{AsyncWriteExt, BufWriter};
     let mut writer = BufWriter::with_capacity(32 * 1024, writer);
     while let Some(first) = out_rx.recv().await {
-        tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
+        tokio::time::timeout(settings::TcpServer::write_timeout(), async {
             cover::write_tls_frame(&mut writer, &first).await?;
             for _ in 0..31 {
                 let Ok(more) = out_rx.try_recv() else { break };
@@ -565,7 +556,7 @@ async fn tcp_client_worker(
         return;
     };
 
-    let (out_tx, mut out_rx) = mpsc::channel::<Box<[u8]>>(TCP_CLIENT_TX_QUEUE);
+    let (out_tx, mut out_rx) = mpsc::channel::<Box<[u8]>>(settings::TcpServer::client_tx_queue());
 
     if ev_tx
         .send(InboundEvent::TcpConnected {
@@ -643,7 +634,7 @@ async fn tcp_client_worker(
             };
             tokio::select! {
                 _ = read_packets => {},
-                _ = ws::write_ws_packets(writer, &mut out_rx, &mut pong_rx, TCP_WRITE_TIMEOUT) => {},
+                _ = ws::write_ws_packets(writer, &mut out_rx, &mut pong_rx, settings::TcpServer::write_timeout()) => {},
             }
         }
     }
@@ -671,14 +662,14 @@ fn spawn_outbound_tcp_trunk(
             }
             // A trunk opens like a TLS client too, inside the connect timeout.
             let dialed = tokio::time::timeout(
-                TCP_TRUNK_CONNECT_TIMEOUT,
+                settings::TcpServer::trunk_connect_timeout(),
                 cover::connect(peer_addr, cover::server_name()),
             )
             .await;
             let stream = match dialed {
                 Ok(Ok(s)) => s,
                 _ => {
-                    tokio::time::sleep(TCP_TRUNK_RECONNECT_DELAY).await;
+                    tokio::time::sleep(settings::TcpServer::trunk_reconnect_delay()).await;
                     if out_rx.is_closed() {
                         return;
                     }
@@ -719,7 +710,7 @@ fn spawn_outbound_tcp_trunk(
             if shutdown_all {
                 return;
             }
-            tokio::time::sleep(TCP_TRUNK_RECONNECT_DELAY).await;
+            tokio::time::sleep(settings::TcpServer::trunk_reconnect_delay()).await;
         }
     })
 }
@@ -958,7 +949,7 @@ impl RelayServer {
         if self.outbound_tcp_trunks.contains_key(&canon) {
             return;
         }
-        let (tx, rx) = mpsc::channel::<Box<[u8]>>(TCP_CLIENT_TX_QUEUE);
+        let (tx, rx) = mpsc::channel::<Box<[u8]>>(settings::TcpServer::client_tx_queue());
         let task = spawn_outbound_tcp_trunk(canon, rx, self.out_tcp_in_tx.clone());
         self.outbound_tcp_trunks
             .insert(canon, OutboundTcpTrunk { tx, task });
@@ -1519,7 +1510,8 @@ impl RelayServer {
                         out_len = new_len;
                     }
                 } else if peers_msg.candidates.is_empty()
-                    && self.pending_bind_lookups.len() < MAX_PENDING_BIND_LOOKUPS
+                    && self.pending_bind_lookups.len()
+                        < settings::Federation::max_pending_bind_lookups()
                     && self.federation.initiate_route_query(peers_msg.peer_id)
                 {
                     self.pending_bind_lookups.push(PendingBindLookup {
@@ -1529,7 +1521,8 @@ impl RelayServer {
                         self_token: peers_msg.self_token,
                         bind_nonce,
                         target_peer_id: peers_msg.peer_id,
-                        deadline_ms: now.saturating_add(PENDING_BIND_LOOKUP_TIMEOUT_MS),
+                        deadline_ms: now
+                            .saturating_add(settings::Federation::pending_bind_lookup_timeout_ms()),
                     });
                     if let Some(old_key) = retire_tcp
                         && self.tcp_clients.remove(&old_key).is_some()
@@ -1671,9 +1664,10 @@ impl RelayServer {
         }
         for l in &self.tcp_listeners {
             info!(
-                "mesh-relay listening on TCP {} (Tier 3 fallback, id={}, max_conns={MAX_TCP_RELAY_CONNECTIONS})",
+                "mesh-relay listening on TCP {} (Tier 3 fallback, id={}, max_conns={})",
                 l.local_addr,
                 &self.local_relay_id().to_string()[..12],
+                settings::TcpServer::max_connections(),
             );
         }
         for url in self.webrtc_urls() {
@@ -1696,7 +1690,7 @@ impl RelayServer {
         });
         stats_ticker.tick().await;
 
-        let mut fed_ticker = tokio::time::interval(FEDERATION_TICK_INTERVAL);
+        let mut fed_ticker = tokio::time::interval(settings::Federation::tick_interval());
         fed_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         // Trigger initial federation dial on startup if seed peer relays are configured.
@@ -1795,7 +1789,7 @@ impl RelayServer {
             }
 
             let mut acceptors = tokio::task::JoinSet::new();
-            let tcp_sem = Arc::new(Semaphore::new(MAX_TCP_RELAY_CONNECTIONS));
+            let tcp_sem = Arc::new(Semaphore::new(settings::TcpServer::max_connections()));
             let tcp_ip_limiter = TcpPerIpLimiter::new(self.config.per_ip);
             let next_conn_id = Arc::new(AtomicU64::new(1));
             for (tcp_idx, bound_tcp) in self.tcp_listeners.iter_mut().enumerate() {

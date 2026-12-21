@@ -41,30 +41,10 @@ mod handover;
 #[cfg(not(target_family = "wasm"))]
 mod hold;
 
-const MAX_DISCOVERED_CANDIDATES: usize = 16;
-const MAX_PENDING_INBOUND_ENROLLS: usize = 16;
-const MAX_PEER_LAN_HINTS: usize = 8;
-const MAX_PEER_EXTRA_UDP_RELAYS: usize = 4;
-const MAX_PEER_EXTRA_TCP_RELAYS: usize = 2;
-const MAX_DYNAMIC_TCP_CONNECTORS: usize = 16;
-const CANDIDATE_STALE_MS: u64 = 35_000;
-const PROBING_FAILOVER_MS: u64 = 1_200;
-const ENROLL_RETRY_MS: u64 = 600;
-// Let the closing peer retire its socket before starting another flight.
-// Otherwise it can answer the cookie and exit, pinning us to the retired
-// port for the remainder of the 10-second handshake attempt.
-const CLOSE_REDIAL_MS: u64 = 600;
-const ENROLL_ENTRY_TTL_MS: u64 = 10_000;
-const PROVISIONAL_PEER_TTL_MS: u64 = 15_000;
-const HINTS_REFRESH_MS: u64 = 30_000;
-const MIN_INBOUND_HINTS_PONG_MS: u64 = 100;
 const CHANNEL_ENDPOINT_HINTS: u8 = crate::protobuf::CHANNEL_HINTS as u8;
 const HINTS_SUPPORT_PATH_RTT: u8 = 2;
 const CHANNEL_PATH_PING: u8 = crate::protobuf::CHANNEL_PATH_PING as u8;
 const CHANNEL_PATH_PONG: u8 = crate::protobuf::CHANNEL_PATH_PONG as u8;
-const PATH_SAMPLE_TIMEOUT_MS: u64 = 2_000;
-const PATH_SAMPLE_INTERVAL_MS: u64 = 3_000;
-const PATH_CONFIRM_INTERVAL_MS: u64 = 250;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportKind {
@@ -787,7 +767,7 @@ impl PathMeasurements {
             (None, false) => {}
         }
         loss.observe(sample.rtt_ms.is_some());
-        loss.score_ms(sample.rtt_ms.unwrap_or(PATH_SAMPLE_TIMEOUT_MS) as u32)
+        loss.score_ms(sample.rtt_ms.unwrap_or(Liveness::path_sample_timeout_ms()) as u32)
     }
 
     /// Records that `path` went silent and the session had to leave it. Few
@@ -842,7 +822,9 @@ impl PathMeasurements {
     // two rounds in a row, and the session would stay on it.
     fn expire_round(&mut self, now: u64) -> Option<EncodedPath> {
         let round = self.round.take()?;
-        let over = |probe: &PathSample| now.saturating_sub(probe.sent_ms) >= PATH_SAMPLE_TIMEOUT_MS;
+        let over = |probe: &PathSample| {
+            now.saturating_sub(probe.sent_ms) >= Liveness::path_sample_timeout_ms()
+        };
         for probe in [&round.active, &round.alternate] {
             if probe.rtt_ms.is_some() || over(probe) {
                 self.observe(probe);
@@ -901,7 +883,7 @@ impl PathMeasurements {
         }
         self.pong_available_ms = [
             self.pong_available_ms[1],
-            now.saturating_add(PATH_CONFIRM_INTERVAL_MS),
+            now.saturating_add(Liveness::path_confirm_interval_ms()),
         ];
         true
     }
@@ -914,7 +896,7 @@ impl PathMeasurements {
             .into_iter()
             .find(|s| s.path == *path && s.nonce == nonce && s.rtt_ms.is_none())?;
         let elapsed = now.saturating_sub(sample.sent_ms);
-        if elapsed >= PATH_SAMPLE_TIMEOUT_MS {
+        if elapsed >= Liveness::path_sample_timeout_ms() {
             return None;
         }
         sample.rtt_ms = Some(elapsed);
@@ -926,7 +908,7 @@ impl PathMeasurements {
         let alternate = self.observe(&round.alternate);
         let wins = crate::quality::wins(active, alternate);
         let winner = self.decide(pair, wins);
-        self.earliest_ms = now.saturating_add(PATH_CONFIRM_INTERVAL_MS);
+        self.earliest_ms = now.saturating_add(Liveness::path_confirm_interval_ms());
         if self.confirming.is_some() {
             self.next_ms = self.earliest_ms;
         }
@@ -1058,7 +1040,7 @@ impl PeerRuntime {
         self.trace = None;
         self.enroll_bootstrap_path = None;
         self.tcp_wait = TcpDialWait::default();
-        self.redial_after_ms = now.saturating_add(CLOSE_REDIAL_MS);
+        self.redial_after_ms = now.saturating_add(Liveness::close_redial_ms());
     }
 
     fn relay_answered(&mut self, relay: RelayEndpointKey, offered: bool, now: u64) -> bool {
@@ -1068,8 +1050,9 @@ impl PeerRuntime {
     }
 
     fn prune_stale_candidates(&mut self, now: u64) {
-        self.candidates
-            .retain(|c| now.saturating_sub(c.last_seen_ms) <= CANDIDATE_STALE_MS);
+        self.candidates.retain(|c| {
+            now.saturating_sub(c.last_seen_ms) <= settings::Discovery::candidate_stale_ms()
+        });
     }
 
     fn record_failed_pending_attempt(&mut self) {
@@ -1110,7 +1093,7 @@ impl PeerRuntime {
             return false;
         }
 
-        if self.candidates.len() >= MAX_DISCOVERED_CANDIDATES
+        if self.candidates.len() >= settings::Discovery::max_discovered_candidates()
             && let Some((worst_idx, _)) = self.candidates.iter().enumerate().max_by_key(|(_, c)| {
                 (
                     c.failures,
@@ -1151,8 +1134,6 @@ impl PeerRuntime {
     }
 }
 
-const MAX_PENDING_QUERIES: usize = 4096;
-const QUERY_TTL_MS: u64 = 5_000;
 struct PendingRelayQuery {
     target_peer_id: NodeId,
     sent_at_ms: u64,
@@ -2346,7 +2327,11 @@ impl MeshService {
                 if !relay_only {
                     for d in sp.direct_addrs {
                         if is_valid_hint_addr(d, true) {
-                            push_capped_sock(&mut direct_sanitized, d, MAX_PEER_LAN_HINTS);
+                            push_capped_sock(
+                                &mut direct_sanitized,
+                                d,
+                                settings::Hints::max_peer_lan_hints(),
+                            );
                         }
                     }
                 }
@@ -2354,7 +2339,11 @@ impl MeshService {
                 if !relay_only {
                     for r in sp.relays {
                         if is_valid_hint_addr(r, true) {
-                            push_capped_sock(&mut relays_sanitized, r, MAX_PEER_EXTRA_UDP_RELAYS);
+                            push_capped_sock(
+                                &mut relays_sanitized,
+                                r,
+                                settings::Discovery::max_peer_extra_udp_relays(),
+                            );
                         }
                     }
                 }
@@ -2365,7 +2354,7 @@ impl MeshService {
                             push_capped_sock(
                                 &mut tcp_relays_sanitized,
                                 tr,
-                                MAX_PEER_EXTRA_TCP_RELAYS,
+                                settings::Discovery::max_peer_extra_tcp_relays(),
                             );
                         }
                     }
@@ -2697,7 +2686,7 @@ impl MeshService {
             .values()
             .filter(|c| !c.is_global)
             .count();
-        if dyn_count >= MAX_DYNAMIC_TCP_CONNECTORS {
+        if dyn_count >= settings::Discovery::max_dynamic_tcp_connectors() {
             return false;
         }
         let connector = TcpRelayConnector::open(
@@ -2801,7 +2790,11 @@ impl MeshService {
             if !self.config.relay_only {
                 for &d in &addr.direct_addrs {
                     if is_valid_hint_addr(d, true) {
-                        push_capped_sock(&mut p.lan_candidates, d, MAX_PEER_LAN_HINTS);
+                        push_capped_sock(
+                            &mut p.lan_candidates,
+                            d,
+                            settings::Hints::max_peer_lan_hints(),
+                        );
                         if p.static_direct.is_none() {
                             p.static_direct = Some(canonicalize_socket_addr(d));
                         }
@@ -2809,12 +2802,20 @@ impl MeshService {
                 }
                 for &r in &addr.relays {
                     if is_valid_hint_addr(r, true) {
-                        push_capped_sock(&mut p.extra_relays, r, MAX_PEER_EXTRA_UDP_RELAYS);
+                        push_capped_sock(
+                            &mut p.extra_relays,
+                            r,
+                            settings::Discovery::max_peer_extra_udp_relays(),
+                        );
                     }
                 }
                 for &tr in &addr.tcp_relays {
                     if is_valid_hint_addr(tr, true) {
-                        push_capped_sock(&mut p.extra_tcp_relays, tr, MAX_PEER_EXTRA_TCP_RELAYS);
+                        push_capped_sock(
+                            &mut p.extra_tcp_relays,
+                            tr,
+                            settings::Discovery::max_peer_extra_tcp_relays(),
+                        );
                     }
                 }
             }
@@ -2867,12 +2868,20 @@ impl MeshService {
             if !self.config.relay_only {
                 for &d in &addr.direct_addrs {
                     if is_valid_hint_addr(d, true) {
-                        push_capped_sock(&mut entry.direct_addrs, d, MAX_PEER_LAN_HINTS);
+                        push_capped_sock(
+                            &mut entry.direct_addrs,
+                            d,
+                            settings::Hints::max_peer_lan_hints(),
+                        );
                     }
                 }
                 for &r in &addr.relays {
                     if is_valid_hint_addr(r, true) {
-                        push_capped_sock(&mut entry.extra_relays, r, MAX_PEER_EXTRA_UDP_RELAYS);
+                        push_capped_sock(
+                            &mut entry.extra_relays,
+                            r,
+                            settings::Discovery::max_peer_extra_udp_relays(),
+                        );
                     }
                 }
                 for &tr in &addr.tcp_relays {
@@ -2880,7 +2889,7 @@ impl MeshService {
                         push_capped_sock(
                             &mut entry.extra_tcp_relays,
                             tr,
-                            MAX_PEER_EXTRA_TCP_RELAYS,
+                            settings::Discovery::max_peer_extra_tcp_relays(),
                         );
                     }
                 }
@@ -3548,7 +3557,7 @@ impl MeshService {
         self.discovery_retries.retain(|pair, _| seen.contains(pair));
         self.pending_queries.retain(|(ep, _), q| {
             seen.contains(&(*ep, q.target_peer_id))
-                && now.saturating_sub(q.sent_at_ms) < QUERY_TTL_MS
+                && now.saturating_sub(q.sent_at_ms) < settings::Discovery::query_ttl_ms()
         });
         let mut due = Vec::new();
         for pair in seen {
@@ -3574,7 +3583,8 @@ impl MeshService {
                 due.push((schedule.last_ms, pair, regular));
             }
         }
-        let capacity = MAX_PENDING_QUERIES.saturating_sub(self.pending_queries.len());
+        let capacity =
+            settings::Discovery::max_pending_queries().saturating_sub(self.pending_queries.len());
         if due.len() > capacity {
             due.select_nth_unstable_by_key(capacity, |&(last, _, _)| last);
             due.truncate(capacity);
@@ -3648,7 +3658,8 @@ impl MeshService {
     }
 
     async fn maybe_refresh_discovery(&mut self, now: u64) {
-        if !self.config.relay_only && now.saturating_sub(self.last_lan_scan_ms) >= HINTS_REFRESH_MS
+        if !self.config.relay_only
+            && now.saturating_sub(self.last_lan_scan_ms) >= settings::Hints::refresh_ms()
         {
             self.last_lan_scan_ms = now;
             let refreshed = detect_local_lan_addrs(self.local_addr, &self.known_relays);
@@ -3692,7 +3703,11 @@ impl MeshService {
         {
             return false;
         }
-        push_capped_sock(&mut peer.lan_candidates, remote, MAX_PEER_LAN_HINTS);
+        push_capped_sock(
+            &mut peer.lan_candidates,
+            remote,
+            settings::Hints::max_peer_lan_hints(),
+        );
         if bootstrap.is_some_and(|(path, _)| path == *in_path) {
             // Reload picks the first direct address. Only promote a hint once
             // the session handshake has finished on that exact path.
@@ -3776,7 +3791,7 @@ impl MeshService {
                 continue;
             }
             let ttl_expired = now.saturating_sub(self.peers[idx].provisional_created_ms)
-                > PROVISIONAL_PEER_TTL_MS;
+                > settings::Enroll::provisional_peer_ttl_ms();
             if !ttl_expired {
                 continue;
             }
@@ -3890,11 +3905,11 @@ impl MeshService {
             Vec::new();
 
         for enroll in self.outbound_enrolls.values_mut() {
-            enroll
-                .candidates
-                .retain(|c| now.saturating_sub(c.last_seen_ms) <= CANDIDATE_STALE_MS);
+            enroll.candidates.retain(|c| {
+                now.saturating_sub(c.last_seen_ms) <= settings::Discovery::candidate_stale_ms()
+            });
             if enroll.last_probe_ms != 0
-                && now.saturating_sub(enroll.last_probe_ms) < ENROLL_RETRY_MS
+                && now.saturating_sub(enroll.last_probe_ms) < settings::Enroll::retry_ms()
             {
                 continue;
             }
@@ -3951,7 +3966,7 @@ impl MeshService {
         let local_id = self.hub.local_node_id();
         self.reap_expired_provisional_peers(now);
         self.inbound_enrolls
-            .retain(|e| now.saturating_sub(e.created_ms) <= ENROLL_ENTRY_TTL_MS);
+            .retain(|e| now.saturating_sub(e.created_ms) <= settings::Enroll::entry_ttl_ms());
 
         match kind {
             EnrollDatagramKind::Probe => {
@@ -4046,7 +4061,7 @@ impl MeshService {
                 let slot_idx = match pos {
                     Some(i) => i,
                     None => {
-                        if self.inbound_enrolls.len() >= MAX_PENDING_INBOUND_ENROLLS {
+                        if self.inbound_enrolls.len() >= settings::Enroll::max_pending_inbound() {
                             return;
                         }
                         self.inbound_enrolls.push(InboundEnrollPartial {
@@ -4191,7 +4206,7 @@ impl MeshService {
             let p = &mut self.peers[peer_idx];
             p.prune_stale_candidates(now);
             if let Some((_, ts)) = p.enroll_bootstrap_path
-                && now.saturating_sub(ts) > PROVISIONAL_PEER_TTL_MS
+                && now.saturating_sub(ts) > settings::Enroll::provisional_peer_ttl_ms()
             {
                 p.enroll_bootstrap_path = None;
             }
@@ -4524,7 +4539,7 @@ impl MeshService {
         self.peers[idx].prune_stale_candidates(now);
         let (alternatives, direct_count) = self.alternative_paths(idx, &active, now, false);
         let tracker = &mut self.peers[idx].measurements;
-        tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
+        tracker.next_ms = now.saturating_add(Liveness::path_sample_interval_ms());
         tracker.route = Some(active);
         if let Some(winner) = tracker.expire_round(now) {
             let _ = self.hub.probe_path(idx, &winner, now);
@@ -4603,7 +4618,7 @@ impl MeshService {
                 && !connected
                 && !should_connect
                 && let Ok(Some(started_ms)) = self.hub.link_probing_started_ms(idx)
-                && now.saturating_sub(started_ms) >= PROBING_FAILOVER_MS
+                && now.saturating_sub(started_ms) >= Liveness::probing_failover_ms()
             {
                 self.peers[idx].prune_stale_candidates(now);
                 let alt_count = self.peers[idx].candidates.len()
@@ -4825,7 +4840,7 @@ impl MeshService {
                 };
                 if let Some(q) = self.pending_queries.get_mut(&(relay_ep, nonce))
                     && !q.bound
-                    && now.saturating_sub(q.sent_at_ms) < QUERY_TTL_MS
+                    && now.saturating_sub(q.sent_at_ms) < settings::Discovery::query_ttl_ms()
                 {
                     let mut buf = [0u8; RELAY_BIND_MAX_SIZE];
                     let token = self.relay_slots.get(&relay_ep).map(|(_, tok)| tok);
@@ -4856,7 +4871,7 @@ impl MeshService {
                 };
                 let key = (relay_ep, nonce);
                 if let Some(q) = self.pending_queries.get(&key)
-                    && now.saturating_sub(q.sent_at_ms) < QUERY_TTL_MS
+                    && now.saturating_sub(q.sent_at_ms) < settings::Discovery::query_ttl_ms()
                     && let Ok(peers_msg) = relay_peers_decode(raw, &nonce)
                     && peers_msg.peer_id == q.target_peer_id
                 {
@@ -4994,7 +5009,9 @@ impl MeshService {
                                     c.relay == relay_ep && c.circuit_id == cand.circuit_id
                                 }) {
                                     existing.last_seen_ms = now;
-                                } else if out_e.candidates.len() < MAX_DISCOVERED_CANDIDATES {
+                                } else if out_e.candidates.len()
+                                    < settings::Discovery::max_discovered_candidates()
+                                {
                                     out_e.candidates.push(DiscoveredCandidate {
                                         relay: relay_ep,
                                         circuit_id: cand.circuit_id,
@@ -5216,7 +5233,7 @@ impl MeshService {
                     && push_capped_sock(
                         &mut self.peers[idx].lan_candidates,
                         dec.remote,
-                        MAX_PEER_LAN_HINTS,
+                        settings::Hints::max_peer_lan_hints(),
                     )
                 {
                     self.peers[idx].measurements.candidates_changed();
@@ -5229,7 +5246,7 @@ impl MeshService {
                 LinkEvent::Connected => {
                     self.peers[idx].measurements = PathMeasurements {
                         // Wait for the peer to advertise RTT sampling in its first Hints packet.
-                        next_ms: now.saturating_add(PATH_SAMPLE_TIMEOUT_MS),
+                        next_ms: now.saturating_add(Liveness::path_sample_timeout_ms()),
                         ..Default::default()
                     };
                     if self
@@ -5280,7 +5297,7 @@ impl MeshService {
                     let tracker = &mut self.peers[idx].measurements;
                     tracker.round = None;
                     tracker.confirming = None;
-                    tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
+                    tracker.next_ms = now.saturating_add(Liveness::path_sample_interval_ms());
                     if let Some(route) = self.hub.route(idx).ok().flatten() {
                         let tracker = &mut self.peers[idx].measurements;
                         tracker.moved_to(&route);
@@ -5322,7 +5339,7 @@ impl MeshService {
                             if is_ping
                                 && (self.peers[idx].last_hints_pong_ms == 0
                                     || now.saturating_sub(self.peers[idx].last_hints_pong_ms)
-                                        >= MIN_INBOUND_HINTS_PONG_MS)
+                                        >= settings::Hints::min_inbound_pong_ms())
                             {
                                 self.peers[idx].last_hints_pong_ms = now.max(1);
                                 let _ = self.send_endpoint_hints_with_ping(idx, false, now).await;
@@ -5353,19 +5370,36 @@ impl MeshService {
                                             .get(&self.peers[idx].peer_id)
                                             .is_some_and(|(_, ips)| ips.direct.contains(&a))
                                     {
-                                        push_capped_sock(&mut fresh_direct, a, MAX_PEER_LAN_HINTS);
+                                        push_capped_sock(
+                                            &mut fresh_direct,
+                                            a,
+                                            settings::Hints::max_peer_lan_hints(),
+                                        );
                                     }
                                 }
                                 if !fresh_direct.is_empty() {
-                                    let mut next = Vec::with_capacity(MAX_PEER_LAN_HINTS);
+                                    let mut next =
+                                        Vec::with_capacity(settings::Hints::max_peer_lan_hints());
                                     if let Some(sd) = self.peers[idx].static_direct {
-                                        push_capped_sock(&mut next, sd, MAX_PEER_LAN_HINTS);
+                                        push_capped_sock(
+                                            &mut next,
+                                            sd,
+                                            settings::Hints::max_peer_lan_hints(),
+                                        );
                                     }
                                     if let Some(cur) = active_direct {
-                                        push_capped_sock(&mut next, cur, MAX_PEER_LAN_HINTS);
+                                        push_capped_sock(
+                                            &mut next,
+                                            cur,
+                                            settings::Hints::max_peer_lan_hints(),
+                                        );
                                     }
                                     for a in fresh_direct {
-                                        push_capped_sock(&mut next, a, MAX_PEER_LAN_HINTS);
+                                        push_capped_sock(
+                                            &mut next,
+                                            a,
+                                            settings::Hints::max_peer_lan_hints(),
+                                        );
                                     }
                                     if next != self.peers[idx].lan_candidates {
                                         self.peers[idx].lan_candidates = next;
@@ -5381,7 +5415,7 @@ impl MeshService {
                                             && push_capped_sock(
                                                 &mut self.peers[idx].extra_relays,
                                                 r,
-                                                MAX_PEER_EXTRA_UDP_RELAYS,
+                                                settings::Discovery::max_peer_extra_udp_relays(),
                                             )
                                         {
                                             new_relay = true;
@@ -5392,7 +5426,7 @@ impl MeshService {
                                             && push_capped_sock(
                                                 &mut self.peers[idx].extra_tcp_relays,
                                                 tr,
-                                                MAX_PEER_EXTRA_TCP_RELAYS,
+                                                settings::Discovery::max_peer_extra_tcp_relays(),
                                             )
                                         {
                                             new_relay = true;
@@ -6633,7 +6667,7 @@ mod tests {
         svc.maybe_refresh_discovery(0).await;
         assert_eq!(svc.pending_queries.len(), 1);
         svc.pending_queries.clear();
-        for n in 0..MAX_PENDING_QUERIES {
+        for n in 0..settings::Discovery::max_pending_queries() {
             svc.pending_queries.insert(
                 (ep, (n as u128).to_be_bytes()),
                 PendingRelayQuery {
@@ -6647,7 +6681,10 @@ mod tests {
         assert!(svc.pending_queries.values().all(|q| q.sent_at_ms == 0));
         svc.pending_queries.remove(&(ep, [0; 16]));
         svc.maybe_refresh_discovery(800).await;
-        assert_eq!(svc.pending_queries.len(), MAX_PENDING_QUERIES);
+        assert_eq!(
+            svc.pending_queries.len(),
+            settings::Discovery::max_pending_queries()
+        );
         assert!(svc.pending_queries.values().any(|q| q.sent_at_ms == 800));
         svc.known_relays.clear();
         svc.send_relay_hellos(801).await;
@@ -6764,15 +6801,15 @@ mod tests {
         let relay = EncodedPath::from_sockets(&[1; 16], 1, local, peer, &[2; 16]).unwrap();
         let mut tracker = PathMeasurements {
             supported: Some(true),
-            next_ms: PATH_SAMPLE_INTERVAL_MS,
+            next_ms: Liveness::path_sample_interval_ms(),
             ..Default::default()
         };
         tracker.candidates_changed();
         assert_eq!(tracker.next_ms, 0);
         assert_eq!(tracker.next_alternate(active, &[direct], 1), Some(direct));
         let mut responder = PathMeasurements::default();
-        for start in [0, 70 + PATH_CONFIRM_INTERVAL_MS] {
-            tracker.next_ms = start + PATH_SAMPLE_INTERVAL_MS;
+        for start in [0, 70 + Liveness::path_confirm_interval_ms()] {
+            tracker.next_ms = start + Liveness::path_sample_interval_ms();
             tracker.round = Some(PathRound {
                 active: PathSample {
                     path: active,
@@ -6791,13 +6828,16 @@ mod tests {
             assert!(responder.allow_pong(start + 35));
             assert_eq!(tracker.on_echo(&direct, &[2; 16], start + 2), None);
             tracker.candidates_changed();
-            assert_eq!(tracker.next_ms, start + PATH_SAMPLE_INTERVAL_MS);
+            assert_eq!(tracker.next_ms, start + Liveness::path_sample_interval_ms());
             let winner = tracker.on_echo(&active, &[1; 16], start + 70);
             assert_eq!(winner, (start > 0).then_some(direct));
             // A relay answer arriving just after the pair must not trigger
             // an early second pair or consume the next relay's turn.
             tracker.candidates_changed();
-            assert_eq!(tracker.next_ms, start + 70 + PATH_CONFIRM_INTERVAL_MS);
+            assert_eq!(
+                tracker.next_ms,
+                start + 70 + Liveness::path_confirm_interval_ms()
+            );
             assert_eq!(
                 tracker.next_alternate(active, &[direct, relay], 1),
                 Some(if start == 0 { direct } else { relay })
@@ -6861,7 +6901,7 @@ mod tests {
         }
         tracker.round = Some(round(1200));
         assert_eq!(
-            tracker.on_echo(&active, &[1; 16], 1200 + PATH_SAMPLE_TIMEOUT_MS),
+            tracker.on_echo(&active, &[1; 16], 1200 + Liveness::path_sample_timeout_ms()),
             None
         );
         assert!(tracker.round.as_ref().unwrap().active.rtt_ms.is_none());
@@ -6882,7 +6922,9 @@ mod tests {
         let mut tracker = PathMeasurements::default();
         // The hole is not punched yet: three samples on the direct path are lost.
         for _ in 0..3 {
-            assert!(tracker.observe(&sample(direct, None)) > PATH_SAMPLE_TIMEOUT_MS as u32);
+            assert!(
+                tracker.observe(&sample(direct, None)) > Liveness::path_sample_timeout_ms() as u32
+            );
             assert_eq!(tracker.observe(&sample(relay, Some(40))), 40);
         }
         // Its first answer is scored by its round trip alone, so it wins
@@ -6894,7 +6936,7 @@ mod tests {
         let lost = tracker.observe(&sample(direct, None));
         let after = tracker.observe(&sample(direct, Some(2)));
         assert!(
-            lost > PATH_SAMPLE_TIMEOUT_MS as u32 && after > 2,
+            lost > Liveness::path_sample_timeout_ms() as u32 && after > 2,
             "{lost} {after}"
         );
         assert_eq!(tracker.answered.len(), 2);
@@ -7300,7 +7342,7 @@ mod tests {
         assert_eq!(svc.peers.len(), 1);
         assert!(svc.outbound_enrolls[&id].sealed.is_some());
 
-        let now = PROVISIONAL_PEER_TTL_MS + 103;
+        let now = settings::Enroll::provisional_peer_ttl_ms() + 103;
         svc.reap_expired_provisional_peers(now);
         assert!(svc.peers.is_empty());
         let dial = &svc.outbound_enrolls[&id];
@@ -7376,7 +7418,7 @@ mod tests {
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = relay.local_addr().unwrap();
         cfg.relays = vec![addr];
-        cfg.discovery_fast_interval = Duration::from_millis(QUERY_TTL_MS);
+        cfg.discovery_fast_interval = Duration::from_millis(settings::Discovery::query_ttl_ms());
         cfg.discovery_keepalive_interval = Duration::from_secs(30);
         let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
         svc.maybe_refresh_discovery(0).await;
@@ -7402,16 +7444,18 @@ mod tests {
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         cfg.relays.push(relay.local_addr().unwrap());
-        cfg.discovery_fast_interval = Duration::from_millis(QUERY_TTL_MS);
+        cfg.discovery_fast_interval = Duration::from_millis(settings::Discovery::query_ttl_ms());
         cfg.discovery_keepalive_interval = Duration::from_secs(30);
         let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
         svc.maybe_refresh_discovery(0).await;
         let (ep, nonce) = *svc.pending_queries.keys().next().unwrap();
-        svc.maybe_refresh_discovery(QUERY_TTL_MS).await;
+        svc.maybe_refresh_discovery(settings::Discovery::query_ttl_ms())
+            .await;
         assert_eq!(svc.pending_queries.len(), 1);
         assert!(!svc.pending_queries.contains_key(&(ep, nonce)));
         svc.known_relays.clear();
-        svc.send_relay_hellos(QUERY_TTL_MS + 1).await;
+        svc.send_relay_hellos(settings::Discovery::query_ttl_ms() + 1)
+            .await;
         assert!(svc.pending_queries.is_empty());
     }
 

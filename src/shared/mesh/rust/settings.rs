@@ -99,9 +99,35 @@ impl Liveness {
     pub(crate) const fn min_pings() -> u32 {
         3
     }
+
+    /// Time a probing handshake waits before rotating to another candidate path.
+    pub(crate) const fn probing_failover_ms() -> u64 {
+        1_200
+    }
+
+    /// Wait after a session closes so the closing peer can retire its socket
+    /// before a fresh handshake flight starts.
+    pub(crate) const fn close_redial_ms() -> u64 {
+        600
+    }
+
+    /// Timeout for an active/alternate RTT path sample round.
+    pub(crate) const fn path_sample_timeout_ms() -> u64 {
+        2_000
+    }
+
+    /// Interval between steady-state path RTT measurement rounds.
+    pub(crate) const fn path_sample_interval_ms() -> u64 {
+        3_000
+    }
+
+    /// Spacing between confirmation probes when evaluating a path switch.
+    pub(crate) const fn path_confirm_interval_ms() -> u64 {
+        250
+    }
 }
 
-/// Relay discovery retry pacing while a peer is disconnected or silent.
+/// Relay discovery retry pacing and candidate caps.
 pub(crate) struct Discovery;
 
 impl Discovery {
@@ -117,9 +143,58 @@ impl Discovery {
     pub(crate) const fn silent_backoff_factor() -> u64 {
         1
     }
+
+    pub(crate) const fn max_discovered_candidates() -> usize {
+        16
+    }
+
+    pub(crate) const fn candidate_stale_ms() -> u64 {
+        35_000
+    }
+
+    pub(crate) const fn max_pending_queries() -> usize {
+        4096
+    }
+
+    pub(crate) const fn query_ttl_ms() -> u64 {
+        5_000
+    }
+
+    pub(crate) const fn max_peer_extra_udp_relays() -> usize {
+        4
+    }
+
+    pub(crate) const fn max_peer_extra_tcp_relays() -> usize {
+        2
+    }
+
+    pub(crate) const fn max_dynamic_tcp_connectors() -> usize {
+        16
+    }
 }
 
-/// Stream retransmit and stall settings.
+/// Sealed introduction / enrollment staging caps and timers.
+pub(crate) struct Enroll;
+
+impl Enroll {
+    pub(crate) const fn max_pending_inbound() -> usize {
+        16
+    }
+
+    pub(crate) const fn retry_ms() -> u64 {
+        600
+    }
+
+    pub(crate) const fn entry_ttl_ms() -> u64 {
+        10_000
+    }
+
+    pub(crate) const fn provisional_peer_ttl_ms() -> u64 {
+        15_000
+    }
+}
+
+/// Stream retransmit, congestion, rate-limit, and buffer settings.
 pub(crate) struct Stream;
 
 impl Stream {
@@ -128,6 +203,81 @@ impl Stream {
     /// while an ACK is still in flight, so the peer gets retries first.
     pub(crate) const fn min_stall_retransmits() -> u32 {
         3
+    }
+
+    pub(crate) const fn max_streams_per_peer() -> usize {
+        32
+    }
+
+    pub(crate) const fn max_tombstones_per_peer() -> usize {
+        64
+    }
+
+    pub(crate) const fn initial_cwnd_segs() -> u32 {
+        16
+    }
+
+    pub(crate) const fn min_cwnd_segs() -> u32 {
+        4
+    }
+
+    pub(crate) const fn max_burst_per_flush() -> usize {
+        32
+    }
+
+    /// Per-peer inbound `SYN` burst cap (paired with `syn_refill_interval_ms`).
+    pub(crate) const fn max_syn_burst_per_peer() -> u32 {
+        32
+    }
+
+    /// Refill interval per inbound `SYN` token (`1 SYN / 50 ms = 20 SYNs/s`).
+    pub(crate) const fn syn_refill_interval_ms() -> u64 {
+        50
+    }
+
+    pub(crate) const fn rx_buf_cap() -> usize {
+        128 * 1024
+    }
+
+    pub(crate) const fn tx_buf_cap() -> usize {
+        128 * 1024
+    }
+
+    pub(crate) const fn max_total_rx_bytes() -> usize {
+        Self::rx_buf_cap()
+            + (crate::sys::MESH_STREAM_MAX_WINDOW as usize * crate::sys::MESH_STREAM_MAX_PAYLOAD)
+    }
+
+    pub(crate) const fn mux_tick_ms() -> u64 {
+        15
+    }
+
+    pub(crate) const fn initial_rto_ms() -> u64 {
+        120
+    }
+
+    pub(crate) const fn min_rto_ms() -> u64 {
+        35
+    }
+
+    pub(crate) const fn max_rto_ms() -> u64 {
+        2_000
+    }
+
+    pub(crate) const fn win_probe_interval_ms() -> u64 {
+        200
+    }
+
+    pub(crate) const fn max_unacked_stall_ms() -> u64 {
+        30_000
+    }
+
+    pub(crate) const fn tombstone_ttl_ms() -> u64 {
+        15_000
+    }
+
+    pub(crate) const fn default_connect_timeout() -> Duration {
+        Duration::from_secs(15)
     }
 }
 
@@ -333,6 +483,18 @@ impl Hints {
     /// triggered by inbound `ENDPOINT_HINTS`.
     pub(crate) const fn min_inbound_save_ms() -> u64 {
         5_000
+    }
+
+    pub(crate) const fn max_peer_lan_hints() -> usize {
+        8
+    }
+
+    pub(crate) const fn refresh_ms() -> u64 {
+        30_000
+    }
+
+    pub(crate) const fn min_inbound_pong_ms() -> u64 {
+        100
     }
 }
 

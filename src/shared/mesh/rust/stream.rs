@@ -18,6 +18,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::rt;
 use crate::service::{MeshEvent, MeshHandle};
+use crate::settings;
 use crate::{CHUNK_CAP, MeshError, NodeId, sys};
 
 /// Well-known multiplexed stream service port for NormFS binary TCP protocol (`:8888`).
@@ -37,32 +38,8 @@ const FLAG_FIN: u8 = sys::MESH_STREAM_FLAG_FIN;
 const FLAG_RST: u8 = sys::MESH_STREAM_FLAG_RST;
 const FLAG_WIN_PROBE: u8 = sys::MESH_STREAM_FLAG_WIN_PROBE;
 
-const MAX_STREAMS_PER_PEER: usize = 32;
-const MAX_TOMBSTONES_PER_PEER: usize = 64;
 const MAX_WINDOW_SEGS: u32 = sys::MESH_STREAM_MAX_WINDOW; // 64
 const MAX_STREAM_SEGS: u32 = sys::MESH_STREAM_MAX_SEGS; // 2^30
-const INITIAL_CWND_SEGS: u32 = 16;
-const MIN_CWND_SEGS: u32 = 4;
-const MAX_BURST_PER_FLUSH: usize = 32;
-
-/// Per-peer inbound `SYN` rate limiter (`32` burst, `1 SYN / 50 ms = 20 SYNs/s` sustained)
-/// preventing rapid `SYN` + `RST` cycling from spawning unbounded server handler tasks.
-const MAX_SYN_BURST_PER_PEER: u32 = 32;
-const SYN_REFILL_INTERVAL_MS: u64 = 50;
-
-const STREAM_RX_BUF_CAP: usize = 128 * 1024;
-const STREAM_TX_BUF_CAP: usize = 128 * 1024;
-const STREAM_MAX_TOTAL_RX_BYTES: usize =
-    STREAM_RX_BUF_CAP + (MAX_WINDOW_SEGS as usize * MAX_SEG_PAYLOAD);
-
-const MUX_TICK_MS: u64 = 15;
-const INITIAL_RTO_MS: u64 = 120;
-const MIN_RTO_MS: u64 = 35;
-const MAX_RTO_MS: u64 = 2_000;
-const WIN_PROBE_INTERVAL_MS: u64 = 200;
-const MAX_UNACKED_STALL_MS: u64 = 30_000;
-const TOMBSTONE_TTL_MS: u64 = 15_000;
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Checks the stream protocol identifier inside the protobuf message.
 pub fn is_stream_packet(payload: &[u8]) -> bool {
@@ -147,7 +124,7 @@ struct PeerSynBucket {
 impl PeerSynBucket {
     fn new(now: u64) -> Self {
         Self {
-            tokens: MAX_SYN_BURST_PER_PEER,
+            tokens: settings::Stream::max_syn_burst_per_peer(),
             last_ms: now,
         }
     }
@@ -155,18 +132,20 @@ impl PeerSynBucket {
     fn try_take(&mut self, now: u64) -> bool {
         if now > self.last_ms {
             let elapsed = now - self.last_ms;
-            let added = elapsed / SYN_REFILL_INTERVAL_MS;
+            let added = elapsed / settings::Stream::syn_refill_interval_ms();
             if added > 0 {
-                let added_u32 = u32::try_from(added).unwrap_or(MAX_SYN_BURST_PER_PEER);
+                let added_u32 =
+                    u32::try_from(added).unwrap_or(settings::Stream::max_syn_burst_per_peer());
                 self.tokens = self
                     .tokens
                     .saturating_add(added_u32)
-                    .min(MAX_SYN_BURST_PER_PEER);
-                self.last_ms = if self.tokens >= MAX_SYN_BURST_PER_PEER {
+                    .min(settings::Stream::max_syn_burst_per_peer());
+                self.last_ms = if self.tokens >= settings::Stream::max_syn_burst_per_peer() {
                     now
                 } else {
-                    self.last_ms
-                        .saturating_add(added.saturating_mul(SYN_REFILL_INTERVAL_MS))
+                    self.last_ms.saturating_add(
+                        added.saturating_mul(settings::Stream::syn_refill_interval_ms()),
+                    )
                 };
             }
         }
@@ -214,7 +193,7 @@ impl SharedStreamIo {
             return MAX_WINDOW_SEGS;
         }
         let occupied = self.rx_buf.len().saturating_add(ooo_bytes);
-        let free_bytes = STREAM_RX_BUF_CAP.saturating_sub(occupied);
+        let free_bytes = settings::Stream::rx_buf_cap().saturating_sub(occupied);
         let segs = u32::try_from(free_bytes / MAX_SEG_PAYLOAD).unwrap_or(MAX_WINDOW_SEGS);
         segs.min(MAX_WINDOW_SEGS)
     }
@@ -320,7 +299,7 @@ impl AsyncWrite for MeshStream {
                     "stream write half already shut down",
                 )));
             }
-            let room = STREAM_TX_BUF_CAP.saturating_sub(guard.tx_buf.len());
+            let room = settings::Stream::tx_buf_cap().saturating_sub(guard.tx_buf.len());
             if room == 0 {
                 guard.tx_waker = Some(cx.waker().clone());
                 return Poll::Pending;
@@ -474,7 +453,7 @@ impl MeshStreamMux {
     }
 
     pub async fn connect(&self, peer_id: NodeId, port: u16) -> Result<MeshStream, MeshError> {
-        self.connect_timeout(peer_id, port, DEFAULT_CONNECT_TIMEOUT)
+        self.connect_timeout(peer_id, port, settings::Stream::default_connect_timeout())
             .await
     }
 
@@ -623,7 +602,7 @@ pub async fn proxy_tcp_listener(
             if let Ok(mut mesh_stream) = mux_clone.connect(target_peer, remote_port).await {
                 let _ = tokio::io::copy_bidirectional(&mut tcp_stream, &mut mesh_stream).await;
                 let _ = tokio::time::timeout(
-                    Duration::from_millis(MAX_UNACKED_STALL_MS),
+                    Duration::from_millis(settings::Stream::max_unacked_stall_ms()),
                     mesh_stream.shutdown(),
                 )
                 .await;
@@ -797,7 +776,7 @@ impl MuxWorker {
             .keys()
             .filter(|(pid, _)| *pid == peer_id)
             .count();
-        if peer_tb_count >= MAX_TOMBSTONES_PER_PEER
+        if peer_tb_count >= settings::Stream::max_tombstones_per_peer()
             && let Some(oldest_key) = self
                 .tombstones
                 .iter()
@@ -811,7 +790,7 @@ impl MuxWorker {
     }
 
     async fn run(mut self) {
-        let mut ticker = rt::interval(Duration::from_millis(MUX_TICK_MS));
+        let mut ticker = rt::interval(Duration::from_millis(settings::Stream::mux_tick_ms()));
         ticker.set_missed_tick_behavior(rt::MissedTickBehavior::Skip);
 
         loop {
@@ -911,7 +890,7 @@ impl MuxWorker {
                 port,
                 resp,
             } => {
-                if self.count_peer_streams(peer_id) >= MAX_STREAMS_PER_PEER {
+                if self.count_peer_streams(peer_id) >= settings::Stream::max_streams_per_peer() {
                     let _ = resp.send(Err(MeshError::Busy));
                     return false;
                 }
@@ -943,16 +922,16 @@ impl MuxWorker {
                     rcv_nxt: 0,
                     peer_rwnd_segs: MAX_WINDOW_SEGS,
                     window_order: None,
-                    cwnd_segs: INITIAL_CWND_SEGS,
+                    cwnd_segs: settings::Stream::initial_cwnd_segs(),
                     srtt_ms: 0,
-                    rto_ms: INITIAL_RTO_MS,
+                    rto_ms: settings::Stream::initial_rto_ms(),
                     local_fin_queued: false,
                     remote_fin_received: false,
                     ack_dirty: false,
                     force_win_probe_reply: false,
                     recovery_until: 0,
                     last_win_probe_sent_ms: 0,
-                    probe_delay_ms: WIN_PROBE_INTERVAL_MS,
+                    probe_delay_ms: settings::Stream::win_probe_interval_ms(),
                     confirm_peer: false,
                     stalled_since: None,
                     tx_inflight,
@@ -986,7 +965,7 @@ impl MuxWorker {
                     if st.peer_id == *peer_id && st.rcv_nxt >= 1 {
                         st.confirm_peer = true;
                         st.last_win_probe_sent_ms = 0;
-                        st.probe_delay_ms = WIN_PROBE_INTERVAL_MS;
+                        st.probe_delay_ms = settings::Stream::win_probe_interval_ms();
                     }
                 }
                 if let Some(waiters) = self.peer_waiters.remove(peer_id) {
@@ -1068,7 +1047,7 @@ impl MuxWorker {
                     ClosedTombstone {
                         last_rcv_nxt: st.rcv_nxt,
                         was_rst: true,
-                        expires_ms: now.saturating_add(TOMBSTONE_TTL_MS),
+                        expires_ms: now.saturating_add(settings::Stream::tombstone_ttl_ms()),
                     },
                 );
             }
@@ -1099,7 +1078,7 @@ impl MuxWorker {
 
             // Fresh inbound SYN (`flags == FLAG_SYN`, `seq == 0`, `port >= 1` guaranteed by C11).
             if seg.flags == FLAG_SYN && self.valid_remote_stream_id(peer_id, seg.stream_id) {
-                if self.count_peer_streams(peer_id) >= MAX_STREAMS_PER_PEER {
+                if self.count_peer_streams(peer_id) >= settings::Stream::max_streams_per_peer() {
                     self.queue_rst(peer_id, seg.stream_id);
                     return;
                 }
@@ -1161,16 +1140,16 @@ impl MuxWorker {
                     rcv_nxt: 1, // SYN consumed seq 0
                     peer_rwnd_segs: seg.rwnd_segs.min(MAX_WINDOW_SEGS),
                     window_order: record_order,
-                    cwnd_segs: INITIAL_CWND_SEGS,
+                    cwnd_segs: settings::Stream::initial_cwnd_segs(),
                     srtt_ms: 0,
-                    rto_ms: INITIAL_RTO_MS,
+                    rto_ms: settings::Stream::initial_rto_ms(),
                     local_fin_queued: false,
                     remote_fin_received: false,
                     ack_dirty: false,
                     force_win_probe_reply: false,
                     recovery_until: 0,
                     last_win_probe_sent_ms: 0,
-                    probe_delay_ms: WIN_PROBE_INTERVAL_MS,
+                    probe_delay_ms: settings::Stream::win_probe_interval_ms(),
                     confirm_peer: false,
                     stalled_since: None,
                     tx_inflight,
@@ -1235,7 +1214,7 @@ impl MuxWorker {
                     st.peer_rwnd_segs = seg.rwnd_segs.min(MAX_WINDOW_SEGS);
                     if st.peer_rwnd_segs > 0 {
                         st.stalled_since = None;
-                        st.probe_delay_ms = WIN_PROBE_INTERVAL_MS;
+                        st.probe_delay_ms = settings::Stream::win_probe_interval_ms();
                     }
                 }
 
@@ -1275,7 +1254,10 @@ impl MuxWorker {
                             } else {
                                 (st.srtt_ms * 7 + sample) / 8
                             };
-                            st.rto_ms = (st.srtt_ms * 3).clamp(MIN_RTO_MS, MAX_RTO_MS);
+                            st.rto_ms = (st.srtt_ms * 3).clamp(
+                                settings::Stream::min_rto_ms(),
+                                settings::Stream::max_rto_ms(),
+                            );
                         }
                     }
 
@@ -1321,7 +1303,8 @@ impl MuxWorker {
                             {
                                 inf.needs_send = true;
                                 if st.snd_una >= st.recovery_until {
-                                    st.cwnd_segs = (st.cwnd_segs / 2).max(MIN_CWND_SEGS);
+                                    st.cwnd_segs =
+                                        (st.cwnd_segs / 2).max(settings::Stream::min_cwnd_segs());
                                     st.recovery_until = st.snd_nxt;
                                 }
                             }
@@ -1365,7 +1348,7 @@ impl MuxWorker {
                                         .len()
                                         .saturating_add(st.ooo_bytes)
                                         .saturating_add(seg.payload.len())
-                                        <= STREAM_MAX_TOTAL_RX_BYTES
+                                        <= settings::Stream::max_total_rx_bytes()
                             };
                             if room_ok {
                                 st.ooo_bytes = st.ooo_bytes.saturating_add(seg.payload.len());
@@ -1429,7 +1412,7 @@ impl MuxWorker {
                     ClosedTombstone {
                         last_rcv_nxt: st.rcv_nxt,
                         was_rst: true,
-                        expires_ms: now.saturating_add(TOMBSTONE_TTL_MS),
+                        expires_ms: now.saturating_add(settings::Stream::tombstone_ttl_ms()),
                     },
                 );
             }
@@ -1442,7 +1425,7 @@ impl MuxWorker {
                 ClosedTombstone {
                     last_rcv_nxt,
                     was_rst: false,
-                    expires_ms: now.saturating_add(TOMBSTONE_TTL_MS),
+                    expires_ms: now.saturating_add(settings::Stream::tombstone_ttl_ms()),
                 },
             );
         }
@@ -1464,7 +1447,8 @@ impl MuxWorker {
             let mut rto_fired = false;
             for inf in st.tx_inflight.values_mut() {
                 if inf.retransmits >= crate::settings::Stream::min_stall_retransmits()
-                    && now.saturating_sub(inf.first_sent_ms) >= MAX_UNACKED_STALL_MS
+                    && now.saturating_sub(inf.first_sent_ms)
+                        >= settings::Stream::max_unacked_stall_ms()
                 {
                     timed_out_keys.push(key);
                     break;
@@ -1473,7 +1457,7 @@ impl MuxWorker {
                     continue;
                 }
                 let backoff_shift = inf.retransmits.min(4);
-                let deadline = (st.rto_ms << backoff_shift).min(MAX_RTO_MS);
+                let deadline = (st.rto_ms << backoff_shift).min(settings::Stream::max_rto_ms());
                 if now.saturating_sub(inf.last_sent_ms) >= deadline {
                     inf.needs_send = true;
                     rto_fired = true;
@@ -1481,7 +1465,7 @@ impl MuxWorker {
                 }
             }
             if rto_fired {
-                st.cwnd_segs = (st.cwnd_segs / 2).max(MIN_CWND_SEGS);
+                st.cwnd_segs = (st.cwnd_segs / 2).max(settings::Stream::min_cwnd_segs());
                 st.recovery_until = st.snd_nxt;
             }
 
@@ -1502,14 +1486,14 @@ impl MuxWorker {
                     // An unchanged zero window acknowledges no more bytes.
                     // Bound retained writes even if every probe gets a reply.
                     let since = *st.stalled_since.get_or_insert(now);
-                    if now.saturating_sub(since) >= MAX_UNACKED_STALL_MS {
+                    if now.saturating_sub(since) >= settings::Stream::max_unacked_stall_ms() {
                         timed_out_keys.push(key);
                         continue;
                     }
                 }
                 if blocked || st.confirm_peer {
                     st.last_win_probe_sent_ms = now;
-                    st.probe_delay_ms = (st.probe_delay_ms * 2).min(MAX_RTO_MS);
+                    st.probe_delay_ms = (st.probe_delay_ms * 2).min(settings::Stream::max_rto_ms());
                     self.immediate_ctrl.push((
                         st.peer_id,
                         WireSegment {
@@ -1641,7 +1625,9 @@ impl MuxWorker {
         let mut more_needs_send = false;
         self.immediate_ctrl.retain(|(pid, seg)| {
             let ids = pending.entry(*pid).or_default();
-            if ids.len() >= MAX_TOMBSTONES_PER_PEER + MAX_STREAMS_PER_PEER
+            if ids.len()
+                >= settings::Stream::max_tombstones_per_peer()
+                    + settings::Stream::max_streams_per_peer()
                 || !ids.insert(seg.stream_id)
             {
                 return false;
@@ -1653,7 +1639,7 @@ impl MuxWorker {
                 by_peer.insert(*pid, (submit, Vec::new()));
             }
             let queue = &mut by_peer.get_mut(pid).unwrap().1;
-            if queue.len() >= MAX_BURST_PER_FLUSH / 2 {
+            if queue.len() >= settings::Stream::max_burst_per_flush() / 2 {
                 more_needs_send = true;
                 return true;
             }
@@ -1663,7 +1649,7 @@ impl MuxWorker {
             false
         });
 
-        // Phase 2: emit fair per-stream slices up to `MAX_BURST_PER_FLUSH` data segments per peer,
+        // Phase 2: emit fair per-stream slices up to `settings::Stream::max_burst_per_flush()` data segments per peer,
         // and never starve pure ACKs behind data bursts.
         for (&key, st) in &mut self.streams {
             if !st.ack_dirty
@@ -1690,7 +1676,7 @@ impl MuxWorker {
                 .copied()
                 .unwrap_or(1)
                 .max(1);
-            let stream_quota = (MAX_BURST_PER_FLUSH / active_n).max(1);
+            let stream_quota = (settings::Stream::max_burst_per_flush() / active_n).max(1);
 
             let mut sent_for_stream = 0usize;
             let mut sent_ack = false;
@@ -1698,7 +1684,9 @@ impl MuxWorker {
                 if !inf.needs_send {
                     continue;
                 }
-                if sent_for_stream >= stream_quota || peer_queue.len() >= MAX_BURST_PER_FLUSH {
+                if sent_for_stream >= stream_quota
+                    || peer_queue.len() >= settings::Stream::max_burst_per_flush()
+                {
                     more_needs_send = true;
                     break;
                 }
@@ -1753,7 +1741,9 @@ impl MuxWorker {
 
             if (st.ack_dirty || st.force_win_probe_reply)
                 && sent_for_stream == 0
-                && peer_queue.len() < MAX_BURST_PER_FLUSH + MAX_STREAMS_PER_PEER
+                && peer_queue.len()
+                    < settings::Stream::max_burst_per_flush()
+                        + settings::Stream::max_streams_per_peer()
             {
                 let wire = WireSegment {
                     flags: FLAG_ACK,
@@ -1792,7 +1782,7 @@ impl MuxWorker {
                 ClosedTombstone {
                     last_rcv_nxt,
                     was_rst: false,
-                    expires_ms: now.saturating_add(TOMBSTONE_TTL_MS),
+                    expires_ms: now.saturating_add(settings::Stream::tombstone_ttl_ms()),
                 },
             );
         }
@@ -2527,7 +2517,7 @@ mod tests {
         // 2. Live SYN+RST flood + wrong-parity SYN injection against a real `MeshStreamMux`:
         //    - Wrong-parity SYN (`even` from Side A!) is rejected immediately.
         //    - Rapid burst of 120 SYN+RST pairs in <5 ms:
-        //      * Per-peer `PeerSynBucket` (`MAX_SYN_BURST_PER_PEER = 32`) rejects SYNs #33..#120!
+        //      * Per-peer `PeerSynBucket` (`settings::Stream::max_syn_burst_per_peer() = 32`) rejects SYNs #33..#120!
         //      * Pre-reset stream skipping in `listener.accept()` skips all 32 immediately-RSTed
         //        streams so the server application spawns ZERO tasks for the flood, and a genuine
         //        stream after the burst (`+60 ms` for 1 token refill) succeeds cleanly!
@@ -2817,11 +2807,15 @@ mod tests {
                 drop(writer.take());
             }
             m.flush_all();
-            m.handle.clock().advance_by_ms(WIN_PROBE_INTERVAL_MS);
+            m.handle
+                .clock()
+                .advance_by_ms(settings::Stream::win_probe_interval_ms());
             m.on_tick();
             for number in 1..=2 {
                 m.flush_all();
-                m.handle.clock().advance_by_ms(MAX_UNACKED_STALL_MS / 2);
+                m.handle
+                    .clock()
+                    .advance_by_ms(settings::Stream::max_unacked_stall_ms() / 2);
                 m.on_wire_segment(peer_id, reply.clone(), Some((1, number)));
                 m.on_tick();
                 assert_eq!(m.streams.contains_key(&key), number == 1);
@@ -2844,11 +2838,15 @@ mod tests {
         let key = (peer_id, writer.stream_id);
         writer.write_all(&[1]).await.unwrap();
         m.flush_all();
-        m.handle.clock().advance_by_ms(WIN_PROBE_INTERVAL_MS);
+        m.handle
+            .clock()
+            .advance_by_ms(settings::Stream::win_probe_interval_ms());
         m.on_tick();
         assert!(m.streams[&key].stalled_since.is_some());
         m.flush_all();
-        m.handle.clock().advance_by_ms(MAX_UNACKED_STALL_MS / 2);
+        m.handle
+            .clock()
+            .advance_by_ms(settings::Stream::max_unacked_stall_ms() / 2);
         reply.rwnd_segs = 1;
         m.on_wire_segment(peer_id, reply.clone(), Some((1, 1)));
         assert!(m.streams[&key].stalled_since.is_none());
@@ -2857,7 +2855,9 @@ mod tests {
         reply.ack_next = 2;
         m.on_wire_segment(peer_id, reply, Some((1, 2)));
         writer.flush().await.unwrap();
-        m.handle.clock().advance_by_ms(MAX_UNACKED_STALL_MS);
+        m.handle
+            .clock()
+            .advance_by_ms(settings::Stream::max_unacked_stall_ms());
         m.on_tick();
         assert!(m.streams.contains_key(&key));
         m.handle.shutdown().await;
@@ -2869,7 +2869,7 @@ mod tests {
         let (_dir, task, mut m, mut writer, _) = connected_test_stream(MAX_WINDOW_SEGS).await;
         let key = (writer.peer_id, writer.stream_id);
         writer.write_all(&[1]).await.unwrap();
-        for offset in 1..=MAX_BURST_PER_FLUSH {
+        for offset in 1..=settings::Stream::max_burst_per_flush() {
             m.queue_rst(key.0, key.1 + offset as u64);
         }
         m.flush_all();
@@ -2891,12 +2891,16 @@ mod tests {
             .unwrap();
         m.flush_all();
         let initial = m.streams[&key].cwnd_segs;
-        m.handle.clock().advance_by_ms(MAX_RTO_MS);
+        m.handle
+            .clock()
+            .advance_by_ms(settings::Stream::max_rto_ms());
         m.on_tick();
         let reduced = m.streams[&key].cwnd_segs;
         assert_eq!(reduced, initial / 2);
         m.flush_all();
-        m.handle.clock().advance_by_ms(MAX_RTO_MS);
+        m.handle
+            .clock()
+            .advance_by_ms(settings::Stream::max_rto_ms());
         ack.sack_bits = 4;
         m.on_wire_segment(key.0, ack, Some((1, 1)));
         assert!(m.streams[&key].tx_inflight[&1].needs_send);
@@ -2922,7 +2926,7 @@ mod tests {
             .await
             .unwrap();
         m.flush_all();
-        h.clock().advance_by_ms(INITIAL_RTO_MS);
+        h.clock().advance_by_ms(settings::Stream::initial_rto_ms());
         seg.sack_bits = 4;
         for _ in 0..4 {
             m.on_wire_segment(peer_id, seg.clone(), orders.next());
@@ -2930,7 +2934,10 @@ mod tests {
         let st = &m.streams[&key];
         assert_eq!(st.tx_inflight[&1].retransmits, 0);
         assert!(st.tx_inflight[&1].needs_send);
-        assert_eq!(st.cwnd_segs, INITIAL_CWND_SEGS.div_ceil(2));
+        assert_eq!(
+            st.cwnd_segs,
+            settings::Stream::initial_cwnd_segs().div_ceil(2)
+        );
         m.flush_all();
         assert_eq!(m.streams[&key].tx_inflight[&1].retransmits, 1);
         seg.sack_bits = 0;
@@ -2991,17 +2998,23 @@ mod tests {
         writer.write_all(&[1]).await.unwrap();
         m.flush_all();
         assert!(m.streams[&key].tx_inflight.is_empty());
-        h.clock().advance_by_ms(WIN_PROBE_INTERVAL_MS);
+        h.clock()
+            .advance_by_ms(settings::Stream::win_probe_interval_ms());
         m.on_tick();
         assert_eq!(m.immediate_ctrl[0].1.flags, FLAG_ACK | FLAG_WIN_PROBE);
-        assert_eq!(m.streams[&key].probe_delay_ms, 2 * WIN_PROBE_INTERVAL_MS);
+        assert_eq!(
+            m.streams[&key].probe_delay_ms,
+            2 * settings::Stream::win_probe_interval_ms()
+        );
         m.flush_all();
-        h.clock().advance_by_ms(MAX_UNACKED_STALL_MS / 2);
+        h.clock()
+            .advance_by_ms(settings::Stream::max_unacked_stall_ms() / 2);
         m.on_wire_segment(peer_id, seg.clone(), orders.next());
         m.on_tick();
         assert!(m.streams.contains_key(&key));
         // Leave the probe queued, as if the service were still busy.
-        h.clock().advance_by_ms(MAX_UNACKED_STALL_MS / 2);
+        h.clock()
+            .advance_by_ms(settings::Stream::max_unacked_stall_ms() / 2);
         m.on_wire_segment(peer_id, seg, orders.next());
         m.on_tick();
         assert!(!m.streams.contains_key(&key));
@@ -3026,7 +3039,9 @@ mod tests {
         assert_eq!(m.streams[&key].tx_inflight[&1].retransmits, 0);
 
         // Simulate a suspend right after sending, before the peer's ACK lands.
-        m.handle.clock().advance_by_ms(MAX_UNACKED_STALL_MS * 2);
+        m.handle
+            .clock()
+            .advance_by_ms(settings::Stream::max_unacked_stall_ms() * 2);
         m.on_tick();
         assert!(m.streams.contains_key(&key));
         assert!(m.streams[&key].tx_inflight[&1].needs_send);
@@ -3046,13 +3061,17 @@ mod tests {
         // A genuinely silent peer still times out once retries are exhausted.
         writer.write_all(&[2]).await.unwrap();
         m.flush_all();
-        m.handle.clock().advance_by_ms(MAX_UNACKED_STALL_MS);
+        m.handle
+            .clock()
+            .advance_by_ms(settings::Stream::max_unacked_stall_ms());
         for attempt in 1..=crate::settings::Stream::min_stall_retransmits() {
             m.on_tick();
             assert!(m.streams.contains_key(&key));
             m.flush_all();
             assert_eq!(m.streams[&key].tx_inflight[&2].retransmits, attempt);
-            m.handle.clock().advance_by_ms(MAX_RTO_MS);
+            m.handle
+                .clock()
+                .advance_by_ms(settings::Stream::max_rto_ms());
         }
         m.on_tick();
         assert!(!m.streams.contains_key(&key));

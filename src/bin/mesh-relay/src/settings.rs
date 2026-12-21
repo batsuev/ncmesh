@@ -71,6 +71,120 @@ impl Federation {
             18_000
         }
     }
+
+    pub(crate) const fn tick_interval() -> Duration {
+        Duration::from_millis(100)
+    }
+
+    pub(crate) const fn pending_bind_lookup_timeout_ms() -> u64 {
+        90
+    }
+
+    pub(crate) const fn max_pending_bind_lookups() -> usize {
+        128
+    }
+
+    pub(crate) const fn cookie_bucket_ms() -> u64 {
+        15_000
+    }
+
+    pub(crate) const fn handshake_ttl_ms() -> u64 {
+        10_000
+    }
+
+    pub(crate) const fn lsa_ttl_ms() -> u64 {
+        45_000
+    }
+
+    pub(crate) const fn presence_ttl_ms() -> u64 {
+        35_000
+    }
+
+    pub(crate) const fn bridge_ttl_ms() -> u64 {
+        45_000
+    }
+
+    pub(crate) const fn reassembly_ttl_ms() -> u64 {
+        10_000
+    }
+
+    pub(crate) const fn gossip_interval_ms() -> u64 {
+        5_000
+    }
+
+    pub(crate) const fn lsa_refresh_interval_ms() -> u64 {
+        12_000
+    }
+
+    pub(crate) const fn dial_retry_interval_ms() -> u64 {
+        1_500
+    }
+
+    pub(crate) const fn presence_republish_ms() -> u64 {
+        8_000
+    }
+
+    pub(crate) const fn max_pending_handshakes() -> usize {
+        24
+    }
+
+    pub(crate) const fn max_auto_gossip_peers() -> usize {
+        20
+    }
+
+    pub(crate) const fn max_graph_relays() -> usize {
+        128
+    }
+
+    pub(crate) const fn max_reassemblies() -> usize {
+        128
+    }
+
+    pub(crate) const fn max_presence_records() -> usize {
+        8192
+    }
+
+    pub(crate) const fn max_bridges() -> usize {
+        8192
+    }
+
+    pub(crate) const fn hrw_replicas() -> usize {
+        3
+    }
+
+    pub(crate) const fn max_directory_hops() -> u8 {
+        (Self::max_graph_relays() - 1) as u8
+    }
+
+    /// Maximum inter-relay hops (<= 3 inter-relay hops == <= 4 relays total).
+    pub(crate) const fn max_trunk_hops() -> u8 {
+        3
+    }
+}
+
+/// TCP listener and outbound federation trunk socket settings.
+pub(crate) struct TcpServer;
+
+impl TcpServer {
+    pub(crate) const fn max_connections() -> usize {
+        1024
+    }
+
+    pub(crate) const fn client_tx_queue() -> usize {
+        128
+    }
+
+    pub(crate) const fn write_timeout() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    pub(crate) const fn trunk_connect_timeout() -> Duration {
+        Duration::from_secs(4)
+    }
+
+    pub(crate) const fn trunk_reconnect_delay() -> Duration {
+        Duration::from_millis(800)
+    }
 }
 
 pub(crate) struct WebRtc;

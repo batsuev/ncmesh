@@ -42,28 +42,6 @@ const PK_CHUNK_SIZE: usize = 976; // 2 * 976 == 1952
 const SIGNED_BLOB_CHUNKS: usize = 4;
 const SIGNED_BLOB_CHUNK_CAP: usize = 1000;
 
-const COOKIE_BUCKET_MS: u64 = 15_000;
-const HANDSHAKE_TTL_MS: u64 = 10_000;
-const LSA_TTL_MS: u64 = 45_000;
-const PRESENCE_TTL_MS: u64 = 35_000;
-const BRIDGE_TTL_MS: u64 = 45_000;
-const REASSEMBLY_TTL_MS: u64 = 10_000;
-
-const GOSSIP_INTERVAL_MS: u64 = 5_000;
-const LSA_REFRESH_INTERVAL_MS: u64 = 12_000;
-const DIAL_RETRY_INTERVAL_MS: u64 = 1_500;
-const PRESENCE_REPUBLISH_MS: u64 = 8_000;
-
-const MAX_PENDING_HANDSHAKES: usize = 24;
-const MAX_AUTO_GOSSIP_PEERS: usize = 20;
-const MAX_GRAPH_RELAYS: usize = 128;
-const MAX_REASSEMBLIES: usize = 128;
-const MAX_PRESENCE_RECORDS: usize = 8192;
-const MAX_BRIDGES: usize = 8192;
-const HRW_REPLICAS: usize = 3;
-const MAX_DIRECTORY_HOPS: u8 = (MAX_GRAPH_RELAYS - 1) as u8;
-const MAX_TRUNK_HOPS: u8 = 3; // <= 3 inter-relay hops == <= 4 relays total
-
 pub fn is_federation_packet(datagram: &[u8]) -> bool {
     matches!(
         pb::packet_kind(datagram),
@@ -393,7 +371,7 @@ impl PendingNeighbors {
 
 impl PendingNeighbor {
     fn expired(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.created_ms) > HANDSHAKE_TTL_MS
+        now_ms.saturating_sub(self.created_ms) > Limits::handshake_ttl_ms()
     }
 }
 
@@ -555,8 +533,8 @@ fn bounded_routes(
     local: RelayShortId,
     neighbors: RoutingTable,
     edges: &HashMap<RelayShortId, Vec<(RelayShortId, u32)>>,
-) -> [RoutingTable; MAX_TRUNK_HOPS as usize] {
-    let mut layers: [RoutingTable; MAX_TRUNK_HOPS as usize] = Default::default();
+) -> [RoutingTable; Limits::max_trunk_hops() as usize] {
+    let mut layers: [RoutingTable; Limits::max_trunk_hops() as usize] = Default::default();
     layers[0] = neighbors;
     for depth in 1..layers.len() {
         let previous = &layers[depth - 1];
@@ -595,7 +573,7 @@ fn directory_routes(
     let mut queue = VecDeque::from(first);
     while let Some(u) = queue.pop_front() {
         let prefix = routes[&u];
-        if prefix.hops >= MAX_DIRECTORY_HOPS {
+        if prefix.hops >= Limits::max_directory_hops() {
             continue;
         }
         for &(v, cost) in edges.get(&u).into_iter().flatten() {
@@ -681,7 +659,7 @@ impl BridgeTable {
             .is_some_and(|entry| entry.expires_ms > now);
         if !exists
             && self.reverse_counts.get(&neighbor).copied().unwrap_or(0)
-                >= Limits::per_neighbor_share(MAX_BRIDGES)
+                >= Limits::per_neighbor_share(Limits::max_bridges())
         {
             return None;
         }
@@ -702,7 +680,7 @@ impl BridgeTable {
             self.by_target.remove(&target);
             return None;
         }
-        entry.expires_ms = now_ms.saturating_add(BRIDGE_TTL_MS);
+        entry.expires_ms = now_ms.saturating_add(Limits::bridge_ttl_ms());
         Some(*entry)
     }
 
@@ -733,7 +711,7 @@ impl BridgeTable {
             && let Some(entry) = self.by_vcid.get_mut(&existing_vcid)
         {
             if now_ms < entry.expires_ms {
-                entry.expires_ms = now_ms.saturating_add(BRIDGE_TTL_MS);
+                entry.expires_ms = now_ms.saturating_add(Limits::bridge_ttl_ms());
                 return Some(*entry);
             }
             self.by_vcid.remove(&existing_vcid);
@@ -743,7 +721,7 @@ impl BridgeTable {
 
         // The maintenance tick collects other expired entries. Don't let
         // new targets evict live return paths or force a scan at capacity.
-        if self.by_vcid.len() >= MAX_BRIDGES {
+        if self.by_vcid.len() >= Limits::max_bridges() {
             return None;
         }
 
@@ -759,7 +737,7 @@ impl BridgeTable {
                     vcid,
                     remote_relay,
                     remote_slot,
-                    expires_ms: now_ms.saturating_add(BRIDGE_TTL_MS),
+                    expires_ms: now_ms.saturating_add(Limits::bridge_ttl_ms()),
                 };
                 self.by_vcid.insert(vcid, entry);
                 self.by_target.insert(key, vcid);
@@ -820,7 +798,7 @@ pub struct FederationEngine {
     local_lsa_seq: u64,
     last_lsa_ms: u64,
     last_gossip_ms: u64,
-    routes: [RoutingTable; MAX_TRUNK_HOPS as usize],
+    routes: [RoutingTable; Limits::max_trunk_hops() as usize],
     directory: RoutingTable,
 
     reassemblies: HashMap<([u8; RELAY_SHORT_ID_SIZE], u8, u64), ChunkAssembly>,
@@ -1021,11 +999,11 @@ impl FederationEngine {
     }
 
     fn reachable_relays(&self) -> &RoutingTable {
-        &self.routes[usize::from(MAX_TRUNK_HOPS - 1)]
+        &self.routes[usize::from(Limits::max_trunk_hops() - 1)]
     }
 
     pub fn next_hop(&self, dst: &RelayShortId) -> Option<RouteNextHop> {
-        self.next_hop_with_budget(dst, MAX_TRUNK_HOPS)
+        self.next_hop_with_budget(dst, Limits::max_trunk_hops())
     }
 
     pub(crate) fn next_hop_with_budget(
@@ -1033,7 +1011,7 @@ impl FederationEngine {
         dst: &RelayShortId,
         budget: u8,
     ) -> Option<RouteNextHop> {
-        let layer = budget.min(MAX_TRUNK_HOPS).checked_sub(1)?;
+        let layer = budget.min(Limits::max_trunk_hops()).checked_sub(1)?;
         self.routes[usize::from(layer)].get(dst).copied()
     }
 
@@ -1146,7 +1124,7 @@ impl FederationEngine {
         init_nonce: &[u8; 16],
         now_ms: u64,
     ) -> bool {
-        let cur = now_ms / COOKIE_BUCKET_MS;
+        let cur = now_ms / Limits::cookie_bucket_ms();
         if bucket != cur && bucket.saturating_add(1) != cur {
             return false;
         }
@@ -1163,7 +1141,7 @@ impl FederationEngine {
             return;
         }
         if let Some(existing) = self.outbound_hs.get(&ep)
-            && now_ms.saturating_sub(existing.started_ms) < DIAL_RETRY_INTERVAL_MS
+            && now_ms.saturating_sub(existing.started_ms) < Limits::dial_retry_interval_ms()
         {
             return;
         }
@@ -1210,14 +1188,14 @@ impl FederationEngine {
     ) -> Vec<SocketAddr> {
         let mut retired = Vec::new();
         self.outbound_hs
-            .retain(|_, h| now_ms.saturating_sub(h.started_ms) <= HANDSHAKE_TTL_MS);
+            .retain(|_, h| now_ms.saturating_sub(h.started_ms) <= Limits::handshake_ttl_ms());
         self.cooldown.retain(|_, expiry| now_ms < *expiry);
         self.consumed.retain(|_, expiry| now_ms < *expiry);
         self.inbound_hs
-            .retain(|h| now_ms.saturating_sub(h.created_ms) <= HANDSHAKE_TTL_MS);
+            .retain(|h| now_ms.saturating_sub(h.created_ms) <= Limits::handshake_ttl_ms());
         self.pending_neighbors.expire(now_ms);
         self.reassemblies
-            .retain(|_, r| now_ms.saturating_sub(r.created_ms) <= REASSEMBLY_TTL_MS);
+            .retain(|_, r| now_ms.saturating_sub(r.created_ms) <= Limits::reassembly_ttl_ms());
         for list in self.presence_by_client.values_mut() {
             list.retain(|p| now_ms < p.expires_ms);
         }
@@ -1253,11 +1231,12 @@ impl FederationEngine {
                 topology_changed = true;
             }
         }
-        self.pending_pks
-            .retain(|_, (_, since, _)| now_ms.saturating_sub(*since) <= REASSEMBLY_TTL_MS);
+        self.pending_pks.retain(|_, (_, since, _)| {
+            now_ms.saturating_sub(*since) <= Limits::reassembly_ttl_ms()
+        });
         let before_lsas = self.lsas.len();
         self.lsas
-            .retain(|_, lsa| now_ms.saturating_sub(lsa.received_ms) <= LSA_TTL_MS);
+            .retain(|_, lsa| now_ms.saturating_sub(lsa.received_ms) <= Limits::lsa_ttl_ms());
         self.relay_pks.retain(|id, _| {
             *id == self.local_id || self.neighbors.contains_key(id) || self.lsas.contains_key(id)
         });
@@ -1289,7 +1268,8 @@ impl FederationEngine {
                 self.targets.get_mut(&key).unwrap().failed_dials = 0;
                 continue;
             }
-            if last_dial != 0 && now_ms.saturating_sub(last_dial) < DIAL_RETRY_INTERVAL_MS {
+            if last_dial != 0 && now_ms.saturating_sub(last_dial) < Limits::dial_retry_interval_ms()
+            {
                 continue;
             }
             let target = &self.targets[&key];
@@ -1298,7 +1278,9 @@ impl FederationEngine {
                 for (is_tcp, addr) in [(false, udp_opt), (true, tcp_opt)] {
                     if let Some(addr) = addr {
                         self.outbound_hs.remove(&TrunkEndpoint { addr, is_tcp });
-                        if self.cooldown.len() < Limits::max_cooldowns(MAX_AUTO_GOSSIP_PEERS) {
+                        if self.cooldown.len()
+                            < Limits::max_cooldowns(Limits::max_auto_gossip_peers())
+                        {
                             self.cooldown.insert(
                                 SubnetBucket::from_addr(addr),
                                 now_ms.saturating_add(Limits::target_cooldown_ms()),
@@ -1353,7 +1335,8 @@ impl FederationEngine {
         if topology_changed
             || (!self.neighbors.is_empty()
                 && (self.last_lsa_ms == 0
-                    || now_ms.saturating_sub(self.last_lsa_ms) >= LSA_REFRESH_INTERVAL_MS))
+                    || now_ms.saturating_sub(self.last_lsa_ms)
+                        >= Limits::lsa_refresh_interval_ms()))
         {
             self.recompute_routes(now_ms);
             self.originate_and_flood_local_lsa(now_ms);
@@ -1361,7 +1344,7 @@ impl FederationEngine {
 
         if !self.neighbors.is_empty()
             && (self.last_gossip_ms == 0
-                || now_ms.saturating_sub(self.last_gossip_ms) >= GOSSIP_INTERVAL_MS)
+                || now_ms.saturating_sub(self.last_gossip_ms) >= Limits::gossip_interval_ms())
         {
             self.broadcast_gossip(now_ms);
         }
@@ -1405,11 +1388,12 @@ impl FederationEngine {
         }
         let key = (client_id, slot_idx);
         if self.publications_left == 0
-            || self.outbox.len() + HRW_REPLICAS * SIGNED_BLOB_CHUNKS > Limits::bulk_limit()
+            || self.outbox.len() + Limits::hrw_replicas() * SIGNED_BLOB_CHUNKS
+                > Limits::bulk_limit()
             || self
                 .local_published_at
                 .get(&key)
-                .is_some_and(|&last| now_ms.saturating_sub(last) < PRESENCE_REPUBLISH_MS)
+                .is_some_and(|&last| now_ms.saturating_sub(last) < Limits::presence_republish_ms())
         {
             return;
         }
@@ -1421,7 +1405,7 @@ impl FederationEngine {
         let Some(blob) = self.sign_presence(client_id, slot_idx, seq) else {
             return;
         };
-        let shards = self.select_hrw_relays(&client_id, HRW_REPLICAS);
+        let shards = self.select_hrw_relays(&client_id, Limits::hrw_replicas());
         for shard_id in shards {
             if shard_id == self.local_id {
                 continue;
@@ -1430,7 +1414,7 @@ impl FederationEngine {
             self.send_routed_signed_blob(
                 INNER_PRESENCE_CHUNK,
                 dst_short,
-                MAX_DIRECTORY_HOPS,
+                Limits::max_directory_hops(),
                 &blob,
             );
         }
@@ -1440,7 +1424,7 @@ impl FederationEngine {
         if target_client_id == NodeId::ZERO || self.directory.is_empty() {
             return false;
         }
-        let shards = self.select_hrw_relays(&target_client_id, HRW_REPLICAS);
+        let shards = self.select_hrw_relays(&target_client_id, Limits::hrw_replicas());
         let mut sent_any = false;
         let query_id = self.alloc_msg_id();
         for shard_id in shards {
@@ -1521,7 +1505,7 @@ impl FederationEngine {
         let Ok(nonce) = <[u8; 16]>::try_from(hello.nonce) else {
             return;
         };
-        let bucket = now_ms / COOKIE_BUCKET_MS;
+        let bucket = now_ms / Limits::cookie_bucket_ms();
         let needed = pb::NeighborCookie {
             node: self.local_id.as_bytes(),
             nonce: &nonce,
@@ -1662,7 +1646,7 @@ impl FederationEngine {
                 let source = SubnetBucket::handshake_source(ep.addr.ip());
                 let known = self.is_known_address(ep.addr.ip());
                 if self.inbound_hs.iter().filter(|a| a.known == known).count()
-                    >= MAX_PENDING_HANDSHAKES
+                    >= Limits::max_pending_handshakes()
                     || self
                         .inbound_hs
                         .iter()
@@ -1700,7 +1684,7 @@ impl FederationEngine {
             now_ms,
             ep.addr,
             Limits::auth_per_source(),
-            MAX_PENDING_HANDSHAKES,
+            Limits::max_pending_handshakes(),
         ) {
             return;
         }
@@ -1710,7 +1694,7 @@ impl FederationEngine {
         // known addresses, for two cookie periods.
         self.consumed.insert(
             (Some(ep), sender_id, init_nonce),
-            now_ms.saturating_add(2 * COOKIE_BUCKET_MS),
+            now_ms.saturating_add(2 * Limits::cookie_bucket_ms()),
         );
         let mut blob = Vec::with_capacity(6500);
         for p in completed.parts.into_iter().flatten() {
@@ -1730,7 +1714,7 @@ impl FederationEngine {
         // signature verifies, suppress duplicates across all endpoints.
         self.consumed.insert(
             (None, sender_id, init_nonce),
-            now_ms.saturating_add(2 * COOKIE_BUCKET_MS),
+            now_ms.saturating_add(2 * Limits::cookie_bucket_ms()),
         );
         if !self.can_install(sender_id, ep)
             || !self.may_take_path(sender_id, ep, now_ms)
@@ -1959,7 +1943,7 @@ impl FederationEngine {
             .get(&id.short_relay_id())
             .is_some_and(|known| *known != id)
             && (self.relay_pks.contains_key(&id)
-                || self.relay_pks.len() < MAX_GRAPH_RELAYS
+                || self.relay_pks.len() < Limits::max_graph_relays()
                 || self.replaceable_key(ep).is_some())
     }
 
@@ -2028,7 +2012,7 @@ impl FederationEngine {
         }
         // An authenticated direct neighbor takes priority over indirect graph state.
         if !self.relay_pks.contains_key(&relay_id)
-            && self.relay_pks.len() >= MAX_GRAPH_RELAYS
+            && self.relay_pks.len() >= Limits::max_graph_relays()
             && let Some(victim) = self.replaceable_key(ep)
         {
             self.remove_relay(victim);
@@ -2108,7 +2092,7 @@ impl FederationEngine {
         if self.relay_pks.contains_key(&relay_id) {
             return true;
         }
-        if self.relay_pks.len() >= MAX_GRAPH_RELAYS
+        if self.relay_pks.len() >= Limits::max_graph_relays()
             || self.short_to_full.contains_key(&relay_id.short_relay_id())
         {
             return false;
@@ -2380,7 +2364,7 @@ impl FederationEngine {
             return;
         }
         for entry in gossip.entries {
-            if self.targets.len() >= MAX_AUTO_GOSSIP_PEERS {
+            if self.targets.len() >= Limits::max_auto_gossip_peers() {
                 break;
             }
             let Some(ad) = pb::Advertisement::read(entry) else {
@@ -2480,9 +2464,9 @@ impl FederationEngine {
         }
         let rkey = (from_neighbor.short_relay_id(), INNER_PK_CHUNK, msg_id);
         if !self.reassemblies.contains_key(&rkey)
-            && (self.reassemblies.len() >= MAX_REASSEMBLIES
+            && (self.reassemblies.len() >= Limits::max_reassemblies()
                 || self.reassemblies.keys().filter(|k| k.0 == rkey.0).count()
-                    >= Limits::per_neighbor_share(MAX_REASSEMBLIES))
+                    >= Limits::per_neighbor_share(Limits::max_reassemblies()))
         {
             return;
         }
@@ -2507,13 +2491,13 @@ impl FederationEngine {
         };
         // A signed LSA promotes this key. Never advertise a candidate.
         if self.pending_pks.contains_key(&owner_id)
-            || self.pending_pks.len() >= MAX_GRAPH_RELAYS
+            || self.pending_pks.len() >= Limits::max_graph_relays()
             || self
                 .pending_pks
                 .values()
                 .filter(|(_, _, via)| *via == from_neighbor)
                 .count()
-                >= Limits::per_neighbor_share(MAX_GRAPH_RELAYS)
+                >= Limits::per_neighbor_share(Limits::max_graph_relays())
         {
             return;
         }
@@ -2654,9 +2638,9 @@ impl FederationEngine {
 
         let rkey = (from_neighbor.short_relay_id(), inner_kind, msg_id);
         if !self.reassemblies.contains_key(&rkey)
-            && (self.reassemblies.len() >= MAX_REASSEMBLIES
+            && (self.reassemblies.len() >= Limits::max_reassemblies()
                 || self.reassemblies.keys().filter(|k| k.0 == rkey.0).count()
-                    >= Limits::per_neighbor_share(MAX_REASSEMBLIES))
+                    >= Limits::per_neighbor_share(Limits::max_reassemblies()))
         {
             return;
         }
@@ -2754,7 +2738,7 @@ impl FederationEngine {
         }
         // One neighbor may fill a spare table, but must give way to others.
         if !self.relay_pks.contains_key(&origin_id)
-            && self.relay_pks.len() >= MAX_GRAPH_RELAYS
+            && self.relay_pks.len() >= Limits::max_graph_relays()
             && !self.short_to_full.contains_key(&origin_id.short_relay_id())
             && let Some(victim) = self.replaceable_indirect(Some(from_neighbor))
         {
@@ -2829,7 +2813,7 @@ impl FederationEngine {
         };
         let seq = p.sequence;
         let total_records: usize = self.presence_by_client.values().map(Vec::len).sum();
-        if total_records >= MAX_PRESENCE_RECORDS
+        if total_records >= Limits::max_presence_records()
             && !self.presence_by_client.contains_key(&client_id)
         {
             return;
@@ -2842,7 +2826,7 @@ impl FederationEngine {
             slot_idx,
             seq,
             raw_signed_blob: blob,
-            expires_ms: now_ms.saturating_add(PRESENCE_TTL_MS),
+            expires_ms: now_ms.saturating_add(Limits::presence_ttl_ms()),
         };
         let list = self.presence_by_client.entry(client_id).or_default();
         if let Some(existing) = list
@@ -2919,7 +2903,7 @@ impl FederationEngine {
                 self.send_routed_signed_blob(
                     INNER_PRESENCE_CHUNK,
                     requester_short,
-                    MAX_DIRECTORY_HOPS,
+                    Limits::max_directory_hops(),
                     &blob,
                 );
             }
@@ -2942,7 +2926,7 @@ impl FederationEngine {
             self.send_routed_signed_blob(
                 INNER_PRESENCE_CHUNK,
                 requester_short,
-                MAX_DIRECTORY_HOPS,
+                Limits::max_directory_hops(),
                 &blob,
             );
         }
@@ -2955,7 +2939,7 @@ impl FederationEngine {
             declared.insert((self.local_short, n.short_id), n.quality.cost_ms());
         }
         for lsa in self.lsas.values() {
-            if now_ms.saturating_sub(lsa.received_ms) > LSA_TTL_MS {
+            if now_ms.saturating_sub(lsa.received_ms) > Limits::lsa_ttl_ms() {
                 continue;
             }
             for &(v_short, cost) in &lsa.neighbors {
@@ -3102,8 +3086,8 @@ mod routing_tests {
             false,
         )
         .unwrap();
-        for round in 1..=MAX_GRAPH_RELAYS + 2 {
-            let seq = round as u64 * (LSA_TTL_MS + 2);
+        for round in 1..=Limits::max_graph_relays() + 2 {
+            let seq = round as u64 * (Limits::lsa_ttl_ms() + 2);
             let seed = SigningSeed::generate().unwrap();
             let pk = seed.public_key().unwrap();
             let id = pk.node_id();
@@ -3138,7 +3122,7 @@ mod routing_tests {
             engine.handle_complete_lsa(id, signed_lsa, &[], seq);
             assert!(engine.relay_pks.contains_key(&id));
             assert!(!engine.pending_pks.contains_key(&id));
-            engine.on_tick(&[], seq + LSA_TTL_MS + 1);
+            engine.on_tick(&[], seq + Limits::lsa_ttl_ms() + 1);
             assert_eq!(engine.relay_pks.len(), 1);
             assert_eq!(engine.short_to_full.len(), 1);
         }
@@ -3151,17 +3135,17 @@ mod routing_tests {
         let first = table.get_or_insert(relay, 1, 0, |_| false).unwrap();
         let second = table.get_or_insert(relay, 2, 1, |_| false).unwrap();
         let hit = table
-            .get_or_insert(relay, 2, BRIDGE_TTL_MS, |_| false)
+            .get_or_insert(relay, 2, Limits::bridge_ttl_ms(), |_| false)
             .unwrap();
         assert_eq!(hit.vcid, second.vcid);
         assert!(table.by_vcid.contains_key(&first.vcid));
         let replacement = table
-            .get_or_insert(relay, 1, BRIDGE_TTL_MS, |_| false)
+            .get_or_insert(relay, 1, Limits::bridge_ttl_ms(), |_| false)
             .unwrap();
         assert_ne!(replacement.vcid, first.vcid);
         assert!(!table.by_vcid.contains_key(&first.vcid));
         assert_eq!(table.by_target[&(relay, 1)], replacement.vcid);
-        table.prune(2 * BRIDGE_TTL_MS);
+        table.prune(2 * Limits::bridge_ttl_ms());
         assert!(table.by_vcid.is_empty() && table.by_target.is_empty());
     }
 
@@ -3255,18 +3239,18 @@ mod routing_tests {
         }
         // A genuine exchange can finish across a bucket boundary.
         for frame in &frames {
-            listener.on_packet(ep, &frame.payload, &[], COOKIE_BUCKET_MS);
+            listener.on_packet(ep, &frame.payload, &[], Limits::cookie_bucket_ms());
         }
         assert!(listener.neighbor_id(ep).is_none());
         for reply in listener.drain_outbox() {
-            dialer.on_packet(ep, &reply.payload, &[], COOKIE_BUCKET_MS);
+            dialer.on_packet(ep, &reply.payload, &[], Limits::cookie_bucket_ms());
         }
         assert_eq!(dialer.neighbor_id(ep), Some(listener.local_id));
         for frame in dialer.drain_outbox() {
-            listener.on_packet(ep, &frame.payload, &[], COOKIE_BUCKET_MS);
+            listener.on_packet(ep, &frame.payload, &[], Limits::cookie_bucket_ms());
         }
         assert_eq!(listener.neighbor_id(ep), Some(id));
-        let now = 3 * COOKIE_BUCKET_MS;
+        let now = 3 * Limits::cookie_bucket_ms();
         listener.neighbors.get_mut(&id).unwrap().last_rx_ms = now;
         listener.on_tick(&[], now);
         assert!(listener.consumed.is_empty());
@@ -3567,12 +3551,12 @@ mod routing_tests {
         assert!(table.remove(&ep(3)).is_some());
         table.insert(ep(limit + 2), pending(1));
         assert!(table.get(&ep(4)).is_some() && consistent(&table));
-        table.expire(HANDSHAKE_TTL_MS);
+        table.expire(Limits::handshake_ttl_ms());
         assert_eq!(table.by_ep.len(), limit);
-        table.expire(HANDSHAKE_TTL_MS + 1);
+        table.expire(Limits::handshake_ttl_ms() + 1);
         assert_eq!(table.by_ep.len(), 3);
         assert!(consistent(&table));
-        table.expire(HANDSHAKE_TTL_MS + 2);
+        table.expire(Limits::handshake_ttl_ms() + 2);
         assert!(table.by_ep.is_empty() && table.by_age.is_empty());
     }
 
@@ -3626,15 +3610,15 @@ mod routing_tests {
             ..a
         };
         assert!(handshake(&mut first, &mut host, a, 1));
-        while host.relay_pks.len() < MAX_GRAPH_RELAYS {
+        while host.relay_pks.len() < Limits::max_graph_relays() {
             let pk = SigningSeed::generate().unwrap().public_key().unwrap();
             assert!(host.register_relay_pk(pk.node_id(), pk));
         }
         assert!(handshake(&mut second, &mut host, b, 2));
         assert_eq!(host.neighbor_id(a), Some(first.local_id));
         assert_eq!(host.neighbor_id(b), Some(second.local_id));
-        assert_eq!(host.relay_pks.len(), MAX_GRAPH_RELAYS);
-        assert_eq!(host.short_to_full.len(), MAX_GRAPH_RELAYS);
+        assert_eq!(host.relay_pks.len(), Limits::max_graph_relays());
+        assert_eq!(host.short_to_full.len(), Limits::max_graph_relays());
     }
 
     #[test]
@@ -3664,7 +3648,7 @@ mod routing_tests {
             &mut replacement,
             &mut host,
             tcp,
-            expired - DIAL_RETRY_INTERVAL_MS
+            expired - Limits::dial_retry_interval_ms()
         ));
         host.drain_outbox();
         assert!(handshake(&mut replacement, &mut host, tcp, expired));
@@ -3728,7 +3712,7 @@ mod routing_tests {
     fn reverse_bridge_allowance_recovers_on_expiry() {
         let mut table = BridgeTable::new();
         let owner = NodeId([1; 48]);
-        for slot in 0..(Limits::per_neighbor_share(MAX_BRIDGES)) as u16 {
+        for slot in 0..(Limits::per_neighbor_share(Limits::max_bridges())) as u16 {
             table.reverse(owner, [1; 8], slot, 0, |_| false).unwrap();
         }
         assert!(table.reverse(owner, [1; 8], 3000, 0, |_| false).is_none());
@@ -3737,11 +3721,11 @@ mod routing_tests {
                 .reverse(NodeId([2; 48]), [2; 8], 3000, 0, |_| false)
                 .is_some()
         );
-        table.prune(BRIDGE_TTL_MS);
+        table.prune(Limits::bridge_ttl_ms());
         assert!(table.reverse_counts.is_empty() && table.reverse_owners.is_empty());
         assert!(
             table
-                .reverse(owner, [1; 8], 3000, BRIDGE_TTL_MS, |_| false)
+                .reverse(owner, [1; 8], 3000, Limits::bridge_ttl_ms(), |_| false)
                 .is_some()
         );
     }
@@ -4017,7 +4001,7 @@ mod routing_tests {
                 let client = NodeId(raw);
                 let mut ranked = ids.clone();
                 ranked.sort_by_key(|r| (Reverse(hrw_score(&client, r)), *r));
-                let shards = ranked[..HRW_REPLICAS].to_vec();
+                let shards = ranked[..Limits::hrw_replicas()].to_vec();
                 shards
                     .iter()
                     .all(|id| ids[5..].contains(id))
@@ -4025,7 +4009,10 @@ mod routing_tests {
             })
             .unwrap();
         for relay in &relays {
-            assert_eq!(relay.select_hrw_relays(&client, HRW_REPLICAS), shards);
+            assert_eq!(
+                relay.select_hrw_relays(&client, Limits::hrw_replicas()),
+                shards
+            );
         }
         relays[0].publish_local_client_presence(client, 17, now);
         deliver(&mut relays, now);
@@ -4053,7 +4040,7 @@ mod routing_tests {
             SubnetBucket::from_addr(local),
             SubnetBucket::from_addr(other)
         );
-        let (limit, total) = (Limits::auth_per_source(), MAX_PENDING_HANDSHAKES);
+        let (limit, total) = (Limits::auth_per_source(), Limits::max_pending_handshakes());
         let mut work = SourceWork::default();
         for _ in 0..limit {
             assert!(work.take(0, local, limit, total));
@@ -4113,10 +4100,10 @@ mod routing_tests {
         };
         // Spend the verification budget, then hold every assembly slot.
         fill(&mut host, AUTH_CHUNKS, 2_000, 0);
-        assert_eq!(host.auth_work.0.len(), MAX_PENDING_HANDSHAKES);
+        assert_eq!(host.auth_work.0.len(), Limits::max_pending_handshakes());
         host.inbound_hs.clear();
         fill(&mut host, 1, 2_001, 100);
-        assert_eq!(host.inbound_hs.len(), MAX_PENDING_HANDSHAKES);
+        assert_eq!(host.inbound_hs.len(), Limits::max_pending_handshakes());
 
         let other = udp_endpoint("192.0.2.1:42");
         assert!(!handshake(&mut stranger, &mut host, other, 2_002));
@@ -4171,12 +4158,12 @@ mod routing_tests {
                 .count()
         };
         // A relay with one neighbor learns the whole mesh through it.
-        let spare = MAX_GRAPH_RELAYS - 2;
+        let spare = Limits::max_graph_relays() - 2;
         for _ in 0..spare {
             assert!(advertise(&mut host, greedy.local_id, 2));
         }
         assert!(!advertise(&mut host, greedy.local_id, 3));
-        assert_eq!(host.relay_pks.len(), MAX_GRAPH_RELAYS);
+        assert_eq!(host.relay_pks.len(), Limits::max_graph_relays());
 
         // A direct neighbor joins, and its relays can claim an equal share.
         assert!(handshake(
@@ -4196,8 +4183,8 @@ mod routing_tests {
             assert!(!advertise(&mut host, via, 6));
         }
         assert!(host.has_neighbor(&greedy.local_id) && host.has_neighbor(&fair.local_id));
-        assert_eq!(host.relay_pks.len(), MAX_GRAPH_RELAYS);
-        assert_eq!(host.short_to_full.len(), MAX_GRAPH_RELAYS);
+        assert_eq!(host.relay_pks.len(), Limits::max_graph_relays());
+        assert_eq!(host.short_to_full.len(), Limits::max_graph_relays());
 
         // Entries of a departed neighbor give way first.
         let ep = host.neighbors[&greedy.local_id].ep;
@@ -4294,9 +4281,9 @@ mod routing_tests {
         assert!(
             engine
                 .auth_work
-                .take(1002, other.addr, 4, MAX_PENDING_HANDSHAKES)
+                .take(1002, other.addr, 4, Limits::max_pending_handshakes())
         );
-        engine.on_tick(&[], 1002 + 2 * COOKIE_BUCKET_MS);
+        engine.on_tick(&[], 1002 + 2 * Limits::cookie_bucket_ms());
         assert!(engine.consumed.is_empty() && engine.inbound_hs.is_empty());
     }
 
@@ -4506,7 +4493,7 @@ mod routing_tests {
         );
         assert_eq!(engine.targets.len(), 1);
         for tick in 1..=9 {
-            engine.on_tick(&[], tick * DIAL_RETRY_INTERVAL_MS);
+            engine.on_tick(&[], tick * Limits::dial_retry_interval_ms());
             engine.drain_outbox();
             engine.drain_needed_tcp_connectors();
         }

@@ -507,7 +507,7 @@ test('browser auto-chooses webrtc over wss and fails over to wss mid-stream', op
   const relayWss = await startRelay(t);
   const { address } = await openNative(t, [relayWebRtc, relayWss]);
 
-  const dialUdp = async (url, prefix) => {
+  const dialUdp = async (url, prefix, onMessage) => {
     const [addr, port] = url.slice(prefix.length).split(':');
     const socket = createSocket('udp4');
     socket.connect(Number(port), addr);
@@ -550,8 +550,10 @@ test('browser auto-chooses webrtc over wss and fails over to wss mid-stream', op
         }
         halves.delete(number);
         const whole = index === 1 ? [other.data, data] : [data, other.data];
+        onMessage?.();
         channel.ondatagram?.(new Uint8Array(Buffer.concat(whole)));
       } else if (inner[0] !== 5) {
+        onMessage?.();
         channel.ondatagram?.(new Uint8Array(inner));
       }
     });
@@ -559,10 +561,17 @@ test('browser auto-chooses webrtc over wss and fails over to wss mid-stream', op
     return channel;
   };
 
-  // List wss:// first to verify selection uses tier rules (WebRTC beats WSS), not input order.
+  // List wss:// first and hold WebRTC until wss:// has already answered a
+  // relay packet, so this deterministically exercises dial_grace and tier
+  // preference (WebRTC beats WSS) instead of racing on channel startup.
+  let markWssReady;
+  const wssReady = new Promise((resolve) => { markWssReady = resolve; });
   const host = new Host(new MemoryStorage(), {
-    connect: (url) => dialUdp(url, 'webrtc://'),
-    connectWs: (url) => dialUdp(url, 'wss://'),
+    connect: async (url) => {
+      await wssReady;
+      return dialUdp(url, 'webrtc://');
+    },
+    connectWs: (url) => dialUdp(url, 'wss://', markWssReady),
   });
   const peer = new MeshPeer(
     await Peer.open(host, [`wss://${relayWss.udp}`, `webrtc://${relayWebRtc.udp}`], undefined),

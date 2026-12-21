@@ -5,7 +5,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -45,6 +45,7 @@ pub(super) fn spawn_relay_connector(
     inbound: mpsc::Sender<InboundTcpRelayFrame>,
     keepalive: Duration,
     local_id: NodeId,
+    failing: Arc<AtomicBool>,
     stalls: Arc<AtomicU32>,
 ) -> rt::JoinHandle<()> {
     let url = if is_tcp {
@@ -78,8 +79,12 @@ pub(super) fn spawn_relay_connector(
             // Anything queued meanwhile belongs to the old registration.
             while outbound.try_recv().is_ok() {}
             let channel = match opened {
-                Ok(channel) => Channel(channel),
+                Ok(channel) => {
+                    failing.store(false, Ordering::Relaxed);
+                    Channel(channel)
+                }
                 Err(error) => {
+                    failing.store(true, Ordering::Relaxed);
                     log::debug!("WebRTC relay {relay} failed: {error:?}");
                     rt::sleep(delay).await;
                     delay = (delay * 2).min(WebRtcRelay::reconnect_max());

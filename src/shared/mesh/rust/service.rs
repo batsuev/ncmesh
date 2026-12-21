@@ -5,9 +5,7 @@ use std::net::SocketAddrV6;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(not(target_family = "wasm"))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::dns::{Dns, Endpoints, Hosts};
@@ -1372,7 +1370,6 @@ struct TcpRelayConnector {
     task: rt::JoinHandle<()>,
     is_global: bool,
     /// Whether the last dial of the relay failed.
-    #[cfg(not(target_family = "wasm"))]
     failing: Arc<AtomicBool>,
     /// Current circuit and hand-over token for this TCP relay.
     #[cfg(not(target_family = "wasm"))]
@@ -1429,7 +1426,6 @@ impl TcpRelayConnector {
     ) -> Self {
         let (tx, outbound) = mpsc::channel(TcpRelay::queue_capacity());
         let keepalive = config.discovery_keepalive_interval;
-        #[cfg(not(target_family = "wasm"))]
         let failing = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_family = "wasm"))]
         let slot = Arc::new(std::sync::Mutex::new(None));
@@ -1454,6 +1450,7 @@ impl TcpRelayConnector {
             inbound,
             keepalive,
             local_id,
+            Arc::clone(&failing),
             Arc::clone(&stalls),
         );
         Self {
@@ -1461,7 +1458,6 @@ impl TcpRelayConnector {
             tx,
             task,
             is_global,
-            #[cfg(not(target_family = "wasm"))]
             failing,
             #[cfg(not(target_family = "wasm"))]
             slot,
@@ -3867,11 +3863,31 @@ impl MeshService {
         Ok(idx)
     }
 
+    /// Whether any Tier-2 (UDP / browser WebRTC) relay is answering or still
+    /// completing its initial browser channel open, so a Tier-3 (TCP / WSS)
+    /// first dial should wait out `dial_grace()`.
+    fn has_live_udp_relay(&self) -> bool {
+        if self.relay_rtt_ms.keys().any(|relay| !relay.is_tcp) {
+            return true;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.webrtc_connectors
+                .values()
+                .any(|conn| !conn.failing.load(Ordering::Relaxed))
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            false
+        }
+    }
+
     async fn drive_outbound_enrolls(&mut self, now: u64) {
         if self.outbound_enrolls.is_empty() {
             return;
         }
         let local_id = self.hub.local_node_id();
+        let has_live_udp = self.has_live_udp_relay();
         let relay_rtts = &self.relay_rtt_ms;
         let mut to_send: Vec<(SocketAddr, Option<CircuitId>, bool, [u8; ENROLL_HELLO_SIZE])> =
             Vec::new();
@@ -3905,10 +3921,7 @@ impl MeshService {
             routes.sort_by_key(|(tier, rtt, _, _, _)| (*tier, *rtt));
             let pick = enroll.attempt_step % routes.len();
             // This turn stays with the TCP relay until the UDP relays answer.
-            if routes[pick].0 == 2
-                && relay_rtts.keys().any(|relay| !relay.is_tcp)
-                && enroll.tcp_wait.waits(now)
-            {
+            if routes[pick].0 == 2 && has_live_udp && enroll.tcp_wait.waits(now) {
                 continue;
             }
             enroll.attempt_step = enroll.attempt_step.wrapping_add(1);
@@ -4151,6 +4164,7 @@ impl MeshService {
     /// UDP relays always win over slower relays and Tier-3 TCP relays.
     fn select_connect_path(&mut self, peer_idx: usize, now: u64) -> Option<EncodedPath> {
         let local_id = self.hub.local_node_id();
+        let has_live_udp = self.has_live_udp_relay();
         let relay_rtts = &self.relay_rtt_ms;
 
         let (chosen_target, chosen_relay_meta) = {
@@ -4191,7 +4205,7 @@ impl MeshService {
             // Only when a UDP relay answers this node at all: a network that
             // blocks UDP dials over TCP at once.
             if ranked_relays.first().is_some_and(|(score, _, _)| score.1)
-                && relay_rtts.keys().any(|relay| !relay.is_tcp)
+                && has_live_udp
                 && p.tcp_wait.waits(now)
             {
                 return None;

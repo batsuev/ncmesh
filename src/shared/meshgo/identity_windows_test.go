@@ -1,10 +1,12 @@
 package ncmesh
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -248,5 +250,96 @@ func checkPrivateStore(t *testing.T, root, shared string) {
 		if !hasUser || !hasSystem {
 			t.Fatal("unexpected principals")
 		}
+	}
+}
+
+func TestWindowsStoreStaleSeedCleanup(t *testing.T) {
+	state, shared := t.TempDir(), t.TempDir()
+	write := func(name string, age time.Duration) string {
+		path := filepath.Join(shared, name)
+		if err := os.WriteFile(path, make([]byte, 32), 0600); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-age)
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	old := write("..crypto_seed.0123456789abcdef.tmp", staleSeedAge()+time.Hour)
+	fresh := write("..crypto_seed.fedcba9876543210.tmp", 0)
+	foreign := write("..crypto_seed.backup.tmp", staleSeedAge()+time.Hour)
+	s, _, err := openStore(state, shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.lock.Close()
+	exists := func(path string) bool { _, err := os.Lstat(path); return err == nil }
+	if exists(old) {
+		t.Error("kept a staged seed older than the stale age")
+	}
+	if !exists(fresh) {
+		t.Error("removed a fresh staged seed")
+	}
+	if !exists(foreign) {
+		t.Error("removed a file that is not a staged seed")
+	}
+}
+
+func TestWindowsStoreRejectsSymlinkedFiles(t *testing.T) {
+	for _, peer := range []string{"Go", "Rust"} {
+		t.Run(peer, func(t *testing.T) {
+			node := os.Getenv("NCMESH_NODE")
+			if peer == "Rust" && node == "" {
+				t.Skip("set NCMESH_NODE to a built mesh-node executable")
+			}
+			open := func(root, shared string) error {
+				if peer == "Rust" {
+					return exec.Command(node, "keygen", "--state-dir", root, "--seed-dir", shared).Run()
+				}
+				s, _, err := openStore(root, shared)
+				if err != nil {
+					return err
+				}
+				return s.lock.Close()
+			}
+			link := func(t *testing.T, target, path string) {
+				t.Helper()
+				if err := os.Symlink(target, path); err != nil {
+					if os.Getenv("CI") != "" {
+						t.Fatal("CI must be able to create file symlinks: ", err)
+					}
+					t.Skip("cannot create file symlinks (needs Developer Mode or the symlink privilege): ", err)
+				}
+			}
+			t.Run("Seed", func(t *testing.T) {
+				root, shared, other := filepath.Join(t.TempDir(), "state"), t.TempDir(), t.TempDir()
+				target := filepath.Join(other, "seed")
+				if err := os.WriteFile(target, bytes.Repeat([]byte{9}, 32), 0600); err != nil {
+					t.Fatal(err)
+				}
+				link(t, target, filepath.Join(shared, ".crypto_seed"))
+				if err := open(root, shared); err == nil {
+					t.Fatal("accepted a symlinked seed file")
+				}
+				if _, err := os.Stat(filepath.Join(root, "identity.pub")); err == nil {
+					t.Fatal("derived an identity from the symlink target")
+				}
+			})
+			t.Run("Lock", func(t *testing.T) {
+				root, shared, other := filepath.Join(t.TempDir(), "state"), t.TempDir(), t.TempDir()
+				if err := os.MkdirAll(filepath.Join(root, "peers"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				target := filepath.Join(other, "lock")
+				if err := os.WriteFile(target, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				link(t, target, filepath.Join(root, ".store.lock"))
+				if err := open(root, shared); err == nil {
+					t.Fatal("accepted a symlinked lock file")
+				}
+			})
+		})
 	}
 }

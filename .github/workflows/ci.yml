@@ -352,4 +352,39 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           $env:NCMESH_NODE = (Resolve-Path ../../../target/debug/mesh-node.exe).Path
-          go test -v -count=1 -run 'TestWindowsStorePermissions|TestConcurrentSeedPublication' .
+          go test -v -count=1 -run 'TestWindowsStore|TestStore|TestConcurrentSeedPublication' .
+
+  windows-net:
+    name: Windows x86-64 loopback tests
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: src/shared/meshgo/go.sum
+
+      - name: Install Rust
+        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      # One command per step: PowerShell reports only the last command's exit status.
+      - name: Test the Rust peer library
+        run: cargo test --locked --no-fail-fast -p ncmesh --lib
+
+      - name: Test the relay
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p mesh-relay
+
+      - name: Test the pure Go peer
+        if: ${{ !cancelled() }}
+        working-directory: src/shared/meshgo
+        env:
+          GOWORK: "off"
+          CGO_ENABLED: "0"
+        run: go test -count=1 .

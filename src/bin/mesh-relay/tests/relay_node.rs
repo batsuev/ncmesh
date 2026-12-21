@@ -1933,3 +1933,66 @@ fn probe() -> Vec<u8> {
     }
     .encode()
 }
+
+#[cfg(windows)]
+async fn assert_oversized_datagram_does_not_delay_answer(tcp_listen_addrs: Vec<SocketAddr>) {
+    /// Half of the relay's 100 ms socket retry pause.
+    const HALF_RETRY_PAUSE: Duration = Duration::from_millis(50);
+    let relay = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_listen_addrs,
+            enable_gossip: false,
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        None,
+    )
+    .await;
+    let relay_addr = relay.udp_addr.unwrap();
+    let noise = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let self_id = NodeId::from_hex(&"09".repeat(48)).unwrap();
+    let oversized = [0xAB; ncmesh::cover::UDP_DATAGRAM_CAP + 100];
+    let mut durations = Vec::new();
+    for _ in 0..5 {
+        let mut nonce = [0u8; 16];
+        random_bytes(&mut nonce).unwrap();
+        let mut hello = [0u8; RELAY_HELLO_SIZE];
+        relay_hello_encode(&self_id, &nonce, &mut hello);
+        noise.send_to(&oversized, relay_addr).unwrap();
+        let started = Instant::now();
+        client.send_to(&hello, relay_addr).await.unwrap();
+        let mut rx = [0u8; UDP_CAP];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        durations.push(started.elapsed());
+        relay_challenge_check(&rx[..len], &self_id, &nonce).unwrap();
+    }
+    relay.shutdown().await;
+    assert!(
+        durations.iter().any(|d| *d < HALF_RETRY_PAUSE),
+        "every answer waited for the receive pause: {durations:?}"
+    );
+}
+
+/// One oversized datagram must not delay the answer to the next request.
+/// The relay pauses 100 ms after a receive error, so a request that follows an
+/// oversized datagram waits for it. With the pause at every round, none is
+/// answered in half of it.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_oversized_datagram_does_not_delay_the_relays_answer() {
+    assert_oversized_datagram_does_not_delay_answer(Vec::new()).await;
+}
+
+/// Same as above for the spawned-task UDP receive loop used when TCP or extra
+/// listeners are enabled.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_oversized_datagram_does_not_delay_the_multi_listener_relays_answer() {
+    assert_oversized_datagram_does_not_delay_answer(vec!["127.0.0.1:0".parse().unwrap()]).await;
+}

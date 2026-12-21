@@ -2940,4 +2940,17 @@ mod tests {
         assert_eq!(closed.event, LinkEvent::Closed(9));
         assert!(!hub_b.link_is_connected(idx_ba).unwrap());
     }
+
+    // On Windows this reads GetTickCount64.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn continuous_clock_reads_never_go_backwards() {
+        let mut last = 0u64;
+        for _ in 0..8 {
+            let mut now = 0u64;
+            assert_eq!(unsafe { sys::mesh_ffi_continuous_ms(&mut now) }, 0);
+            assert!(now >= last, "{now} < {last}");
+            last = now;
+        }
+    }
 }

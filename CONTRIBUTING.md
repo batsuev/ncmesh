@@ -69,11 +69,15 @@ session secrecy. A separate Tamarin step checks relay authentication and trunk f
 A counterexample or unfinished proof fails the job. The slow
 mobile profile, six-phase lab and remaining proof suites run separately.
 
-The [Windows x86-64 job](.github/workflows/ci.yml) builds `mesh-node` and
-tests seed publication and store permissions. For Rust and Go it checks creation,
-repair of inherited and explicitly modified directory permissions, rejection of
-junctions, and preservation of existing external seed directory permissions.
-The Windows job covers storage only.
+Two Windows x86-64 jobs run in [the workflow](.github/workflows/ci.yml). The store job
+builds `mesh-node` and tests seed publication and store permissions. For Rust and Go it
+checks creation, repair of inherited and explicitly modified directory permissions,
+rejection of junctions and file symlinks, preservation of existing external seed directory
+permissions, stale seed cleanup, and the single-writer lock, including its release when the
+holder is killed. The loopback job runs the `ncmesh` library tests, the `mesh-relay` unit
+and integration tests, and the pure Go peer tests over loopback sockets. The job does not run
+the Go and Rust interoperability tests, the Python and Node bindings, the C proofs or the
+simulators.
 
 The dependency audit checks `Cargo.lock` on dependency changes, pushes to
 `main` and every Monday. Dependabot checks Go, Cargo, pinned GitHub Actions and

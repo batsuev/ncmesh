@@ -5776,6 +5776,113 @@ impl MeshService {
 mod tests {
     use super::*;
 
+    const RECV_WAIT: Duration = Duration::from_secs(5);
+    /// Windows reports these for one datagram: `WSAEMSGSIZE`, `WSAENETRESET`,
+    /// `WSAECONNRESET`.
+    #[cfg(windows)]
+    const WSAEMSGSIZE: i32 = 10040;
+    #[cfg(windows)]
+    const WSAENETRESET: i32 = 10052;
+    #[cfg(windows)]
+    const WSAECONNRESET: i32 = 10054;
+    /// Half of the 100 ms pause after a receive error (`settings::udp_retry_delay`).
+    #[cfg(windows)]
+    const HALF_RETRY_PAUSE: Duration = Duration::from_millis(50);
+
+    async fn recv_bounded(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        tokio::time::timeout(RECV_WAIT, socket.recv_from(buf))
+            .await
+            .expect("no datagram or error arrived in time")
+    }
+
+    #[tokio::test]
+    async fn an_oversized_datagram_does_not_stop_the_next_receive() {
+        let receiver = bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let to = receiver.local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];
+        sender
+            .send_to(&[0xAB; cover::UDP_DATAGRAM_CAP + 100], to)
+            .await
+            .unwrap();
+        sender.send_to(b"small", to).await.unwrap();
+        let first = recv_bounded(&receiver, &mut buf).await;
+        #[cfg(windows)]
+        assert_eq!(
+            first.unwrap_err().raw_os_error(),
+            Some(WSAEMSGSIZE),
+            "Windows fails the receive of an oversized datagram"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(first.unwrap().0, buf.len(), "cut to the buffer");
+        let (len, _) = recv_bounded(&receiver, &mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"small");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_port_does_not_stop_the_next_receive() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = receiver.local_addr().unwrap();
+        let closed = {
+            let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            gone.local_addr().unwrap()
+        };
+        receiver.send_to(b"nobody", closed).await.unwrap();
+        let mut buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];
+        #[cfg(windows)]
+        {
+            let err = recv_bounded(&receiver, &mut buf).await.unwrap_err();
+            assert!(
+                matches!(err.raw_os_error(), Some(WSAECONNRESET | WSAENETRESET)),
+                "unexpected error: {err}"
+            );
+        }
+        let third = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        third.send_to(b"after", to).await.unwrap();
+        let (len, _) = recv_bounded(&receiver, &mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"after");
+    }
+
+    /// One oversized datagram must not delay the answer to the next request.
+    /// The peer pauses 100 ms after a receive error, so a request that follows
+    /// an oversized datagram waits for it. With the pause at every round, none
+    /// is answered in half of it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_oversized_datagram_does_not_delay_the_peers_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, _events, job) = MeshService::start(MeshServiceConfig::new(
+            dir.path().join("peer"),
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let to = handle.local_addr();
+        let noise = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut durations = Vec::new();
+        for round in 0..5u8 {
+            // A fresh address each round: the peer answers a greeting once per address.
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let greeting = cover::greeting(&[round + 1; 8], "mesh.normacore.dev").unwrap();
+            noise
+                .send_to(&[0xAB; cover::UDP_DATAGRAM_CAP + 100], to)
+                .await
+                .unwrap();
+            let started = std::time::Instant::now();
+            client.send_to(&greeting[..], to).await.unwrap();
+            let mut buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];
+            let (len, from) = recv_bounded(&client, &mut buf).await.unwrap();
+            assert_eq!((len, from), (cover::GREETING_LEN, to));
+            durations.push(started.elapsed());
+        }
+        handle.shutdown().await;
+        job.await.unwrap();
+        assert!(
+            durations.iter().any(|d| *d < HALF_RETRY_PAUSE),
+            "every answer waited for the receive pause: {durations:?}"
+        );
+    }
+
     #[tokio::test]
     async fn an_unspecified_ipv6_listener_serves_both_families() {
         let listener = bind_udp("[::]:0".parse().unwrap()).unwrap();

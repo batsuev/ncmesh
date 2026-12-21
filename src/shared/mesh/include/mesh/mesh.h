@@ -2219,9 +2219,6 @@ typedef struct {
 
 typedef struct {
     uint8_t circuit_id[MESH_RELAY_CIRCUIT_SIZE];
-    uint8_t family;
-    uint8_t ip[16];
-    uint16_t port;
 } mesh_relay_candidate;
 
 typedef struct {

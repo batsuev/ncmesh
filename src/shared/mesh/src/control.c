@@ -484,7 +484,6 @@ size_t mesh_pb_write_Presence(struct RawPresence *src,uint8_t *dst,size_t cap) {
     m.client=src->client;
     m.home=src->home;
     m.slot=src->slot;
-    m.direct=src->direct;
     m.sequence=src->sequence;
     size_t n=wire_Presence_size(&m);
     if(dst==NULL || n>cap) return n;
@@ -499,7 +498,6 @@ bool mesh_pb_read_Presence(struct RawPresence *dst,const uint8_t *src,size_t len
     dst->client=r.client;
     dst->home=r.home;
     dst->slot=r.slot;
-    dst->direct=r.direct;
     dst->sequence=r.sequence;
     return true;
 }

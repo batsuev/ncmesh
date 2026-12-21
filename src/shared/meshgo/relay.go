@@ -187,7 +187,16 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 	if q.id == (ID{}) {
 		r.retryRegistration = time.Time{}
 	}
-	r.observed = hostPort(m.Ip, m.Port)
+	if !r.tcp && !e.relayOnly {
+		if obs := hostPort(m.Ip, m.Port); safeHint(obs, r.addr, true) && r.observed != obs {
+			r.observed = obs
+			for _, peer := range e.peers {
+				if peer.current.valid() {
+					e.hints(peer, false)
+				}
+			}
+		}
+	}
 	if len(m.Token) == 16 {
 		tok := [16]byte(m.Token)
 		if tok != ([16]byte{}) {
@@ -210,11 +219,6 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 		p.addRoute(path, time.Now().Add(30*time.Second))
 		if !p.current.valid() && p.hs == nil {
 			e.sendProbe(p, path)
-		}
-		if !e.relayOnly && !r.tcp && p.current.valid() {
-			if addr := hostPort(candidate.Ip, candidate.Port); safeHint(addr, r.addr, true) {
-				e.tryDirect(p, addr)
-			}
 		}
 	}
 }

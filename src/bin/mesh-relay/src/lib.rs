@@ -403,7 +403,7 @@ pub struct RelayServer {
     outbound_tcp_trunks: HashMap<SocketAddr, OutboundTcpTrunk>,
     out_tcp_in_tx: mpsc::Sender<OutboundTcpFrame>,
     out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
-    live_clients: Vec<(NodeId, u16, Option<SocketAddr>)>,
+    live_clients: Vec<(NodeId, u16)>,
     state: RelayState,
     federation: FederationEngine,
     trunk_budgets: HashMap<NodeId, ncmesh::TrunkBudget>,
@@ -945,19 +945,12 @@ impl RelayServer {
         }
     }
 
-    fn collect_live_local_clients(&self, now_ms: u64) -> Vec<(NodeId, u16, Option<SocketAddr>)> {
-        let mut out = Vec::new();
-        for snap in self.state.live_slots(now_ms) {
-            let is_udp = snap
-                .client_path
-                .decode()
-                .ok()
-                .and_then(|d| self.resolve_listener_by_id(&d.socket_id))
-                .is_some_and(|l| matches!(l, ListenerRef::Udp(_)));
-            let direct_opt = is_udp.then_some(snap.direct_addr);
-            out.push((snap.node_id, snap.slot_idx, direct_opt));
-        }
-        out
+    fn collect_live_local_clients(&self, now_ms: u64) -> Vec<(NodeId, u16)> {
+        self.state
+            .live_slots(now_ms)
+            .into_iter()
+            .map(|snap| (snap.node_id, snap.slot_idx))
+            .collect()
     }
 
     fn ensure_outbound_tcp_connector(&mut self, peer_addr: SocketAddr) {
@@ -1138,19 +1131,17 @@ impl RelayServer {
             if out.len() >= max_count {
                 break;
             }
-            if let Some(bridge) = self.bridges.get_or_insert(
-                rec.home_short,
-                rec.slot_idx,
-                rec.direct_addr,
-                now_ms,
-                |cid| state_ref.has_circuit(cid, now_ms),
-            ) && !out
-                .iter()
-                .any(|c: &RelayCandidate| c.circuit_id == bridge.vcid)
+            if let Some(bridge) =
+                self.bridges
+                    .get_or_insert(rec.home_short, rec.slot_idx, now_ms, |cid| {
+                        state_ref.has_circuit(cid, now_ms)
+                    })
+                && !out
+                    .iter()
+                    .any(|c: &RelayCandidate| c.circuit_id == bridge.vcid)
             {
                 out.push(RelayCandidate {
                     circuit_id: bridge.vcid,
-                    direct_addr: bridge.direct_addr,
                 });
             }
         }
@@ -1509,13 +1500,9 @@ impl RelayServer {
                 {
                     retire_tcp = Some((old_tcp_idx, canonicalize_socket_addr(prev_dec.remote)));
                 }
-                // Only a UDP client's observed address can accept direct packets.
-                let direct_opt =
-                    matches!(src_listener, ListenerRef::Udp(_)).then_some(slot_snap.direct_addr);
                 self.federation.publish_local_client_presence(
                     slot_snap.node_id,
                     slot_snap.slot_idx,
-                    direct_opt,
                     now,
                 );
             }
@@ -1608,7 +1595,7 @@ impl RelayServer {
         } else {
             self.live_clients = self.collect_live_local_clients(now);
             self.live_clients
-                .sort_unstable_by_key(|(id, slot, _)| (id.0, *slot));
+                .sort_unstable_by_key(|(id, slot)| (id.0, *slot));
             self.live_clients.len()
         };
         self.stats
@@ -2055,7 +2042,7 @@ mod tests {
         let now = server.now_ms();
         server
             .bridges
-            .get_or_insert([1; 8], 1, None, now, |_| false)
+            .get_or_insert([1; 8], 1, now, |_| false)
             .unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = client.local_addr().unwrap();

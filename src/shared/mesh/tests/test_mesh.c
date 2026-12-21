@@ -2365,13 +2365,13 @@ static void test_relay(void)
               MESH_OK);
         CHECK(la.local_is_a == 1 && lb.local_is_a == 0);
 
-        /* Find honest B's candidate in pa (the one whose reflexive IP is ip_b)
-           and build A's relayed mesh_path with label = B's 16-byte circuit_id. */
+        /* Find honest B's candidate in pa by circuit_id; PEERS candidates
+           carry only circuit IDs (no peer IP:port on the wire). */
         {
             const mesh_relay_candidate *cand_b = NULL;
             for (uint8_t i = 0; i < pa.count; i++) {
-                if (memcmp(pa.candidates[i].ip, ip_b, 4) == 0 &&
-                    pa.candidates[i].port == 41002) {
+                if (memcmp(pa.candidates[i].circuit_id, pb.self_circuit,
+                           MESH_RELAY_CIRCUIT_SIZE) == 0) {
                     cand_b = &pa.candidates[i];
                 }
             }
@@ -2379,9 +2379,10 @@ static void test_relay(void)
             CHECK(mesh_path_encode(rel_ab, &l_rel_ab, sock_a, 1, 4, ip_a, 41001,
                                    ip_r, 3478, cand_b->circuit_id,
                                    MESH_RELAY_CIRCUIT_SIZE) == MESH_OK);
-            /* Direct route discovered from cand_b's reflexive IP:port! */
+            /* Direct route from B's self-observed reflexive IP:port (exchanged
+               post-handshake inside encrypted ENDPOINT_HINTS). */
             CHECK(mesh_path_encode(dir_ab, &l_dir_ab, sock_a, 1, 4, ip_a, 41001,
-                                   cand_b->ip, cand_b->port, NULL,
+                                   pb.self_ip, pb.self_port, NULL,
                                    0) == MESH_OK);
         }
         CHECK(mesh_path_encode(dir_ba, &l_dir_ba, sock_b, 1, 4, ip_b, 41002,
@@ -2811,13 +2812,18 @@ static void test_security_hardening(void)
 
         /* Fill 5 distinct-IP slots for target_id (slots 0,1 already hold target_id;
            add 3 more IPs -> 5 total > MESH_RELAY_MAX_CANDIDATES=4), and verify
-           varying query nonces surfaces the 5th candidate (port 60005). */
+           varying query nonces surfaces the 5th candidate while hiding all IPs. */
+        uint8_t fifth_cid[MESH_RELAY_CIRCUIT_SIZE] = {0};
         for (uint16_t k = 0; k < 3; k++) {
             uint8_t ip_k[16] = {203, 0, 113, (uint8_t)(20 + k)};
             CHECK(mesh_path_encode(path, &plen, rsock, 1, 4, ip_r, 3478, ip_k,
                                    (uint16_t)(60003u + k), NULL, 0) == MESH_OK);
             relay_client_bind(&relay, slots, 8, 16, path, plen, target_id,
                               zero_id, &peers_out, now);
+            if (k == 2) {
+                memcpy(fifth_cid, peers_out.self_circuit,
+                       MESH_RELAY_CIRCUIT_SIZE);
+            }
         }
 
         {
@@ -2844,7 +2850,8 @@ static void test_security_hardening(void)
                                               &peers_out) == MESH_OK);
                 CHECK(peers_out.count == 4);
                 for (uint8_t c = 0; c < peers_out.count; c++) {
-                    if (peers_out.candidates[c].port == 60005u) {
+                    if (memcmp(peers_out.candidates[c].circuit_id, fifth_cid,
+                               MESH_RELAY_CIRCUIT_SIZE) == 0) {
                         saw_fifth = 1;
                     }
                 }
@@ -3361,24 +3368,17 @@ static void test_relay_multihop(void)
     memcpy(peers_in.peer_id, id_b, MESH_ID_SIZE);
     peers_in.count = 2;
     peers_in.candidates[0].circuit_id[0] = 0xc1;
-    peers_in.candidates[0].family = 4;
-    memcpy(peers_in.candidates[0].ip, ip_b, 4);
-    peers_in.candidates[0].port = 41002;
     peers_in.candidates[1].circuit_id[0] = 0xc2;
-    peers_in.candidates[1].family = 6;
-    peers_in.candidates[1].ip[0] = 0x20;
-    peers_in.candidates[1].ip[1] = 0x01;
-    peers_in.candidates[1].ip[15] = 0x09;
-    peers_in.candidates[1].port = 47620;
 
     CHECK(mesh_relay_peers_encode(out, &out_len, &peers_in) == MESH_OK);
     CHECK(out_len <= MESH_RELAY_PEERS_MAX_SIZE);
     CHECK(mesh_relay_peers_decode(out, out_len, peers_in.nonce, &peers_out) ==
           MESH_OK);
     CHECK(peers_out.count == 2 &&
-          peers_out.candidates[0].port == 41002 &&
-          peers_out.candidates[1].family == 6 &&
-          peers_out.candidates[1].ip[15] == 0x09);
+          peers_out.candidates[0].circuit_id[0] == 0xc1 &&
+          peers_out.candidates[1].circuit_id[0] == 0xc2 &&
+          peers_out.self_family == 4 &&
+          peers_out.self_port == 41001);
 
     peers_in.count = 5;
     CHECK(mesh_relay_peers_encode(out, &out_len, &peers_in) == MESH_REJECT);

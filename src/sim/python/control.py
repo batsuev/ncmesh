@@ -1599,7 +1599,6 @@ class Presence:
     client: typing.Optional[bytes] = None
     home: typing.Optional[bytes] = None
     slot: int = 0
-    direct: typing.Optional[bytes] = None
     sequence: int = 0
 
     def calc_protobuf_size(self) -> int:
@@ -1618,10 +1617,6 @@ class Presence:
             res += 1 + bytes_len_size + bytes_len
         if self.slot != 0:
             res += 1 + gremlin.sizes.size_varint(self.slot)
-        if self.direct is not None and len(self.direct) > 0:
-            bytes_len = len(self.direct)
-            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
-            res += 1 + bytes_len_size + bytes_len
         if self.sequence != 0:
             res += 9
         return res
@@ -1644,8 +1639,6 @@ class Presence:
             target.append_bytes(b'\x1a', self.home)
         if self.slot != 0:
             target.append_uint32(b' ', self.slot)
-        if self.direct is not None and len(self.direct) > 0:
-            target.append_bytes(b'*', self.direct)
         if self.sequence != 0:
             target.append_fixed64(b'1', self.sequence)
 
@@ -1656,7 +1649,6 @@ class PresenceReader:
         self._client: typing.Optional[memoryview] = None
         self._home: typing.Optional[memoryview] = None
         self._slot: int = 0
-        self._direct: typing.Optional[memoryview] = None
         self._sequence: int = 0
 
         if not src:
@@ -1683,10 +1675,6 @@ class PresenceReader:
                     result = self._buf.read_uint32(offset)
                     offset += result.size
                     self._slot = result.value
-                case 5:
-                    result = self._buf.read_bytes_view(offset)
-                    offset += result.size
-                    self._direct = result.value
                 case 6:
                     result = self._buf.read_fixed64(offset)
                     offset += result.size
@@ -1705,9 +1693,6 @@ class PresenceReader:
 
     def get_slot(self) -> int:
         return self._slot
-
-    def get_direct(self) -> memoryview:
-        return self._direct if self._direct is not None else memoryview(b'')
 
     def get_sequence(self) -> int:
         return self._sequence

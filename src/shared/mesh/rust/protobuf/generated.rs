@@ -805,7 +805,6 @@ pub struct Presence<'a> {
     pub client: &'a [u8],
     pub home: &'a [u8],
     pub slot: u32,
-    pub direct: &'a [u8],
     pub sequence: u64,
 }
 #[repr(C)]
@@ -815,7 +814,6 @@ struct RawPresence {
     client: Span,
     home: Span,
     slot: u32,
-    direct: Span,
     sequence: u64,
 }
 unsafe extern "C" {
@@ -829,7 +827,6 @@ impl<'a> Presence<'a> {
             client: self.client.into(),
             home: self.home.into(),
             slot: self.slot,
-            direct: self.direct.into(),
             sequence: self.sequence,
         };
         write_message(&mut raw, mesh_pb_write_Presence)
@@ -844,7 +841,6 @@ impl<'a> Presence<'a> {
             client: raw.client.borrow(input)?,
             home: raw.home.borrow(input)?,
             slot: raw.slot,
-            direct: raw.direct.borrow(input)?,
             sequence: raw.sequence,
         })
     }
@@ -1614,7 +1610,6 @@ fn check_control_layouts() {
         offset_of!(RawPresence, client),
         offset_of!(RawPresence, home),
         offset_of!(RawPresence, slot),
-        offset_of!(RawPresence, direct),
         offset_of!(RawPresence, sequence),
         size_of::<RawQuery>(),
         align_of::<RawQuery>(),

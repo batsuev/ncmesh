@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 use ncmesh::{
     CircuitId, KEM_CT_SIZE, KEM_EK_SIZE, KemDecapsKey, NodeId, PublicKey, RELAY_SHORT_ID_SIZE,
@@ -529,7 +529,6 @@ pub struct SignedPresence {
     pub home_relay_id: NodeId,
     pub home_short: [u8; RELAY_SHORT_ID_SIZE],
     pub slot_idx: u16,
-    pub direct_addr: Option<SocketAddr>,
     pub seq: u64,
     pub raw_signed_blob: Vec<u8>,
     pub expires_ms: u64,
@@ -626,7 +625,6 @@ pub struct BridgeEntry {
     pub vcid: CircuitId,
     pub remote_relay: [u8; RELAY_SHORT_ID_SIZE],
     pub remote_slot: u16,
-    pub direct_addr: SocketAddr,
     pub expires_ms: u64,
 }
 
@@ -687,7 +685,7 @@ impl BridgeTable {
         {
             return None;
         }
-        let entry = self.get_or_insert(relay, slot, None, now, taken)?;
+        let entry = self.get_or_insert(relay, slot, now, taken)?;
         if !exists {
             self.reverse_owners.insert(entry.vcid, neighbor);
             *self.reverse_counts.entry(neighbor).or_default() += 1;
@@ -724,24 +722,18 @@ impl BridgeTable {
         &mut self,
         remote_relay: [u8; RELAY_SHORT_ID_SIZE],
         remote_slot: u16,
-        direct_addr: Option<SocketAddr>,
         now_ms: u64,
         local_cid_taken: F,
     ) -> Option<BridgeEntry>
     where
         F: Fn(&CircuitId) -> bool,
     {
-        let fallback_direct =
-            direct_addr.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1));
         let key = (remote_relay, remote_slot);
         if let Some(&existing_vcid) = self.by_target.get(&key)
             && let Some(entry) = self.by_vcid.get_mut(&existing_vcid)
         {
             if now_ms < entry.expires_ms {
                 entry.expires_ms = now_ms.saturating_add(BRIDGE_TTL_MS);
-                if let Some(addr) = direct_addr {
-                    entry.direct_addr = addr;
-                }
                 return Some(*entry);
             }
             self.by_vcid.remove(&existing_vcid);
@@ -767,7 +759,6 @@ impl BridgeTable {
                     vcid,
                     remote_relay,
                     remote_slot,
-                    direct_addr: fallback_direct,
                     expires_ms: now_ms.saturating_add(BRIDGE_TTL_MS),
                 };
                 self.by_vcid.insert(vcid, entry);
@@ -835,7 +826,7 @@ pub struct FederationEngine {
     reassemblies: HashMap<([u8; RELAY_SHORT_ID_SIZE], u8, u64), ChunkAssembly>,
     presence_by_client: HashMap<NodeId, Vec<SignedPresence>>,
     local_presence_seq: u64,
-    local_published_at: HashMap<(NodeId, u16), (u64, Option<SocketAddr>)>,
+    local_published_at: HashMap<(NodeId, u16), u64>,
     presence_cursor: usize,
     publications_left: usize,
     query_replies_left: usize,
@@ -1208,17 +1199,13 @@ impl FederationEngine {
         });
     }
 
-    pub fn on_tick(
-        &mut self,
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
-        now_ms: u64,
-    ) {
+    pub fn on_tick(&mut self, live_local_clients: &[(NodeId, u16)], now_ms: u64) {
         self.tick_and_retire_tcp(live_local_clients, now_ms);
     }
 
     pub(crate) fn tick_and_retire_tcp(
         &mut self,
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        live_local_clients: &[(NodeId, u16)],
         now_ms: u64,
     ) -> Vec<SocketAddr> {
         let mut retired = Vec::new();
@@ -1381,10 +1368,7 @@ impl FederationEngine {
 
         self.publications_left = Limits::presence_batch() + Limits::bind_reserve();
         self.query_replies_left = Limits::query_batch();
-        let live: HashSet<_> = live_local_clients
-            .iter()
-            .map(|&(id, slot, _)| (id, slot))
-            .collect();
+        let live: HashSet<_> = live_local_clients.iter().copied().collect();
         self.local_published_at.retain(|key, _| live.contains(key));
         if self.directory.is_empty() {
             return retired;
@@ -1396,39 +1380,26 @@ impl FederationEngine {
                 break;
             }
             self.presence_cursor %= live_local_clients.len();
-            let (id, slot, addr) = live_local_clients[self.presence_cursor];
+            let (id, slot) = live_local_clients[self.presence_cursor];
             self.presence_cursor += 1;
-            self.publish_local_client_presence(id, slot, addr, now_ms);
+            self.publish_local_client_presence(id, slot, now_ms);
         }
         retired
     }
 
-    fn sign_presence(
-        &self,
-        client: NodeId,
-        slot: u16,
-        direct: Option<SocketAddr>,
-        sequence: u64,
-    ) -> Option<Vec<u8>> {
+    fn sign_presence(&self, client: NodeId, slot: u16, sequence: u64) -> Option<Vec<u8>> {
         let message = pb::Presence {
             domain: PRESENCE,
             client: client.as_bytes(),
             home: self.local_id.as_bytes(),
             slot: slot.into(),
-            direct: &encode_endpoint(direct),
             sequence,
         }
         .encode();
         signed(&self.local_seed, &message, &[])
     }
 
-    pub fn publish_local_client_presence(
-        &mut self,
-        client_id: NodeId,
-        slot_idx: u16,
-        direct_addr: Option<SocketAddr>,
-        now_ms: u64,
-    ) {
+    pub fn publish_local_client_presence(&mut self, client_id: NodeId, slot_idx: u16, now_ms: u64) {
         if client_id == NodeId::ZERO || self.directory.is_empty() {
             return;
         }
@@ -1438,18 +1409,16 @@ impl FederationEngine {
             || self
                 .local_published_at
                 .get(&key)
-                .is_some_and(|&(last, addr)| {
-                    addr == direct_addr && now_ms.saturating_sub(last) < PRESENCE_REPUBLISH_MS
-                })
+                .is_some_and(|&last| now_ms.saturating_sub(last) < PRESENCE_REPUBLISH_MS)
         {
             return;
         }
         self.publications_left -= 1;
-        self.local_published_at.insert(key, (now_ms, direct_addr));
+        self.local_published_at.insert(key, now_ms);
         self.local_presence_seq = self.local_presence_seq.saturating_add(1);
         let seq = self.local_presence_seq;
 
-        let Some(blob) = self.sign_presence(client_id, slot_idx, direct_addr, seq) else {
+        let Some(blob) = self.sign_presence(client_id, slot_idx, seq) else {
             return;
         };
         let shards = self.select_hrw_relays(&client_id, HRW_REPLICAS);
@@ -1503,7 +1472,7 @@ impl FederationEngine {
         &mut self,
         ep: TrunkEndpoint,
         datagram: &[u8],
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        live_local_clients: &[(NodeId, u16)],
         now_ms: u64,
     ) -> Option<Vec<u8>> {
         self.on_packet_with_budget(ep, datagram, live_local_clients, now_ms, |_| true)
@@ -1513,7 +1482,7 @@ impl FederationEngine {
         &mut self,
         ep: TrunkEndpoint,
         datagram: &[u8],
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        live_local_clients: &[(NodeId, u16)],
         now_ms: u64,
         charge: impl FnOnce(NodeId) -> bool,
     ) -> Option<Vec<u8>> {
@@ -1835,7 +1804,7 @@ impl FederationEngine {
         &mut self,
         ep: TrunkEndpoint,
         d: &[u8],
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        live_local_clients: &[(NodeId, u16)],
         now_ms: u64,
     ) {
         let Some(frame) = pb::AuthReply::read(d) else {
@@ -2050,7 +2019,7 @@ impl FederationEngine {
         tx_key: Secret<32>,
         rx_key: Secret<32>,
         init_rtt_ms: u32,
-        _live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        _live_local_clients: &[(NodeId, u16)],
         now_ms: u64,
     ) {
         let short_id = relay_id.short_relay_id();
@@ -2248,7 +2217,7 @@ impl FederationEngine {
         &mut self,
         ep: TrunkEndpoint,
         d: &[u8],
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        live_local_clients: &[(NodeId, u16)],
         now_ms: u64,
         charge: impl FnOnce(NodeId) -> bool,
     ) -> Option<Vec<u8>> {
@@ -2659,7 +2628,7 @@ impl FederationEngine {
         from_neighbor: NodeId,
         inner_kind: u8,
         body: &[u8],
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        live_local_clients: &[(NodeId, u16)],
         now_ms: u64,
     ) {
         let Some(chunk) = pb::Part::read(body) else {
@@ -2735,7 +2704,7 @@ impl FederationEngine {
         &mut self,
         from_neighbor: NodeId,
         blob: Vec<u8>,
-        _live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        _live_local_clients: &[(NodeId, u16)],
         now_ms: u64,
     ) {
         let Some(s) = pb::Signed::read(&blob) else {
@@ -2858,9 +2827,6 @@ impl FederationEngine {
         let Ok(slot_idx) = u16::try_from(p.slot) else {
             return;
         };
-        let Some(direct_addr) = decode_endpoint(p.direct) else {
-            return;
-        };
         let seq = p.sequence;
         let total_records: usize = self.presence_by_client.values().map(Vec::len).sum();
         if total_records >= MAX_PRESENCE_RECORDS
@@ -2874,7 +2840,6 @@ impl FederationEngine {
             home_relay_id,
             home_short: home_relay_id.short_relay_id(),
             slot_idx,
-            direct_addr,
             seq,
             raw_signed_blob: blob,
             expires_ms: now_ms.saturating_add(PRESENCE_TTL_MS),
@@ -2902,7 +2867,7 @@ impl FederationEngine {
         &mut self,
         from_neighbor: NodeId,
         body: &[u8],
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        live_local_clients: &[(NodeId, u16)],
         now_ms: u64,
     ) {
         let Some(mut query) = pb::Query::read(body) else {
@@ -2940,8 +2905,8 @@ impl FederationEngine {
             return;
         }
         // The server supplies a snapshot sorted by client ID once per tick.
-        let first = live_local_clients.partition_point(|(id, _, _)| id.0 < target_client_id.0);
-        for &(cid, slot_idx, direct_opt) in &live_local_clients[first..] {
+        let first = live_local_clients.partition_point(|(id, _)| id.0 < target_client_id.0);
+        for &(cid, slot_idx) in &live_local_clients[first..] {
             if cid != target_client_id || left == 0 {
                 break;
             }
@@ -2950,7 +2915,7 @@ impl FederationEngine {
             self.neighbors.get_mut(&from_neighbor).unwrap().replies_left -= 1;
             self.local_presence_seq = self.local_presence_seq.saturating_add(1);
             let seq = self.local_presence_seq;
-            if let Some(blob) = self.sign_presence(cid, slot_idx, direct_opt, seq) {
+            if let Some(blob) = self.sign_presence(cid, slot_idx, seq) {
                 self.send_routed_signed_blob(
                     INNER_PRESENCE_CHUNK,
                     requester_short,
@@ -3183,17 +3148,15 @@ mod routing_tests {
     fn bridge_hit_only_refreshes_the_matching_target() {
         let mut table = BridgeTable::new();
         let relay = [1; RELAY_SHORT_ID_SIZE];
-        let first = table.get_or_insert(relay, 1, None, 0, |_| false).unwrap();
-        let second = table.get_or_insert(relay, 2, None, 1, |_| false).unwrap();
-        let addr = "127.0.0.1:42".parse().unwrap();
+        let first = table.get_or_insert(relay, 1, 0, |_| false).unwrap();
+        let second = table.get_or_insert(relay, 2, 1, |_| false).unwrap();
         let hit = table
-            .get_or_insert(relay, 2, Some(addr), BRIDGE_TTL_MS, |_| false)
+            .get_or_insert(relay, 2, BRIDGE_TTL_MS, |_| false)
             .unwrap();
         assert_eq!(hit.vcid, second.vcid);
-        assert_eq!(table.by_vcid[&hit.vcid].direct_addr, addr);
         assert!(table.by_vcid.contains_key(&first.vcid));
         let replacement = table
-            .get_or_insert(relay, 1, None, BRIDGE_TTL_MS, |_| false)
+            .get_or_insert(relay, 1, BRIDGE_TTL_MS, |_| false)
             .unwrap();
         assert_ne!(replacement.vcid, first.vcid);
         assert!(!table.by_vcid.contains_key(&first.vcid));
@@ -4064,7 +4027,7 @@ mod routing_tests {
         for relay in &relays {
             assert_eq!(relay.select_hrw_relays(&client, HRW_REPLICAS), shards);
         }
-        relays[0].publish_local_client_presence(client, 17, None, now);
+        relays[0].publish_local_client_presence(client, 17, now);
         deliver(&mut relays, now);
         for (i, relay) in relays.iter().enumerate() {
             assert_eq!(
@@ -4592,13 +4555,12 @@ mod routing_tests {
             home_relay_id: relays[0].0,
             home_short: relays[0].0.short_relay_id(),
             slot_idx: 2,
-            direct_addr: None,
             seq: 1,
             raw_signed_blob: vec![0; 4 * SIGNED_BLOB_CHUNK_CAP],
             expires_ms: 1000,
         };
         engine.presence_by_client.insert(target, vec![cached; 4]);
-        let live = [(target, 1, None)];
+        let live = [(target, 1)];
         for now in [100, 200] {
             engine.on_tick(&live, now);
             engine.drain_outbox();
@@ -4649,12 +4611,12 @@ mod routing_tests {
             },
         );
         let clients = (1..=100)
-            .map(|i| (NodeId([i; 48]), u16::from(i), None))
+            .map(|i| (NodeId([i; 48]), u16::from(i)))
             .collect::<Vec<_>>();
         engine.on_tick(&clients, 100);
         assert_eq!(engine.local_presence_seq, Limits::presence_batch() as u64);
         let fresh = (NodeId([222; 48]), 222);
-        engine.publish_local_client_presence(fresh.0, fresh.1, None, 101);
+        engine.publish_local_client_presence(fresh.0, fresh.1, 101);
         assert!(engine.local_published_at.contains_key(&fresh));
     }
 
@@ -4683,7 +4645,7 @@ mod routing_tests {
             },
         );
         let clients = (1..=100)
-            .map(|i| (NodeId([i; 48]), u16::from(i), None))
+            .map(|i| (NodeId([i; 48]), u16::from(i)))
             .collect::<Vec<_>>();
         engine.on_tick(&clients, 100);
         assert_eq!(engine.local_presence_seq, Limits::presence_batch() as u64);
@@ -4696,7 +4658,7 @@ mod routing_tests {
         );
         assert!(engine.local_published_at.contains_key(&(clients[32].0, 33)));
         assert_eq!(engine.publications_left, Limits::bind_reserve());
-        engine.publish_local_client_presence(NodeId([222; 48]), 222, None, 201);
+        engine.publish_local_client_presence(NodeId([222; 48]), 222, 201);
         assert!(
             engine
                 .local_published_at

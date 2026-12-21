@@ -11,7 +11,13 @@ fn init() {
     mesh_netlab::init();
 }
 
+// Serialize script creation and spawn across tests in this binary: under
+// NETLAB_THREADS>1, one test's fork() can transiently inherit another test's
+// open write FD to `fake-mesh-node`, causing execve() to fail with ETXTBSY.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn assert_unrecognised(label: &str, line: &str, expected_substring: &str) -> Result<()> {
+    let _guard = SERIAL.lock().await;
     let world = World::new(label).await?;
     let site = world.add_site("site", Kind::Public).await?;
     let dev = site.add_peer(&world, "peer").await?;

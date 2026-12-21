@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::Stdio;
 use std::sync::mpsc;
@@ -25,6 +25,25 @@ fn init() {
 
 fn any(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))
+}
+
+/// Retries a transient `AddrInUse` when a parallel test's `fork()` briefly
+/// holds an inherited `SOCK_CLOEXEC` FD before `exec()` closes it.
+fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match UdpSocket::bind(addr) {
+            Ok(sock) => return Ok(sock),
+            Err(err)
+                if err.kind() == ErrorKind::AddrInUse
+                    && addr.port() != 0
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -171,9 +190,9 @@ async fn private_lans_are_isolated() -> Result<()> {
     Ok(())
 }
 
-fn learn_mapping(dev: &Device, port: u16, reflector: SocketAddr) -> Result<SocketAddr> {
+fn open_mapping(dev: &Device, port: u16, reflector: SocketAddr) -> Result<(UdpSocket, SocketAddr)> {
     dev.run_sync(move || {
-        let sock = UdpSocket::bind(any(port))?;
+        let sock = bind_udp(any(port))?;
         sock.set_read_timeout(Some(Duration::from_millis(500)))?;
         sock.send_to(b"PROBE", reflector)?;
         let mut buf = [0u8; 128];
@@ -182,29 +201,30 @@ fn learn_mapping(dev: &Device, port: u16, reflector: SocketAddr) -> Result<Socke
         let observed = reply
             .strip_prefix("OBSERVED ")
             .ok_or_else(|| anyhow!("unexpected reflector reply {reply:?}"))?;
-        Ok(observed.parse()?)
+        Ok((sock, observed.parse()?))
     })
 }
 
-fn punch(dev: Device, port: u16, peer: SocketAddr) -> Result<bool> {
-    dev.run_sync(move || {
-        let sock = UdpSocket::bind(any(port))?;
-        sock.set_read_timeout(Some(Duration::from_millis(100)))?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut heard = false;
-        let mut buf = [0u8; 16];
-        while Instant::now() < deadline {
-            sock.send_to(b"PUNCH", peer)?;
-            if let Ok((n, _)) = sock.recv_from(&mut buf)
-                && &buf[..n] == b"PUNCH"
-            {
-                heard = true;
-                let _ = sock.send_to(b"PUNCH", peer);
-                std::thread::sleep(Duration::from_millis(50));
-            }
+fn learn_mapping(dev: &Device, port: u16, reflector: SocketAddr) -> Result<SocketAddr> {
+    Ok(open_mapping(dev, port, reflector)?.1)
+}
+
+fn punch(sock: UdpSocket, peer: SocketAddr) -> Result<bool> {
+    sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut heard = false;
+    let mut buf = [0u8; 16];
+    while Instant::now() < deadline {
+        sock.send_to(b"PUNCH", peer)?;
+        if let Ok((n, _)) = sock.recv_from(&mut buf)
+            && &buf[..n] == b"PUNCH"
+        {
+            heard = true;
+            let _ = sock.send_to(b"PUNCH", peer);
+            std::thread::sleep(Duration::from_millis(50));
         }
-        Ok(heard)
-    })
+    }
+    Ok(heard)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -220,13 +240,13 @@ async fn shared_carrier_nat_cannot_be_punched() -> Result<()> {
     let dev_b = home_b.add_peer(&world, "peer-b").await?;
     let _reflector = world.relay.dev.spawn_reflector(any(REFLECT)).await?;
     let target = SocketAddr::new(world.relay.udp().ip(), REFLECT);
-    let seen_a = learn_mapping(&dev_a, 41001, target)?;
-    let seen_b = learn_mapping(&dev_b, 41002, target)?;
+    let (sock_a, seen_a) = open_mapping(&dev_a, 0, target)?;
+    let (sock_b, seen_b) = open_mapping(&dev_b, 0, target)?;
     if seen_a.ip() != seen_b.ip() {
         bail!("the two homes do not share one carrier address: {seen_a} and {seen_b}");
     }
-    let task_a = tokio::task::spawn_blocking(move || punch(dev_a, 41001, seen_b));
-    let task_b = tokio::task::spawn_blocking(move || punch(dev_b, 41002, seen_a));
+    let task_a = tokio::task::spawn_blocking(move || punch(sock_a, seen_b));
+    let task_b = tokio::task::spawn_blocking(move || punch(sock_b, seen_a));
     let heard = (task_a.await??, task_b.await??);
     if heard != (false, false) {
         bail!("hole punch crossed a carrier NAT that does not hairpin: heard {heard:?}");
@@ -251,7 +271,7 @@ fn listen_after_outbound(
     ready: mpsc::SyncSender<()>,
 ) -> Result<(bool, bool)> {
     dev.run_sync(move || {
-        let sock = UdpSocket::bind(any(port))?;
+        let sock = bind_udp(any(port))?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         sock.send_to(b"PROBE", contacted)?;
         let _ = ready.send(());
@@ -952,7 +972,7 @@ fn any6(port: u16) -> SocketAddr {
 
 fn learn_mapping_v6(dev: &Device, port: u16, reflector: SocketAddr) -> Result<SocketAddr> {
     dev.run_sync(move || {
-        let sock = UdpSocket::bind(any6(port))?;
+        let sock = bind_udp(any6(port))?;
         sock.set_read_timeout(Some(Duration::from_millis(800)))?;
         sock.send_to(b"PROBE", reflector)?;
         let mut buf = [0u8; 128];
@@ -967,7 +987,7 @@ fn learn_mapping_v6(dev: &Device, port: u16, reflector: SocketAddr) -> Result<So
 
 fn punch_v6(dev: Device, port: u16, peer: SocketAddr, send: bool) -> Result<bool> {
     dev.run_sync(move || {
-        let sock = UdpSocket::bind(any6(port))?;
+        let sock = bind_udp(any6(port))?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut heard = false;

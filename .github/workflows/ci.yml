@@ -538,7 +538,7 @@ jobs:
           prepare: |
             set -e
             pkg install -y curl cmake ninja nasm llvm
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-self-update
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
             export PATH="$HOME/.cargo/bin:$PATH"
             pkg install -y rust-bindgen-cli || cargo install --locked bindgen-cli
           run: |

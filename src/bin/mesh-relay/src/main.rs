@@ -32,10 +32,6 @@ struct Cli {
     #[arg(long = "tls-key")]
     tls_key: Option<PathBuf>,
 
-    /// HTTP request path accepted for WebSocket upgrade on `--tcp-listen` (requires `--tls-cert`/`--tls-key`).
-    #[arg(long = "ws-path", default_value = "/")]
-    ws_path: String,
-
     /// Optional directory storing this relay's persistent ML-DSA-65 federation identity.
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -139,7 +135,7 @@ async fn main() -> Result<()> {
     }
 
     let tls = match (&cli.tls_cert, &cli.tls_key) {
-        (Some(cert), Some(key)) => Some(TlsConfig::from_files(cert, key, cli.ws_path)?),
+        (Some(cert), Some(key)) => Some(TlsConfig::from_files(cert, key)?),
         (None, None) => None,
         _ => bail!("--tls-cert and --tls-key must be provided together"),
     };

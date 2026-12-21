@@ -45,7 +45,7 @@ fn der_to_pem(label: &str, der: &[u8]) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn generate_test_tls(ws_path: &str) -> (TlsConfig, Arc<ClientConfig>) {
+fn generate_test_tls() -> (TlsConfig, Arc<ClientConfig>) {
     let cert =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
             .unwrap();
@@ -64,14 +64,7 @@ fn generate_test_tls(ws_path: &str) -> (TlsConfig, Arc<ClientConfig>) {
         .with_no_client_auth();
     client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-    (
-        TlsConfig {
-            cert_pem,
-            key_pem,
-            ws_path: ws_path.to_owned(),
-        },
-        Arc::new(client_cfg),
-    )
+    (TlsConfig { cert_pem, key_pem }, Arc::new(client_cfg))
 }
 
 async fn write_client_ws_frame<W: AsyncWriteExt + Unpin>(
@@ -200,7 +193,7 @@ async fn bind_over_wss<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
 #[tokio::test]
 async fn single_tcp_port_serves_native_cover_wss_and_https_probe() {
-    let (tls_cfg, tls_client_cfg) = generate_test_tls("/ws");
+    let (tls_cfg, tls_client_cfg) = generate_test_tls();
     let server = RelayServer::bind(RelayConfig {
         listen_addrs: Vec::new(),
         tcp_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
@@ -235,7 +228,7 @@ async fn single_tcp_port_serves_native_cover_wss_and_https_probe() {
     let mut wss = BufReader::new(tls);
     wss.get_mut()
         .write_all(
-            b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         )
         .await
         .unwrap();
@@ -368,7 +361,7 @@ async fn single_tcp_port_serves_native_cover_wss_and_https_probe() {
         let mut bad = BufReader::new(tls_bad);
         bad.get_mut()
             .write_all(
-                b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
             )
             .await
             .unwrap();

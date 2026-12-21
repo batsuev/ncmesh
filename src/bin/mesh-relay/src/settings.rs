@@ -138,6 +138,11 @@ impl Cover {
 pub(crate) struct WebSocket;
 
 impl WebSocket {
+    /// Fixed HTTP request path accepted for WebSocket upgrades on `--tcp-listen`.
+    pub(crate) const fn path() -> &'static str {
+        "/"
+    }
+
     /// Maximum bytes read for an HTTP/1.1 WebSocket upgrade header block.
     pub(crate) const fn max_http_header_bytes() -> usize {
         4096

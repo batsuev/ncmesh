@@ -3,8 +3,8 @@
 //!
 //! Any incoming `ClientHello` that does not carry the native cover tag is
 //! replayed into `tokio-rustls` via [`PrefixedStream`]. Valid WebSocket upgrade
-//! requests on the configured path carry `5..=1200` B relay datagrams as binary
-//! messages; ordinary HTTPS requests receive `404 Not Found`.
+//! requests on `/` carry `5..=1200` B relay datagrams as binary messages;
+//! ordinary HTTPS requests receive `404 Not Found`.
 
 use std::fmt;
 use std::io;
@@ -44,27 +44,18 @@ const OP_PONG: u8 = 0xA;
 pub struct TlsConfig {
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
-    /// HTTP request path accepted for WebSocket upgrade (default `"/"`).
-    pub ws_path: String,
 }
 
 impl TlsConfig {
-    pub fn from_files(cert_path: &Path, key_path: &Path, ws_path: String) -> Result<Self> {
+    pub fn from_files(cert_path: &Path, key_path: &Path) -> Result<Self> {
         let cert_pem = std::fs::read(cert_path)
             .with_context(|| format!("failed to read TLS certificate {}", cert_path.display()))?;
         let key_pem = std::fs::read(key_path)
             .with_context(|| format!("failed to read TLS private key {}", key_path.display()))?;
-        Ok(Self {
-            cert_pem,
-            key_pem,
-            ws_path,
-        })
+        Ok(Self { cert_pem, key_pem })
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !self.ws_path.starts_with('/') || self.ws_path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            bail!("--ws-path must start with '/' and contain no whitespace or control characters");
-        }
         if self.cert_pem.is_empty() || self.key_pem.is_empty() {
             bail!("TLS certificate and private key must be non-empty");
         }
@@ -77,7 +68,6 @@ impl fmt::Debug for TlsConfig {
         f.debug_struct("TlsConfig")
             .field("cert_pem_len", &self.cert_pem.len())
             .field("key_pem", &"<redacted>")
-            .field("ws_path", &self.ws_path)
             .finish()
     }
 }
@@ -95,7 +85,6 @@ impl Drop for TlsConfig {
 #[derive(Clone)]
 pub(crate) struct WsServer {
     acceptor: TlsAcceptor,
-    ws_path: Arc<str>,
 }
 
 impl WsServer {
@@ -120,7 +109,6 @@ impl WsServer {
         server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
             acceptor: TlsAcceptor::from(Arc::new(server_cfg)),
-            ws_path: Arc::from(cfg.ws_path.as_str()),
         })
     }
 }
@@ -203,7 +191,7 @@ pub(crate) async fn accept_websocket(
     let mut reader =
         BufReader::with_capacity(settings::WebSocket::max_http_header_bytes(), read_half);
 
-    let Some(ws_key) = read_http_upgrade(&mut reader, &server.ws_path).await? else {
+    let Some(ws_key) = read_http_upgrade(&mut reader, settings::WebSocket::path()).await? else {
         let _ = write_half
             .write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

@@ -78,7 +78,7 @@ as native peers: WebRTC is preferred on first dial (with a 1-second grace window
 WebRTC is reachable, or immediate `wss://` dial when UDP/WebRTC is blocked), paired
 RTT/loss sampling migrates to the healthier transport, silent relays fail over within
 the session, and stalled `wss://` connections are demoted to standby. On the relay side,
-pass `--tls-cert` and `--tls-key` (and optionally `--ws-path`) to
+pass `--tls-cert` and `--tls-key` to
 `mesh-relay --tcp-listen 0.0.0.0:443`: native TCP peers keep their cover handshake on
 port 443 while browsers upgrade to `wss://`.
 

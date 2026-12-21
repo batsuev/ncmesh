@@ -341,14 +341,14 @@ test('relay names need a lookup', async () => {
 
 test('Host routes wss:// relays through connectWs and restores display URLs', async () => {
   const dialed = [];
-  const wsRelays = new Map([['webrtc://[2001:db8:4d53::1]:443', 'wss://mesh.normacore.dev/ws']]);
+  const wsRelays = new Map([['wss://[2001:db8:4d53::1]:443', 'wss://mesh.normacore.dev/ws']]);
   const fakeChannel = () => ({ ondatagram: null, onclose: null, send: () => true, close: () => {} });
   const host = new Host(new MemoryStorage(), {
     connect: async (url) => { dialed.push(['webrtc', url]); return fakeChannel(); },
     connectWs: async (url) => { dialed.push(['wss', url]); return fakeChannel(); },
     wsRelays,
   });
-  const wsCh = await host.openRelay('webrtc://[2001:db8:4d53::1]:443', () => {}, () => {});
+  const wsCh = await host.openRelay('wss://[2001:db8:4d53::1]:443', () => {}, () => {});
   const rtcCh = await host.openRelay('webrtc://192.0.2.1:47621', () => {}, () => {});
   wsCh.close();
   rtcCh.close();
@@ -357,7 +357,7 @@ test('Host routes wss:// relays through connectWs and restores display URLs', as
     ['wss', 'wss://mesh.normacore.dev/ws'],
     ['webrtc', 'webrtc://192.0.2.1:47621'],
   ]);
-  assert.equal(host.displayRelay('webrtc://[2001:db8:4d53::1]:443'), 'wss://mesh.normacore.dev/ws');
+  assert.equal(host.displayRelay('wss://[2001:db8:4d53::1]:443'), 'wss://mesh.normacore.dev/ws');
   assert.equal(host.displayRelay('webrtc://192.0.2.1:47621'), 'webrtc://192.0.2.1:47621');
 });
 
@@ -500,6 +500,149 @@ test('killing the active relay fails over to a second relay mid-stream', options
   const [after] = await peer.peers();
   assert.equal(after.connected, true);
   assert.equal(after.relay, `webrtc://${standby.udp}`);
+});
+
+test('browser auto-chooses webrtc over wss and fails over to wss mid-stream', options, async (t) => {
+  const relayWebRtc = await startRelay(t);
+  const relayWss = await startRelay(t);
+  const { address } = await openNative(t, [relayWebRtc, relayWss]);
+
+  const dialUdp = async (url, prefix) => {
+    const [addr, port] = url.slice(prefix.length).split(':');
+    const socket = createSocket('udp4');
+    socket.connect(Number(port), addr);
+    await once(socket, 'connect');
+    const channel = {
+      url,
+      ondatagram: null,
+      onclose: null,
+      closed: false,
+      send(datagram) {
+        if (this.closed) return false;
+        socket.send(Buffer.concat([SHORT_HEADER, Buffer.from(datagram)]));
+        return true;
+      },
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        socket.close();
+        this.onclose?.();
+      },
+    };
+    const halves = new Map();
+    let largest = 0;
+    socket.on('message', (d) => {
+      if (!covered(d)) return;
+      const inner = d.subarray(SHORT_HEADER.length);
+      largest = Math.max(largest, d.length);
+      if (inner[0] === 3) {
+        if (d.length >= 20) {
+          const size = Buffer.alloc(2);
+          size.writeUInt16BE(largest);
+          socket.send(Buffer.concat([d.subarray(0, 9), Buffer.from([5]), inner.subarray(1, 9), size]));
+        }
+      } else if (inner[0] === 1) {
+        const [number, index, data] = [inner.readUInt16BE(1), inner[3], inner.subarray(4)];
+        const other = halves.get(number);
+        if (other === undefined || other.index === index) {
+          halves.set(number, { index, data: Buffer.from(data) });
+          return;
+        }
+        halves.delete(number);
+        const whole = index === 1 ? [other.data, data] : [data, other.data];
+        channel.ondatagram?.(new Uint8Array(Buffer.concat(whole)));
+      } else if (inner[0] !== 5) {
+        channel.ondatagram?.(new Uint8Array(inner));
+      }
+    });
+    socket.on('error', () => {});
+    return channel;
+  };
+
+  // List wss:// first to verify selection uses tier rules (WebRTC beats WSS), not input order.
+  const host = new Host(new MemoryStorage(), {
+    connect: (url) => dialUdp(url, 'webrtc://'),
+    connectWs: (url) => dialUdp(url, 'wss://'),
+  });
+  const peer = new MeshPeer(
+    await Peer.open(host, [`wss://${relayWss.udp}`, `webrtc://${relayWebRtc.udp}`], undefined),
+    host,
+  );
+  t.after(() => peer.close());
+  const lost = [];
+  peer.ondisconnect = (id) => lost.push(id);
+  const id = await peer.connect(address);
+
+  const [before] = await peer.peers();
+  assert.equal(before.connected, true);
+  assert.equal(before.relay, `webrtc://${relayWebRtc.udp}`);
+
+  // Kill the WebRTC relay mid-stream; session must fail over to wss:// seamlessly.
+  const stream = await peer.openStream(id, ECHO);
+  const writer = stream.writable.getWriter();
+  const part1 = pattern(4000);
+  const part2 = pattern(4000);
+  writer.write(part1);
+  relayWebRtc.process.kill('SIGTERM');
+  writer.write(part2);
+  const [received] = await Promise.all([readAll(stream.readable), writer.close()]);
+  assert.ok(Buffer.concat([part1, part2]).equals(received), 'stream data corrupted across webrtc->wss failover');
+  assert.deepEqual(lost, []);
+
+  const [after] = await peer.peers();
+  assert.equal(after.connected, true);
+  assert.equal(after.relay, `wss://${relayWss.udp}`);
+});
+
+test('browser falls back to wss immediately when webrtc is blocked', options, async (t) => {
+  const relayWss = await startRelay(t);
+  const { address } = await openNative(t, relayWss);
+  const dialWss = async (url) => {
+    const [addr, port] = url.slice('wss://'.length).split(':');
+    const socket = createSocket('udp4');
+    socket.connect(Number(port), addr);
+    await once(socket, 'connect');
+    const channel = {
+      url,
+      ondatagram: null,
+      onclose: null,
+      closed: false,
+      send(datagram) {
+        if (this.closed) return false;
+        socket.send(Buffer.concat([SHORT_HEADER, Buffer.from(datagram)]));
+        return true;
+      },
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        socket.close();
+        this.onclose?.();
+      },
+    };
+    socket.on('message', (d) => {
+      if (!covered(d)) return;
+      const inner = d.subarray(SHORT_HEADER.length);
+      if (inner[0] !== 1 && inner[0] !== 3 && inner[0] !== 5) {
+        channel.ondatagram?.(new Uint8Array(inner));
+      }
+    });
+    socket.on('error', () => {});
+    return channel;
+  };
+  const host = new Host(new MemoryStorage(), {
+    connect: async () => { throw new Error('UDP/WebRTC blocked'); },
+    connectWs: dialWss,
+  });
+  const peer = new MeshPeer(
+    await Peer.open(host, ['webrtc://192.0.2.99:47621', `wss://${relayWss.udp}`], undefined),
+    host,
+  );
+  t.after(() => peer.close());
+  const id = await peer.connect(address);
+  await echo(peer, id, pattern(4096));
+  const [status] = await peer.peers();
+  assert.equal(status.connected, true);
+  assert.equal(status.relay, `wss://${relayWss.udp}`);
 });
 
 test('a page reaches a native peer across two federated relays', options, async (t) => {

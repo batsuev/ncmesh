@@ -1,8 +1,11 @@
-//! Relay connections of a browser peer. Each is a WebRTC data channel that
-//! carries one relay datagram per message. It takes the place of a TCP relay
-//! connection, so the service handles both alike.
+//! Relay connections of a browser peer. WebRTC data channels (`is_tcp = false`)
+//! act as Tier-2 UDP relays and WebSockets (`is_tcp = true`) act as Tier-3 TCP
+//! relays, so the service applies the exact same selection, dial grace, quality
+//! sampling, failover and standby rules as on native peers.
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -15,15 +18,10 @@ use crate::{NodeId, RELAY_HELLO_SIZE, UDP_CAP, random_bytes, relay_hello_encode,
 
 pub(super) fn check_config(config: &MeshServiceConfig) -> io::Result<()> {
     crate::layout::check();
-    if !config.relay_only
-        || !config.relays.is_empty()
-        || config.use_default_relays
-        || !config.relay_hosts.udp.is_empty()
-        || !config.relay_hosts.direct.is_empty()
-    {
+    if !config.relay_only || config.use_default_relays || !config.relay_hosts.direct.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "a browser peer needs relay_only and only WebRTC relays",
+            "a browser peer needs relay_only and only WebRTC or WebSocket relays",
         ));
     }
     Ok(())
@@ -38,15 +36,22 @@ impl Drop for Channel {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_relay_connector(
     host: Host,
     relay: SocketAddr,
+    is_tcp: bool,
     mut outbound: mpsc::Receiver<Box<[u8]>>,
     inbound: mpsc::Sender<InboundTcpRelayFrame>,
     keepalive: Duration,
     local_id: NodeId,
+    stalls: Arc<AtomicU32>,
 ) -> rt::JoinHandle<()> {
-    let url = format!("webrtc://{relay}");
+    let url = if is_tcp {
+        format!("wss://{relay}")
+    } else {
+        format!("webrtc://{relay}")
+    };
     rt::spawn(async move {
         let mut delay = WebRtcRelay::reconnect_min();
         while !outbound.is_closed() {
@@ -82,7 +87,7 @@ pub(super) fn spawn_relay_connector(
                 }
             };
             // Have the service register now. Its earlier queries were dropped.
-            if !deliver(&inbound, relay, &[]).await {
+            if !deliver(&inbound, relay, is_tcp, &[]).await {
                 return;
             }
 
@@ -98,7 +103,7 @@ pub(super) fn spawn_relay_connector(
                         // A relay may accept a channel only to close it.
                         delay = WebRtcRelay::reconnect_min();
                         health.received(&datagram);
-                        if !deliver(&inbound, relay, &datagram).await {
+                        if !deliver(&inbound, relay, is_tcp, &datagram).await {
                             return;
                         }
                         continue;
@@ -109,11 +114,15 @@ pub(super) fn spawn_relay_connector(
                     },
                     _ = timer.tick() => {
                         if last_heard.elapsed() > read_timeout {
+                            stalls.fetch_add(1, Ordering::Relaxed);
                             break;
                         }
                         match health.tick() {
                             HealthAction::Wait => continue,
-                            HealthAction::Reconnect => break,
+                            HealthAction::Reconnect => {
+                                stalls.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
                             HealthAction::Probe => {
                                 let mut nonce = [0; 16];
                                 if random_bytes(&mut nonce).is_err() {
@@ -143,6 +152,7 @@ pub(super) fn spawn_relay_connector(
 async fn deliver(
     inbound: &mpsc::Sender<InboundTcpRelayFrame>,
     relay_addr: SocketAddr,
+    is_tcp: bool,
     datagram: &[u8],
 ) -> bool {
     let mut buf = [0; UDP_CAP];
@@ -150,6 +160,7 @@ async fn deliver(
     inbound
         .send(InboundTcpRelayFrame {
             relay_addr,
+            is_tcp,
             len: datagram.len(),
             buf,
         })

@@ -89,8 +89,9 @@ pub struct Peer {
 
 #[wasm_bindgen]
 impl Peer {
-    /// `relays` are WebRTC relay listeners as `ip:port` or `hostname:port`.
-    /// The host looks up the names.
+    /// `relays` are relay endpoints: bare `ip:port` / `hostname:port` or
+    /// `webrtc://…` use Tier-2 WebRTC data channels (`is_tcp = false`), while
+    /// `wss://…` uses Tier-3 WebSockets (`is_tcp = true`).
     pub async fn open(
         host: Host,
         relays: Vec<String>,
@@ -98,7 +99,19 @@ impl Peer {
     ) -> Result<Peer, JsError> {
         let mut config = MeshServiceConfig::browser(host);
         config.node_name = name;
-        let (addresses, names) = Hosts::parse(&[], &relays, &[]).map_err(error)?;
+        let mut udp_specs = Vec::new();
+        let mut tcp_specs = Vec::new();
+        for entry in relays {
+            if let Some(rest) = entry.strip_prefix("wss://") {
+                tcp_specs.push(rest.to_owned());
+            } else if let Some(rest) = entry.strip_prefix("webrtc://") {
+                udp_specs.push(rest.to_owned());
+            } else {
+                udp_specs.push(entry);
+            }
+        }
+        let (addresses, names) = Hosts::parse(&udp_specs, &tcp_specs, &[]).map_err(error)?;
+        config.relays = addresses.udp;
         config.tcp_relays = addresses.tcp;
         config.relay_hosts = names;
         let (handle, events, service) = MeshService::start(config).await.map_err(error)?;
@@ -198,7 +211,8 @@ impl Peer {
 
 fn status(s: &PeerStatus) -> JsValue {
     let relay = match &s.transport {
-        Some(TransportKind::RelayedTcp { relay, .. }) => format!("webrtc://{relay}").into(),
+        Some(TransportKind::Relayed { relay, .. }) => format!("webrtc://{relay}").into(),
+        Some(TransportKind::RelayedTcp { relay, .. }) => format!("wss://{relay}").into(),
         _ => JsValue::NULL,
     };
     let hops: Array = s

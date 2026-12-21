@@ -66,8 +66,10 @@
   and sockets there, never `tokio::spawn` or `tokio::time`. Tokio has no runtime in a page.
 - `src/backend_wasm.c` and `src/backend_awslc.c` implement `crypto.h` on the same AWS-LC
   release. Change them together, with the source list in `build.rs` and `Makefile`.
-- A browser peer is always `relay_only`. A WebRTC relay uses the TCP relay paths, so
-  `RelayedTcp` means WebRTC there. Put a counter in storage before using it.
+- A browser peer is always `relay_only`. WebRTC relays use Tier-2 UDP paths (`Relayed`,
+  `is_tcp: false`) and WebSocket (`wss://`) relays use Tier-3 TCP paths (`RelayedTcp`,
+  `is_tcp: true`), so dial preference, dial grace, quality sampling, failover and standby
+  follow the native rules. Put a counter in storage before using it.
 
 ## Known Gaps (Do Not Assume)
 

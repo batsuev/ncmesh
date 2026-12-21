@@ -222,8 +222,4 @@ impl UdpSocket {
     pub async fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         std::future::pending().await
     }
-
-    pub async fn send_to(&self, _: &[u8], _: SocketAddr) -> io::Result<usize> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
 }

@@ -72,9 +72,15 @@ answer keeps the last good one. At most eight addresses per name are used.
 
 `wss://` relays (`wss://mesh.normacore.dev` or `wss://mesh.normacore.dev:443/path`)
 use the browser's own DNS and TLS directly, so they do not need a `lookup` function
-and work behind firewalls that block UDP/WebRTC. On the relay side, pass
-`--tls-cert` and `--tls-key` (and optionally `--ws-path`) to `mesh-relay --tcp-listen 0.0.0.0:443`:
-native TCP peers keep their cover handshake on port 443 while browsers upgrade to `wss://`.
+and work behind firewalls that block UDP/WebRTC. When both `webrtc://` and `wss://`
+relays are configured, the peer automatically chooses between them using the same rules
+as native peers: WebRTC is preferred on first dial (with a 1-second grace window when
+WebRTC is reachable, or immediate `wss://` dial when UDP/WebRTC is blocked), paired
+RTT/loss sampling migrates to the healthier transport, silent relays fail over within
+the session, and stalled `wss://` connections are demoted to standby. On the relay side,
+pass `--tls-cert` and `--tls-key` (and optionally `--ws-path`) to
+`mesh-relay --tcp-listen 0.0.0.0:443`: native TCP peers keep their cover handshake on
+port 443 while browsers upgrade to `wss://`.
 
 ## Storage belongs to the app
 

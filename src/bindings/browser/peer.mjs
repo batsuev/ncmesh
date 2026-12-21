@@ -102,10 +102,10 @@ export class MeshPeer {
       if (typeof url === 'string' && /^wss:\/\//i.test(url)) {
         const ws = parseWsRelayUrl(url);
         wsIndex += 1;
-        // Internal key for MeshService (always relay_only in browsers, never
-        // advertised). Host intercepts this key and dials the real wss:// URL.
-        const synth = `[2001:db8:4d53::${wsIndex.toString(16)}]:${ws.port}`;
-        wsRelays.set(`webrtc://${synth}`, ws.url);
+        // Internal key for MeshService (Tier-3 TCP relay; always relay_only in
+        // browsers, never advertised). Host dials the real wss:// URL.
+        const synth = `wss://[2001:db8:4d53::${wsIndex.toString(16)}]:${ws.port}`;
+        wsRelays.set(synth, ws.url);
         return synth;
       }
       const name = /^webrtc:\/\/([a-z0-9.-]*[a-z][a-z0-9.-]*)(?::(\d{1,5}))?$/i.exec(url);
@@ -245,7 +245,7 @@ export class Host {
 
   async openRelay(url, onDatagram, onClose) {
     const { signal } = this.#abort;
-    const wsUrl = this.#wsRelays.get(url);
+    const wsUrl = this.#wsRelays.get(url) ?? (url.startsWith('wss://') ? url : null);
     const channel = wsUrl
       ? await this.#connectWs(wsUrl, { signal })
       : await this.#connect(url, { signal });

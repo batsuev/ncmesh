@@ -494,7 +494,8 @@ jobs:
           rustup target add aarch64-apple-ios
           ios_sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
           export SDKROOT="$ios_sdk"
-          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--sysroot=$ios_sdk --target=arm64-apple-ios"
+          export IPHONEOS_DEPLOYMENT_TARGET=15.0
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--sysroot=$ios_sdk --target=arm64-apple-ios15.0"
           cargo build --locked --target aarch64-apple-ios -p ncmesh
           cargo test --locked --no-run --target aarch64-apple-ios -p ncmesh --lib
 
@@ -504,7 +505,8 @@ jobs:
           rustup target add aarch64-apple-ios-sim
           sim_sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
           export SDKROOT="$sim_sdk"
-          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim="--sysroot=$sim_sdk --target=arm64-apple-ios-simulator"
+          export IPHONEOS_DEPLOYMENT_TARGET=15.0
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim="--sysroot=$sim_sdk --target=arm64-apple-ios15.0-simulator"
           cargo build --locked --target aarch64-apple-ios-sim -p ncmesh
           cargo test --locked --no-run --target aarch64-apple-ios-sim -p ncmesh --lib
 
@@ -514,6 +516,35 @@ jobs:
           rustup target add x86_64-apple-ios
           sim_sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
           export SDKROOT="$sim_sdk"
-          export BINDGEN_EXTRA_CLANG_ARGS_x86_64_apple_ios="--sysroot=$sim_sdk --target=x86_64-apple-ios-simulator"
+          export IPHONEOS_DEPLOYMENT_TARGET=15.0
+          export BINDGEN_EXTRA_CLANG_ARGS_x86_64_apple_ios="--sysroot=$sim_sdk --target=x86_64-apple-ios15.0-simulator"
           cargo build --locked --target x86_64-apple-ios -p ncmesh
           cargo test --locked --no-run --target x86_64-apple-ios -p ncmesh --lib
+
+  freebsd:
+    name: FreeBSD x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and test ncmesh and mesh-relay on FreeBSD 14
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          release: "14"
+          copyback: false
+          prepare: |
+            set -e
+            pkg install -y curl cmake ninja nasm llvm
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-self-update
+            export PATH="$HOME/.cargo/bin:$PATH"
+            pkg install -y rust-bindgen-cli || cargo install --locked bindgen-cli
+          run: |
+            set -e
+            export PATH="$HOME/.cargo/bin:$PATH"
+            export LIBCLANG_PATH="$(dirname "$(find /usr/local -name 'libclang.so' -print -quit)")"
+            cargo build --locked -p mesh-node -p mesh-relay
+            cargo test --locked --no-fail-fast -p ncmesh --lib
+            cargo test --locked --no-fail-fast -p mesh-relay

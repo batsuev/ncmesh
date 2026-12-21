@@ -348,8 +348,54 @@ async fn single_tcp_port_serves_native_cover_wss_and_https_probe() {
     let resp = read_http_response(&mut wrong).await;
     assert_eq!(resp[0], "HTTP/1.1 404 Not Found");
 
+    // 6. Text opcode carrying a valid RELAY_HELLO, undersized (4 B), and oversized
+    //    (UDP_CAP + 1 = 1201 B) binary frames are rejected and close cleanly without replying.
+    let mut text_hello = [0u8; RELAY_HELLO_SIZE];
+    let mut text_nonce = [0u8; 16];
+    random_bytes(&mut text_nonce).unwrap();
+    relay_hello_encode(&NodeId([0x33; 48]), &text_nonce, &mut text_hello);
+    let oversized = vec![0u8; UDP_CAP + 1];
+    for (label, opcode, payload) in [
+        ("text HELLO", 0x1_u8, text_hello.as_slice()),
+        ("undersized 4 B binary", 0x2_u8, &[1, 2, 3, 4][..]),
+        ("oversized UDP_CAP+1 binary", 0x2_u8, oversized.as_slice()),
+    ] {
+        let tcp_bad = TcpStream::connect(addr).await.unwrap();
+        let tls_bad = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp_bad)
+            .await
+            .unwrap();
+        let mut bad = BufReader::new(tls_bad);
+        bad.get_mut()
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        bad.get_mut().flush().await.unwrap();
+        let resp = read_http_response(&mut bad).await;
+        assert_eq!(resp[0], "HTTP/1.1 101 Switching Protocols", "{label}");
+
+        write_client_ws_frame(bad.get_mut(), opcode, payload).await;
+        let mut sink = [0u8; 64];
+        let closed = tokio::time::timeout(Duration::from_secs(2), bad.read(&mut sink))
+            .await
+            .expect("relay did not close bad WebSocket client");
+        match closed {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("{label}: expected EOF/error, got {n} bytes from relay"),
+        }
+    }
+
     drop(native);
     drop(wss);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stats.snapshot().active_tcp_conns != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("relay did not release active TCP/WSS connections after close");
     let _ = stop_tx.send(());
     task.await.unwrap().unwrap();
 }

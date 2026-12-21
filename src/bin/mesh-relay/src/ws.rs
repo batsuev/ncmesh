@@ -388,6 +388,7 @@ pub(crate) async fn read_ws_frame<R: AsyncRead + Unpin>(
     pong_tx: &mpsc::Sender<Vec<u8>>,
 ) -> io::Result<Option<usize>> {
     let mut in_fragment = false;
+    let mut fragments = 0usize;
     let mut total = 0usize;
 
     loop {
@@ -471,9 +472,17 @@ pub(crate) async fn read_ws_frame<R: AsyncRead + Unpin>(
         match (opcode, in_fragment) {
             (OP_BINARY, false) => {
                 in_fragment = !fin;
+                fragments = 1;
                 total = 0;
             }
             (OP_CONT, true) => {
+                fragments += 1;
+                if fragments > settings::WebSocket::max_fragments() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "too many WebSocket fragments",
+                    ));
+                }
                 in_fragment = !fin;
             }
             _ => {
@@ -544,7 +553,7 @@ pub(crate) async fn write_ws_packets(
     pong_rx: &mut mpsc::Receiver<Vec<u8>>,
     write_timeout: Duration,
 ) -> io::Result<()> {
-    let mut writer = BufWriter::with_capacity(32 * 1024, writer);
+    let mut writer = BufWriter::with_capacity(settings::WebSocket::write_buffer_bytes(), writer);
     loop {
         tokio::select! {
             biased;
@@ -646,6 +655,24 @@ mod tests {
         // Unmasked client frame is rejected per RFC 6455.
         let (mut client, mut server) = tokio::io::duplex(1024);
         client.write_all(&[0x82, 5, 1, 2, 3, 4, 5]).await.unwrap();
+        assert!(
+            read_ws_frame(&mut server, &mut buf, &pong_tx)
+                .await
+                .is_err()
+        );
+
+        // Excess zero-byte continuation fragments are rejected to prevent spin.
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client
+            .write_all(&send_masked(OP_BINARY, false, &[]))
+            .await
+            .unwrap();
+        for _ in 0..settings::WebSocket::max_fragments() {
+            client
+                .write_all(&send_masked(OP_CONT, false, &[]))
+                .await
+                .unwrap();
+        }
         assert!(
             read_ws_frame(&mut server, &mut buf, &pong_tx)
                 .await

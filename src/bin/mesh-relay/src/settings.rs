@@ -157,4 +157,14 @@ impl WebSocket {
     pub(crate) const fn write_batch() -> usize {
         32
     }
+
+    /// Outbound TLS write buffer size per WebSocket connection.
+    pub(crate) const fn write_buffer_bytes() -> usize {
+        32 * 1024
+    }
+
+    /// Maximum RFC 6455 continuation frames allowed for a single <= 1200 B message.
+    pub(crate) const fn max_fragments() -> usize {
+        16
+    }
 }

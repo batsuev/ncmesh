@@ -1255,3 +1255,188 @@ async fn webrtc_on_udp_443_blocked_by_quic_only_443_dpi_falls_back_to_alt_port()
     relay_alt.check_health().await?;
     Ok(())
 }
+
+/// Return the latest `webrtc_conns=<n>` value logged by `mesh-relay stats:`, if any.
+fn latest_webrtc_conns(output: &str) -> Option<u64> {
+    output.lines().rev().find_map(|line| {
+        if !line.contains("mesh-relay stats:") {
+            return None;
+        }
+        line.split_whitespace()
+            .find_map(|tok| tok.strip_prefix("webrtc_conns="))
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn webrtc_roam_to_another_network_recovers_on_reconnect() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("webrtc_roam").await?;
+    let relay = world
+        .add_webrtc_relay(
+            "webrtc-relay",
+            RELAY_UDP,
+            RELAY_TCP,
+            RELAY_WEBRTC,
+            &["--stats-interval-secs", "1"],
+        )
+        .await?;
+    let webrtc_addr = relay.webrtc()?;
+    let udp_addr = relay.udp();
+
+    let site_a1 = world.add_site("site-roam-a1", Kind::Easy).await?;
+    let site_a2 = world.add_site("site-roam-a2", Kind::Easy).await?;
+    let site_b = world.add_site("site-roam-b", Kind::Easy).await?;
+    let dev_a = site_a1.add_peer(&world, "webrtc-a").await?;
+    let dev_b = site_b.add_peer(&world, "peer-b").await?;
+
+    let wan_ip_a1 = site_a1
+        .router
+        .uplink_ip()
+        .ok_or_else(|| anyhow!("site-roam-a1 has no uplink IPv4"))?;
+    let wan_ip_a2 = site_a2
+        .router
+        .uplink_ip()
+        .ok_or_else(|| anyhow!("site-roam-a2 has no uplink IPv4"))?;
+    assert_ne!(
+        wan_ip_a1, wan_ip_a2,
+        "roam sites must have distinct uplinks"
+    );
+
+    let mut client = WebRtcClient::connect(&dev_a, webrtc_addr, WEBRTC_HANDSHAKE_TIMEOUT).await?;
+    let udp_peer = bind_cover_udp_in_device(&dev_b, false)?;
+    let (browser_id, udp_id) = (NodeId([0xb1; 48]), NodeId([0xb2; 48]));
+
+    let before_peers = client.bind(&browser_id, &udp_id, WEBRTC_IO_TIMEOUT).await?;
+    assert_eq!(
+        before_peers.self_addr.ip(),
+        IpAddr::V4(wan_ip_a1),
+        "expected relay to report site-roam-a1 uplink IP before roam"
+    );
+    let to_browser = udp_bind(&udp_peer, udp_addr, &udp_id, &browser_id, WEBRTC_IO_TIMEOUT)
+        .await?
+        .candidates
+        .first()
+        .ok_or_else(|| anyhow!("UDP peer did not see WebRTC candidate before roam"))?
+        .circuit_id;
+    let to_udp = client
+        .bind(&browser_id, &udp_id, WEBRTC_IO_TIMEOUT)
+        .await?
+        .candidates
+        .first()
+        .ok_or_else(|| anyhow!("WebRTC client did not see UDP candidate before roam"))?
+        .circuit_id;
+
+    let before_rec = make_sized_record(600, 1);
+    exchange_webrtc_udp(
+        &mut client,
+        &udp_peer,
+        udp_addr,
+        to_udp,
+        to_browser,
+        &before_rec,
+        WEBRTC_IO_TIMEOUT,
+    )
+    .await?;
+
+    // Replug the client's interface to a second Easy-NAT site (simulating a Wi-Fi -> cellular roam).
+    let iface_a = dev_a
+        .default_iface()
+        .ok_or_else(|| anyhow!("dev_a has no default iface"))?;
+    iface_a.replug(site_a2.router.id()).await?;
+    let roamed_at = Instant::now();
+
+    // Sends on the old connection must get no answer within WEBRTC_BLOCKED_TIMEOUT.
+    let stale_rec = make_sized_record(600, 2);
+    let _ = client.send_forward(&to_udp, &stale_rec).await;
+    let _ = client.drive(Duration::from_millis(100)).await;
+    let stale_result = udp_recv_forward(&udp_peer, WEBRTC_BLOCKED_TIMEOUT).await;
+    assert!(
+        stale_result.is_err(),
+        "relay forwarded a datagram from the old WebRTC connection after roaming to site-roam-a2"
+    );
+    drop(client);
+
+    // Open a new WebRTC connection from the new network, bind with the same node ID,
+    // and verify the relay reports site-roam-a2's uplink IP.
+    let mut fresh = WebRtcClient::connect(&dev_a, webrtc_addr, WEBRTC_HANDSHAKE_TIMEOUT).await?;
+    let after_peers = fresh.bind(&browser_id, &udp_id, WEBRTC_IO_TIMEOUT).await?;
+    assert_eq!(
+        after_peers.self_addr.ip(),
+        IpAddr::V4(wan_ip_a2),
+        "expected relay to report site-roam-a2 uplink IP after roam"
+    );
+    let new_to_browser = udp_bind(&udp_peer, udp_addr, &udp_id, &browser_id, WEBRTC_IO_TIMEOUT)
+        .await?
+        .candidates
+        .iter()
+        .find(|c| c.circuit_id != to_browser)
+        .map(|c| c.circuit_id)
+        .unwrap_or(to_browser);
+    let new_to_udp = fresh
+        .bind(&browser_id, &udp_id, WEBRTC_IO_TIMEOUT)
+        .await?
+        .candidates
+        .first()
+        .ok_or_else(|| anyhow!("reconnected WebRTC client did not see UDP candidate"))?
+        .circuit_id;
+
+    let after_rec = make_sized_record(WEBRTC_FORWARD_MAX_INNER, 3);
+    assert_eq!(after_rec.len(), WEBRTC_FORWARD_MAX_INNER);
+    exchange_webrtc_udp(
+        &mut fresh,
+        &udp_peer,
+        udp_addr,
+        new_to_udp,
+        new_to_browser,
+        &after_rec,
+        WEBRTC_IO_TIMEOUT,
+    )
+    .await?;
+
+    // Confirm the relay actually holds both the stale old connection and the new one
+    // before waiting for the stale one to age out, so a pre-reconnect stats line
+    // (webrtc_conns=1) cannot satisfy the assertion below.
+    let both_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        fresh.drive(Duration::from_millis(200)).await?;
+        if latest_webrtc_conns(&relay.output()) == Some(2) {
+            break;
+        }
+        if Instant::now() >= both_deadline {
+            bail!(
+                "expected relay webrtc_conns to reach 2 after reconnect (latest={:?})\n{}",
+                latest_webrtc_conns(&relay.output()),
+                relay.output()
+            );
+        }
+    }
+
+    // Open WebRTC connections are aged out by str0m's ice-lite agent after
+    // RECENT_BINDING_REQUEST (15 s) without STUN checks, polled on a 3 s idle
+    // timer (+ 2 s margin for stats logging at 1 s intervals).
+    let stale_conn_deadline = roamed_at + Duration::from_secs(15 + 3 + 2);
+    loop {
+        fresh.drive(Duration::from_millis(200)).await?;
+        if latest_webrtc_conns(&relay.output()) == Some(1) {
+            break;
+        }
+        if Instant::now() >= stale_conn_deadline {
+            bail!(
+                "relay webrtc_conns did not return to 1 within 20 s after roam (latest={:?})\n{}",
+                latest_webrtc_conns(&relay.output()),
+                relay.output()
+            );
+        }
+    }
+    eprintln!(
+        "webrtc_roam: relay webrtc_conns returned to 1 in {:?}",
+        roamed_at.elapsed()
+    );
+
+    fresh.close_gracefully().await;
+    relay.check_health().await?;
+    Ok(())
+}

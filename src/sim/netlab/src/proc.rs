@@ -128,15 +128,19 @@ impl OwnedChild {
         }
     }
 
-    fn signal_term(&self) -> Result<()> {
+    fn signal(&self, signal: rustix::process::Signal) -> Result<()> {
         let guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let Some(pid) = guard.id() else {
             return Ok(());
         };
         let raw = i32::try_from(pid).context("pid out of range")?;
         let pid = rustix::process::Pid::from_raw(raw).ok_or_else(|| anyhow!("invalid pid"))?;
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
+        rustix::process::kill_process(pid, signal)?;
         Ok(())
+    }
+
+    fn signal_term(&self) -> Result<()> {
+        self.signal(rustix::process::Signal::TERM)
     }
 }
 
@@ -446,9 +450,13 @@ impl Relay {
         if let Some(port) = webrtc_port {
             cmd.arg("--webrtc-listen").arg(format!("{any}:{port}"));
         }
-        cmd.arg("--stats-interval-secs")
-            .arg("0")
-            .args(extra_args)
+        if !extra_args
+            .iter()
+            .any(|arg| *arg == "--stats-interval-secs" || arg.starts_with("--stats-interval-secs="))
+        {
+            cmd.arg("--stats-interval-secs").arg("0");
+        }
+        cmd.args(extra_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = dev
@@ -1254,6 +1262,20 @@ impl Node {
     pub fn kill(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.child.kill();
+    }
+
+    pub fn freeze(&self) -> Result<()> {
+        if self.vm.is_some() {
+            bail!("cannot freeze VM-backed node {}", self.dev.name());
+        }
+        self.child.signal(rustix::process::Signal::STOP)
+    }
+
+    pub fn thaw(&self) -> Result<()> {
+        if self.vm.is_some() {
+            bail!("cannot thaw VM-backed node {}", self.dev.name());
+        }
+        self.child.signal(rustix::process::Signal::CONT)
     }
 
     pub async fn kill_async(&self) {

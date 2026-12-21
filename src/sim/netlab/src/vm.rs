@@ -90,10 +90,7 @@ impl NetConf {
     }
 }
 
-fn bridge_device(dev: &Device, state_dir: &Path) -> Result<NetConf> {
-    if let Some(conf) = NetConf::load(state_dir)? {
-        return Ok(conf);
-    }
+fn read_ipv4_and_gateway(dev: &Device) -> Result<(String, String, String)> {
     let iface = dev
         .default_iface()
         .ok_or_else(|| anyhow!("{} has no default interface", dev.name()))?;
@@ -106,6 +103,14 @@ fn bridge_device(dev: &Device, state_dir: &Path) -> Result<NetConf> {
     let gateway = word_after(&route_line, "via")
         .with_context(|| format!("{} has no default route", dev.name()))?
         .to_string();
+    Ok((port, addr, gateway))
+}
+
+fn bridge_device(dev: &Device, state_dir: &Path) -> Result<NetConf> {
+    if let Some(conf) = NetConf::load(state_dir)? {
+        return Ok(conf);
+    }
+    let (port, addr, gateway) = read_ipv4_and_gateway(dev)?;
     let link_line = in_dev(dev, "ip", &["-o", "link", "show", "dev", &port])?;
     let mac = word_after(&link_line, "link/ether")
         .with_context(|| format!("{port} on {} has no MAC address", dev.name()))?
@@ -441,6 +446,27 @@ impl Vm {
         if status != 0 {
             bail!("guest suspend returned {status}: {output}");
         }
+        Ok(())
+    }
+
+    /// Re-attaches a replugged default interface to the guest's bridge and updates
+    /// the guest's IPv4 address and default route to match it.
+    pub async fn renew_address(&self, dev: &Device) -> Result<()> {
+        let (port, addr, gateway) = read_ipv4_and_gateway(dev)?;
+        in_dev(dev, "ip", &["addr", "flush", "dev", &port])?;
+        in_dev(
+            dev,
+            "ip",
+            &["link", "set", "dev", &port, "address", PORT_MAC],
+        )?;
+        in_dev(dev, "ip", &["link", "set", &port, "master", BRIDGE])?;
+        for link in [port.as_str(), BRIDGE] {
+            in_dev(dev, "ip", &["link", "set", link, "up"])?;
+        }
+        self.guest_ok(&format!(
+            "ip addr flush dev eth0 && ip addr add {addr} dev eth0 && ip route replace default via {gateway}"
+        ))
+        .await?;
         Ok(())
     }
 

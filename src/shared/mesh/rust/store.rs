@@ -1188,6 +1188,132 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct RestoreMode<'a> {
+        path: &'a Path,
+        mode: u32,
+        armed: bool,
+    }
+
+    #[cfg(unix)]
+    impl<'a> RestoreMode<'a> {
+        fn make_unreadable(path: &'a Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            Self {
+                path,
+                mode,
+                armed: true,
+            }
+        }
+
+        fn restore(mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            self.armed = false;
+            fs::set_permissions(self.path, fs::Permissions::from_mode(self.mode)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(self.path, fs::Permissions::from_mode(self.mode));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_seed_fails_and_never_makes_a_new_identity() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = DurableStore::open(dir.path()).unwrap();
+        let (_, first_pk) = store.load_or_generate_identity().unwrap();
+        let seed_path = store.seed_path();
+        let pub_path = store.public_key_path();
+        let seed_before = fs::read(&seed_path).unwrap();
+        let pub_before = fs::read(&pub_path).unwrap();
+        drop(store);
+
+        let guard = RestoreMode::make_unreadable(&seed_path);
+        let store = DurableStore::open(dir.path()).unwrap();
+        let err = store
+            .load_or_generate_identity()
+            .err()
+            .expect("unreadable seed must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+        assert_eq!(fs::read(&pub_path).unwrap(), pub_before);
+
+        guard.restore();
+        assert_eq!(fs::read(&seed_path).unwrap(), seed_before);
+        let (_, again_pk) = store.load_or_generate_identity().unwrap();
+        assert!(again_pk == first_pk);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_floor_is_an_error_not_zero() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let peer = NodeId([0x42; sys::MESH_ID_SIZE]);
+        let store = DurableStore::open(dir.path()).unwrap();
+        store.raise_floor(&peer, 7).unwrap();
+        let floor_path = store.peers_dir.join(format!("{peer}.floor"));
+        drop(store);
+
+        let store = DurableStore::open(dir.path()).unwrap();
+        let guard = RestoreMode::make_unreadable(&floor_path);
+
+        let err = store
+            .load_floor(&peer)
+            .expect_err("unreadable floor must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+
+        let err = store
+            .raise_floor(&peer, 3)
+            .expect_err("raise_floor on unreadable file must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+
+        guard.restore();
+        assert_eq!(fs::read(&floor_path).unwrap(), 7u64.to_be_bytes());
+        assert_eq!(store.load_floor(&peer).unwrap(), 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_sequence_file_never_restarts_the_counter() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let peer = NodeId([0x42; sys::MESH_ID_SIZE]);
+        let store = DurableStore::open(dir.path()).unwrap();
+        let _ = store.reserve_next_seq(&peer).unwrap();
+        let _ = store.reserve_next_seq(&peer).unwrap();
+        let last = store.reserve_next_seq(&peer).unwrap();
+        let seq_path = store.peers_dir.join(format!("{peer}.seq"));
+        drop(store);
+
+        let store = DurableStore::open(dir.path()).unwrap();
+        let guard = RestoreMode::make_unreadable(&seq_path);
+
+        let err = store
+            .reserve_next_seq(&peer)
+            .expect_err("unreadable sequence file must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+
+        guard.restore();
+        let next = store.reserve_next_seq(&peer).unwrap();
+        assert!(next > last, "expected {next} > {last}");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn reject_symlinked_lock() {
         let dir = tempfile::tempdir().unwrap();

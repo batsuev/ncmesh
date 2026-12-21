@@ -2,10 +2,10 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use mesh_netlab::{
-    Checks, EXPECT_TIMEOUT, IdleVm, Kind, Node, NodeArgs, POLL_INTERVAL, Pair, PairOpts, Path,
-    Plan, SETTLE_WINDOW, Vm, World, disk_file, disk_file_len,
+    Checks, DIRECT_RETURN, EXPECT_TIMEOUT, IdleVm, Kind, Node, NodeArgs, POLL_INTERVAL, Pair,
+    PairOpts, Path, Plan, SETTLE_WINDOW, Vm, World, disk_file, disk_file_len,
 };
 use ncmesh::PublicKey;
 use patchbay::Device;
@@ -24,6 +24,7 @@ const STALE_FRAMES: Duration = Duration::from_secs(1);
 const SHORT_SUSPEND_HOLD: Duration = Duration::from_secs(5);
 const SHORT_SUSPEND: Duration = Duration::from_secs(5);
 const LONG_SUSPEND: Duration = Duration::from_secs(30);
+const REPLUG_DURING_SUSPEND: Duration = Duration::from_secs(2);
 const EXPIRING_SUSPEND: Duration = Duration::from_secs(200);
 const WAKE_RESUME: Duration = Duration::from_secs(2);
 const DAY: Duration = Duration::from_secs(86_400);
@@ -377,8 +378,8 @@ async fn boot_on_keygen_state(
     Ok(())
 }
 
-async fn relayed_guest_pair(label: &str) -> Result<Pair> {
-    let pair = guest_pair(label, Role::Starts, || PairOpts {
+async fn relayed_guest_pair(label: &str, role: Role) -> Result<Pair> {
+    let pair = guest_pair(label, role, || PairOpts {
         vm_a: true,
         relay_only: true,
         ..Default::default()
@@ -391,13 +392,26 @@ async fn relayed_guest_pair(label: &str) -> Result<Pair> {
     Ok(pair)
 }
 
+async fn direct_guest_pair(label: &str, role: Role) -> Result<Pair> {
+    let pair = guest_pair(label, role, || PairOpts {
+        vm_a: true,
+        ..Default::default()
+    })
+    .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
+    checks.finish()?;
+    Ok(pair)
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn suspend_shorter_than_peer_timeout_keeps_session() -> Result<()> {
     if !mesh_netlab::vm_enabled() {
         return Ok(());
     }
     let label = "short_suspend";
-    let pair = relayed_guest_pair(label).await?;
+    let pair = relayed_guest_pair(label, Role::Starts).await?;
     let mut checks = Checks::new();
     let since = Instant::now();
     guest(&pair.a)?.suspend_for(SHORT_SUSPEND).await?;
@@ -436,8 +450,58 @@ async fn suspend_shorter_than_peer_timeout_keeps_session() -> Result<()> {
     finish(checks, &pair.a, &pair.b)
 }
 
-async fn suspend_then_reconnect(label: &str, suspend: Duration) -> Result<()> {
-    let pair = relayed_guest_pair(label).await?;
+#[tokio::test(flavor = "current_thread")]
+async fn short_suspend_on_a_direct_path_keeps_the_session() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    let label = "short_suspend_direct";
+    let pair = direct_guest_pair(label, Role::Starts).await?;
+    let mut checks = Checks::new();
+    let since = Instant::now();
+    guest(&pair.a)?.suspend_for(SHORT_SUSPEND).await?;
+    let woke = Instant::now();
+    checks.check(
+        label,
+        wait_heard(&pair.b, &pair.msg_a, woke, WAKE_RESUME).await,
+    );
+    checks.check(
+        label,
+        wait_heard(
+            &pair.a,
+            &pair.msg_b,
+            woke + STALE_FRAMES,
+            WAKE_RESUME + STALE_FRAMES,
+        )
+        .await,
+    );
+    tokio::time::sleep(SHORT_SUSPEND_HOLD).await;
+    for node in [&pair.a, &pair.b] {
+        let connects = node.connects_since(since);
+        checks.require(connects == 0, || {
+            format!(
+                "{label}: {} set up {connects} new session(s) over a {SHORT_SUSPEND:?} suspend",
+                node.dev.name()
+            )
+        });
+        let closed = node.closed_since(since);
+        checks.require(closed.is_empty(), || {
+            format!(
+                "{label}: {} closed its session over a {SHORT_SUSPEND:?} suspend: {closed:?}",
+                node.dev.name()
+            )
+        });
+    }
+    pair.check_paths(&mut checks, label, Path::Direct, Path::Direct);
+    finish(checks, &pair.a, &pair.b)
+}
+
+async fn suspend_then_reconnect_pair(
+    label: &str,
+    pair: &Pair,
+    suspend: Duration,
+    expect_direct: bool,
+) -> Result<()> {
     let mut checks = Checks::new();
     let since = Instant::now();
     guest(&pair.a)?.suspend_for(suspend).await?;
@@ -457,7 +521,18 @@ async fn suspend_then_reconnect(label: &str, suspend: Duration) -> Result<()> {
         label,
         wait_heard(&pair.a, &pair.msg_b, live, EXPECT_TIMEOUT).await,
     );
+    if expect_direct {
+        checks.check(
+            "both sides return to direct after wake",
+            pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+        );
+    }
     finish(checks, &pair.a, &pair.b)
+}
+
+async fn suspend_then_reconnect(label: &str, suspend: Duration) -> Result<()> {
+    let pair = relayed_guest_pair(label, Role::Starts).await?;
+    suspend_then_reconnect_pair(label, &pair, suspend, false).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -466,6 +541,86 @@ async fn suspend_longer_than_peer_timeout_reconnects() -> Result<()> {
         return Ok(());
     }
     suspend_then_reconnect("long_suspend", LONG_SUSPEND).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn long_suspend_on_a_direct_path_reconnects() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    let label = "long_suspend_direct";
+    let pair = direct_guest_pair(label, Role::Starts).await?;
+    suspend_then_reconnect_pair(label, &pair, LONG_SUSPEND, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn long_suspend_of_the_accepting_node_reconnects() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    let relayed = relayed_guest_pair("long_suspend_accepting_relay", Role::Accepts).await?;
+    suspend_then_reconnect_pair(
+        "long_suspend_accepting_relay",
+        &relayed,
+        LONG_SUSPEND,
+        false,
+    )
+    .await?;
+    drop(relayed);
+    let direct = direct_guest_pair("long_suspend_accepting_direct", Role::Accepts).await?;
+    suspend_then_reconnect_pair("long_suspend_accepting_direct", &direct, LONG_SUSPEND, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn suspend_then_wake_on_another_network() -> Result<()> {
+    if !mesh_netlab::vm_enabled() {
+        return Ok(());
+    }
+    let label = "suspend_new_network";
+    let pair = direct_guest_pair(label, Role::Starts).await?;
+    let site_z = pair.world.add_site("site-z", Kind::Easy).await?;
+    let iface_a = pair
+        .a
+        .dev
+        .default_iface()
+        .ok_or_else(|| anyhow!("peer-a has no default iface"))?;
+    let vm_a = guest(&pair.a)?;
+    let (suspend_res, replug_res) = tokio::join!(vm_a.suspend_for(LONG_SUSPEND), async {
+        tokio::time::sleep(REPLUG_DURING_SUSPEND).await;
+        iface_a.replug(site_z.router.id()).await
+    });
+    suspend_res?;
+    replug_res?;
+    let woke = Instant::now();
+    vm_a.renew_address(&pair.a.dev).await?;
+    let mut checks = Checks::new();
+    checks.check(
+        label,
+        wait_heard(&pair.b, &pair.msg_a, woke, EXPECT_TIMEOUT).await,
+    );
+    checks.require(pair.b.connects_since(woke) > 0, || {
+        format!("{label}: peer-b heard peer-a after the wake without a new session")
+    });
+    let live = Instant::now();
+    checks.check(
+        label,
+        wait_heard(&pair.a, &pair.msg_b, live, EXPECT_TIMEOUT).await,
+    );
+    checks.check(
+        "both sides are direct on the new network",
+        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+    );
+    let new_wan = site_z
+        .router
+        .uplink_ip()
+        .ok_or_else(|| anyhow!("site-z has no uplink ip"))?;
+    pair.check_peer_address(
+        &mut checks,
+        "after wake on the new network",
+        &pair.b,
+        new_wan,
+    );
+    finish(checks, &pair.a, &pair.b)
 }
 
 #[tokio::test(flavor = "current_thread")]

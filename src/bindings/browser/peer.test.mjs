@@ -233,9 +233,9 @@ test('a lost relay connection is replaced under an open stream', options, async 
 });
 
 /** Run `step` on a clock that jumps to the next timer once all is quiet. */
-async function withVirtualTime(t, step) {
+async function withVirtualTime(t, step, { manual = false } = {}) {
   const { setTimeout, clearTimeout } = globalThis;
-  let now = performance.now();
+  let now = manual ? Math.ceil(performance.now()) : performance.now();
   let date = Date.now();
   const monoMock = t.mock.method(performance, 'now', () => now);
   const wallMock = t.mock.method(Date, 'now', () => date);
@@ -247,20 +247,82 @@ async function withVirtualTime(t, step) {
   t.after(restore);
   const timers = new Map();
   let last = 0;
-  globalThis.setTimeout = (callback, ms) => {
-    timers.set(++last, { at: now + ms, callback });
+  globalThis.setTimeout = (callback, ms = 0) => {
+    timers.set(++last, { at: now + Math.max(0, ms), callback });
     return last;
   };
   globalThis.clearTimeout = (id) => timers.delete(id);
+  const nextTimer = () => [...timers].sort(([a, x], [b, y]) => x.at - y.at || a - b)[0];
+  const flush = async (rounds = 16) => {
+    for (let i = 0; i < rounds; i++) await new Promise(setImmediate);
+  };
   const clock = {
     now: () => now,
     shiftWall: (deltaMs) => { date += deltaMs; },
+    flush,
+    /** Jump forward by `deltaMs`, firing only timers already due at arrival. */
+    async jump(deltaMs) {
+      now += deltaMs;
+      date += deltaMs;
+      const due = [...timers]
+        .filter(([, entry]) => entry.at <= now)
+        .sort(([a, x], [b, y]) => x.at - y.at || a - b);
+      for (const [id, entry] of due) {
+        if (!timers.delete(id)) continue;
+        entry.callback();
+      }
+      await flush();
+    },
+    /** Step forward through `durationMs` firing each timer at its own millisecond. */
+    async run(durationMs) {
+      const end = now + durationMs;
+      for (;;) {
+        await flush(4);
+        const next = nextTimer();
+        if (!next || next[1].at > end) break;
+        const delta = Math.max(0, next[1].at - now);
+        now += delta;
+        date += delta;
+        timers.delete(next[0]);
+        next[1].callback();
+      }
+      const rest = end - now;
+      if (rest > 0) {
+        now = end;
+        date += rest;
+      }
+      await flush();
+    },
+    /** Advance timers until `promise` settles (for teardown such as `peer.close()`). */
+    async until(promise) {
+      let done = false;
+      const wrapped = promise.finally(() => { done = true; });
+      while (!done) {
+        await new Promise(setImmediate);
+        if (done) break;
+        const next = nextTimer();
+        if (!next) continue;
+        const delta = Math.max(0, next[1].at - now);
+        now += delta;
+        date += delta;
+        timers.delete(next[0]);
+        next[1].callback();
+      }
+      return wrapped;
+    },
   };
+  if (manual) {
+    try {
+      return await step(() => now, clock);
+    } finally {
+      restore();
+    }
+  }
   let running = true;
   const result = step(() => now, clock).finally(() => { running = false; });
   while (running) {
     await new Promise(setImmediate);
-    const [next] = [...timers].sort(([a, x], [b, y]) => x.at - y.at || a - b);
+    const next = nextTimer();
     if (!running || !next) continue;
     timers.delete(next[0]);
     now = Math.max(now, next[1].at);
@@ -850,6 +912,234 @@ test('browser clock stays monotonic on backward wall-clock jumps and advances ac
   assert.ok(
     sleepResult.closedAfterMono <= 850,
     `expected wall-clock sleep jump to close on first 750 ms tick, took ${sleepResult.closedAfterMono} ms mono`,
+  );
+});
+
+/** Build a valid relay reply for Hello (Challenge) or Bind (Peers). */
+function fakeRelayReply(frame) {
+  const bytes = Uint8Array.from(frame);
+  if (bytes[0] === 0x5a && bytes.length === 131) {
+    // Hello -> Challenge: echo node (3..53) and nonce (53..71).
+    const reply = new Uint8Array(131);
+    reply.set([0x62, 0x80, 0x01], 0);
+    reply.set(bytes.subarray(3, 71), 3);
+    // Advertise path reports (bit 63) and handover (bit 62).
+    reply.set([0x1a, 0x08, 0xc0, 0, 0, 0, 0, 0, 0, 1], 71);
+    reply.set([0x22, 0x30], 81);
+    reply.fill(0x42, 83, 131);
+    return reply;
+  }
+  if (bytes[0] === 0x6a) {
+    const readVarint = (pos) => {
+      let val = 0;
+      let shift = 0;
+      for (;;) {
+        const b = bytes[pos++];
+        val |= (b & 0x7f) << shift;
+        if ((b & 0x80) === 0) return [val, pos];
+        shift += 7;
+      }
+    };
+    const [len, start] = readVarint(1);
+    let pos = start;
+    let nonce;
+    let peer;
+    while (pos < start + len && pos < bytes.length) {
+      const [tag, afterTag] = readVarint(pos);
+      pos = afterTag;
+      const wire = tag & 7;
+      const field = tag >> 3;
+      if (wire === 2) {
+        const [flen, fstart] = readVarint(pos);
+        const val = bytes.subarray(fstart, fstart + flen);
+        if (field === 2) nonce = val;
+        if (field === 5) peer = val;
+        pos = fstart + flen;
+      } else if (wire === 0) {
+        [, pos] = readVarint(pos);
+      } else {
+        break;
+      }
+    }
+    if (nonce?.length !== 16 || peer?.length !== 48) return null;
+    const circuit = new Uint8Array(16).fill(0x11);
+    const token = new Uint8Array(16).fill(0x22);
+    const body = Buffer.concat([
+      Buffer.from([0x0a, 16]), nonce,
+      Buffer.from([0x12, 16]), circuit,
+      Buffer.from([0x1a, 4, 192, 0, 2, 10]),
+      Buffer.from([0x20, 40]),
+      Buffer.from([0x2a, 48]), peer,
+      Buffer.from([0x3a, 16]), token,
+    ]);
+    return new Uint8Array(Buffer.concat([Buffer.from([0x72, body.length]), body]));
+  }
+  return null;
+}
+
+test('timers that fire a minute late do not cause a burst of dials', options, async (t) => {
+  const result = await withVirtualTime(t, async (now, clock) => {
+    const start = now();
+    const dials = [];
+    const framesPerJump = [];
+    let totalSent = 0;
+    let answeredHello = false;
+    let answeredBind = false;
+    const connect = async () => {
+      const channel = {
+        ondatagram: null,
+        onclose: null,
+        closed: false,
+        send(frame) {
+          if (this.closed) return false;
+          totalSent++;
+          const reply = fakeRelayReply(frame);
+          if (reply) {
+            if (frame[0] === 0x5a) answeredHello = true;
+            if (frame[0] === 0x6a) answeredBind = true;
+            setImmediate(() => {
+              if (!this.closed) channel.ondatagram?.(reply);
+            });
+          }
+          return true;
+        },
+        close() {
+          if (this.closed) return;
+          this.closed = true;
+        },
+      };
+      dials.push({ at: now() - start, channel });
+      return channel;
+    };
+    const host = new Host(new MemoryStorage(), { connect });
+    const peer = new MeshPeer(await Peer.open(host, ['192.0.2.1:1'], undefined), host);
+    try {
+      await clock.flush();
+      assert.equal(dials.length, 1, 'expected initial relay dial');
+      assert.equal(answeredHello, true, 'expected initial Hello');
+      assert.equal(answeredBind, true, 'expected initial Bind');
+
+      for (let i = 0; i < 10; i++) {
+        const before = totalSent;
+        await clock.jump(60_000);
+        framesPerJump.push(totalSent - before);
+      }
+      const dialsAfterJumps = dials.map((d) => d.at);
+      const firstClosedAfterJumps = dials[0].channel.closed;
+
+      await clock.run(30_000);
+      const dialsAfterRun = dials.map((d) => d.at);
+      const firstClosedAfterRun = dials[0].channel.closed;
+      return {
+        dialsAfterJumps,
+        firstClosedAfterJumps,
+        framesPerJump,
+        dialsAfterRun,
+        firstClosedAfterRun,
+      };
+    } finally {
+      await clock.until(peer.close());
+    }
+  }, { manual: true });
+
+  assert.equal(
+    result.dialsAfterJumps.length,
+    1,
+    `expected no redial during 10 x 60 s jumps, saw dials at ${result.dialsAfterJumps.join(', ')} ms`,
+  );
+  for (const [i, sent] of result.framesPerJump.entries()) {
+    assert.ok(sent <= 4, `jump ${i + 1} sent ${sent} frames (expected <= 4)`);
+  }
+  assert.equal(result.firstClosedAfterJumps, false, 'initial relay channel was closed during jumps');
+  assert.equal(
+    result.dialsAfterRun.length,
+    1,
+    `expected same relay connection after 30 s unthrottled run, saw dials at ${result.dialsAfterRun.join(', ')} ms`,
+  );
+  assert.equal(result.firstClosedAfterRun, false, 'initial relay channel closed after returning to 1 ms steps');
+});
+
+test('a relay lost while the tab is throttled is redialled once per wake', options, async (t) => {
+  const result = await withVirtualTime(t, async (now, clock) => {
+    const start = now();
+    const dials = [];
+    const channels = [];
+    let answeredHello = false;
+    let answeredBind = false;
+    const connect = async () => {
+      const idx = dials.length;
+      const channel = {
+        ondatagram: null,
+        onclose: null,
+        closed: false,
+        send(frame) {
+          if (this.closed) return false;
+          if (idx === 0) {
+            const reply = fakeRelayReply(frame);
+            if (reply) {
+              if (frame[0] === 0x5a) answeredHello = true;
+              if (frame[0] === 0x6a) answeredBind = true;
+              setImmediate(() => {
+                if (!this.closed) channel.ondatagram?.(reply);
+              });
+            }
+          }
+          return true;
+        },
+        close() {
+          if (this.closed) return;
+          this.closed = true;
+          this.onclose?.();
+        },
+      };
+      dials.push(now() - start);
+      channels.push(channel);
+      if (idx > 0) {
+        setImmediate(() => channel.close());
+      }
+      return channel;
+    };
+    const host = new Host(new MemoryStorage(), { connect });
+    const peer = new MeshPeer(await Peer.open(host, ['192.0.2.1:1'], undefined), host);
+    try {
+      await clock.flush();
+      assert.equal(dials.length, 1, 'expected initial relay dial');
+      assert.equal(answeredHello, true, 'expected initial Hello');
+      assert.equal(answeredBind, true, 'expected initial Bind');
+
+      // Close the transport during the first throttled jump, while the relay stays down.
+      setTimeout(() => channels[0].close(), 1000);
+      const dialsPerJump = [];
+      for (let i = 0; i < 10; i++) {
+        const before = dials.length;
+        await clock.jump(60_000);
+        dialsPerJump.push(dials.length - before);
+      }
+
+      const dialsDuringJumps = dials.slice();
+      const returnedAt = now() - start;
+      const countBeforeRun = dials.length;
+      await clock.run(15_000);
+      const firstDialAfterReturn = dials.length > countBeforeRun
+        ? dials[countBeforeRun] - returnedAt
+        : null;
+
+      return { dialsDuringJumps, dialsPerJump, firstDialAfterReturn };
+    } finally {
+      await clock.until(peer.close());
+    }
+  }, { manual: true });
+
+  for (const [i, count] of result.dialsPerJump.slice(1).entries()) {
+    assert.ok(count <= 1, `jump ${i + 2} made ${count} dials (expected <= 1)`);
+  }
+  const gaps = result.dialsDuringJumps.slice(1).map((at, i) => at - result.dialsDuringJumps[i]);
+  for (const [i, gap] of gaps.entries()) {
+    assert.ok(gap >= 60_000, `gap ${i} between dials was ${gap} ms (expected >= 60000 ms)`);
+  }
+  assert.ok(
+    result.firstDialAfterReturn !== null && result.firstDialAfterReturn <= 10_000,
+    `expected first dial after unthrottling within 10000 ms, got ${result.firstDialAfterReturn} ms`,
   );
 });
 

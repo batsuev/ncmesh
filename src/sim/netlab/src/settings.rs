@@ -91,10 +91,65 @@ pub const MAX_STORED_LINES: usize = 512;
 
 /// MTU of every lab link that no site option narrows.
 pub const LAB_LINK_MTU: u32 = 1500;
+/// Mobile uplink profile: (latency ms, jitter ms, rate kbit/s), matching
+/// `SIM_MOBILE_PROFILE=mobile` in `src/sim/README.md`.
+pub const MOBILE_LINK: (u32, u32, u32) = (90, 20, 512);
 pub const RELAY_DELAY_MS: u32 = 20;
 pub const REGION_DELAY_MS: [u32; 3] = [8, 32, 88];
 pub const PUBLIC_BLOCKS: u8 = 8;
 pub const STATE_FS_KIB: u32 = 256;
+
+/// Short app freeze (`SIGSTOP`): under `Liveness::peer_timeout()` (10 s) so
+/// the session must survive, though over the 3 s direct-dead timer (2 s
+/// keepalive + 1 s dead) so a direct pair may briefly fall back to the relay.
+pub const FREEZE_SHORT: Duration = Duration::from_secs(5);
+/// Long app freeze (`SIGSTOP`): over `Liveness::peer_timeout()` (10 s) and over
+/// a 30 s NAT UDP timeout (`SiteOpts::udp_timeouts: Some((20, 30))`).
+pub const FREEZE_LONG: Duration = Duration::from_secs(40);
+/// Awake window between doze freezes (20 test messages at 250 ms).
+pub const DOZE_AWAKE: Duration = Duration::from_secs(5);
+/// Asleep (frozen) duration per doze cycle, over `Liveness::peer_timeout()` (10 s).
+pub const DOZE_ASLEEP: Duration = Duration::from_secs(25);
+/// Number of freeze/thaw cycles in the doze test.
+pub const DOZE_CYCLES: usize = 4;
+
+/// Short offline gap (all interfaces down): under `Liveness::peer_timeout()`
+/// (10 s) so the session must survive across the gap and network change.
+pub const OFFLINE_SHORT: Duration = Duration::from_secs(6);
+/// Long offline gap (all interfaces down): over `Liveness::peer_timeout()`
+/// (10 s) so both peers must close the session before coming back online.
+pub const OFFLINE_LONG: Duration = Duration::from_secs(60);
+
+/// Cellular radio delay spike latency (one-way ms).
+pub const RADIO_SPIKE_MS: u32 = 2500;
+/// Duration of the radio delay spike: longer than keepalive (2 s) plus dead
+/// (1 s), shorter than `Liveness::peer_timeout()` (10 s).
+pub const RADIO_SPIKE: Duration = Duration::from_secs(4);
+/// Cellular handover UDP blackout duration: matches the 3 s direct-dead timer
+/// (2 s keepalive + 1 s dead), shorter than `Liveness::peer_timeout()` (10 s).
+pub const HANDOVER_BLACKOUT: Duration = Duration::from_secs(3);
+/// Measurement window for idle keepalive packet budgets.
+pub const IDLE_WINDOW: Duration = Duration::from_secs(60);
+/// Idle egress packet budget over `IDLE_WINDOW` for a direct pair:
+/// `measure_paths` probes the active and one alternate path every
+/// `PATH_SAMPLE_INTERVAL_MS` (3 s = 20 rounds/min, 2 probes + 2 replies =
+/// ~80 packets/min), plus relay presence (`discovery_keepalive_interval` 10 s
+/// = ~12/min for `HELLO` + `REGISTER`/`BIND`), plus `Liveness::keepalive()`
+/// (2 s) ping/pong when idle; observed 123-126 packets (23,294-23,660 B) per
+/// peer. 150 leaves margin while catching a doubling.
+pub const IDLE_DIRECT_MAX_PACKETS: u64 = 150;
+/// Idle egress packet budget over `IDLE_WINDOW` for a relay-only pair:
+/// `service.rs` runs `Liveness::keepalive()` (2 s) ping/pong on active relayed
+/// paths too (~30/min staggered up to ~60/min when both peers ping in phase),
+/// plus `seal_route_check` every 10 s (side A) / 15 s (side B) and its echo
+/// (~10/min), plus relay presence (`discovery_keepalive_interval` 10 s =
+/// ~12/min); observed 62-94 packets (10,606-16,010 B) per peer across two runs
+/// (a 30-packet diff matches one extra 2 s ping/pong per tick when in phase).
+/// 120 gives headroom above the in-phase ceiling while catching a doubling even
+/// from the lower 62-packet baseline (supersedes the plan's initial estimate of
+/// 40, which missed the 2 s active-relay liveness pings and 10 s / 15 s
+/// route-trace checks).
+pub const IDLE_RELAY_MAX_PACKETS: u64 = 120;
 
 pub const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const VM_GUEST_TIMEOUT: Duration = Duration::from_secs(10);

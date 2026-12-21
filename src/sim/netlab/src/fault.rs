@@ -3,7 +3,7 @@
 use std::net::Ipv4Addr;
 use std::process::Stdio;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use patchbay::{Device, Router};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
@@ -155,4 +155,59 @@ pub async fn remove_udp_block(router: &Router) -> Result<()> {
         .stderr(Stdio::piped());
     let child = router.as_root().spawn_command(cmd)?;
     feed(child, None, router.name()).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketCount {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+pub async fn set_offline(dev: &Device) -> Result<()> {
+    for iface in dev.interfaces() {
+        iface.link_down().await?;
+    }
+    Ok(())
+}
+
+pub async fn set_online(dev: &Device) -> Result<()> {
+    for iface in dev.interfaces() {
+        iface.link_up().await?;
+    }
+    Ok(())
+}
+
+fn parse_proc_net_dev_tx(text: &str, ifname: &str) -> Result<PacketCount> {
+    for line in text.lines().skip(2) {
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim() != ifname {
+            continue;
+        }
+        let mut fields = rest.split_whitespace();
+        let bytes = fields
+            .nth(8)
+            .ok_or_else(|| anyhow!("missing tx bytes for {ifname} in /proc/net/dev: {line}"))?
+            .parse::<u64>()?;
+        let packets = fields
+            .next()
+            .ok_or_else(|| anyhow!("missing tx packets for {ifname} in /proc/net/dev: {line}"))?
+            .parse::<u64>()?;
+        return Ok(PacketCount { packets, bytes });
+    }
+    bail!("interface {ifname} not found in /proc/net/dev")
+}
+
+/// Reads transmitted packet and byte counts for `dev`'s default interface from
+/// `/proc/net/dev` inside the device's network namespace.
+pub fn egress_count(dev: &Device) -> Result<PacketCount> {
+    let iface = dev
+        .default_iface()
+        .ok_or_else(|| anyhow!("device {} has no default interface", dev.name()))?;
+    let ifname = iface.name().to_string();
+    dev.run_sync(move || {
+        let text = std::fs::read_to_string("/proc/net/dev")?;
+        parse_proc_net_dev_tx(&text, &ifname)
+    })
 }

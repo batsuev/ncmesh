@@ -8,11 +8,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use mesh_netlab::fault::{
-    install_host_firewall, install_udp_block, install_udp_cut, install_udp_drop_from,
-    install_udp_loss, remove_udp_block, remove_udp_cut, remove_udp_loss,
+    egress_count, install_host_firewall, install_udp_block, install_udp_cut, install_udp_drop_from,
+    install_udp_loss, remove_udp_block, remove_udp_cut, remove_udp_loss, set_offline, set_online,
 };
-use mesh_netlab::{Kind, REGION_DELAY_MS, RELAY_DELAY_MS, RELAY_UDP, SiteOpts, World};
-use patchbay::{Device, LinkCondition, LinkDirection, Router, RouterPreset};
+use mesh_netlab::{
+    Kind, POLL_INTERVAL, PairOpts, Plan, RECOVERY_FAST, REGION_DELAY_MS, RELAY_DELAY_MS, RELAY_UDP,
+    SiteOpts, World, nat64,
+};
+use patchbay::{Device, IpSupport, LinkCondition, LinkDirection, Router, RouterPreset};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 
@@ -2314,6 +2317,302 @@ async fn udp_block_blocks_all_udp_and_restores_on_remove() -> Result<()> {
             .map_err(|err| {
                 anyhow!("UDP to {what} did not recover after remove_udp_block: {err}")
             })?;
+    }
+    Ok(())
+}
+
+fn snmp_counter(text: &str, section: &str, field: &str) -> Result<u64> {
+    let mut lines = text.lines();
+    while let Some(header) = lines.next() {
+        let Some(rest) = header.strip_prefix(section) else {
+            continue;
+        };
+        let Some(values) = lines.next().and_then(|l| l.strip_prefix(section)) else {
+            continue;
+        };
+        let idx = rest
+            .split_whitespace()
+            .position(|name| name == field)
+            .ok_or_else(|| anyhow!("missing field {field} in /proc/net/snmp {section}"))?;
+        let raw = values
+            .split_whitespace()
+            .nth(idx)
+            .ok_or_else(|| anyhow!("missing value for {field} in /proc/net/snmp {section}"))?;
+        return Ok(raw.parse()?);
+    }
+    bail!("missing section {section} in /proc/net/snmp")
+}
+
+fn snmp6_counter(text: &str, name: &str) -> Result<u64> {
+    let line = text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(name))
+        .ok_or_else(|| anyhow!("missing counter {name} in /proc/net/snmp6"))?;
+    let raw = line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| anyhow!("missing value for {name} in /proc/net/snmp6"))?;
+    Ok(raw.parse()?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProtoTx {
+    ip4_out: u64,
+    udp4_out: u64,
+    tcp4_out: u64,
+    ip6_out: u64,
+    udp6_out: u64,
+    ip6_mcast_octets: u64,
+    icmp6_mldv2: u64,
+    icmp6_rs: u64,
+}
+
+fn read_proto_tx(dev: &Device) -> Result<ProtoTx> {
+    dev.run_sync(|| {
+        let s4 = std::fs::read_to_string("/proc/net/snmp")?;
+        let s6 = std::fs::read_to_string("/proc/net/snmp6")?;
+        Ok(ProtoTx {
+            ip4_out: snmp_counter(&s4, "Ip:", "OutTransmits")?,
+            udp4_out: snmp_counter(&s4, "Udp:", "OutDatagrams")?,
+            tcp4_out: snmp_counter(&s4, "Tcp:", "OutSegs")?,
+            ip6_out: snmp6_counter(&s6, "Ip6OutTransmits")?,
+            udp6_out: snmp6_counter(&s6, "Udp6OutDatagrams")?,
+            ip6_mcast_octets: snmp6_counter(&s6, "Ip6OutMcastOctets")?,
+            icmp6_mldv2: snmp6_counter(&s6, "Icmp6OutMLDv2Reports")?,
+            icmp6_rs: snmp6_counter(&s6, "Icmp6OutRouterSolicits")?,
+        })
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn frozen_node_sends_nothing_and_resumes() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let pair = Plan::new("sim_frozen", Kind::Public, Kind::Public)
+        .await?
+        .connect(PairOpts::default())
+        .await?;
+    pair.a.wait_message(&pair.msg_b).await?;
+    pair.b.wait_message(&pair.msg_a).await?;
+
+    pair.b.freeze()?;
+    // Let any datagram queued in the kernel right before SIGSTOP arrive on peer-a.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before_tx = egress_count(&pair.b.dev)?;
+    let before_proto = read_proto_tx(&pair.b.dev)?;
+    let before_rx = pair.a.message_count(&pair.msg_b);
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let after_tx = egress_count(&pair.b.dev)?;
+    let after_proto = read_proto_tx(&pair.b.dev)?;
+    let after_rx = pair.a.message_count(&pair.msg_b);
+
+    // On a fresh veth, the kernel still emits unsolicited ICMPv6 MLDv2 reports
+    // and router solicitations independently of the frozen process (14 B Ethernet header).
+    let d_mldv2 = after_proto
+        .icmp6_mldv2
+        .saturating_sub(before_proto.icmp6_mldv2);
+    let d_rs = after_proto.icmp6_rs.saturating_sub(before_proto.icmp6_rs);
+    let kernel_v6_pkts = d_mldv2 + d_rs;
+    let kernel_v6_bytes = after_proto
+        .ip6_mcast_octets
+        .saturating_sub(before_proto.ip6_mcast_octets)
+        + 14 * kernel_v6_pkts;
+    let d_tx_pkts = after_tx.packets.saturating_sub(before_tx.packets);
+    let d_tx_bytes = after_tx.bytes.saturating_sub(before_tx.bytes);
+    let process_tx = after_proto.ip4_out != before_proto.ip4_out
+        || after_proto.udp4_out != before_proto.udp4_out
+        || after_proto.tcp4_out != before_proto.tcp4_out
+        || after_proto.udp6_out != before_proto.udp6_out
+        || after_proto.ip6_out.saturating_sub(before_proto.ip6_out) != kernel_v6_pkts;
+
+    if process_tx || d_tx_pkts != kernel_v6_pkts || d_tx_bytes != kernel_v6_bytes {
+        let _ = pair.b.thaw();
+        bail!(
+            "frozen peer-b sent traffic: tx before={before_tx:?} after={after_tx:?} \
+             proto before={before_proto:?} after={after_proto:?} \
+             (kernel_v6_pkts={kernel_v6_pkts} kernel_v6_bytes={kernel_v6_bytes})"
+        );
+    }
+    if after_rx != before_rx {
+        let _ = pair.b.thaw();
+        bail!(
+            "peer-a received {} msg_b message(s) while peer-b was frozen",
+            after_rx - before_rx
+        );
+    }
+
+    pair.b.thaw()?;
+    let deadline = Instant::now() + RECOVERY_FAST;
+    loop {
+        if pair.a.message_count(&pair.msg_b) > after_rx {
+            return Ok(());
+        }
+        pair.a.check_health().await?;
+        pair.b.check_health().await?;
+        if Instant::now() >= deadline {
+            bail!(
+                "peer-a did not receive a new msg_b within {RECOVERY_FAST:?} after thawing peer-b"
+            );
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn egress_count_follows_sent_packets() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("sim_egress_count").await?;
+    let site = world.add_site("site-a", Kind::Public).await?;
+    let dev = site.add_peer(&world, "peer-a").await?;
+    let host = world.add_dc_host("host-a").await?;
+    let payload_len = 200usize;
+    let count = 20usize;
+
+    let before = egress_count(&dev)?;
+    let _ = udp_send_sequence(&host, &dev, 41600, vec![vec![0x42u8; payload_len]; count])?;
+    let after = egress_count(&dev)?;
+
+    let sent_packets = after.packets.saturating_sub(before.packets);
+    let sent_bytes = after.bytes.saturating_sub(before.bytes);
+    let min_bytes = (count * payload_len) as u64;
+    if sent_packets < count as u64 || sent_bytes < min_bytes {
+        bail!(
+            "egress_count did not follow sent UDP datagrams: before={before:?} after={after:?} \
+             delta_packets={sent_packets} (want >= {count}) delta_bytes={sent_bytes} (want >= {min_bytes})"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn offline_device_passes_nothing_and_returns() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("sim_offline").await?;
+    let site = world.add_site("site-a", Kind::Easy).await?;
+    let dev = site.add_peer(&world, "peer-a").await?;
+    let _reflector = world.relay.dev.spawn_reflector(any(REFLECT)).await?;
+    let target = SocketAddr::new(world.relay.udp().ip(), REFLECT);
+
+    dev.probe_udp_mapping(target)
+        .map_err(|err| anyhow!("probe before set_offline failed: {err}"))?;
+
+    set_offline(&dev).await?;
+    let answered = dev.run_sync(move || -> Result<bool> {
+        let sock = UdpSocket::bind(any(0))?;
+        sock.set_read_timeout(Some(Duration::from_secs(1)))?;
+        if sock.send_to(b"PROBE", target).is_err() {
+            return Ok(false);
+        }
+        let mut buf = [0u8; 128];
+        Ok(sock.recv_from(&mut buf).is_ok())
+    })?;
+    if answered {
+        bail!("offline device got a UDP reply from {target}");
+    }
+
+    set_online(&dev).await?;
+    dev.probe_udp_mapping(target)
+        .map_err(|err| anyhow!("probe after set_online failed: {err}"))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nat64_site_reaches_an_ipv4_host() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::dual_stack("sim_nat64").await?;
+    let nat64_site = world.add_nat64_site("site-nat64").await?;
+    let dev = nat64_site.add_peer(&world, "peer-nat64").await?;
+    if dev.ip().is_some() {
+        bail!("NAT64 device must have no IPv4 address, got {:?}", dev.ip());
+    }
+    let site_wan = nat64_site
+        .router
+        .uplink_ip()
+        .ok_or_else(|| anyhow!("NAT64 site router has no IPv4 uplink address"))?;
+
+    let v4_dc = world
+        .lab
+        .add_router("v4-dc")
+        .preset(RouterPreset::PublicV4)
+        .ip_support(IpSupport::V4Only)
+        .build()
+        .await?;
+    let dc_host = world
+        .lab
+        .add_device("dc-host")
+        .iface("eth0", v4_dc.id())
+        .build()
+        .await?;
+    let dc_host_v4 = dc_host
+        .ip()
+        .ok_or_else(|| anyhow!("IPv4-only dc host has no IPv4 address"))?;
+    if dc_host.ip6().is_some() {
+        bail!(
+            "IPv4-only dc host must have no IPv6 address, got {:?}",
+            dc_host.ip6()
+        );
+    }
+
+    let port = 41700u16;
+    let plain_target = SocketAddr::new(IpAddr::V4(dc_host_v4), port);
+    let plain_send = dev.run_sync(move || -> Result<std::io::Result<usize>> {
+        let sock = UdpSocket::bind(any(0))?;
+        Ok(sock.send_to(b"PLAIN", plain_target))
+    })?;
+    if let Ok(sent) = plain_send {
+        bail!(
+            "sending to plain IPv4 {plain_target} from IPv6-only NAT64 device succeeded ({sent} bytes)"
+        );
+    }
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let host_clone = dc_host.clone();
+    let server = std::thread::spawn(move || -> Result<SocketAddr> {
+        host_clone.run_sync(move || {
+            let sock = UdpSocket::bind(any(port))?;
+            sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let _ = ready_tx.send(());
+            let mut buf = [0u8; 64];
+            let (n, peer) = sock.recv_from(&mut buf)?;
+            if &buf[..n] != b"PING64" {
+                bail!("unexpected payload {:?}", &buf[..n]);
+            }
+            sock.send_to(b"PONG64", peer)?;
+            Ok(peer)
+        })
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|err| anyhow!("dc host did not bind UDP port {port}: {err}"))?;
+
+    let nat64_target = SocketAddr::new(IpAddr::V6(nat64(dc_host_v4)), port);
+    let reply = dev.run_sync(move || -> Result<Vec<u8>> {
+        let sock = UdpSocket::bind(any6(0))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.send_to(b"PING64", nat64_target)?;
+        let mut buf = [0u8; 64];
+        let (n, _) = sock.recv_from(&mut buf)?;
+        Ok(buf[..n].to_vec())
+    });
+    let seen_src = server
+        .join()
+        .map_err(|_| anyhow!("dc host thread panicked"))??;
+    let reply = reply?;
+
+    if seen_src.ip() != IpAddr::V4(site_wan) {
+        bail!("dc host saw NAT64 packet from {seen_src}, expected site uplink {site_wan}");
+    }
+    if reply != b"PONG64" {
+        bail!("unexpected NAT64 reply {reply:?}");
     }
     Ok(())
 }

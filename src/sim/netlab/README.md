@@ -23,6 +23,7 @@ src/sim/netlab/run.sh --test access
 src/sim/netlab/run.sh --test topology
 src/sim/netlab/run.sh --test filtering
 src/sim/netlab/run.sh --test storage
+src/sim/netlab/run.sh --test mobile
 src/sim/netlab/run.sh --test webrtc
 
 # Record the 9x9 NAT pair grid (81 ordered pairs, about 20 minutes) without failing on mismatches
@@ -85,7 +86,7 @@ On macOS, `run.sh` builds `src/sim/netlab/Dockerfile` and runs the suite inside 
 - The data centre link adds `RELAY_DELAY_MS` (20 ms), so a relayed path is measurably slower than a direct one.
 - Every router has the address of its bridge set when it is made. A Linux bridge otherwise takes the lowest address among its ports, so it would change when a later site joins, and routers already there would send to the old one until their neighbour entry expires: nothing they send arrives for up to a minute.
 - `World::with_regions` adds three region routers with `REGION_DELAY_MS` (8, 32 and 88 ms) and puts the relay in the farthest one. `World::set_region_delay` changes a region's delay during a test.
-- `World::dual_stack` keeps the plain `patchbay` layout, because its IPv6 range is accepted. IPv4 direct paths cannot form in that world.
+- `World::dual_stack` keeps the plain `patchbay` layout, because its IPv6 range is accepted. IPv4 direct paths cannot form in that world. `World::add_nat64_site` wraps `RouterPreset::IspV6`, using `patchbay`'s built-in TUN-based RFC 6145/6146 SIIT translator for `64:ff9b::/96` with `nftables` masquerade on the router's IPv4 uplink (no external `tayga` binary needed).
 
 ## Path Vocabulary
 
@@ -255,6 +256,29 @@ IPv6 tests start nodes with `--listen [::]:0` and the relay on `[::]`.
 
 A restarted node must reach the expected path with no downgrade, no same-tier churn and no use of the TCP relay (unless its network blocks UDP). The node that kept running may fall back once while its peer is away; a second downgrade, churn or TCP relay use after the restart is a failure.
 
+### Mobile behaviour (`tests/mobile.rs`)
+
+| Test | Covers |
+|---|---|
+| `mobile_link_pair_goes_direct` | a `Cgnat` and `Easy` pair with `MOBILE_LINK` (90 ms latency, 20 ms jitter, 512 kbit/s) on one peer reaches and holds a direct path |
+| `short_freeze_keeps_the_session` | a `FREEZE_SHORT` (5 s) `SIGSTOP` on one peer keeps the session on both direct (returning to direct within `DIRECT_RETURN`) and relay-only pairs, with delivery resuming within `RECOVERY_FAST` |
+| `long_freeze_behind_a_short_nat_timeout_recovers` | the handshake-starting peer behind a 30 s NAT UDP timeout is frozen for `FREEZE_LONG` (40 s); the unfrozen peer closes the session, and after thaw both reconnect and return to direct |
+| `long_freeze_of_the_accepting_side_recovers` | the same `FREEZE_LONG` (40 s) freeze behind a 30 s NAT UDP timeout on the handshake-accepting peer |
+| `doze_cycles_keep_delivering_in_every_awake_window` | a relay-only pair undergoes `DOZE_CYCLES` (4) cycles of `DOZE_ASLEEP` (25 s) frozen and `DOZE_AWAKE` (5 s) thawed, delivering both ways in every awake window and holding relay afterward |
+| `offline_gap_then_another_network` | peer-b goes offline (`set_offline`) for `OFFLINE_SHORT` (6 s) or `OFFLINE_LONG` (60 s), moves to another `Easy` site, and comes back online; the short gap keeps the session and recovers within `RECOVERY_DEFAULT`, the long gap closes both sides before reconnecting, and both end direct to the new site's uplink |
+| `both_peers_roam_at_once` | both peers are replugged to fresh `Easy` sites at the same moment; delivery continues within `RECOVERY_DEFAULT`, the session survives, and both return to direct reporting each other's new uplink |
+| `roam_during_the_first_handshake` | peer-b starts behind a 100 ms link delay and is replugged to another `Easy` site (with no extra delay) after sending its first packet while neither side has connected; both reach `CONNECTED` with one session, direct to peer-b's new uplink |
+| `mobile_link_relayed_pair_roams` | a UDP-relayed `CgnatHard` and `Easy` pair with `MOBILE_LINK` on peer-a replugs peer-a to a second `CgnatHard` site with `MOBILE_LINK` re-applied; delivery resumes within `RECOVERY_DEFAULT`, the session survives, both stay on `Path::Relay` for `SETTLE_WINDOW`, and neither uses the TCP relay |
+| `delay_spike_does_not_drop_the_session` | a direct pair and a relay-only pair survive a `RADIO_SPIKE` (4 s) bidirectional `RADIO_SPIKE_MS` (2,500 ms) delay spike on peer-b without losing the session; delivery resumes within `RECOVERY_FAST` of restore, the direct pair returns to and holds `Path::Direct`, and the relay pair sees no same-tier churn |
+| `handover_blackout_does_not_drop_the_session` | a direct pair survives a `HANDOVER_BLACKOUT` (3 s) full UDP block on peer-b's site router; delivery resumes within `RECOVERY_FAST` of restore, the session survives, and both return to and hold `Path::Direct` |
+| `first_packet_after_idle_is_late` | a direct pair sending one message every 35 s sees 20 s of quiet, then 1,500 ms bidirectional latency on peer-b for 2 s, then 40 s more; asserts the pair stays undisturbed on `Path::Direct` (currently fails: both peers downgrade `Direct -> Relayed` and back) |
+| `deep_uplink_queue_keeps_the_session` | peer-b sends 1,024-byte messages every 20 ms through a 128 kbit/s egress cap with `netem limit 200` (patchbay's child `tbf` keeps `lat 400ms`) for 30 s; asserts no `CLOSED`, at least 100 messages delivered, and return to `Path::Direct` after clearing the cap |
+| `asymmetric_link_goes_direct` | peer-b with 128 kbit/s egress, 4,000 kbit/s ingress, and 60 ms latency each way reaches and holds `Path::Direct` |
+| `idle_session_stays_within_its_packet_budget` | silent (`send_interval_ms: 3_600_000`) direct and relay-only pairs settle, wait 15 s, then measure egress over `IDLE_WINDOW` (60 s); budgets are `IDLE_DIRECT_MAX_PACKETS` (150) and `IDLE_RELAY_MAX_PACKETS` (120). Observed: direct 123–126 packets (23,294–23,660 B) per peer; relay-only 62–94 packets (10,606–16,010 B) per peer |
+| `nat64_phone_reaches_an_ipv4_peer_through_the_relay` | peer-a on an IPv6-only NAT64 site using `nat64(relay_v4)` and peer-b on an IPv4-only `Home` site using `relay_v4` connect and hold `Path::Relay` for `SETTLE_WINDOW` with zero churn |
+| `nat64_phone_goes_direct_to_a_dual_stack_peer` | peer-a on an IPv6-only NAT64 site and peer-b on a dual-stack `Home` site reach and hold a direct IPv6 path on both sides within `DIRECT_RETURN` |
+| `roam_from_ipv4_wifi_to_nat64_cellular` | peer-a starts on an IPv4-only `Home` site with both `relay_v4` and `nat64(relay_v4)`, settles on `Path::Relay` with an IPv4-only peer-b, then replugs to a NAT64 site; delivery resumes within `RECOVERY_DEFAULT`, the session survives, and both hold `Path::Relay` |
+
 ### Storage (`tests/storage.rs`)
 
 A node's state directory is mounted as a 256 KiB `tmpfs` inside that node's own mount namespace (`PairOpts::state_fs_a` / `state_fs_b`, `StateFs`). The test fills it until writes fail with `ENOSPC`, frees it, or remounts it read-only. Other nodes and the host do not see the mount.
@@ -291,10 +315,14 @@ These tests run `mesh-node` as the only program in a QEMU/KVM guest with its own
 | `suspend_shorter_than_peer_timeout_keeps_session` | a 5 s suspend: messages resume within 2 s of wake, and 5 s later neither side has closed the session or set up a new one |
 | `suspend_longer_than_peer_timeout_reconnects` | a 30 s suspend: the peer closes the session, then accepts a new one after wake and messages flow both ways |
 | `suspend_past_session_limit_reconnects` | a 200 s suspend, past the 180 s session limit: the pair reconnects after wake |
+| `short_suspend_on_a_direct_path_keeps_the_session` | a 5 s suspend on a direct pair: messages resume within 2 s of wake, neither side closes the session or starts a new one over the next 5 s, and both remain on the direct path |
+| `long_suspend_on_a_direct_path_reconnects` | a 30 s suspend on a direct pair: the peer closes the session, reconnects after wake with messages both ways, and both reach the direct path within `DIRECT_RETURN` |
+| `long_suspend_of_the_accepting_node_reconnects` | a 30 s suspend of the handshake-accepting peer on a relay-only pair and on a direct pair: the peer closes the session and reconnects after wake, and the direct pair reaches the direct path within `DIRECT_RETURN` |
+| `suspend_then_wake_on_another_network` | a 30 s suspend during which the guest's interface is replugged to another `Easy` site; after wake the guest takes the new address and default route, the pair reconnects with messages both ways, peer-b reports the new site's uplink, and both reach the direct path within `DIRECT_RETURN` |
 | `wall_clock_step_does_not_disturb_session` | the clock moves a day forward, then two days back; the direct session holds for 20 s after each step with no `CLOSED` |
 | `nodes_with_skewed_clocks_connect` | one guest boots in 2001 and one in 2040; the pair goes direct |
 
-The suspend tests use a relay-only pair and give the suspended node the handshake-starting role, so the known direct-path and restart failures cannot affect them. Reconnect bounds in this tier are `EXPECT_TIMEOUT`: they measure whether state survives, not how fast a pair reconnects.
+The first three suspend tests use a relay-only pair and give the suspended node the handshake-starting role, so the known direct-path and restart failures cannot affect them; the remaining four suspend tests cover direct paths, the accepting role, and waking on another network. Reconnect bounds in this tier are `EXPECT_TIMEOUT`: they measure whether state survives, not how fast a pair reconnects.
 
 ### Simulator Sanity (`tests/simulator.rs`)
 
@@ -322,6 +350,10 @@ These run no mesh code. They prove the simulated network behaves as named, so a 
 | `dpi_non_tls_443_requires_real_tls_and_filters_sni` | border DPI enforces real TLS 1.2/1.3 ClientHello framing on TCP 443 (rejecting plaintext and fake TLS headers) and filters blocked SNI |
 | `dpi_quic_only_443_decrypts_initial_and_filters_sni` | border DPI cryptographically decrypts RFC 9001 QUIC v1 Initial packets (HKDF + header protection + AES-128-GCM) on UDP 443, rejects forged QUIC headers, and filters SNI |
 | `dpi_flow_budget_udp_penalty_and_ip_ban_self_test` | border DPI enforces per-flow reply-byte budgets, sliding per-IP UDP-to-TCP penalties, and directional IP bans on plain sockets |
+| `frozen_node_sends_nothing_and_resumes` | `Node::freeze` stops a peer's egress (aside from kernel ICMPv6 MLDv2/RS) and delivery for 3 s, and `Node::thaw` restores delivery within `RECOVERY_FAST` |
+| `egress_count_follows_sent_packets` | `fault::egress_count` reads `/proc/net/dev` inside the device namespace and tracks sent UDP packets and bytes |
+| `offline_device_passes_nothing_and_returns` | `fault::set_offline` stops UDP probes from receiving replies and `fault::set_online` restores reachability |
+| `nat64_site_reaches_an_ipv4_host` | a device on `World::add_nat64_site` has no IPv4 address, fails sending to plain IPv4, reaches an IPv4-only host via `nat64(ip)` from the site's IPv4 uplink, and receives the reply |
 
 ### Stateful & Cryptographic Border Filtering (`tests/filtering.rs`)
 
@@ -366,6 +398,7 @@ These drive `mesh-relay --webrtc-listen` from an in-namespace WebRTC data-channe
 | `webrtc_passes_plaintext_mesh_opener_dpi_filter` | Border opener DPI blocks plaintext UDP relay `HELLO` (positive control, `opener_blocked >= 1`) while DTLS-encapsulated WebRTC passes |
 | `webrtc_flow_budget_recovers_on_rebind_and_second_relay` | 24-packet per-flow UDP budget freezes a WebRTC flow (`budget_blocked >= 1`); rebinding a fresh source port recovers and failing over to a clean second relay sustains continuous traffic |
 | `webrtc_on_udp_443_blocked_by_quic_only_443_dpi_falls_back_to_alt_port` | Cryptographic QUIC-v1-only DPI on UDP 443 rejects WebRTC (`quic_rejected >= 1`) while WebRTC on alternate port 47621 passes |
+| `webrtc_roam_to_another_network_recovers_on_reconnect` | Replugging a WebRTC client behind `Easy` NAT to a second `Easy` site silences the old connection within `WEBRTC_BLOCKED_TIMEOUT`; a fresh WebRTC connection from the new site binds with the same node ID, reports the new site's uplink IP, resumes bidirectional forwarding (up to 1,200 B `UDP_CAP`), and the relay's logged `webrtc_conns` drops from 2 back to 1 within 20 s (`is` `RECENT_BINDING_REQUEST` 15 s + 3 s idle poll + 2 s margin; observed ~15.6 s) |
 
 ### Harness Self-Tests (`tests/harness.rs`, `tests/unrecognised.rs`, `tests/smoke.rs`)
 
@@ -398,7 +431,6 @@ Expected path for every pair (listener path / dialer path):
 - A handshake replayed against a sequence floor lost in a power cut: needs packet capture and injection.
 - Guest nodes with contact files or IPv6 listeners, and Windows or macOS guests.
 - Port mapping (NAT-PMP, PCP, UPnP): `mesh` has no implementation.
-- NAT64: an IPv6-only node reaching an IPv4-only relay or peer.
 - Direct paths through a hairpinning carrier NAT: `patchbay` 0.8.0 does not deliver a hole punch between two homes behind one carrier NAT even with `hairpin(true)`, checked with plain UDP sockets and no mesh code.
 - Stream traffic through `mesh-node proxy`: needs a station on the far side to accept streams, and no mesh binary provides one.
 - The single-use invite replay test of the earlier suite: private addresses are permanent, so there is nothing to replay.

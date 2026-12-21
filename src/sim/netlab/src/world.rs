@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::SystemTime;
 
@@ -16,6 +16,21 @@ use crate::settings::{
     STATE_FS_KIB,
 };
 use crate::statefs::StateFs;
+
+/// Embeds an IPv4 address in the well-known NAT64 prefix (`64:ff9b::/96`, RFC 6052).
+pub fn nat64(addr: Ipv4Addr) -> Ipv6Addr {
+    let o = addr.octets();
+    Ipv6Addr::new(
+        0x0064,
+        0xff9b,
+        0,
+        0,
+        0,
+        0,
+        u16::from_be_bytes([o[0], o[1]]),
+        u16::from_be_bytes([o[2], o[3]]),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -248,6 +263,16 @@ impl World {
             builder = builder.downlink_condition(delay(delay_ms));
         }
         builder.build().await
+    }
+
+    /// Creates an IPv6-only site with NAT64 (`64:ff9b::/96`) in a dual-stack world.
+    ///
+    /// Uses `patchbay` 0.8.0's `RouterPreset::IspV6`, which creates a `nat64` TUN
+    /// device inside the router namespace, routes `64:ff9b::/96` and its IPv4
+    /// pool address through it, masquerades translated IPv4 traffic to the
+    /// router's IPv4 uplink, and runs an RFC 6145/6146 SIIT translator loop.
+    pub async fn add_nat64_site(&self, name: &str) -> Result<Site> {
+        self.add_v6_site(name, RouterPreset::IspV6).await
     }
 
     pub async fn add_v6_site(&self, name: &str, preset: RouterPreset) -> Result<Site> {

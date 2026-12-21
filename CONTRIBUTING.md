@@ -79,6 +79,11 @@ and integration tests, and the pure Go peer tests over loopback sockets. The job
 the Go and Rust interoperability tests, the Python and Node bindings, the C proofs or the
 simulators.
 
+The `mobile-targets` job in [the workflow](.github/workflows/ci.yml) runs the `ncmesh`
+library tests as 32-bit Linux (`i686-unknown-linux-gnu`) and type-checks `ncmesh` for
+Android (`aarch64-linux-android` and `armv7-linux-androideabi` with the runner's NDK at
+API level 24) and iOS (`aarch64-apple-ios` on macOS).
+
 The dependency audit checks `Cargo.lock` on dependency changes, pushes to
 `main` and every Monday. Dependabot checks Go, Cargo, pinned GitHub Actions and
 the simulator base image weekly. Add an npm entry when the Node package

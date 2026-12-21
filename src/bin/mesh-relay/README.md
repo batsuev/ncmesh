@@ -29,7 +29,9 @@ equal share. Direct neighbors always come first.
 
 A relay verifies client return-routability with `HELLO` / `CHALLENGE` cookies,
 maintains 30-second circuit bindings capped per client IP (`--per-ip`, 64 by
-default), and returns peer circuits and observed UDP addresses in `PEERS`.
+default), and returns peer circuits in `PEERS` (never disclosing other clients'
+IP addresses; each requester only receives its own observed address in
+`self_addr` to share with paired peers inside encrypted `ENDPOINT_HINTS`).
 Federated relays use signed link-state advertisements and rendezvous lookups to
 route opaque datagrams across up to three inter-relay trunks within the
 1,200-byte cap.

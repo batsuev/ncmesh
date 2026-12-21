@@ -438,9 +438,9 @@ async fn data_channel_clients_reach_peers_on_a_federated_relay() {
             let near = browser.bind(&browser_id, &native_id).await;
             let far = udp_bind(&native, exit.udp, &native_id, &browser_id).await;
             if let (Some(near), Some(far)) = (near.candidates.first(), far.candidates.first()) {
-                // A data channel address cannot accept direct packets.
+                // Relays never disclose client IPs in PEERS (neither WebRTC nor UDP).
                 assert!(far.direct_addr.ip().is_unspecified());
-                assert!(!near.direct_addr.ip().is_unspecified());
+                assert!(near.direct_addr.ip().is_unspecified());
                 return (near.circuit_id, far.circuit_id);
             }
         }

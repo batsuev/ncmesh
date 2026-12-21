@@ -948,14 +948,9 @@ impl RelayServer {
     fn collect_live_local_clients(&self, now_ms: u64) -> Vec<(NodeId, u16, Option<SocketAddr>)> {
         let mut out = Vec::new();
         for snap in self.state.live_slots(now_ms) {
-            let is_udp = snap
-                .client_path
-                .decode()
-                .ok()
-                .and_then(|d| self.resolve_listener_by_id(&d.socket_id))
-                .is_some_and(|l| matches!(l, ListenerRef::Udp(_)));
-            let direct_opt = is_udp.then_some(snap.direct_addr);
-            out.push((snap.node_id, snap.slot_idx, direct_opt));
+            // Never publish client IP:port into federation presence; peers share
+            // reflexive addresses inside encrypted ENDPOINT_HINTS post-handshake.
+            out.push((snap.node_id, snap.slot_idx, None));
         }
         out
     }
@@ -1150,7 +1145,9 @@ impl RelayServer {
             {
                 out.push(RelayCandidate {
                     circuit_id: bridge.vcid,
-                    direct_addr: bridge.direct_addr,
+                    // Never disclose client observed IPs in PEERS candidates even
+                    // if an older peer relay published direct_addr in Presence.
+                    direct_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1),
                 });
             }
         }
@@ -1509,13 +1506,11 @@ impl RelayServer {
                 {
                     retire_tcp = Some((old_tcp_idx, canonicalize_socket_addr(prev_dec.remote)));
                 }
-                // Only a UDP client's observed address can accept direct packets.
-                let direct_opt =
-                    matches!(src_listener, ListenerRef::Udp(_)).then_some(slot_snap.direct_addr);
+                // Never publish client observed IPs in federation presence.
                 self.federation.publish_local_client_presence(
                     slot_snap.node_id,
                     slot_snap.slot_idx,
-                    direct_opt,
+                    None,
                     now,
                 );
             }

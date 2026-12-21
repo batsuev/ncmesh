@@ -947,9 +947,12 @@ static uint32_t mesh_relay_write_peers(uint8_t *out,
                 !mesh_is_zero(slots[j].circuit_id, MESH_RELAY_CIRCUIT_SIZE)) {
                 mesh_relay_candidate *c = &msg.candidates[count];
                 mesh_copy(c->circuit_id, slots[j].circuit_id, 16);
-                c->family = slots[j].family;
-                c->port = slots[j].port;
-                mesh_copy(c->ip, slots[j].ip, 16);
+                /* Never disclose another client's observed IP:port to unauthenticated
+                   BIND callers; peers exchange reflexive addresses inside encrypted
+                   ENDPOINT_HINTS after mutual authentication. Emit placeholder 0.0.0.0:1
+                   so wire decoding stays compatible with 0.2.x peers. */
+                c->family = 4;
+                c->port = 1;
                 count = (uint8_t)(count + 1u);
             }
         }

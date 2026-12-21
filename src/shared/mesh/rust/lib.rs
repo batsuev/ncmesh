@@ -2769,7 +2769,7 @@ mod tests {
             .unwrap();
         let peers_a = relay_peers_decode(&peers_pkt[..plen_a], &nonce_a).unwrap();
         assert_eq!(peers_a.candidates.len(), 1);
-        assert_eq!(peers_a.candidates[0].direct_addr, b_addr);
+        assert!(peers_a.candidates[0].direct_addr.ip().is_unspecified());
         assert_eq!(peers_a.candidates[0].circuit_id, peers_b.self_circuit);
         assert_eq!(relay.active_circuits(now), 2);
 

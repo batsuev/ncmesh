@@ -292,6 +292,32 @@ impl TcpRelay {
     }
 }
 
+/// Encrypted post-handshake `ENDPOINT_HINTS` limits and pacing.
+pub(crate) struct Hints;
+
+impl Hints {
+    /// Maximum endpoints carried in `Hints.direct` (wire cap).
+    pub(crate) const fn max_direct() -> usize {
+        8
+    }
+
+    /// Maximum distinct relay-observed reflexive WAN addresses prioritized in `Hints.direct`.
+    pub(crate) const fn max_wan_direct() -> usize {
+        4
+    }
+
+    /// Maximum distinct UDP relays tracked in `observed_udp_addrs`.
+    pub(crate) const fn max_observed_udp_relays() -> usize {
+        64
+    }
+
+    /// Minimum spacing between relay-hint updates and durable disk writes
+    /// triggered by inbound `ENDPOINT_HINTS`.
+    pub(crate) const fn min_inbound_save_ms() -> u64 {
+        5_000
+    }
+}
+
 /// Relay names that the app looks up for a page.
 #[cfg(target_family = "wasm")]
 pub(crate) struct Lookup;

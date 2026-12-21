@@ -363,14 +363,18 @@ func (e *Endpoint) hints(p *peer, request bool) {
 		v.Flags |= 1
 	}
 	if !e.relayOnly {
-		add := func(ap netip.AddrPort) {
-			if validEndpoint(ap) && len(v.Direct) < 8 {
-				ep := &w.Endpoint{Ip: ap.Addr().AsSlice(), Port: uint32(ap.Port())}
-				v.Direct = append(v.Direct, ep.Marshal())
+		var wan []netip.AddrPort
+		var seenDirect []netip.AddrPort
+		addUnique := func(dst *[]netip.AddrPort, ap netip.AddrPort, limit int) {
+			if !validEndpoint(ap) || len(*dst) >= limit {
+				return
 			}
-		}
-		for _, ap := range e.localHints() {
-			add(ap)
+			for _, existing := range *dst {
+				if existing == ap {
+					return
+				}
+			}
+			*dst = append(*dst, ap)
 		}
 		for _, r := range e.relays {
 			if !r.scope[ID{}] {
@@ -378,13 +382,24 @@ func (e *Endpoint) hints(p *peer, request bool) {
 			}
 			ep := (&w.Endpoint{Ip: r.addr.Addr().AsSlice(), Port: uint32(r.addr.Port())}).Marshal()
 			if !r.tcp {
-				add(r.observed)
+				addUnique(&wan, r.observed, 4)
 				if len(v.Udp) < 8 {
 					v.Udp = append(v.Udp, ep)
 				}
 			} else if len(v.Tcp) < 8 {
 				v.Tcp = append(v.Tcp, ep)
 			}
+		}
+		lanBudget := 8 - len(wan)
+		for _, ap := range e.localHints() {
+			addUnique(&seenDirect, ap, lanBudget)
+		}
+		for _, ap := range wan {
+			addUnique(&seenDirect, ap, 8)
+		}
+		for _, ap := range seenDirect {
+			ep := &w.Endpoint{Ip: ap.Addr().AsSlice(), Port: uint32(ap.Port())}
+			v.Direct = append(v.Direct, ep.Marshal())
 		}
 	}
 	p.lastHint = time.Now()
@@ -415,8 +430,7 @@ func (e *Endpoint) receiveData(p *peer, s *session, r route, n uint64, data []by
 			return
 		}
 		p.samples.enabled = v.Flags&2 != 0
-		if !e.relayOnly && time.Since(p.lastUpdate) > 5*time.Second {
-			p.lastUpdate = time.Now()
+		if !e.relayOnly {
 			for _, d := range v.Direct {
 				if ep, valid := decode(d, w.NewEndpointReader()); valid {
 					if addr := hostPort(ep.Ip, ep.Port); safeHint(addr, r.addr, false) {
@@ -424,6 +438,9 @@ func (e *Endpoint) receiveData(p *peer, s *session, r route, n uint64, data []by
 					}
 				}
 			}
+		}
+		if !e.relayOnly && time.Since(p.lastUpdate) > 5*time.Second {
+			p.lastUpdate = time.Now()
 			next := targets{}
 			for kind, list := range map[string][][]byte{"relay": v.Udp, "tcp": v.Tcp} {
 				for _, d := range list {

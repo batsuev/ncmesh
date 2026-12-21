@@ -101,10 +101,11 @@ async function openPeer(t, relay, { storage = new MemoryStorage(), channels = []
   return peer;
 }
 
-async function openNative(t, relay) {
+async function openNative(t, relay, tcpRelay = []) {
   const relays = (Array.isArray(relay) ? relay : [relay]).map((r) => r.udp);
+  const tcpRelays = (Array.isArray(tcpRelay) ? tcpRelay : [tcpRelay]).map((r) => r.tcp);
   const native = await MeshClient.start({
-    stateDir: tempDir(t), listen: '127.0.0.1:0', relays,
+    stateDir: tempDir(t), listen: '127.0.0.1:0', relays, tcpRelays,
   });
   t.after(() => native.close());
   await native.startEchoListener(ECHO);
@@ -504,8 +505,10 @@ test('killing the active relay fails over to a second relay mid-stream', options
 
 test('browser auto-chooses webrtc over wss and fails over to wss mid-stream', options, async (t) => {
   const relayWebRtc = await startRelay(t);
-  const relayWss = await startRelay(t);
-  const { address } = await openNative(t, [relayWebRtc, relayWss]);
+  const relayWss = await startRelay(t, ['--tcp-listen', '127.0.0.1:0']);
+  // Give the native peer relayWebRtc as Tier-2 UDP and relayWss as Tier-3 TCP so
+  // both sides agree on tier ranking regardless of which random NodeId initiates M1.
+  const { address } = await openNative(t, relayWebRtc, relayWss);
 
   const dialUdp = async (url, prefix, onMessage) => {
     const [addr, port] = url.slice(prefix.length).split(':');

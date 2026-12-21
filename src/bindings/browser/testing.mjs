@@ -50,14 +50,17 @@ export async function startRelay(t, extraArgs = []) {
   t.after(() => child.kill('SIGKILL'));
   let udp;
   let webrtc;
+  let tcp;
+  const wantTcp = extraArgs.includes('--tcp-listen');
   for await (const line of createInterface({ input: child.stderr })) {
     udp ??= /listening on UDP (\S+)/.exec(line)?.[1];
     webrtc ??= /webrtc:\/\/\S+/.exec(line)?.[0];
-    if (udp && webrtc) break;
+    tcp ??= /listening on TCP (\S+)/.exec(line)?.[1];
+    if (udp && webrtc && (!wantTcp || tcp)) break;
   }
-  assert.ok(udp && webrtc, 'the relay printed no addresses');
+  assert.ok(udp && webrtc && (!wantTcp || tcp), 'the relay printed no addresses');
   child.stderr.resume();
-  return { process: child, udp, webrtc };
+  return { process: child, udp, webrtc, tcp };
 }
 
 /**

@@ -794,7 +794,6 @@ impl RelayDatagramKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayCandidate {
     pub circuit_id: CircuitId,
-    pub direct_addr: SocketAddr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -946,10 +945,8 @@ pub fn relay_peers_decode(
     let count = usize::from(raw.count);
     let mut candidates = Vec::with_capacity(count);
     for c in &raw.candidates[..count] {
-        let direct_addr = raw_to_addr(c.family, &c.ip, c.port)?;
         candidates.push(RelayCandidate {
             circuit_id: CircuitId(c.circuit_id),
-            direct_addr,
         });
     }
     let self_token = (raw.self_token != [0; sys::MESH_RELAY_TOKEN_SIZE]).then_some(raw.self_token);
@@ -970,17 +967,10 @@ pub fn relay_peers_encode(msg: &RelayPeers, out: &mut [u8; UDP_CAP]) -> Result<u
     let (self_family, self_ip, self_port) = addr_to_raw(msg.self_addr);
     let mut cands = [sys::mesh_relay_candidate {
         circuit_id: [0u8; sys::MESH_RELAY_CIRCUIT_SIZE],
-        family: 0,
-        ip: [0u8; 16],
-        port: 0,
     }; sys::MESH_RELAY_MAX_CANDIDATES];
     for (i, c) in msg.candidates.iter().enumerate() {
-        let (fam, ip, port) = addr_to_raw(c.direct_addr);
         cands[i] = sys::mesh_relay_candidate {
             circuit_id: c.circuit_id.0,
-            family: fam,
-            ip,
-            port,
         };
     }
     let raw = sys::mesh_relay_peers {
@@ -2769,7 +2759,6 @@ mod tests {
             .unwrap();
         let peers_a = relay_peers_decode(&peers_pkt[..plen_a], &nonce_a).unwrap();
         assert_eq!(peers_a.candidates.len(), 1);
-        assert!(peers_a.candidates[0].direct_addr.ip().is_unspecified());
         assert_eq!(peers_a.candidates[0].circuit_id, peers_b.self_circuit);
         assert_eq!(relay.active_circuits(now), 2);
 
@@ -2890,15 +2879,10 @@ mod tests {
         assert!(hub_b.link_is_connected(idx_ba).unwrap());
         assert_eq!(hub_b.link_floor(idx_ba).unwrap(), 2);
 
-        // Upgrade A -> B to direct UDP using B's reflexive address discovered via PEERS!
-        let direct_ab = EncodedPath::from_sockets(
-            &a_sock_id,
-            1,
-            a_addr,
-            peers_a.candidates[0].direct_addr,
-            &[],
-        )
-        .unwrap();
+        // Upgrade A -> B to direct UDP using B's self-observed reflexive address
+        // (exchanged post-handshake inside encrypted ENDPOINT_HINTS).
+        let direct_ab =
+            EncodedPath::from_sockets(&a_sock_id, 1, a_addr, peers_b.self_addr, &[]).unwrap();
         let direct_ba = EncodedPath::from_sockets(&b_sock_id, 1, b_addr, a_addr, &[]).unwrap();
         hub_a.probe_path(idx_ab, &direct_ab, now + 10).unwrap();
 

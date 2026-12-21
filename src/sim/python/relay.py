@@ -347,8 +347,6 @@ class BindReader:
 class Candidate:
     # fields
     circuit: typing.Optional[bytes] = None
-    ip: typing.Optional[bytes] = None
-    port: int = 0
 
     def calc_protobuf_size(self) -> int:
         res = 0
@@ -356,12 +354,6 @@ class Candidate:
             bytes_len = len(self.circuit)
             bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
             res += 1 + bytes_len_size + bytes_len
-        if self.ip is not None and len(self.ip) > 0:
-            bytes_len = len(self.ip)
-            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
-            res += 1 + bytes_len_size + bytes_len
-        if self.port != 0:
-            res += 1 + gremlin.sizes.size_varint(self.port)
         return res
 
     def encode(self) -> bytes:
@@ -376,17 +368,11 @@ class Candidate:
     def encode_to(self, target: typing.Union[gremlin.Writer, gremlin.StreamingWriter]):
         if self.circuit is not None and len(self.circuit) > 0:
             target.append_bytes(b'\n', self.circuit)
-        if self.ip is not None and len(self.ip) > 0:
-            target.append_bytes(b'\x12', self.ip)
-        if self.port != 0:
-            target.append_uint32(b'\x18', self.port)
 
 
 class CandidateReader:
     def __init__(self, src: memoryview):
         self._circuit: typing.Optional[memoryview] = None
-        self._ip: typing.Optional[memoryview] = None
-        self._port: int = 0
 
         if not src:
             return
@@ -400,25 +386,11 @@ class CandidateReader:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
                     self._circuit = result.value
-                case 2:
-                    result = self._buf.read_bytes_view(offset)
-                    offset += result.size
-                    self._ip = result.value
-                case 3:
-                    result = self._buf.read_uint32(offset)
-                    offset += result.size
-                    self._port = result.value
                 case _:
                     offset = self._buf.skip_data(offset, tag.wire)
 
     def get_circuit(self) -> memoryview:
         return self._circuit if self._circuit is not None else memoryview(b'')
-
-    def get_ip(self) -> memoryview:
-        return self._ip if self._ip is not None else memoryview(b'')
-
-    def get_port(self) -> int:
-        return self._port
 
 
 @dataclasses.dataclass

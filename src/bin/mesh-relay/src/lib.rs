@@ -403,7 +403,7 @@ pub struct RelayServer {
     outbound_tcp_trunks: HashMap<SocketAddr, OutboundTcpTrunk>,
     out_tcp_in_tx: mpsc::Sender<OutboundTcpFrame>,
     out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
-    live_clients: Vec<(NodeId, u16, Option<SocketAddr>)>,
+    live_clients: Vec<(NodeId, u16)>,
     state: RelayState,
     federation: FederationEngine,
     trunk_budgets: HashMap<NodeId, ncmesh::TrunkBudget>,
@@ -945,14 +945,12 @@ impl RelayServer {
         }
     }
 
-    fn collect_live_local_clients(&self, now_ms: u64) -> Vec<(NodeId, u16, Option<SocketAddr>)> {
-        let mut out = Vec::new();
-        for snap in self.state.live_slots(now_ms) {
-            // Never publish client IP:port into federation presence; peers share
-            // reflexive addresses inside encrypted ENDPOINT_HINTS post-handshake.
-            out.push((snap.node_id, snap.slot_idx, None));
-        }
-        out
+    fn collect_live_local_clients(&self, now_ms: u64) -> Vec<(NodeId, u16)> {
+        self.state
+            .live_slots(now_ms)
+            .into_iter()
+            .map(|snap| (snap.node_id, snap.slot_idx))
+            .collect()
     }
 
     fn ensure_outbound_tcp_connector(&mut self, peer_addr: SocketAddr) {
@@ -1133,21 +1131,17 @@ impl RelayServer {
             if out.len() >= max_count {
                 break;
             }
-            if let Some(bridge) = self.bridges.get_or_insert(
-                rec.home_short,
-                rec.slot_idx,
-                rec.direct_addr,
-                now_ms,
-                |cid| state_ref.has_circuit(cid, now_ms),
-            ) && !out
-                .iter()
-                .any(|c: &RelayCandidate| c.circuit_id == bridge.vcid)
+            if let Some(bridge) =
+                self.bridges
+                    .get_or_insert(rec.home_short, rec.slot_idx, now_ms, |cid| {
+                        state_ref.has_circuit(cid, now_ms)
+                    })
+                && !out
+                    .iter()
+                    .any(|c: &RelayCandidate| c.circuit_id == bridge.vcid)
             {
                 out.push(RelayCandidate {
                     circuit_id: bridge.vcid,
-                    // Never disclose client observed IPs in PEERS candidates even
-                    // if an older peer relay published direct_addr in Presence.
-                    direct_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1),
                 });
             }
         }
@@ -1506,11 +1500,9 @@ impl RelayServer {
                 {
                     retire_tcp = Some((old_tcp_idx, canonicalize_socket_addr(prev_dec.remote)));
                 }
-                // Never publish client observed IPs in federation presence.
                 self.federation.publish_local_client_presence(
                     slot_snap.node_id,
                     slot_snap.slot_idx,
-                    None,
                     now,
                 );
             }
@@ -1603,7 +1595,7 @@ impl RelayServer {
         } else {
             self.live_clients = self.collect_live_local_clients(now);
             self.live_clients
-                .sort_unstable_by_key(|(id, slot, _)| (id.0, *slot));
+                .sort_unstable_by_key(|(id, slot)| (id.0, *slot));
             self.live_clients.len()
         };
         self.stats
@@ -2050,7 +2042,7 @@ mod tests {
         let now = server.now_ms();
         server
             .bridges
-            .get_or_insert([1; 8], 1, None, now, |_| false)
+            .get_or_insert([1; 8], 1, now, |_| false)
             .unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = client.local_addr().unwrap();

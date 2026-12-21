@@ -173,11 +173,11 @@ message LinkState {
 // A home relay publishes its signed binding to up to three rendezvous
 // replicas selected by client ID. Replicas cache it for 35 seconds.
 message Presence {
-    bytes   domain   = 1; // mesh/presence
-    bytes   client   = 2; // 48-byte peer ID
-    bytes   home     = 3; // 48-byte signing relay ID
-    uint32  slot     = 4; // destination binding on the home relay
-    bytes   direct   = 5; // optional Endpoint
+    bytes  domain = 1; // mesh/presence
+    bytes  client = 2; // 48-byte peer ID
+    bytes  home   = 3; // 48-byte signing relay ID
+    uint32 slot   = 4; // destination binding on the home relay
+    reserved 5;
     fixed64 sequence = 6;
 }
 

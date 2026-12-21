@@ -47,13 +47,12 @@ message Bind {
 }
 
 // One way to reach the requested peer. Use circuit as the Forward destination.
-// A circuit is an opaque 16-byte token. Relays emit placeholder 0.0.0.0:1 for
-// ip/port so unauthenticated BIND lookups never disclose client addresses;
-// peers exchange reflexive addresses inside encrypted Hints after handshake.
+// A circuit is an opaque 16-byte token. Relays never disclose other clients'
+// IP addresses; peers exchange reflexive addresses inside encrypted Hints
+// after handshake.
 message Candidate {
-    bytes  circuit = 1;
-    bytes  ip      = 2;
-    uint32 port    = 3;
+    bytes circuit = 1;
+    reserved 2, 3;
 }
 
 // The relay returns the requester's circuit, observed endpoint, and 16-byte

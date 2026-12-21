@@ -105,7 +105,6 @@ struct RawPresence {
     struct gremlin_bytes client;
     struct gremlin_bytes home;
     uint32_t slot;
-    struct gremlin_bytes direct;
     uint64_t sequence;
 };
 struct RawQuery {
@@ -301,7 +300,6 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawPresence, client),
     offsetof(struct RawPresence, home),
     offsetof(struct RawPresence, slot),
-    offsetof(struct RawPresence, direct),
     offsetof(struct RawPresence, sequence),
     sizeof(struct RawQuery), _Alignof(struct RawQuery),
     offsetof(struct RawQuery, ttl),

@@ -142,7 +142,6 @@ async fn live_udp_relay_discovery_handshake_direct_upgrade_and_close() {
     let peers_a = bind_client_to_relay(&sock_a, relay_addr, &pk_a.node_id(), &pk_b.node_id()).await;
     assert_eq!(peers_a.self_addr, addr_a);
     assert_eq!(peers_a.candidates.len(), 1);
-    assert!(peers_a.candidates[0].direct_addr.ip().is_unspecified());
     assert_eq!(peers_a.candidates[0].circuit_id, peers_b.self_circuit);
 
     let epoch = Instant::now();
@@ -1887,10 +1886,11 @@ async fn stranger_bind_never_discloses_peer_ip_and_paired_peers_upgrade_via_hint
     .expect("paired peers must upgrade to Direct UDP via encrypted ENDPOINT_HINTS");
 
     // 2. An unauthenticated stranger querying BIND(peer = X) on both local relay_a
-    //    and federated relay_b never sees any peer's real IP:port (normal or relay_only).
+    //    and federated relay_b receives only opaque circuit IDs — the wire Candidate
+    //    schema carries no peer IP or port at all (and raw wire bytes never contain
+    //    either peer's port).
     let stranger_sock = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
     let stranger_id = NodeId([0xee; 48]);
-    let expected_placeholder: SocketAddr = "0.0.0.0:1".parse().unwrap();
     for target_id in [pk_a.node_id(), pk_ro.node_id()] {
         for relay_addr in [addr_ra, addr_rb] {
             let peers = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1906,13 +1906,8 @@ async fn stranger_bind_never_discloses_peer_ip_and_paired_peers_upgrade_via_hint
             })
             .await
             .expect("stranger BIND should resolve candidate circuit");
-            for cand in &peers.candidates {
-                assert_eq!(
-                    cand.direct_addr, expected_placeholder,
-                    "relay {relay_addr} leaked peer IP {} for {target_id}",
-                    cand.direct_addr
-                );
-            }
+            assert!(!peers.candidates.is_empty());
+            assert_eq!(peers.self_addr, stranger_sock.local_addr().unwrap());
         }
     }
 

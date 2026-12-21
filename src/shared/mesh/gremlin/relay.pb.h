@@ -1582,8 +1582,6 @@ wire_Bind_reader_get_token(const wire_Bind_reader *r)
 
 typedef struct wire_Candidate {
 	struct gremlin_bytes	circuit;
-	struct gremlin_bytes	ip;
-	uint32_t	port;
 	size_t	_size;
 } wire_Candidate;
 
@@ -1597,34 +1595,32 @@ wire_Candidate_cached_size(const wire_Candidate *m)
 	return m->_size;
 }
 
+/*@ axiomatic wire_Candidate_avoid_wire_Candidate_ax {
+    predicate wire_Candidate_avoid_wire_Candidate{L}(wire_Candidate *m, wire_Candidate *p) =
+      \separated(p, m);
+  }
+*/
+
+/*@ axiomatic wire_Candidate_navoid_wire_Candidate_ax {
+    predicate wire_Candidate_navoid_wire_Candidate{L}(wire_Candidate *m, wire_Candidate *t) =
+      wire_Candidate_avoid_wire_Candidate(t, m);
+  }
+*/
+
 /*@ axiomatic wire_Candidate_tsize_ax {
     logic integer wire_Candidate_circuit_size{L}(wire_Candidate *m) =
       m->circuit.len > 0 ? 1 + varint_size(m->circuit.len) + m->circuit.len : 0;
 
-    logic integer wire_Candidate_ip_size{L}(wire_Candidate *m) =
-      m->ip.len > 0 ? 1 + varint_size(m->ip.len) + m->ip.len : 0;
-
-    logic integer wire_Candidate_port_size{L}(wire_Candidate *m) =
-      m->port != 0 ? 1 + varint_size(m->port) : 0;
-
     logic integer wire_Candidate_tsize{L}(wire_Candidate *m) =
-      wire_Candidate_circuit_size(m) +
-      wire_Candidate_ip_size(m) +
-      wire_Candidate_port_size(m);
+      wire_Candidate_circuit_size(m);
 
     predicate wire_Candidate_own{L1,L2}(wire_Candidate *m) =
       \at(m->circuit.len, L1) == \at(m->circuit.len, L2) &&
-      \at(m->circuit.data, L1) == \at(m->circuit.data, L2) &&
-      \at(m->ip.len, L1) == \at(m->ip.len, L2) &&
-      \at(m->ip.data, L1) == \at(m->ip.data, L2) &&
-      \at(m->port, L1) == \at(m->port, L2);
+      \at(m->circuit.data, L1) == \at(m->circuit.data, L2);
 
     predicate wire_Candidate_nown{L1,L2}(wire_Candidate *m) =
       \at(m->circuit.len, L1) == \at(m->circuit.len, L2) &&
-      \at(m->circuit.data, L1) == \at(m->circuit.data, L2) &&
-      \at(m->ip.len, L1) == \at(m->ip.len, L2) &&
-      \at(m->ip.data, L1) == \at(m->ip.data, L2) &&
-      \at(m->port, L1) == \at(m->port, L2);
+      \at(m->circuit.data, L1) == \at(m->circuit.data, L2);
 
     predicate wire_Candidate_dsame{L1,L2}(wire_Candidate *m) =
       wire_Candidate_own{L1,L2}(m);
@@ -1637,22 +1633,14 @@ wire_Candidate_cached_size(const wire_Candidate *m)
 
     predicate wire_Candidate_valid{L}(wire_Candidate *m) =
       \valid(m) &&
-      (m->circuit.len == 0 || \valid_read(m->circuit.data + (0 .. m->circuit.len - 1))) &&
-      (m->ip.len == 0 || \valid_read(m->ip.data + (0 .. m->ip.len - 1)));
+      (m->circuit.len == 0 || \valid_read(m->circuit.data + (0 .. m->circuit.len - 1)));
 
     predicate wire_Candidate_bufsep{L}(wire_Candidate *m, uint8_t *b, integer lo, integer hi) =
       hi < lo || (\separated(b + (lo .. hi), m) &&
-      (m->circuit.len == 0 || \separated(b + (lo .. hi), m->circuit.data + (0 .. m->circuit.len - 1))) &&
-      (m->ip.len == 0 || \separated(b + (lo .. hi), m->ip.data + (0 .. m->ip.len - 1))));
+      (m->circuit.len == 0 || \separated(b + (lo .. hi), m->circuit.data + (0 .. m->circuit.len - 1))));
 
     lemma wire_Candidate_circuit_size_frame{L1,L2}: \forall wire_Candidate *m;
       wire_Candidate_dsame{L1,L2}(m) ==> \at(wire_Candidate_circuit_size(m), L1) == \at(wire_Candidate_circuit_size(m), L2);
-
-    lemma wire_Candidate_ip_size_frame{L1,L2}: \forall wire_Candidate *m;
-      wire_Candidate_dsame{L1,L2}(m) ==> \at(wire_Candidate_ip_size(m), L1) == \at(wire_Candidate_ip_size(m), L2);
-
-    lemma wire_Candidate_port_size_frame{L1,L2}: \forall wire_Candidate *m;
-      wire_Candidate_dsame{L1,L2}(m) ==> \at(wire_Candidate_port_size(m), L1) == \at(wire_Candidate_port_size(m), L2);
 
     lemma wire_Candidate_tsize_frame{L1,L2}: \forall wire_Candidate *m;
       wire_Candidate_dsame{L1,L2}(m) ==> \at(wire_Candidate_tsize(m), L1) == \at(wire_Candidate_tsize(m), L2);
@@ -1672,15 +1660,22 @@ wire_Candidate_cached_size(const wire_Candidate *m)
   /@ requires wire_Candidate_valid(m);
      assigns \nothing;
      ensures wire_Candidate_circuit_size(m) >= 0;
-     ensures wire_Candidate_ip_size(m) >= 0;
-     ensures wire_Candidate_port_size(m) >= 0;
      ensures wire_Candidate_tsize(m) >= 0;
   @/
   void wire_Candidate_tsize_nonneg(wire_Candidate *m)
   {
     /@ assert wire_Candidate_circuit_size(m) >= 0; @/
-    /@ assert wire_Candidate_ip_size(m) >= 0; @/
-    /@ assert wire_Candidate_port_size(m) >= 0; @/
+  }
+*/
+
+/*@ ghost
+  /@ requires wire_Candidate_valid(m);
+     assigns \nothing;
+     ensures wire_Candidate_tsize(m) >= 0;
+  @/
+  void wire_Candidate_tsize_pos(wire_Candidate *m)
+  {
+    wire_Candidate_tsize_nonneg(m);
   }
 */
 
@@ -1704,26 +1699,11 @@ wire_Candidate_size(const wire_Candidate *m)
 		   + m->circuit.len;
 	}
 	/*@ assert s == \at(s, _A0) + \at(wire_Candidate_circuit_size(m), Pre); */
-	/*@ ghost _A1: ; */
-	/*@ assert s + \at(wire_Candidate_ip_size(m), Pre) <= \at(wire_Candidate_tsize(m), Pre); */
-	if (m->ip.len > 0) {
-		s += 1
-		   + gremlin_varint_size(m->ip.len)
-		   + m->ip.len;
-	}
-	/*@ assert s == \at(s, _A1) + \at(wire_Candidate_ip_size(m), Pre); */
-	/*@ ghost _A2: ; */
-	/*@ assert s + \at(wire_Candidate_port_size(m), Pre) <= \at(wire_Candidate_tsize(m), Pre); */
-	if (m->port != 0) {
-		s += 1 + gremlin_varint32_size(m->port);
-	}
-	/*@ assert s == \at(s, _A2) + \at(wire_Candidate_port_size(m), Pre); */
 	/*@ assert s == \at(wire_Candidate_tsize(m), Pre); */
 	/*@ assert wire_Candidate_dsame{Pre,Here}(m); */
 	/*@ ghost _Aw: ; */
 	((wire_Candidate *)m)->_size = s;
 	/*@ assert \at(m->circuit.len, _Aw) == m->circuit.len; */
-	/*@ assert \at(m->ip.len, _Aw) == m->ip.len; */
 	/*@ assert wire_Candidate_nown{_Aw,Here}((wire_Candidate *)m); */
 	/*@ assert wire_Candidate_own{_Aw,Here}((wire_Candidate *)m); */
 	/*@ assert wire_Candidate_dsame{_Aw,Here}(m); */
@@ -1753,45 +1733,6 @@ wire_Candidate_encode_circuit_at(const wire_Candidate *m, uint8_t * __restrict__
 }
 
 /*@ requires wire_Candidate_valid(m) && wire_Candidate_sized(m);
-    requires _off + wire_Candidate_ip_size(m) <= 0x7fffffffffffffff;
-    requires wire_Candidate_ip_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Candidate_ip_size(m) - 1));
-    requires wire_Candidate_bufsep(m, _buf, _off, _off + wire_Candidate_ip_size(m) - 1);
-    assigns _buf[_off .. _off + wire_Candidate_ip_size(m) - 1];
-    ensures \result == \old(_off + wire_Candidate_ip_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_Candidate_encode_ip_at(const wire_Candidate *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_Candidate_tsize_nonneg((wire_Candidate *)m); */
-	/*@ ghost _A1: ; */
-	if (m->ip.len > 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 18u);
-		_off = gremlin_varint_encode_at(_buf, _off, m->ip.len);
-		_off = gremlin_write_bytes_at(_buf, _off, m->ip.data, m->ip.len);
-	}
-	return _off;
-}
-
-/*@ requires wire_Candidate_valid(m) && wire_Candidate_sized(m);
-    requires _off + wire_Candidate_port_size(m) <= 0x7fffffffffffffff;
-    requires wire_Candidate_port_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Candidate_port_size(m) - 1));
-    requires wire_Candidate_bufsep(m, _buf, _off, _off + wire_Candidate_port_size(m) - 1);
-    assigns _buf[_off .. _off + wire_Candidate_port_size(m) - 1];
-    ensures \result == \old(_off + wire_Candidate_port_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_Candidate_encode_port_at(const wire_Candidate *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_Candidate_tsize_nonneg((wire_Candidate *)m); */
-	/*@ ghost _A2: ; */
-	if (m->port != 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 24u);
-		_off = gremlin_varint32_encode_at(_buf, _off, m->port);
-	}
-	return _off;
-}
-
-/*@ requires wire_Candidate_valid(m) && wire_Candidate_sized(m);
     requires _off + m->_size <= 0x7fffffffffffffff;
     requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
     requires wire_Candidate_bufsep(m, _buf, _off, _off + m->_size - 1);
@@ -1806,16 +1747,6 @@ wire_Candidate_encode_at(const wire_Candidate *m, uint8_t * __restrict__ _buf, s
 	/*@ assert _off + \at(wire_Candidate_circuit_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
 	_off = wire_Candidate_encode_circuit_at(m, _buf, _off);
 	/*@ assert _off == \at(_off, _A0) + \at(wire_Candidate_circuit_size(m), Pre); */
-	/*@ ghost _A1: ; */
-	/*@ assert wire_Candidate_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_Candidate_ip_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_Candidate_encode_ip_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A1) + \at(wire_Candidate_ip_size(m), Pre); */
-	/*@ ghost _A2: ; */
-	/*@ assert wire_Candidate_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_Candidate_port_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_Candidate_encode_port_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A2) + \at(wire_Candidate_port_size(m), Pre); */
 	/*@ assert _off == \at(_off, Pre) + \at(wire_Candidate_tsize(m), Pre); */
 	return _off;
 }
@@ -1840,17 +1771,12 @@ typedef struct wire_Candidate_reader {
 	size_t		 src_len;
 	struct {
 		unsigned	circuit : 1;
-		unsigned	ip : 1;
-		unsigned	port : 1;
 	} _has;
 	struct gremlin_bytes	circuit;
-	struct gremlin_bytes	ip;
-	uint32_t	port;
 } wire_Candidate_reader;
 
 /*@ predicate wire_Candidate_reader_spans{L}(wire_Candidate_reader *r, uint8_t *s, integer n) =
-      (r->_has.circuit ==> gremlin_span_at((uint8_t *)r->circuit.data, r->circuit.len, s, n)) &&
-      (r->_has.ip ==> gremlin_span_at((uint8_t *)r->ip.data, r->ip.len, s, n));
+      (r->_has.circuit ==> gremlin_span_at((uint8_t *)r->circuit.data, r->circuit.len, s, n));
 */
 
 /*@ predicate wire_Candidate_reader_ok{L}(wire_Candidate_reader *r, integer n) =
@@ -1896,26 +1822,6 @@ wire_Candidate_reader_init(wire_Candidate_reader *r, const uint8_t *src, size_t 
 			r->_has.circuit = 1;
 			continue;
 		}
-		if (t.value == 18u /* field 2, GREMLIN_WIRE_LEN_PREFIX */) {
-			struct gremlin_bytes_decode_result d =
-				gremlin_bytes_decode_at(src, offset, len);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->ip.data = d.bytes.data;
-			r->ip.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->ip.data, r->ip.len, (uint8_t *)src, len); */
-			r->_has.ip = 1;
-			continue;
-		}
-		if (t.value == 24u /* field 3, GREMLIN_WIRE_VARINT */) {
-			struct gremlin_varint32_decode_result d =
-				gremlin_varint32_decode(src + offset, len - offset);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->port = d.value;
-			r->_has.port = true;
-			continue;
-		}
 		unsigned _wt = (unsigned)(t.value % 8u);
 		if (_wt == 6u || _wt == 7u) return GREMLIN_ERROR_INVALID_WIRE_TYPE;
 		if (t.value / 8u == 0u) return GREMLIN_ERROR_INVALID_FIELD_NUM;
@@ -1940,30 +1846,6 @@ wire_Candidate_reader_get_circuit(const wire_Candidate_reader *r)
 	return r->circuit;
 }
 
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.ip ==> \result == r->ip;
-    ensures !(r != \null && r->_has.ip) ==> \result.data == \null && \result.len == 0;
-*/
-static inline struct gremlin_bytes
-wire_Candidate_reader_get_ip(const wire_Candidate_reader *r)
-{
-	if (r == NULL || !r->_has.ip) return (struct gremlin_bytes){ NULL, 0 };
-	return r->ip;
-}
-
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.port ==> \result == r->port;
-    ensures !(r != \null && r->_has.port) ==> \result == 0;
-*/
-static inline uint32_t
-wire_Candidate_reader_get_port(const wire_Candidate_reader *r)
-{
-	if (r == NULL || !r->_has.port) return 0;
-	return r->port;
-}
-
 typedef struct wire_Peers {
 	struct gremlin_bytes	nonce;
 	struct gremlin_bytes	circuit;
@@ -1976,97 +1858,501 @@ typedef struct wire_Peers {
 	size_t	_size;
 } wire_Peers;
 
+/*@ requires \valid_read(m);
+    assigns \nothing;
+    ensures \result == m->_size;
+*/
 static inline size_t
 wire_Peers_cached_size(const wire_Peers *m)
 {
 	return m->_size;
 }
 
+/*@ axiomatic wire_Candidate_avoid_wire_Peers_ax {
+    predicate wire_Candidate_avoid_wire_Peers{L}(wire_Candidate *m, wire_Peers *p) =
+      \separated(p, m);
+  }
+*/
+
+/*@ axiomatic wire_Peers_candidates_sum_ax {
+    logic integer wire_Peers_candidates_term{L}(wire_Candidate *e) =
+      e != \null ? 1 + varint_size(wire_Candidate_tsize(e)) + wire_Candidate_tsize(e) : 2;
+
+    lemma wire_Peers_candidates_term_frame{L1,L2}: \forall wire_Candidate *e;
+      (e != \null ==> wire_Candidate_dsame{L1,L2}(e)) ==> \at(wire_Peers_candidates_term(e), L1) == \at(wire_Peers_candidates_term(e), L2);
+
+    logic integer wire_Peers_candidates_sum{L}(wire_Peers *m, integer n) =
+      n <= 0 ? 0 : wire_Peers_candidates_sum(m, n - 1) + wire_Peers_candidates_term((wire_Candidate *)m->candidates[n - 1]);
+
+    lemma wire_Peers_candidates_sum_frame{L1,L2}: \forall wire_Peers *m, integer n; 0 <= n ==>
+      \at(m->candidates, L1) == \at(m->candidates, L2) ==>
+      (\forall integer k; 0 <= k < n ==>
+         \at(m->candidates[k], L1) == \at(m->candidates[k], L2) &&
+         \at(wire_Peers_candidates_term((wire_Candidate *)m->candidates[k]), L1) == \at(wire_Peers_candidates_term((wire_Candidate *)m->candidates[k]), L2)) ==>
+      \at(wire_Peers_candidates_sum(m, n), L1) == \at(wire_Peers_candidates_sum(m, n), L2);
+  }
+*/
+/*@ \wp::strategy wire_Peers_candidates_sum_ind: \tactic("Wp.induction", \pattern(0 <= n), \select(n)); */
+/*@ \wp::proof wire_Peers_candidates_sum_ind: wire_Peers_candidates_sum_frame; */
+
+/*@ axiomatic wire_Peers_tsize_ax {
+    logic integer wire_Peers_nonce_size{L}(wire_Peers *m) =
+      m->nonce.len > 0 ? 1 + varint_size(m->nonce.len) + m->nonce.len : 0;
+
+    logic integer wire_Peers_circuit_size{L}(wire_Peers *m) =
+      m->circuit.len > 0 ? 1 + varint_size(m->circuit.len) + m->circuit.len : 0;
+
+    logic integer wire_Peers_ip_size{L}(wire_Peers *m) =
+      m->ip.len > 0 ? 1 + varint_size(m->ip.len) + m->ip.len : 0;
+
+    logic integer wire_Peers_port_size{L}(wire_Peers *m) =
+      m->port != 0 ? 1 + varint_size(m->port) : 0;
+
+    logic integer wire_Peers_peer_size{L}(wire_Peers *m) =
+      m->peer.len > 0 ? 1 + varint_size(m->peer.len) + m->peer.len : 0;
+
+    logic integer wire_Peers_candidates_size{L}(wire_Peers *m) =
+      wire_Peers_candidates_sum(m, m->candidates_count);
+
+    logic integer wire_Peers_token_size{L}(wire_Peers *m) =
+      m->token.len > 0 ? 1 + varint_size(m->token.len) + m->token.len : 0;
+
+    logic integer wire_Peers_tsize{L}(wire_Peers *m) =
+      wire_Peers_nonce_size(m) +
+      wire_Peers_circuit_size(m) +
+      wire_Peers_ip_size(m) +
+      wire_Peers_port_size(m) +
+      wire_Peers_peer_size(m) +
+      wire_Peers_candidates_size(m) +
+      wire_Peers_token_size(m);
+
+    predicate wire_Peers_own{L1,L2}(wire_Peers *m) =
+      \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
+      \at(m->nonce.data, L1) == \at(m->nonce.data, L2) &&
+      \at(m->circuit.len, L1) == \at(m->circuit.len, L2) &&
+      \at(m->circuit.data, L1) == \at(m->circuit.data, L2) &&
+      \at(m->ip.len, L1) == \at(m->ip.len, L2) &&
+      \at(m->ip.data, L1) == \at(m->ip.data, L2) &&
+      \at(m->port, L1) == \at(m->port, L2) &&
+      \at(m->peer.len, L1) == \at(m->peer.len, L2) &&
+      \at(m->peer.data, L1) == \at(m->peer.data, L2) &&
+      \at(m->candidates, L1) == \at(m->candidates, L2) && \at(m->candidates_count, L1) == \at(m->candidates_count, L2) &&
+      (\forall integer k; 0 <= k < \at(m->candidates_count, L1) ==>
+         \at(m->candidates[k], L1) == \at(m->candidates[k], L2)) &&
+      \at(m->token.len, L1) == \at(m->token.len, L2) &&
+      \at(m->token.data, L1) == \at(m->token.data, L2);
+
+    predicate wire_Peers_nown{L1,L2}(wire_Peers *m) =
+      \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
+      \at(m->nonce.data, L1) == \at(m->nonce.data, L2) &&
+      \at(m->circuit.len, L1) == \at(m->circuit.len, L2) &&
+      \at(m->circuit.data, L1) == \at(m->circuit.data, L2) &&
+      \at(m->ip.len, L1) == \at(m->ip.len, L2) &&
+      \at(m->ip.data, L1) == \at(m->ip.data, L2) &&
+      \at(m->port, L1) == \at(m->port, L2) &&
+      \at(m->peer.len, L1) == \at(m->peer.len, L2) &&
+      \at(m->peer.data, L1) == \at(m->peer.data, L2) &&
+      \at(m->candidates, L1) == \at(m->candidates, L2) && \at(m->candidates_count, L1) == \at(m->candidates_count, L2) &&
+      \at(m->token.len, L1) == \at(m->token.len, L2) &&
+      \at(m->token.data, L1) == \at(m->token.data, L2);
+
+    predicate wire_Peers_dsame{L1,L2}(wire_Peers *m) =
+      wire_Peers_own{L1,L2}(m) &&
+      (\forall integer k; 0 <= k < \at(m->candidates_count, L1) &&
+         \at(m->candidates[k], L1) != \null ==> wire_Candidate_dsame{L1,L2}((wire_Candidate *)\at(m->candidates[k], L1)));
+
+    predicate wire_Peers_csame{L1,L2}(wire_Peers *m) =
+      \at(m->_size, L1) == \at(m->_size, L2) &&
+      (\forall integer k; 0 <= k < \at(m->candidates_count, L1) &&
+         \at(m->candidates[k], L1) != \null ==> wire_Candidate_csame{L1,L2}((wire_Candidate *)\at(m->candidates[k], L1)));
+
+    predicate wire_Peers_sized{L}(wire_Peers *m) =
+      m->_size == wire_Peers_tsize(m) &&
+      (\forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==>
+         wire_Candidate_sized((wire_Candidate *)m->candidates[k]));
+
+    predicate wire_Peers_valid{L}(wire_Peers *m) =
+      \valid(m) &&
+      (m->nonce.len == 0 || \valid_read(m->nonce.data + (0 .. m->nonce.len - 1))) &&
+      (m->circuit.len == 0 || \valid_read(m->circuit.data + (0 .. m->circuit.len - 1))) &&
+      (m->ip.len == 0 || \valid_read(m->ip.data + (0 .. m->ip.len - 1))) &&
+      (m->peer.len == 0 || \valid_read(m->peer.data + (0 .. m->peer.len - 1))) &&
+      (m->candidates_count == 0 || \valid_read(m->candidates + (0 .. m->candidates_count - 1))) &&
+      (m->token.len == 0 || \valid_read(m->token.data + (0 .. m->token.len - 1))) &&
+      (\forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==>
+         wire_Candidate_valid((wire_Candidate *)m->candidates[k])) &&
+      (\forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==>
+         wire_Candidate_avoid_wire_Peers((wire_Candidate *)m->candidates[k], m)) &&
+      (\forall integer i, j; 0 <= i < m->candidates_count && 0 <= j < m->candidates_count &&
+         i != j && m->candidates[i] != \null && m->candidates[j] != \null ==>
+         wire_Candidate_navoid_wire_Candidate((wire_Candidate *)m->candidates[i], (wire_Candidate *)m->candidates[j]));
+
+    predicate wire_Peers_bufsep{L}(wire_Peers *m, uint8_t *b, integer lo, integer hi) =
+      hi < lo || (\separated(b + (lo .. hi), m) &&
+      (m->nonce.len == 0 || \separated(b + (lo .. hi), m->nonce.data + (0 .. m->nonce.len - 1))) &&
+      (m->circuit.len == 0 || \separated(b + (lo .. hi), m->circuit.data + (0 .. m->circuit.len - 1))) &&
+      (m->ip.len == 0 || \separated(b + (lo .. hi), m->ip.data + (0 .. m->ip.len - 1))) &&
+      (m->peer.len == 0 || \separated(b + (lo .. hi), m->peer.data + (0 .. m->peer.len - 1))) &&
+      (m->candidates_count == 0 || \separated(b + (lo .. hi), m->candidates + (0 .. m->candidates_count - 1))) &&
+      (\forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==>
+         wire_Candidate_bufsep((wire_Candidate *)m->candidates[k], b, lo, hi)) &&
+      (m->token.len == 0 || \separated(b + (lo .. hi), m->token.data + (0 .. m->token.len - 1))));
+
+    lemma wire_Peers_nonce_size_frame{L1,L2}: \forall wire_Peers *m;
+      wire_Peers_dsame{L1,L2}(m) ==> \at(wire_Peers_nonce_size(m), L1) == \at(wire_Peers_nonce_size(m), L2);
+
+    lemma wire_Peers_circuit_size_frame{L1,L2}: \forall wire_Peers *m;
+      wire_Peers_dsame{L1,L2}(m) ==> \at(wire_Peers_circuit_size(m), L1) == \at(wire_Peers_circuit_size(m), L2);
+
+    lemma wire_Peers_ip_size_frame{L1,L2}: \forall wire_Peers *m;
+      wire_Peers_dsame{L1,L2}(m) ==> \at(wire_Peers_ip_size(m), L1) == \at(wire_Peers_ip_size(m), L2);
+
+    lemma wire_Peers_port_size_frame{L1,L2}: \forall wire_Peers *m;
+      wire_Peers_dsame{L1,L2}(m) ==> \at(wire_Peers_port_size(m), L1) == \at(wire_Peers_port_size(m), L2);
+
+    lemma wire_Peers_peer_size_frame{L1,L2}: \forall wire_Peers *m;
+      wire_Peers_dsame{L1,L2}(m) ==> \at(wire_Peers_peer_size(m), L1) == \at(wire_Peers_peer_size(m), L2);
+
+    lemma wire_Peers_candidates_size_frame{L1,L2}: \forall wire_Peers *m;
+      wire_Peers_dsame{L1,L2}(m) ==> \at(wire_Peers_candidates_size(m), L1) == \at(wire_Peers_candidates_size(m), L2);
+
+    lemma wire_Peers_token_size_frame{L1,L2}: \forall wire_Peers *m;
+      wire_Peers_dsame{L1,L2}(m) ==> \at(wire_Peers_token_size(m), L1) == \at(wire_Peers_token_size(m), L2);
+
+    lemma wire_Peers_tsize_frame{L1,L2}: \forall wire_Peers *m;
+      wire_Peers_dsame{L1,L2}(m) ==> \at(wire_Peers_tsize(m), L1) == \at(wire_Peers_tsize(m), L2);
+
+    lemma wire_Peers_sized_frame{L1,L2}: \forall wire_Peers *m;
+      wire_Peers_dsame{L1,L2}(m) ==> wire_Peers_csame{L1,L2}(m) ==> wire_Peers_sized{L1}(m) ==> wire_Peers_sized{L2}(m);
+
+    lemma wire_Peers_dsame_trans{L1,L2,L3}: \forall wire_Peers *m;
+      wire_Peers_dsame{L1,L2}(m) ==> wire_Peers_dsame{L2,L3}(m) ==> wire_Peers_dsame{L1,L3}(m);
+
+    lemma wire_Peers_bufsep_sub{L}: \forall wire_Peers *m, uint8_t *b, integer lo, hi, lo2, hi2;
+      lo <= lo2 ==> hi2 <= hi ==> wire_Peers_bufsep(m, b, lo, hi) ==> wire_Peers_bufsep(m, b, lo2, hi2);
+  }
+*/
+
+/*@ ghost
+  /@ requires wire_Peers_valid(m);
+     assigns \nothing;
+     ensures \forall integer j; 0 <= j <= m->candidates_count ==>
+               0 <= wire_Peers_candidates_sum(m, j) <= wire_Peers_candidates_sum(m, m->candidates_count);
+  @/
+  void wire_Peers_candidates_mono(wire_Peers *m)
+  {
+    size_t i = 0;
+    /@ loop invariant 0 <= i <= m->candidates_count;
+       loop invariant \forall integer j; 0 <= j <= i ==> 0 <= wire_Peers_candidates_sum(m, j) <= wire_Peers_candidates_sum(m, i);
+       loop assigns i;
+       loop variant m->candidates_count - i;
+    @/
+    while (i < m->candidates_count) {
+      if (m->candidates[i]) wire_Candidate_tsize_pos((wire_Candidate *)m->candidates[i]);
+      /@ assert wire_Peers_candidates_term((wire_Candidate *)m->candidates[i]) >= 0; @/
+      /@ assert wire_Peers_candidates_sum(m, i + 1) == wire_Peers_candidates_sum(m, i) + wire_Peers_candidates_term((wire_Candidate *)m->candidates[i]); @/
+      i++;
+    }
+  }
+*/
+
+/*@ ghost
+  /@ requires wire_Peers_valid(m);
+     assigns \nothing;
+     ensures wire_Peers_nonce_size(m) >= 0;
+     ensures wire_Peers_circuit_size(m) >= 0;
+     ensures wire_Peers_ip_size(m) >= 0;
+     ensures wire_Peers_port_size(m) >= 0;
+     ensures wire_Peers_peer_size(m) >= 0;
+     ensures wire_Peers_candidates_size(m) >= 0;
+     ensures wire_Peers_token_size(m) >= 0;
+     ensures \forall integer j; 0 <= j <= m->candidates_count ==>
+               0 <= wire_Peers_candidates_sum(m, j) <= wire_Peers_candidates_sum(m, m->candidates_count);
+     ensures wire_Peers_tsize(m) >= 0;
+  @/
+  void wire_Peers_tsize_nonneg(wire_Peers *m)
+  {
+    wire_Peers_candidates_mono(m);
+    /@ assert wire_Peers_nonce_size(m) >= 0; @/
+    /@ assert wire_Peers_circuit_size(m) >= 0; @/
+    /@ assert wire_Peers_ip_size(m) >= 0; @/
+    /@ assert wire_Peers_port_size(m) >= 0; @/
+    /@ assert wire_Peers_peer_size(m) >= 0; @/
+    /@ assert wire_Peers_candidates_size(m) >= 0; @/
+    /@ assert wire_Peers_token_size(m) >= 0; @/
+  }
+*/
+
+/*@ requires wire_Peers_valid(m);
+    requires wire_Peers_tsize(m) <= 0x7fffffffffffffff;
+    assigns m->_size, m->candidates[0 .. m->candidates_count - 1]->_size;
+    ensures \result == \old(wire_Peers_tsize(m));
+    ensures wire_Peers_sized(m);
+    ensures wire_Peers_dsame{Pre,Post}(m);
+*/
 __attribute__((noinline, unused)) static size_t
 wire_Peers_size(const wire_Peers *m)
 {
 	size_t s = 0;
+	/*@ ghost wire_Peers_tsize_nonneg((wire_Peers *)m); */
+	/*@ ghost _A0: ; */
+	/*@ assert (\forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==>
+         wire_Candidate_valid((wire_Candidate *)m->candidates[k])); */
+	/*@ assert s + \at(wire_Peers_nonce_size(m), Pre) <= \at(wire_Peers_tsize(m), Pre); */
 	if (m->nonce.len > 0) {
 		s += 1
 		   + gremlin_varint_size(m->nonce.len)
 		   + m->nonce.len;
 	}
+	/*@ assert s == \at(s, _A0) + \at(wire_Peers_nonce_size(m), Pre); */
+	/*@ ghost _A1: ; */
+	/*@ assert s + \at(wire_Peers_circuit_size(m), Pre) <= \at(wire_Peers_tsize(m), Pre); */
 	if (m->circuit.len > 0) {
 		s += 1
 		   + gremlin_varint_size(m->circuit.len)
 		   + m->circuit.len;
 	}
+	/*@ assert s == \at(s, _A1) + \at(wire_Peers_circuit_size(m), Pre); */
+	/*@ ghost _A2: ; */
+	/*@ assert s + \at(wire_Peers_ip_size(m), Pre) <= \at(wire_Peers_tsize(m), Pre); */
 	if (m->ip.len > 0) {
 		s += 1
 		   + gremlin_varint_size(m->ip.len)
 		   + m->ip.len;
 	}
+	/*@ assert s == \at(s, _A2) + \at(wire_Peers_ip_size(m), Pre); */
+	/*@ ghost _A3: ; */
+	/*@ assert s + \at(wire_Peers_port_size(m), Pre) <= \at(wire_Peers_tsize(m), Pre); */
 	if (m->port != 0) {
 		s += 1 + gremlin_varint32_size(m->port);
 	}
+	/*@ assert s == \at(s, _A3) + \at(wire_Peers_port_size(m), Pre); */
+	/*@ ghost _A4: ; */
+	/*@ assert s + \at(wire_Peers_peer_size(m), Pre) <= \at(wire_Peers_tsize(m), Pre); */
 	if (m->peer.len > 0) {
 		s += 1
 		   + gremlin_varint_size(m->peer.len)
 		   + m->peer.len;
 	}
+	/*@ assert s == \at(s, _A4) + \at(wire_Peers_peer_size(m), Pre); */
+	/*@ ghost _A5: ; */
+	/*@ assert s + \at(wire_Peers_candidates_size(m), Pre) <= \at(wire_Peers_tsize(m), Pre); */
+	/*@ loop invariant 0 <= _i <= m->candidates_count;
+	    loop invariant wire_Peers_own{Pre,Here}(m);
+	    loop invariant \forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==>
+	                     wire_Candidate_dsame{Pre,Here}((wire_Candidate *)m->candidates[k]);
+	    loop invariant \forall integer k; 0 <= k < _i && m->candidates[k] != \null ==>
+	                     wire_Candidate_sized((wire_Candidate *)m->candidates[k]);
+	    loop invariant \forall integer k; k == _i ==> s == \at(s, _A5) + \at(wire_Peers_candidates_sum(m, k), Pre);
+	    loop assigns _i, s, \at(m->candidates, Pre)[0 .. \at(m->candidates_count, Pre) - 1]->_size;
+	    loop variant m->candidates_count - _i;
+	*/
 	for (size_t _i = 0; _i < m->candidates_count; _i++) {
 		const wire_Candidate *_el = m->candidates[_i];
+		/*@ assert \forall integer k; k == _i ==>
+		      \at(wire_Peers_candidates_sum(m, k + 1), Pre) == \at(wire_Peers_candidates_sum(m, k), Pre) + \at(wire_Peers_candidates_term((wire_Candidate *)m->candidates[k]), Pre) &&
+		      \at(wire_Peers_candidates_sum(m, k + 1), Pre) <= \at(wire_Peers_candidates_sum(m, m->candidates_count), Pre); */
 		if (_el != NULL) {
 			size_t _child_size = wire_Candidate_size(_el);
+			/*@ assert \forall integer k; k == _i ==>
+			      _child_size == \at(wire_Candidate_tsize((wire_Candidate *)m->candidates[k]), Pre) &&
+			      \at(wire_Peers_candidates_term((wire_Candidate *)m->candidates[k]), Pre) == 1 + varint_size(_child_size) + _child_size; */
 			s += 1
 			   + gremlin_varint_size(_child_size)
 			   + _child_size;
 		} else {
+			/*@ assert \forall integer k; k == _i ==>
+			      \at(m->candidates[k] == \null ==> wire_Peers_candidates_term((wire_Candidate *)m->candidates[k]) == 2, Pre); */
+			/*@ assert \forall integer k; k == _i ==> \at(wire_Peers_candidates_term((wire_Candidate *)m->candidates[k]), Pre) == 2; */
 			s += 1 + 1;
 		}
 	}
+	/*@ assert wire_Peers_own{Pre,Here}(m); */
+	/*@ assert s == \at(s, _A5) + \at(wire_Peers_candidates_size(m), Pre); */
+	/*@ ghost _A6: ; */
+	/*@ assert s + \at(wire_Peers_token_size(m), Pre) <= \at(wire_Peers_tsize(m), Pre); */
 	if (m->token.len > 0) {
 		s += 1
 		   + gremlin_varint_size(m->token.len)
 		   + m->token.len;
 	}
+	/*@ assert s == \at(s, _A6) + \at(wire_Peers_token_size(m), Pre); */
+	/*@ assert s == \at(wire_Peers_tsize(m), Pre); */
+	/*@ assert wire_Peers_dsame{Pre,Here}(m); */
+	/*@ assert \forall integer j; 0 <= j < m->candidates_count && m->candidates[j] != \null ==> \separated(m, m->candidates[j]); */
+	/*@ ghost _Aw: ; */
 	((wire_Peers *)m)->_size = s;
+	/*@ assert \at(m->nonce.len, _Aw) == m->nonce.len; */
+	/*@ assert \at(m->circuit.len, _Aw) == m->circuit.len; */
+	/*@ assert \at(m->ip.len, _Aw) == m->ip.len; */
+	/*@ assert \at(m->peer.len, _Aw) == m->peer.len; */
+	/*@ assert \at(m->candidates_count, _Aw) == m->candidates_count; */
+	/*@ assert \at(m->token.len, _Aw) == m->token.len; */
+	/*@ assert wire_Peers_nown{_Aw,Here}((wire_Peers *)m); */
+	/*@ assert \forall integer q; 0 <= q < \at(m->candidates_count, _Aw) ==>
+	      \at(m->candidates[q], _Aw) == m->candidates[q]; */
+	/*@ assert wire_Peers_own{_Aw,Here}((wire_Peers *)m); */
+	/*@ assert \forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==> wire_Candidate_dsame{_Aw,Here}((wire_Candidate *)m->candidates[k]); */
+	/*@ assert \forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==> wire_Candidate_dsame{Pre,Here}((wire_Candidate *)m->candidates[k]); */
+	/*@ assert \forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==> wire_Candidate_csame{_Aw,Here}((wire_Candidate *)m->candidates[k]); */
+	/*@ assert \forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==> wire_Candidate_sized((wire_Candidate *)m->candidates[k]); */
+	/*@ assert wire_Peers_dsame{_Aw,Here}(m); */
+	/*@ assert wire_Peers_dsame{Pre,Here}(m); */
+	/*@ assert wire_Peers_tsize(m) == \at(wire_Peers_tsize(m), Pre); */
 	return s;
 }
 
-__attribute__((unused)) static size_t
-wire_Peers_encode_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _off)
+/*@ requires wire_Peers_valid(m) && wire_Peers_sized(m);
+    requires _off + wire_Peers_nonce_size(m) <= 0x7fffffffffffffff;
+    requires wire_Peers_nonce_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Peers_nonce_size(m) - 1));
+    requires wire_Peers_bufsep(m, _buf, _off, _off + wire_Peers_nonce_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Peers_nonce_size(m) - 1];
+    ensures \result == \old(_off + wire_Peers_nonce_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Peers_encode_nonce_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _off)
 {
+	/*@ ghost wire_Peers_tsize_nonneg((wire_Peers *)m); */
+	/*@ ghost _A0: ; */
 	if (m->nonce.len > 0) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 10u);
 		_off = gremlin_varint_encode_at(_buf, _off, m->nonce.len);
 		_off = gremlin_write_bytes_at(_buf, _off, m->nonce.data, m->nonce.len);
 	}
+	return _off;
+}
+
+/*@ requires wire_Peers_valid(m) && wire_Peers_sized(m);
+    requires _off + wire_Peers_circuit_size(m) <= 0x7fffffffffffffff;
+    requires wire_Peers_circuit_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Peers_circuit_size(m) - 1));
+    requires wire_Peers_bufsep(m, _buf, _off, _off + wire_Peers_circuit_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Peers_circuit_size(m) - 1];
+    ensures \result == \old(_off + wire_Peers_circuit_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Peers_encode_circuit_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Peers_tsize_nonneg((wire_Peers *)m); */
+	/*@ ghost _A1: ; */
 	if (m->circuit.len > 0) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 18u);
 		_off = gremlin_varint_encode_at(_buf, _off, m->circuit.len);
 		_off = gremlin_write_bytes_at(_buf, _off, m->circuit.data, m->circuit.len);
 	}
+	return _off;
+}
+
+/*@ requires wire_Peers_valid(m) && wire_Peers_sized(m);
+    requires _off + wire_Peers_ip_size(m) <= 0x7fffffffffffffff;
+    requires wire_Peers_ip_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Peers_ip_size(m) - 1));
+    requires wire_Peers_bufsep(m, _buf, _off, _off + wire_Peers_ip_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Peers_ip_size(m) - 1];
+    ensures \result == \old(_off + wire_Peers_ip_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Peers_encode_ip_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Peers_tsize_nonneg((wire_Peers *)m); */
+	/*@ ghost _A2: ; */
 	if (m->ip.len > 0) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 26u);
 		_off = gremlin_varint_encode_at(_buf, _off, m->ip.len);
 		_off = gremlin_write_bytes_at(_buf, _off, m->ip.data, m->ip.len);
 	}
+	return _off;
+}
+
+/*@ requires wire_Peers_valid(m) && wire_Peers_sized(m);
+    requires _off + wire_Peers_port_size(m) <= 0x7fffffffffffffff;
+    requires wire_Peers_port_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Peers_port_size(m) - 1));
+    requires wire_Peers_bufsep(m, _buf, _off, _off + wire_Peers_port_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Peers_port_size(m) - 1];
+    ensures \result == \old(_off + wire_Peers_port_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Peers_encode_port_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Peers_tsize_nonneg((wire_Peers *)m); */
+	/*@ ghost _A3: ; */
 	if (m->port != 0) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 32u);
 		_off = gremlin_varint32_encode_at(_buf, _off, m->port);
 	}
+	return _off;
+}
+
+/*@ requires wire_Peers_valid(m) && wire_Peers_sized(m);
+    requires _off + wire_Peers_peer_size(m) <= 0x7fffffffffffffff;
+    requires wire_Peers_peer_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Peers_peer_size(m) - 1));
+    requires wire_Peers_bufsep(m, _buf, _off, _off + wire_Peers_peer_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Peers_peer_size(m) - 1];
+    ensures \result == \old(_off + wire_Peers_peer_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Peers_encode_peer_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Peers_tsize_nonneg((wire_Peers *)m); */
+	/*@ ghost _A4: ; */
 	if (m->peer.len > 0) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 42u);
 		_off = gremlin_varint_encode_at(_buf, _off, m->peer.len);
 		_off = gremlin_write_bytes_at(_buf, _off, m->peer.data, m->peer.len);
 	}
+	return _off;
+}
+
+/*@ requires wire_Peers_valid(m) && wire_Peers_sized(m);
+    requires _off + wire_Peers_candidates_size(m) <= 0x7fffffffffffffff;
+    requires wire_Peers_candidates_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Peers_candidates_size(m) - 1));
+    requires wire_Peers_bufsep(m, _buf, _off, _off + wire_Peers_candidates_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Peers_candidates_size(m) - 1];
+    ensures \result == \old(_off + wire_Peers_candidates_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Peers_encode_candidates_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Peers_tsize_nonneg((wire_Peers *)m); */
+	/*@ ghost _A5: ; */
+	/*@ loop invariant 0 <= _i <= m->candidates_count;
+	    loop invariant \forall integer k; k == _i ==> _off == \at(_off, _A5) + \at(wire_Peers_candidates_sum(m, k), Pre);
+	    loop assigns _i, _off, _buf[\at(_off, _A5) .. \at(_off, _A5) + \at(wire_Peers_candidates_size(m), Pre) - 1];
+	    loop variant m->candidates_count - _i;
+	*/
 	for (size_t _i = 0; _i < m->candidates_count; _i++) {
 		const wire_Candidate *_el = m->candidates[_i];
+		/*@ assert \forall integer k; k == _i ==>
+		      \at(wire_Peers_candidates_sum(m, k + 1), Pre) == \at(wire_Peers_candidates_sum(m, k), Pre) + \at(wire_Peers_candidates_term((wire_Candidate *)m->candidates[k]), Pre) &&
+		      \at(wire_Peers_candidates_sum(m, k + 1), Pre) <= \at(wire_Peers_candidates_sum(m, m->candidates_count), Pre); */
 		if (_el != NULL) {
+			/*@ assert wire_Candidate_sized((wire_Candidate *)_el); */
+			/*@ assert \forall integer k; k == _i ==>
+			      \at(wire_Peers_candidates_term((wire_Candidate *)m->candidates[k]), Pre) == 1 + varint_size(_el->_size) + _el->_size; */
 			_off = gremlin_varint32_encode_at(_buf, _off, 50u);
 			_off = gremlin_varint_encode_at(_buf, _off, wire_Candidate_cached_size(_el));
 			_off = wire_Candidate_encode_at(_el, _buf, _off);
 		} else {
+			/*@ assert \forall integer k; k == _i ==>
+			      \at(m->candidates[k] == \null ==> wire_Peers_candidates_term((wire_Candidate *)m->candidates[k]) == 2, Pre); */
+			/*@ assert \forall integer k; k == _i ==> \at(wire_Peers_candidates_term((wire_Candidate *)m->candidates[k]), Pre) == 2; */
 			_off = gremlin_varint32_encode_at(_buf, _off, 50u);
 			_off = gremlin_varint_encode_at(_buf, _off, 0);
 		}
 	}
+	return _off;
+}
+
+/*@ requires wire_Peers_valid(m) && wire_Peers_sized(m);
+    requires _off + wire_Peers_token_size(m) <= 0x7fffffffffffffff;
+    requires wire_Peers_token_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Peers_token_size(m) - 1));
+    requires wire_Peers_bufsep(m, _buf, _off, _off + wire_Peers_token_size(m) - 1);
+    assigns _buf[_off .. _off + wire_Peers_token_size(m) - 1];
+    ensures \result == \old(_off + wire_Peers_token_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_Peers_encode_token_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Peers_tsize_nonneg((wire_Peers *)m); */
+	/*@ ghost _A6: ; */
 	if (m->token.len > 0) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 58u);
 		_off = gremlin_varint_encode_at(_buf, _off, m->token.len);
@@ -2075,6 +2361,66 @@ wire_Peers_encode_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _o
 	return _off;
 }
 
+/*@ requires wire_Peers_valid(m) && wire_Peers_sized(m);
+    requires _off + m->_size <= 0x7fffffffffffffff;
+    requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
+    requires wire_Peers_bufsep(m, _buf, _off, _off + m->_size - 1);
+    assigns _buf[_off .. _off + m->_size - 1];
+    ensures \result == \old(_off + m->_size);
+*/
+__attribute__((unused)) static size_t
+wire_Peers_encode_at(const wire_Peers *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_Peers_tsize_nonneg((wire_Peers *)m); */
+	/*@ ghost _A0: ; */
+	/*@ assert (\forall integer k; 0 <= k < m->candidates_count && m->candidates[k] != \null ==>
+         wire_Candidate_valid((wire_Candidate *)m->candidates[k])); */
+	/*@ assert _off + \at(wire_Peers_nonce_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Peers_encode_nonce_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A0) + \at(wire_Peers_nonce_size(m), Pre); */
+	/*@ ghost _A1: ; */
+	/*@ assert wire_Peers_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Peers_circuit_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Peers_encode_circuit_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A1) + \at(wire_Peers_circuit_size(m), Pre); */
+	/*@ ghost _A2: ; */
+	/*@ assert wire_Peers_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Peers_ip_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Peers_encode_ip_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A2) + \at(wire_Peers_ip_size(m), Pre); */
+	/*@ ghost _A3: ; */
+	/*@ assert wire_Peers_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Peers_port_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Peers_encode_port_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A3) + \at(wire_Peers_port_size(m), Pre); */
+	/*@ ghost _A4: ; */
+	/*@ assert wire_Peers_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Peers_peer_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Peers_encode_peer_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A4) + \at(wire_Peers_peer_size(m), Pre); */
+	/*@ ghost _A5: ; */
+	/*@ assert wire_Peers_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Peers_candidates_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Peers_encode_candidates_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A5) + \at(wire_Peers_candidates_size(m), Pre); */
+	/*@ ghost _A6: ; */
+	/*@ assert wire_Peers_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_Peers_token_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_Peers_encode_token_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A6) + \at(wire_Peers_token_size(m), Pre); */
+	/*@ assert _off == \at(_off, Pre) + \at(wire_Peers_tsize(m), Pre); */
+	return _off;
+}
+
+/*@ requires wire_Peers_valid(m) && wire_Peers_sized(m);
+    requires \valid(w);
+    requires w->offset + m->_size <= 0x7fffffffffffffff;
+    requires m->_size == 0 || \valid(w->buf + (w->offset .. w->offset + m->_size - 1));
+    requires wire_Peers_bufsep(m, w->buf, w->offset, w->offset + m->_size - 1);
+    requires \separated(w, w->buf + (w->offset .. w->offset + m->_size - 1));
+    assigns w->offset, w->buf[w->offset .. w->offset + m->_size - 1];
+    ensures w->offset == \old(w->offset + m->_size);
+*/
 __attribute__((unused)) static void
 wire_Peers_encode(const wire_Peers *m, struct gremlin_writer *w)
 {

@@ -4363,7 +4363,6 @@ const (
 	wirePresence_Client   gremlin.ProtoWireNumber = 2
 	wirePresence_Home     gremlin.ProtoWireNumber = 3
 	wirePresence_Slot     gremlin.ProtoWireNumber = 4
-	wirePresence_Direct   gremlin.ProtoWireNumber = 5
 	wirePresence_Sequence gremlin.ProtoWireNumber = 6
 )
 
@@ -4374,21 +4373,18 @@ type PresenceReader struct {
 	dataClient   []byte
 	dataHome     []byte
 	dataSlot     uint32
-	dataDirect   []byte
 	dataSequence uint64
 
 	offsetDomain   int
 	offsetClient   int
 	offsetHome     int
 	offsetSlot     int
-	offsetDirect   int
 	offsetSequence int
 
 	parsedDomain   bool
 	parsedClient   bool
 	parsedHome     bool
 	parsedSlot     bool
-	parsedDirect   bool
 	parsedSequence bool
 }
 
@@ -4488,29 +4484,6 @@ func (m *PresenceReader) readSlot() uint32 {
 	return entry
 }
 
-func (m *PresenceReader) GetDirect() []byte {
-	if m == nil {
-		return nil
-	}
-	return m.readDirect()
-}
-
-func (m *PresenceReader) readDirect() []byte {
-	if m.parsedDirect {
-		return m.dataDirect
-	}
-	wOffset := m.offsetDirect
-
-	var entry []byte
-	if wOffset > 0 {
-		entry = m.buf.ReadBytes(wOffset)
-	}
-
-	m.dataDirect = entry
-	m.parsedDirect = true
-	return entry
-}
-
 func (m *PresenceReader) GetSequence() uint64 {
 	if m == nil {
 		return 0
@@ -4553,8 +4526,6 @@ func (m *PresenceReader) Unmarshal(data []byte) error {
 			m.offsetHome = offset
 		case wirePresence_Slot:
 			m.offsetSlot = offset
-		case wirePresence_Direct:
-			m.offsetDirect = offset
 		case wirePresence_Sequence:
 			m.offsetSequence = offset
 		}
@@ -4576,7 +4547,6 @@ func (m *PresenceReader) ToStruct() *Presence {
 	res.Client = m.GetClient()
 	res.Home = m.GetHome()
 	res.Slot = m.GetSlot()
-	res.Direct = m.GetDirect()
 	res.Sequence = m.GetSequence()
 
 	return res
@@ -4594,7 +4564,6 @@ type Presence struct {
 	Client   []byte `json:"client,omitempty"`
 	Home     []byte `json:"home,omitempty"`
 	Slot     uint32 `json:"slot,omitempty"`
-	Direct   []byte `json:"direct,omitempty"`
 	Sequence uint64 `json:"sequence,omitempty"`
 }
 
@@ -4628,9 +4597,6 @@ func (s *Presence) MarshalTo(res *gremlin.Writer) {
 	if s.Slot != 0 {
 		res.AppendUint32(wirePresence_Slot, s.Slot)
 	}
-	if len(s.Direct) != 0 {
-		res.AppendBytes(wirePresence_Direct, s.Direct)
-	}
 	if s.Sequence != 0 {
 		res.AppendFixed64(wirePresence_Sequence, s.Sequence)
 	}
@@ -4645,7 +4611,6 @@ func (s *Presence) Copy() *Presence {
 	res.Client = s.Client
 	res.Home = s.Home
 	res.Slot = s.Slot
-	res.Direct = s.Direct
 	res.Sequence = s.Sequence
 
 	return res
@@ -4681,13 +4646,6 @@ func (s *Presence) XXX_PbContentSize() int {
 	if s.Slot != 0 {
 		var entrySize = 0
 		entrySize = gremlin.SizeTag(wirePresence_Slot) + gremlin.SizeUint32(s.Slot)
-		size += entrySize
-	}
-
-	if len(s.Direct) != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeBytes(s.Direct)
-		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wirePresence_Direct)
 		size += entrySize
 	}
 

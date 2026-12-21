@@ -220,11 +220,6 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 		if !p.current.valid() && p.hs == nil {
 			e.sendProbe(p, path)
 		}
-		if !e.relayOnly && !r.tcp && p.current.valid() {
-			if addr := hostPort(candidate.Ip, candidate.Port); safeHint(addr, r.addr, true) {
-				e.tryDirect(p, addr)
-			}
-		}
 	}
 }
 

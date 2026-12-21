@@ -365,9 +365,6 @@ pub struct mesh_entry {
 #[derive(Clone, Copy)]
 pub struct mesh_relay_candidate {
     pub circuit_id: [u8; MESH_RELAY_CIRCUIT_SIZE],
-    pub family: u8,
-    pub ip: [u8; 16],
-    pub port: u16,
 }
 
 #[repr(C)]

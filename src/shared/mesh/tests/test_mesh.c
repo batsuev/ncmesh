@@ -2365,14 +2365,11 @@ static void test_relay(void)
               MESH_OK);
         CHECK(la.local_is_a == 1 && lb.local_is_a == 0);
 
-        /* Find honest B's candidate in pa by circuit_id and verify the relay
-           never leaks B's IP:port to BIND callers (placeholder 0.0.0.0:1). */
+        /* Find honest B's candidate in pa by circuit_id; PEERS candidates
+           carry only circuit IDs (no peer IP:port on the wire). */
         {
             const mesh_relay_candidate *cand_b = NULL;
             for (uint8_t i = 0; i < pa.count; i++) {
-                CHECK(pa.candidates[i].family == 4 &&
-                      mesh_is_zero(pa.candidates[i].ip, 4) &&
-                      pa.candidates[i].port == 1);
                 if (memcmp(pa.candidates[i].circuit_id, pb.self_circuit,
                            MESH_RELAY_CIRCUIT_SIZE) == 0) {
                     cand_b = &pa.candidates[i];
@@ -2853,9 +2850,6 @@ static void test_security_hardening(void)
                                               &peers_out) == MESH_OK);
                 CHECK(peers_out.count == 4);
                 for (uint8_t c = 0; c < peers_out.count; c++) {
-                    CHECK(peers_out.candidates[c].family == 4 &&
-                          mesh_is_zero(peers_out.candidates[c].ip, 4) &&
-                          peers_out.candidates[c].port == 1);
                     if (memcmp(peers_out.candidates[c].circuit_id, fifth_cid,
                                MESH_RELAY_CIRCUIT_SIZE) == 0) {
                         saw_fifth = 1;
@@ -3374,24 +3368,17 @@ static void test_relay_multihop(void)
     memcpy(peers_in.peer_id, id_b, MESH_ID_SIZE);
     peers_in.count = 2;
     peers_in.candidates[0].circuit_id[0] = 0xc1;
-    peers_in.candidates[0].family = 4;
-    memcpy(peers_in.candidates[0].ip, ip_b, 4);
-    peers_in.candidates[0].port = 41002;
     peers_in.candidates[1].circuit_id[0] = 0xc2;
-    peers_in.candidates[1].family = 6;
-    peers_in.candidates[1].ip[0] = 0x20;
-    peers_in.candidates[1].ip[1] = 0x01;
-    peers_in.candidates[1].ip[15] = 0x09;
-    peers_in.candidates[1].port = 47620;
 
     CHECK(mesh_relay_peers_encode(out, &out_len, &peers_in) == MESH_OK);
     CHECK(out_len <= MESH_RELAY_PEERS_MAX_SIZE);
     CHECK(mesh_relay_peers_decode(out, out_len, peers_in.nonce, &peers_out) ==
           MESH_OK);
     CHECK(peers_out.count == 2 &&
-          peers_out.candidates[0].port == 41002 &&
-          peers_out.candidates[1].family == 6 &&
-          peers_out.candidates[1].ip[15] == 0x09);
+          peers_out.candidates[0].circuit_id[0] == 0xc1 &&
+          peers_out.candidates[1].circuit_id[0] == 0xc2 &&
+          peers_out.self_family == 4 &&
+          peers_out.self_port == 41001);
 
     peers_in.count = 5;
     CHECK(mesh_relay_peers_encode(out, &out_len, &peers_in) == MESH_REJECT);

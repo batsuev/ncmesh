@@ -8310,7 +8310,6 @@ typedef struct wire_Presence {
 	struct gremlin_bytes	client;
 	struct gremlin_bytes	home;
 	uint32_t	slot;
-	struct gremlin_bytes	direct;
 	uint64_t	sequence;
 	size_t	_size;
 } wire_Presence;
@@ -8338,9 +8337,6 @@ wire_Presence_cached_size(const wire_Presence *m)
     logic integer wire_Presence_slot_size{L}(wire_Presence *m) =
       m->slot != 0 ? 1 + varint_size(m->slot) : 0;
 
-    logic integer wire_Presence_direct_size{L}(wire_Presence *m) =
-      m->direct.len > 0 ? 1 + varint_size(m->direct.len) + m->direct.len : 0;
-
     logic integer wire_Presence_sequence_size{L}(wire_Presence *m) =
       m->sequence != 0 ? 1 + 8 : 0;
 
@@ -8349,7 +8345,6 @@ wire_Presence_cached_size(const wire_Presence *m)
       wire_Presence_client_size(m) +
       wire_Presence_home_size(m) +
       wire_Presence_slot_size(m) +
-      wire_Presence_direct_size(m) +
       wire_Presence_sequence_size(m);
 
     predicate wire_Presence_own{L1,L2}(wire_Presence *m) =
@@ -8360,8 +8355,6 @@ wire_Presence_cached_size(const wire_Presence *m)
       \at(m->home.len, L1) == \at(m->home.len, L2) &&
       \at(m->home.data, L1) == \at(m->home.data, L2) &&
       \at(m->slot, L1) == \at(m->slot, L2) &&
-      \at(m->direct.len, L1) == \at(m->direct.len, L2) &&
-      \at(m->direct.data, L1) == \at(m->direct.data, L2) &&
       \at(m->sequence, L1) == \at(m->sequence, L2);
 
     predicate wire_Presence_nown{L1,L2}(wire_Presence *m) =
@@ -8372,8 +8365,6 @@ wire_Presence_cached_size(const wire_Presence *m)
       \at(m->home.len, L1) == \at(m->home.len, L2) &&
       \at(m->home.data, L1) == \at(m->home.data, L2) &&
       \at(m->slot, L1) == \at(m->slot, L2) &&
-      \at(m->direct.len, L1) == \at(m->direct.len, L2) &&
-      \at(m->direct.data, L1) == \at(m->direct.data, L2) &&
       \at(m->sequence, L1) == \at(m->sequence, L2);
 
     predicate wire_Presence_dsame{L1,L2}(wire_Presence *m) =
@@ -8389,15 +8380,13 @@ wire_Presence_cached_size(const wire_Presence *m)
       \valid(m) &&
       (m->domain.len == 0 || \valid_read(m->domain.data + (0 .. m->domain.len - 1))) &&
       (m->client.len == 0 || \valid_read(m->client.data + (0 .. m->client.len - 1))) &&
-      (m->home.len == 0 || \valid_read(m->home.data + (0 .. m->home.len - 1))) &&
-      (m->direct.len == 0 || \valid_read(m->direct.data + (0 .. m->direct.len - 1)));
+      (m->home.len == 0 || \valid_read(m->home.data + (0 .. m->home.len - 1)));
 
     predicate wire_Presence_bufsep{L}(wire_Presence *m, uint8_t *b, integer lo, integer hi) =
       hi < lo || (\separated(b + (lo .. hi), m) &&
       (m->domain.len == 0 || \separated(b + (lo .. hi), m->domain.data + (0 .. m->domain.len - 1))) &&
       (m->client.len == 0 || \separated(b + (lo .. hi), m->client.data + (0 .. m->client.len - 1))) &&
-      (m->home.len == 0 || \separated(b + (lo .. hi), m->home.data + (0 .. m->home.len - 1))) &&
-      (m->direct.len == 0 || \separated(b + (lo .. hi), m->direct.data + (0 .. m->direct.len - 1))));
+      (m->home.len == 0 || \separated(b + (lo .. hi), m->home.data + (0 .. m->home.len - 1))));
 
     lemma wire_Presence_domain_size_frame{L1,L2}: \forall wire_Presence *m;
       wire_Presence_dsame{L1,L2}(m) ==> \at(wire_Presence_domain_size(m), L1) == \at(wire_Presence_domain_size(m), L2);
@@ -8410,9 +8399,6 @@ wire_Presence_cached_size(const wire_Presence *m)
 
     lemma wire_Presence_slot_size_frame{L1,L2}: \forall wire_Presence *m;
       wire_Presence_dsame{L1,L2}(m) ==> \at(wire_Presence_slot_size(m), L1) == \at(wire_Presence_slot_size(m), L2);
-
-    lemma wire_Presence_direct_size_frame{L1,L2}: \forall wire_Presence *m;
-      wire_Presence_dsame{L1,L2}(m) ==> \at(wire_Presence_direct_size(m), L1) == \at(wire_Presence_direct_size(m), L2);
 
     lemma wire_Presence_sequence_size_frame{L1,L2}: \forall wire_Presence *m;
       wire_Presence_dsame{L1,L2}(m) ==> \at(wire_Presence_sequence_size(m), L1) == \at(wire_Presence_sequence_size(m), L2);
@@ -8438,7 +8424,6 @@ wire_Presence_cached_size(const wire_Presence *m)
      ensures wire_Presence_client_size(m) >= 0;
      ensures wire_Presence_home_size(m) >= 0;
      ensures wire_Presence_slot_size(m) >= 0;
-     ensures wire_Presence_direct_size(m) >= 0;
      ensures wire_Presence_sequence_size(m) >= 0;
      ensures wire_Presence_tsize(m) >= 0;
   @/
@@ -8448,7 +8433,6 @@ wire_Presence_cached_size(const wire_Presence *m)
     /@ assert wire_Presence_client_size(m) >= 0; @/
     /@ assert wire_Presence_home_size(m) >= 0; @/
     /@ assert wire_Presence_slot_size(m) >= 0; @/
-    /@ assert wire_Presence_direct_size(m) >= 0; @/
     /@ assert wire_Presence_sequence_size(m) >= 0; @/
   }
 */
@@ -8496,19 +8480,11 @@ wire_Presence_size(const wire_Presence *m)
 	}
 	/*@ assert s == \at(s, _A3) + \at(wire_Presence_slot_size(m), Pre); */
 	/*@ ghost _A4: ; */
-	/*@ assert s + \at(wire_Presence_direct_size(m), Pre) <= \at(wire_Presence_tsize(m), Pre); */
-	if (m->direct.len > 0) {
-		s += 1
-		   + gremlin_varint_size(m->direct.len)
-		   + m->direct.len;
-	}
-	/*@ assert s == \at(s, _A4) + \at(wire_Presence_direct_size(m), Pre); */
-	/*@ ghost _A5: ; */
 	/*@ assert s + \at(wire_Presence_sequence_size(m), Pre) <= \at(wire_Presence_tsize(m), Pre); */
 	if (m->sequence != 0) {
 		s += 1 + 8;
 	}
-	/*@ assert s == \at(s, _A5) + \at(wire_Presence_sequence_size(m), Pre); */
+	/*@ assert s == \at(s, _A4) + \at(wire_Presence_sequence_size(m), Pre); */
 	/*@ assert s == \at(wire_Presence_tsize(m), Pre); */
 	/*@ assert wire_Presence_dsame{Pre,Here}(m); */
 	/*@ ghost _Aw: ; */
@@ -8516,7 +8492,6 @@ wire_Presence_size(const wire_Presence *m)
 	/*@ assert \at(m->domain.len, _Aw) == m->domain.len; */
 	/*@ assert \at(m->client.len, _Aw) == m->client.len; */
 	/*@ assert \at(m->home.len, _Aw) == m->home.len; */
-	/*@ assert \at(m->direct.len, _Aw) == m->direct.len; */
 	/*@ assert \at(m->sequence, _Aw) == m->sequence; */
 	/*@ assert wire_Presence_nown{_Aw,Here}((wire_Presence *)m); */
 	/*@ assert wire_Presence_own{_Aw,Here}((wire_Presence *)m); */
@@ -8606,26 +8581,6 @@ wire_Presence_encode_slot_at(const wire_Presence *m, uint8_t * __restrict__ _buf
 }
 
 /*@ requires wire_Presence_valid(m) && wire_Presence_sized(m);
-    requires _off + wire_Presence_direct_size(m) <= 0x7fffffffffffffff;
-    requires wire_Presence_direct_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Presence_direct_size(m) - 1));
-    requires wire_Presence_bufsep(m, _buf, _off, _off + wire_Presence_direct_size(m) - 1);
-    assigns _buf[_off .. _off + wire_Presence_direct_size(m) - 1];
-    ensures \result == \old(_off + wire_Presence_direct_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_Presence_encode_direct_at(const wire_Presence *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_Presence_tsize_nonneg((wire_Presence *)m); */
-	/*@ ghost _A4: ; */
-	if (m->direct.len > 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 42u);
-		_off = gremlin_varint_encode_at(_buf, _off, m->direct.len);
-		_off = gremlin_write_bytes_at(_buf, _off, m->direct.data, m->direct.len);
-	}
-	return _off;
-}
-
-/*@ requires wire_Presence_valid(m) && wire_Presence_sized(m);
     requires _off + wire_Presence_sequence_size(m) <= 0x7fffffffffffffff;
     requires wire_Presence_sequence_size(m) == 0 || \valid(_buf + (_off .. _off + wire_Presence_sequence_size(m) - 1));
     requires wire_Presence_bufsep(m, _buf, _off, _off + wire_Presence_sequence_size(m) - 1);
@@ -8636,7 +8591,7 @@ static inline __attribute__((always_inline)) size_t
 wire_Presence_encode_sequence_at(const wire_Presence *m, uint8_t * __restrict__ _buf, size_t _off)
 {
 	/*@ ghost wire_Presence_tsize_nonneg((wire_Presence *)m); */
-	/*@ ghost _A5: ; */
+	/*@ ghost _A4: ; */
 	if (m->sequence != 0) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 49u);
 		_off = gremlin_fixed64_encode_at(_buf, _off, m->sequence);
@@ -8676,14 +8631,9 @@ wire_Presence_encode_at(const wire_Presence *m, uint8_t * __restrict__ _buf, siz
 	/*@ assert _off == \at(_off, _A3) + \at(wire_Presence_slot_size(m), Pre); */
 	/*@ ghost _A4: ; */
 	/*@ assert wire_Presence_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_Presence_direct_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_Presence_encode_direct_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A4) + \at(wire_Presence_direct_size(m), Pre); */
-	/*@ ghost _A5: ; */
-	/*@ assert wire_Presence_own{Pre,Here}(m); */
 	/*@ assert _off + \at(wire_Presence_sequence_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
 	_off = wire_Presence_encode_sequence_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A5) + \at(wire_Presence_sequence_size(m), Pre); */
+	/*@ assert _off == \at(_off, _A4) + \at(wire_Presence_sequence_size(m), Pre); */
 	/*@ assert _off == \at(_off, Pre) + \at(wire_Presence_tsize(m), Pre); */
 	return _off;
 }
@@ -8711,22 +8661,19 @@ typedef struct wire_Presence_reader {
 		unsigned	client : 1;
 		unsigned	home : 1;
 		unsigned	slot : 1;
-		unsigned	direct : 1;
 		unsigned	sequence : 1;
 	} _has;
 	struct gremlin_bytes	domain;
 	struct gremlin_bytes	client;
 	struct gremlin_bytes	home;
 	uint32_t	slot;
-	struct gremlin_bytes	direct;
 	uint64_t	sequence;
 } wire_Presence_reader;
 
 /*@ predicate wire_Presence_reader_spans{L}(wire_Presence_reader *r, uint8_t *s, integer n) =
       (r->_has.domain ==> gremlin_span_at((uint8_t *)r->domain.data, r->domain.len, s, n)) &&
       (r->_has.client ==> gremlin_span_at((uint8_t *)r->client.data, r->client.len, s, n)) &&
-      (r->_has.home ==> gremlin_span_at((uint8_t *)r->home.data, r->home.len, s, n)) &&
-      (r->_has.direct ==> gremlin_span_at((uint8_t *)r->direct.data, r->direct.len, s, n));
+      (r->_has.home ==> gremlin_span_at((uint8_t *)r->home.data, r->home.len, s, n));
 */
 
 /*@ predicate wire_Presence_reader_ok{L}(wire_Presence_reader *r, integer n) =
@@ -8803,17 +8750,6 @@ wire_Presence_reader_init(wire_Presence_reader *r, const uint8_t *src, size_t le
 			r->_has.slot = true;
 			continue;
 		}
-		if (t.value == 42u /* field 5, GREMLIN_WIRE_LEN_PREFIX */) {
-			struct gremlin_bytes_decode_result d =
-				gremlin_bytes_decode_at(src, offset, len);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += d.consumed;
-			r->direct.data = d.bytes.data;
-			r->direct.len = d.bytes.len;
-			/*@ assert gremlin_span_at((uint8_t *)r->direct.data, r->direct.len, (uint8_t *)src, len); */
-			r->_has.direct = 1;
-			continue;
-		}
 		if (t.value == 49u /* field 6, GREMLIN_WIRE_FIXED64 */) {
 			struct gremlin_fixed64_decode_result d =
 				gremlin_fixed64_decode(src + offset, len - offset);
@@ -8881,18 +8817,6 @@ wire_Presence_reader_get_slot(const wire_Presence_reader *r)
 {
 	if (r == NULL || !r->_has.slot) return 0;
 	return r->slot;
-}
-
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.direct ==> \result == r->direct;
-    ensures !(r != \null && r->_has.direct) ==> \result.data == \null && \result.len == 0;
-*/
-static inline struct gremlin_bytes
-wire_Presence_reader_get_direct(const wire_Presence_reader *r)
-{
-	if (r == NULL || !r->_has.direct) return (struct gremlin_bytes){ NULL, 0 };
-	return r->direct;
 }
 
 /*@ requires r == \null || \valid_read(r);

@@ -586,7 +586,6 @@ impl Endpoints {
 struct DiscoveredCandidate {
     relay: RelayEndpointKey,
     circuit_id: CircuitId,
-    direct_addr: SocketAddr,
     last_seen_ms: u64,
     failures: u32,
 }
@@ -1094,7 +1093,6 @@ impl PeerRuntime {
         &mut self,
         relay: RelayEndpointKey,
         circuit_id: CircuitId,
-        direct_addr: SocketAddr,
         now: u64,
     ) -> bool {
         self.prune_stale_candidates(now);
@@ -1103,13 +1101,8 @@ impl PeerRuntime {
             .iter_mut()
             .find(|c| c.relay == relay && c.circuit_id == circuit_id)
         {
-            let changed_direct =
-                !direct_addr.ip().is_unspecified() && existing.direct_addr != direct_addr;
-            if !direct_addr.ip().is_unspecified() && direct_addr.port() != 0 {
-                existing.direct_addr = direct_addr;
-            }
             existing.last_seen_ms = now;
-            return changed_direct;
+            return false;
         }
 
         if self.candidates.len() >= MAX_DISCOVERED_CANDIDATES
@@ -1127,47 +1120,19 @@ impl PeerRuntime {
         self.candidates.push(DiscoveredCandidate {
             relay,
             circuit_id,
-            direct_addr,
             last_seen_ms: now,
             failures: 0,
         });
         true
     }
 
-    /// Ordered direct UDP upgrade targets: Tier-0 LAN hints first, then the reflexive
-    /// WAN `direct_addr` matching the authenticated relay circuit, then `static_direct`.
-    fn direct_upgrade_targets(
-        &self,
-        active_relay: Option<(RelayEndpointKey, CircuitId)>,
-    ) -> Vec<SocketAddr> {
-        let mut out = Vec::with_capacity(self.lan_candidates.len() + 2);
+    /// Ordered direct UDP upgrade targets: encrypted peer `ENDPOINT_HINTS`
+    /// (LAN + reflexive WAN addresses), then configured `static_direct`.
+    fn direct_upgrade_targets(&self) -> Vec<SocketAddr> {
+        let mut out = Vec::with_capacity(self.lan_candidates.len() + 1);
         for &lan in &self.lan_candidates {
             if !lan.ip().is_unspecified() && lan.port() != 0 && !out.contains(&lan) {
                 out.push(lan);
-            }
-        }
-        if let Some((r_ep, cid)) = active_relay
-            && let Some(matched) = self
-                .candidates
-                .iter()
-                .find(|c| c.relay == r_ep && c.circuit_id == cid)
-            && !matched.direct_addr.ip().is_unspecified()
-            && matched.direct_addr.port() != 0
-            && !out.contains(&matched.direct_addr)
-        {
-            out.push(matched.direct_addr);
-        }
-        // A TCP relay sees the peer's TCP port, which no UDP packet reaches.
-        // While one carries the session, take the address the UDP relays
-        // report, or the session never leaves it.
-        if active_relay.is_some_and(|(relay, _)| relay.is_tcp) {
-            for c in self.candidates.iter().filter(|c| !c.relay.is_tcp) {
-                if !c.direct_addr.ip().is_unspecified()
-                    && c.direct_addr.port() != 0
-                    && !out.contains(&c.direct_addr)
-                {
-                    out.push(c.direct_addr);
-                }
             }
         }
         if let Some(sd) = self.static_direct
@@ -3683,11 +3648,7 @@ impl MeshService {
                 addr: remote,
                 is_tcp: dec.socket_id == self.tcp_socket_id,
             };
-            let unspec = match remote {
-                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-            };
-            peer.upsert_candidate(relay_ep, cid, unspec, now);
+            peer.upsert_candidate(relay_ep, cid, now);
             return false;
         }
         if self.config.relay_only
@@ -4360,7 +4321,7 @@ impl MeshService {
         if self.peers[idx].measurements.supported == Some(true)
             && let Some(active) = self.hub.route(idx).ok().flatten()
         {
-            let (mut paths, direct) = self.alternative_paths(idx, &active, active_relay, now, true);
+            let (mut paths, direct) = self.alternative_paths(idx, &active, now, true);
             // Relays first, in case there are more paths than the limit.
             paths.rotate_left(direct);
             paths.truncate(Liveness::failover_paths());
@@ -4458,13 +4419,9 @@ impl MeshService {
         sent_ms
     }
 
-    fn upgrade_targets(
-        &self,
-        idx: usize,
-        relay: Option<(RelayEndpointKey, CircuitId)>,
-    ) -> Vec<SocketAddr> {
+    fn upgrade_targets(&self, idx: usize) -> Vec<SocketAddr> {
         let peer = &self.peers[idx];
-        let mut targets = peer.direct_upgrade_targets(relay);
+        let mut targets = peer.direct_upgrade_targets();
         if let Some((_, ips)) = self.peer_hosts.get(&peer.peer_id) {
             for addr in &ips.direct {
                 push_unique_sock(&mut targets, *addr);
@@ -4489,13 +4446,12 @@ impl MeshService {
         &self,
         idx: usize,
         active: &EncodedPath,
-        active_relay: Option<(RelayEndpointKey, CircuitId)>,
         now: u64,
         last_resort: bool,
     ) -> (Vec<EncodedPath>, usize) {
         let mut alternatives = Vec::new();
         if self.config.auto_upgrade_direct && !self.config.relay_only {
-            for addr in self.upgrade_targets(idx, active_relay) {
+            for addr in self.upgrade_targets(idx) {
                 if let Ok(path) = self.encode_path(addr, &[])
                     && path != *active
                 {
@@ -4532,10 +4488,8 @@ impl MeshService {
         let Some(active) = self.hub.route(idx).ok().flatten() else {
             return;
         };
-        let active_relay = self.active_relay_endpoint(idx);
         self.peers[idx].prune_stale_candidates(now);
-        let (alternatives, direct_count) =
-            self.alternative_paths(idx, &active, active_relay, now, false);
+        let (alternatives, direct_count) = self.alternative_paths(idx, &active, now, false);
         let tracker = &mut self.peers[idx].measurements;
         tracker.next_ms = now.saturating_add(PATH_SAMPLE_INTERVAL_MS);
         tracker.route = Some(active);
@@ -4763,7 +4717,7 @@ impl MeshService {
                         && self.peers[idx].keepalive_unanswered >= 1
                     {
                         let no_alt = self.hub.route(idx).ok().flatten().is_some_and(|active| {
-                            self.alternative_paths(idx, &active, active_rel, now, false)
+                            self.alternative_paths(idx, &active, now, false)
                                 .0
                                 .is_empty()
                         });
@@ -4939,20 +4893,10 @@ impl MeshService {
                     }
                     if peers_msg.peer_id != NodeId::ZERO && !peers_msg.candidates.is_empty() {
                         if let Some(&peer_idx) = self.peer_by_id.get(&peers_msg.peer_id) {
-                            let relay_only = self.config.relay_only;
                             let p = &mut self.peers[peer_idx];
                             let mut changed = false;
                             for cand in &peers_msg.candidates {
-                                let direct_canon = if relay_only {
-                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-                                } else {
-                                    sanitize_relay_reported_direct_addr(
-                                        cand.direct_addr,
-                                        relay_ep.addr,
-                                    )
-                                };
-                                if p.upsert_candidate(relay_ep, cand.circuit_id, direct_canon, now)
-                                {
+                                if p.upsert_candidate(relay_ep, cand.circuit_id, now) {
                                     changed = true;
                                 }
                             }
@@ -4962,30 +4906,15 @@ impl MeshService {
                         } else if let Some(out_e) =
                             self.outbound_enrolls.get_mut(&peers_msg.peer_id)
                         {
-                            let relay_only = self.config.relay_only;
                             for cand in &peers_msg.candidates {
-                                let direct_canon = if relay_only {
-                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-                                } else {
-                                    sanitize_relay_reported_direct_addr(
-                                        cand.direct_addr,
-                                        relay_ep.addr,
-                                    )
-                                };
                                 if let Some(existing) = out_e.candidates.iter_mut().find(|c| {
                                     c.relay == relay_ep && c.circuit_id == cand.circuit_id
                                 }) {
-                                    if !direct_canon.ip().is_unspecified()
-                                        && direct_canon.port() != 0
-                                    {
-                                        existing.direct_addr = direct_canon;
-                                    }
                                     existing.last_seen_ms = now;
                                 } else if out_e.candidates.len() < MAX_DISCOVERED_CANDIDATES {
                                     out_e.candidates.push(DiscoveredCandidate {
                                         relay: relay_ep,
                                         circuit_id: cand.circuit_id,
-                                        direct_addr: direct_canon,
                                         last_seen_ms: now,
                                         failures: 0,
                                     });
@@ -5950,41 +5879,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_on_a_tcp_relay_tries_the_address_a_udp_relay_reports() {
-        let relay: SocketAddr = "192.0.2.1:443".parse().unwrap();
-        let key = |is_tcp| RelayEndpointKey {
-            addr: relay,
-            is_tcp,
-        };
+    async fn direct_upgrade_targets_use_encrypted_hints_and_static_direct_only() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
         let public_key = SigningSeed::generate().unwrap().public_key().unwrap();
         let id = public_key.node_id();
+        let static_addr: SocketAddr = "203.0.113.9:40000".parse().unwrap();
         cfg.peers.push(PeerConfig {
             public_key,
             name: None,
-            direct_addr: None,
+            direct_addr: Some(static_addr),
         });
         let (_, _, svc) = MeshService::prepare(cfg).await.unwrap();
         let mut peer = svc.peers.into_iter().find(|p| p.peer_id == id).unwrap();
-        // The TCP relay saw the peer's TCP port, the UDP relay its UDP port.
-        let tcp_port: SocketAddr = "203.0.113.4:50216".parse().unwrap();
-        let udp_port: SocketAddr = "203.0.113.4:38674".parse().unwrap();
-        let (tcp_cid, udp_cid) = (CircuitId([1; 16]), CircuitId([2; 16]));
-        peer.upsert_candidate(key(true), tcp_cid, tcp_port, 0);
+        let hinted_lan: SocketAddr = "192.168.1.5:41000".parse().unwrap();
+        let hinted_wan: SocketAddr = "203.0.113.4:38674".parse().unwrap();
+        peer.lan_candidates = vec![hinted_lan, hinted_wan];
         assert_eq!(
-            peer.direct_upgrade_targets(Some((key(true), tcp_cid))),
-            [tcp_port]
-        );
-        peer.upsert_candidate(key(false), udp_cid, udp_port, 0);
-        assert_eq!(
-            peer.direct_upgrade_targets(Some((key(true), tcp_cid))),
-            [tcp_port, udp_port]
-        );
-        // On a UDP relay only that relay's report counts, as before.
-        assert_eq!(
-            peer.direct_upgrade_targets(Some((key(false), udp_cid))),
-            [udp_port]
+            peer.direct_upgrade_targets(),
+            [hinted_lan, hinted_wan, static_addr]
         );
     }
 
@@ -6001,7 +5914,6 @@ mod tests {
                 is_tcp: true,
             },
         );
-        let none = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let grace = settings::TcpRelay::dial_grace().as_millis() as u64;
         // (a UDP relay answers this node, the UDP answer arrives, dial time)
         for (udp_works, answer, dial_at) in [
@@ -6034,14 +5946,14 @@ mod tests {
             assert!(svc.peers[idx].relay_answered(tcp, true, 140));
             svc.ask_udp_relays_again(id);
             assert_eq!(svc.discovery_retries[&(udp, id)].last_ms, None);
-            svc.peers[idx].upsert_candidate(tcp, CircuitId([7; 16]), none, 140);
+            svc.peers[idx].upsert_candidate(tcp, CircuitId([7; 16]), 140);
             // A second offer does not start the wait again.
             assert!(!svc.peers[idx].relay_answered(tcp, true, 141));
 
             if let Some(offered) = answer {
                 assert!(!svc.peers[idx].relay_answered(udp, offered, 180));
                 if offered {
-                    svc.peers[idx].upsert_candidate(udp, CircuitId([8; 16]), none, 180);
+                    svc.peers[idx].upsert_candidate(udp, CircuitId([8; 16]), 180);
                 }
             }
             let path = svc.select_connect_path(idx, dial_at);
@@ -6077,7 +5989,6 @@ mod tests {
         enroll.candidates.push(DiscoveredCandidate {
             relay: key(true),
             circuit_id: CircuitId([7; 16]),
-            direct_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             last_seen_ms: 140,
             failures: 0,
         });

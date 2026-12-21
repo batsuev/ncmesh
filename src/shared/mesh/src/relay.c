@@ -233,8 +233,8 @@ mesh_status mesh_relay_peers_nonce(const uint8_t *d, uint32_t len, uint8_t *nonc
     return MESH_OK;
 }
 
-static int read_candidate(struct gremlin_bytes cid, struct gremlin_bytes ip, uint32_t port,
-                          uint8_t *circuit, uint8_t *family, uint8_t *addr, uint16_t *p)
+static int read_self_endpoint(struct gremlin_bytes cid, struct gremlin_bytes ip, uint32_t port,
+                              uint8_t *circuit, uint8_t *family, uint8_t *addr, uint16_t *p)
 {
     if (cid.len != 16 || mesh_is_zero(cid.data, 16) || (ip.len != 4 && ip.len != 16) ||
         !port || port > UINT16_MAX)
@@ -243,6 +243,14 @@ static int read_candidate(struct gremlin_bytes cid, struct gremlin_bytes ip, uin
     *family = ip.len == 4 ? 4 : 6;
     mesh_copy(addr, ip.data, (uint32_t)ip.len);
     *p = (uint16_t)port;
+    return 1;
+}
+
+static int read_candidate_circuit(struct gremlin_bytes cid, uint8_t *circuit)
+{
+    if (cid.len != 16 || mesh_is_zero(cid.data, 16))
+        return 0;
+    mesh_copy(circuit, cid.data, 16);
     return 1;
 }
 
@@ -255,8 +263,8 @@ mesh_status mesh_relay_peers_decode(const uint8_t *d, uint32_t len,
         r.candidates_count > MESH_RELAY_MAX_CANDIDATES)
         return MESH_REJECT;
     *out = (mesh_relay_peers){0};
-    if (!read_candidate(r.circuit, r.ip, r.port, out->self_circuit, &out->self_family,
-                        out->self_ip, &out->self_port))
+    if (!read_self_endpoint(r.circuit, r.ip, r.port, out->self_circuit, &out->self_family,
+                            out->self_ip, &out->self_port))
         return MESH_REJECT;
     if (r._has.token) {
         if (r.token.len != MESH_RELAY_TOKEN_SIZE ||
@@ -272,8 +280,7 @@ mesh_status mesh_relay_peers_decode(const uint8_t *d, uint32_t len,
         wire_Candidate_reader c;
         mesh_relay_candidate *a = &out->candidates[i];
         if (wire_Peers_reader_candidates_next(&it, &c) != GREMLIN_OK ||
-            !read_candidate(c.circuit, c.ip, c.port, a->circuit_id, &a->family, a->ip,
-                            &a->port))
+            !read_candidate_circuit(c.circuit, a->circuit_id))
             return MESH_REJECT;
     }
     return MESH_OK;
@@ -290,11 +297,9 @@ mesh_status mesh_relay_peers_encode(uint8_t *out, uint32_t *written,
     const wire_Candidate *items[MESH_RELAY_MAX_CANDIDATES];
     for (uint32_t i = 0; i < msg->count; i++) {
         const mesh_relay_candidate *c = &msg->candidates[i];
-        if ((c->family != 4 && c->family != 6) || !c->port || mesh_is_zero(c->circuit_id, 16))
+        if (mesh_is_zero(c->circuit_id, 16))
             return MESH_REJECT;
-        entries[i] = (wire_Candidate){.circuit = PB_BYTES(c->circuit_id, 16),
-                                      .ip = PB_BYTES(c->ip, c->family == 4 ? 4 : 16),
-                                      .port = c->port};
+        entries[i] = (wire_Candidate){.circuit = PB_BYTES(c->circuit_id, 16)};
         items[i] = &entries[i];
     }
     wire_Peers m = {.nonce = PB_BYTES(msg->nonce, 16),
@@ -942,17 +947,9 @@ static uint32_t mesh_relay_write_peers(uint8_t *out,
             idx_scan = (j + 1u < slot_count) ? (j + 1u) : 0u;
             if (j != self_idx && mesh_relay_slot_live(&slots[j], now) &&
                 mesh_equal(slots[j].node_id, peer_id, MESH_ID_SIZE) &&
-                (slots[j].family == 4 || slots[j].family == 6) &&
-                slots[j].port > 0 &&
                 !mesh_is_zero(slots[j].circuit_id, MESH_RELAY_CIRCUIT_SIZE)) {
                 mesh_relay_candidate *c = &msg.candidates[count];
                 mesh_copy(c->circuit_id, slots[j].circuit_id, 16);
-                /* Never disclose another client's observed IP:port to unauthenticated
-                   BIND callers; peers exchange reflexive addresses inside encrypted
-                   ENDPOINT_HINTS after mutual authentication. Emit placeholder 0.0.0.0:1
-                   so wire decoding stays compatible with 0.2.x peers. */
-                c->family = 4;
-                c->port = 1;
                 count = (uint8_t)(count + 1u);
             }
         }

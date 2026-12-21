@@ -101,6 +101,24 @@ impl Liveness {
     }
 }
 
+/// Relay discovery retry pacing while a peer is disconnected or silent.
+pub(crate) struct Discovery;
+
+impl Discovery {
+    /// Backoff ceiling factor (applied to `discovery_fast_interval`) while
+    /// reconnecting to a disconnected peer.
+    pub(crate) const fn retry_backoff_factor() -> u64 {
+        4
+    }
+
+    /// Backoff ceiling factor (applied to `discovery_fast_interval`) while a
+    /// connected peer is silent so a roaming peer re-binds its UDP relay
+    /// circuit before `Liveness::redial()` replaces the session.
+    pub(crate) const fn silent_backoff_factor() -> u64 {
+        1
+    }
+}
+
 /// Stream retransmit and stall settings.
 pub(crate) struct Stream;
 

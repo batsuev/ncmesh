@@ -461,7 +461,7 @@ jobs:
           ndk_bin="$ndk_root/bin"
           CC_armv7_linux_androideabi="$ndk_bin/armv7a-linux-androideabi24-clang" \
           AR_armv7_linux_androideabi="$ndk_bin/llvm-ar" \
-          BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--sysroot=$ndk_root/sysroot" \
+          BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--sysroot=$ndk_root/sysroot --target=armv7a-linux-androideabi24" \
             cargo check --locked --target armv7-linux-androideabi -p ncmesh
 
       - name: Check ncmesh for aarch64-apple-ios

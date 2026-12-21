@@ -3867,18 +3867,17 @@ impl MeshService {
     /// completing its initial browser channel open, so a Tier-3 (TCP / WSS)
     /// first dial should wait out `dial_grace()`.
     fn has_live_udp_relay(&self) -> bool {
-        if self.relay_rtt_ms.keys().any(|relay| !relay.is_tcp) {
-            return true;
-        }
         #[cfg(target_family = "wasm")]
         {
-            self.webrtc_connectors
-                .values()
-                .any(|conn| !conn.failing.load(Ordering::Relaxed))
+            self.relay_rtt_ms.keys().any(|relay| !relay.is_tcp)
+                || self
+                    .webrtc_connectors
+                    .values()
+                    .any(|conn| !conn.failing.load(Ordering::Relaxed))
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            false
+            self.relay_rtt_ms.keys().any(|relay| !relay.is_tcp)
         }
     }
 

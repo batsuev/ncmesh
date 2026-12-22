@@ -337,8 +337,9 @@ test('control frame reader handles split chunks and rejects oversize frames', ()
 
 test('room invite encode/decode and constant-time token comparison', () => {
   const roomToken = generateRoomToken(defaultSettings.room().roomTokenBytes);
+  const mutatedChar = roomToken.endsWith('X') ? 'Y' : 'X';
   assert.equal(timingSafeEqualStr(roomToken, roomToken), true);
-  assert.equal(timingSafeEqualStr(roomToken, roomToken.slice(0, -1) + 'X'), false);
+  assert.equal(timingSafeEqualStr(roomToken, roomToken.slice(0, -1) + mutatedChar), false);
   assert.equal(timingSafeEqualStr('', ''), false);
 
   const token = encodeRoomInvite(

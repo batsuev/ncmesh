@@ -80,9 +80,13 @@ the Go and Rust interoperability tests, the Python and Node bindings, the C proo
 simulators.
 
 The `mobile-targets` job in [the workflow](.github/workflows/ci.yml) runs the `ncmesh`
-library tests as 32-bit Linux (`i686-unknown-linux-gnu`) and type-checks `ncmesh` for
-Android (`aarch64-linux-android` and `armv7-linux-androideabi` with the runner's NDK at
-API level 24) and iOS (`aarch64-apple-ios` on macOS).
+library tests as 32-bit Linux (`i686-unknown-linux-gnu`) and builds and links `ncmesh`
+(library and unit test binary via `cargo test --no-run`) for Android
+(`aarch64-linux-android`, `armv7-linux-androideabi`, and `x86_64-linux-android` with the
+runner's NDK at API level 24) and iOS (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, and
+`x86_64-apple-ios` on macOS at deployment target 15.0). The `freebsd` job boots a FreeBSD
+15 x86-64 VM, builds `mesh-node` and `mesh-relay`, and runs the `ncmesh` library tests
+and `mesh-relay` tests.
 
 The dependency audit checks `Cargo.lock` on dependency changes, pushes to
 `main` and every Monday. Dependabot checks Go, Cargo, pinned GitHub Actions and

@@ -100,7 +100,7 @@ func (e *Endpoint) tick(p *peer, now time.Time) {
 		if dead && now.Sub(p.lastHeard) > max(6*time.Second, e.timers.DirectDeadTimeout) && !p.lastHeard.IsZero() {
 			e.enroll(p)
 			if p.hs == nil && p.current.role == w.Sender_SENDER_INITIATOR {
-				e.startHandshake(p, p.primary)
+				e.startSpeculativeHandshake(p, p.primary)
 			}
 		}
 	}
@@ -252,6 +252,10 @@ func (e *Endpoint) receiveRecord(r route, v *w.Record, raw []byte, report *w.For
 			}
 			if s == p.current {
 				p.alive()
+				if p.hs != nil && p.hs.speculative {
+					p.hs = nil
+					p.pending = nil
+				}
 			}
 			// An alternate's trace must not replace the active circuit's.
 			if s == p.current && r == p.primary && report != nil {
@@ -355,6 +359,10 @@ func (p *peer) confirm(r route, nonce []byte, dead time.Duration) {
 }
 
 func (e *Endpoint) hints(p *peer, request bool) {
+	e.hintsOn(p, p.primary, request)
+}
+
+func (e *Endpoint) hintsOn(p *peer, target route, request bool) {
 	if !p.current.valid() {
 		return
 	}
@@ -403,7 +411,7 @@ func (e *Endpoint) hints(p *peer, request bool) {
 		}
 	}
 	p.lastHint = time.Now()
-	e.transmit(p.primary, p.current.seal(w.RecordType_RECORD_DATA, v.Marshal()))
+	e.transmit(target, p.current.seal(w.RecordType_RECORD_DATA, v.Marshal()))
 }
 
 func (e *Endpoint) receiveData(p *peer, s *session, r route, n uint64, data []byte) {
@@ -459,7 +467,7 @@ func (e *Endpoint) receiveData(p *peer, s *session, r route, n uint64, data []by
 		}
 		if v.Flags&1 != 0 && time.Since(p.lastPong) >= 100*time.Millisecond {
 			p.lastPong = time.Now()
-			e.hints(p, false)
+			e.hintsOn(p, r, false)
 		}
 	case w.Channel_CHANNEL_PATH_PING, w.Channel_CHANNEL_PATH_PONG:
 		sample, ok := decode(data, w.NewPathSampleReader())

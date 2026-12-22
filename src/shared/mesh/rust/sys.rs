@@ -43,6 +43,8 @@ pub const MESH_NO_SLOT: u8 = 3;
 pub const MESH_NO_LINK: u32 = 0xffff_ffff;
 pub const MESH_NO_ENTRY: u32 = 0xffff_ffff;
 
+pub const MESH_KIND_PROBE: u8 = 1;
+
 pub const MESH_LINK_NONE: u8 = 0;
 pub const MESH_LINK_DATA: u8 = 1;
 pub const MESH_LINK_CONNECTED: u8 = 2;

@@ -22,6 +22,14 @@ type assembly struct {
 }
 
 func (e *Endpoint) startHandshake(p *peer, r route) {
+	e.beginHandshake(p, r, false)
+}
+
+func (e *Endpoint) startSpeculativeHandshake(p *peer, r route) {
+	e.beginHandshake(p, r, true)
+}
+
+func (e *Endpoint) beginHandshake(p *peer, r route, speculative bool) {
 	if !r.addr.IsValid() && len(p.routes) == 0 || p.hs != nil || p.key == nil || time.Since(p.lastTry) < time.Second {
 		return
 	}
@@ -36,6 +44,7 @@ func (e *Endpoint) startHandshake(p *peer, r route) {
 		return
 	}
 	p.hs.path = r
+	p.hs.speculative = speculative && p.current.valid()
 	e.retry(p)
 }
 
@@ -43,6 +52,9 @@ func (e *Endpoint) retry(p *peer) {
 	h := p.hs
 	if h.outgoing == w.Flight_FLIGHT_M1 {
 		h.sent = time.Now()
+		if h.speculative && p.current.valid() {
+			e.hintsOn(p, h.path, true)
+		}
 		probe := &w.Packet{Probe: &w.Probe{Nonce: h.nonce, Commitment: commitment(w.Flight_FLIGHT_M1, h.body), Padding: make([]byte, 71)}}
 		e.send(h.path, probe)
 		for r := range p.routes {
@@ -164,6 +176,9 @@ func (e *Endpoint) completeFlight(r route, f *w.Fragment, body []byte) {
 		p.floor = next
 		p.hs = h
 		p.pending = nil
+		if p.current.valid() {
+			e.hintsOn(p, r, false)
+		}
 	} else {
 		if p == nil || p.hs.outgoing != f.Flight-1 {
 			return

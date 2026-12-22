@@ -21,6 +21,7 @@ type handshake struct {
 	body, previous                       []byte
 	started, sent                        time.Time
 	path                                 route
+	speculative                          bool
 }
 
 func association(a, b ID) []byte { return hash(tuple([]byte("mesh-association-r1"), a[:], b[:])) }

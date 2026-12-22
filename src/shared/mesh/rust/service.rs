@@ -956,6 +956,11 @@ struct PeerRuntime {
     failover_nonce: Option<[u8; 16]>,
     /// Whether a new handshake was offered since the peer was last heard.
     redialed: bool,
+    /// True while the pending handshake in `hub` was started speculatively by
+    /// `redial_silent_peer` while the current session is still live (as opposed
+    /// to an initial connect or scheduled/requested rekey). Aborted immediately
+    /// if any authenticated record arrives on the current session.
+    speculative_redial: bool,
     /// When a new handshake went to the path the silent peer enrolled from.
     /// An enrollment is not authenticated, so that one does not use up the
     /// handshake over a relay: it only delays it.
@@ -1035,6 +1040,7 @@ impl PeerRuntime {
         self.reassembler.clear();
         self.pending_attempt_relay = None;
         self.replace_dead_attempt = false;
+        self.speculative_redial = false;
         self.last_hints_update_ms = 0;
         self.last_hints_save_ms = 0;
         self.trace = None;
@@ -2302,6 +2308,7 @@ impl MeshService {
                 failover_attempts: 0,
                 failover_nonce: None,
                 redialed: false,
+                speculative_redial: false,
                 redialed_enrolled_ms: None,
                 tcp_reconnected_ms: None,
                 last_hints_sent_ms: 0,
@@ -2397,6 +2404,7 @@ impl MeshService {
                     failover_attempts: 0,
                     failover_nonce: None,
                     redialed: false,
+                    speculative_redial: false,
                     redialed_enrolled_ms: None,
                     tcp_reconnected_ms: None,
                     last_hints_sent_ms: 0,
@@ -3864,6 +3872,7 @@ impl MeshService {
             failover_attempts: 0,
             failover_nonce: None,
             redialed: false,
+            speculative_redial: false,
             redialed_enrolled_ms: None,
             tcp_reconnected_ms: None,
             last_hints_sent_ms: 0,
@@ -4169,15 +4178,13 @@ impl MeshService {
         out
     }
 
-    async fn send_endpoint_hints_with_ping(
+    async fn send_endpoint_hints_on_path(
         &mut self,
         peer_idx: usize,
         ping: bool,
+        route: &EncodedPath,
         now: u64,
     ) -> bool {
-        let Some(route) = self.hub.route(peer_idx).ok().flatten() else {
-            return false;
-        };
         let frame = if self.config.relay_only {
             encode_endpoint_hints_frame(&[], &[], &[], ping)
         } else {
@@ -4187,11 +4194,24 @@ impl MeshService {
         let mut out = [0u8; UDP_CAP];
         if let Ok(n) = self.hub.send_raw_data(peer_idx, &frame, &mut out, now) {
             self.peers[peer_idx].last_hints_sent_ms = now;
-            self.send_on_path(&out[..n], &route).await;
+            self.send_on_path(&out[..n], route).await;
             true
         } else {
             false
         }
+    }
+
+    async fn send_endpoint_hints_with_ping(
+        &mut self,
+        peer_idx: usize,
+        ping: bool,
+        now: u64,
+    ) -> bool {
+        let Some(route) = self.hub.route(peer_idx).ok().flatten() else {
+            return false;
+        };
+        self.send_endpoint_hints_on_path(peer_idx, ping, &route, now)
+            .await
     }
 
     /// Selects the best initial handshake path for `peer_idx`, ranking relay candidates by
@@ -4432,14 +4452,18 @@ impl MeshService {
         };
         let pid = self.peers[idx].peer_id;
         match self.store.reserve_next_seq_async(pid).await {
-            Ok(seq) => {
-                if let Err(err) = self.hub.connect(idx, seq, &path, now) {
+            Ok(seq) => match self.hub.connect(idx, seq, &path, now) {
+                Ok(()) => {
+                    self.peers[idx].speculative_redial =
+                        self.hub.link_is_connected(idx).unwrap_or(false);
+                }
+                Err(err) => {
                     debug!(
                         "redial of silent peer {} rejected: {err}",
                         self.peers[idx].name
                     );
                 }
-            }
+            },
             Err(err) => warn!(
                 "failed to persist handshake seq for {}: {err}",
                 self.peers[idx].name
@@ -4646,6 +4670,7 @@ impl MeshService {
                     let pid = self.peers[idx].peer_id;
                     match self.store.reserve_next_seq_async(pid).await {
                         Ok(seq) => {
+                            self.peers[idx].speculative_redial = false;
                             if let Err(err) = self.hub.connect(idx, seq, &path, now) {
                                 debug!(
                                     "connect(peer={}, seq={seq}) rejected: {err}",
@@ -4809,6 +4834,19 @@ impl MeshService {
             // packet to send. A successful rekey keeps a current session.
             let connected = self.hub.link_is_connected(idx).unwrap_or(false);
             while let Ok(Some((n, tx_path))) = self.hub.poll_to(idx, &mut tx_buf, now) {
+                if self.peers[idx].speculative_redial
+                    && self.hub.link_is_connected(idx).unwrap_or(false)
+                    && unsafe { sys::mesh_datagram_kind(tx_buf.as_ptr(), n as u32) }
+                        == sys::MESH_KIND_PROBE
+                {
+                    // Probe the live session on the same path before offering a
+                    // speculative replacement handshake. A peer that only had a
+                    // short offline gap answers on the live session and aborts
+                    // the redial; a restarted peer drops this and answers PROBE.
+                    let _ = self
+                        .send_endpoint_hints_on_path(idx, true, &tx_path, now)
+                        .await;
+                }
                 self.send_on_path(&tx_buf[..n], &tx_path).await;
             }
             if connected && !self.hub.link_is_connected(idx).unwrap_or(false) {
@@ -5114,6 +5152,15 @@ impl MeshService {
             match self.store.raise_floor_async(pid, floor).await {
                 Ok(()) => {
                     self.peers[idx].persisted_floor = self.peers[idx].persisted_floor.max(floor);
+                    if self.hub.link_is_connected(idx).unwrap_or(false) {
+                        // Prove on `in_path` that our current session is still
+                        // alive before sending M2: a speculative silent-peer
+                        // redial aborts before M3, whereas a restarted initiator
+                        // drops this unknown session id and a real rekey ignores it.
+                        let _ = self
+                            .send_endpoint_hints_on_path(idx, false, in_path, now)
+                            .await;
+                    }
                 }
                 Err(err) => {
                     warn!(
@@ -5133,6 +5180,15 @@ impl MeshService {
         }
 
         if let Some(idx) = outcome.peer_index {
+            if outcome.on_current_session && self.peers[idx].speculative_redial {
+                let floor = self.peers[idx].persisted_floor;
+                let _ = self.hub.abort_pending_handshake(idx, floor);
+                self.peers[idx].speculative_redial = false;
+                debug!(
+                    "aborted speculative redial for {}: current session answered",
+                    self.peers[idx].name
+                );
+            }
             // A stale session or a probe on a standby circuit must never
             // replace the trace of the currently selected route.
             let changed = matches!(outcome.event, LinkEvent::Connected | LinkEvent::Migrated);
@@ -5244,6 +5300,7 @@ impl MeshService {
             match outcome.event {
                 LinkEvent::None | LinkEvent::Floor(_) => {}
                 LinkEvent::Connected => {
+                    self.peers[idx].speculative_redial = false;
                     self.peers[idx].measurements = PathMeasurements {
                         // Wait for the peer to advertise RTT sampling in its first Hints packet.
                         next_ms: now.saturating_add(Liveness::path_sample_timeout_ms()),
@@ -5342,7 +5399,9 @@ impl MeshService {
                                         >= settings::Hints::min_inbound_pong_ms())
                             {
                                 self.peers[idx].last_hints_pong_ms = now.max(1);
-                                let _ = self.send_endpoint_hints_with_ping(idx, false, now).await;
+                                let _ = self
+                                    .send_endpoint_hints_on_path(idx, false, in_path, now)
+                                    .await;
                             }
                             if !self.config.relay_only {
                                 let route_dec = self
@@ -5561,6 +5620,7 @@ impl MeshService {
                         .reserve_next_seq_async(peer_id)
                         .await
                         .map_err(|_| MeshError::Rejected)?;
+                    self.peers[idx].speculative_redial = false;
                     self.hub.connect(idx, seq, &path, now)?;
                     self.poll_all_peers(now).await;
                     Ok(())
@@ -7710,5 +7770,213 @@ mod tests {
         );
         assert!(svc_a.peers[0].tcp_reconnected_ms.is_some());
         assert_eq!(svc_a.peers[0].last_failover_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn speculative_redial_aborts_on_live_session_traffic_and_preserves_session() {
+        let relay: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let (_dir_a, _dir_b, mut svc_a, mut svc_b) = prepare_linked_pair(relay).await;
+        let now = svc_a.now_ms();
+        let addr_a = svc_a.socket.local_addr().unwrap();
+        let addr_b = svc_b.socket.local_addr().unwrap();
+        let direct_a = svc_a.encode_path(addr_b, &[]).unwrap();
+        let direct_b = svc_b.encode_path(addr_a, &[]).unwrap();
+
+        // Establish initial session S1 between A (initiator) and B (responder).
+        svc_a.hub.connect(0, 1, &direct_a, now).unwrap();
+        let mut tx = [0u8; UDP_CAP];
+        let mut pt = [0u8; RECORD_MAX_PLAINTEXT];
+        let mut reply = [0u8; 160];
+        let mut reply2 = [0u8; 160];
+        for _ in 0..32 {
+            while let Ok(Some((n, _))) = svc_a.hub.poll_to(0, &mut tx, now) {
+                let out = svc_b
+                    .hub
+                    .receive(&tx[..n], &direct_b, &mut pt, &mut reply, now)
+                    .unwrap();
+                if out.reply_len > 0 {
+                    let _ = svc_a.hub.receive(
+                        &reply[..out.reply_len],
+                        &direct_a,
+                        &mut pt,
+                        &mut reply2,
+                        now,
+                    );
+                }
+            }
+            while let Ok(Some((n, _))) = svc_b.hub.poll_to(0, &mut tx, now) {
+                let out = svc_a
+                    .hub
+                    .receive(&tx[..n], &direct_a, &mut pt, &mut reply, now)
+                    .unwrap();
+                if out.reply_len > 0 {
+                    let _ = svc_b.hub.receive(
+                        &reply[..out.reply_len],
+                        &direct_b,
+                        &mut pt,
+                        &mut reply2,
+                        now,
+                    );
+                }
+            }
+            if svc_a.hub.link_is_connected(0).unwrap() && svc_b.hub.link_is_connected(0).unwrap() {
+                break;
+            }
+        }
+        assert!(svc_a.hub.link_is_connected(0).unwrap());
+        assert!(svc_b.hub.link_is_connected(0).unwrap());
+        let orig_sid_a =
+            svc_a.hub.links[0].session.slot[svc_a.hub.links[0].session.current as usize].sid;
+
+        // 1. Speculative silent-peer redial aborts immediately when B answers on S1
+        //    (even via a PathSample echo, which returns early before `heard`).
+        for ping in 0..Liveness::min_pings() {
+            svc_a.peers[0].pinged(now + u64::from(ping) * Liveness::retry_ms());
+        }
+        svc_a.redial_silent_peer(0, now + 6_000).await;
+        assert!(svc_a.peers[0].speculative_redial);
+        assert_ne!(svc_a.hub.links[0].phase, sys::MESH_LINK_PHASE_IDLE);
+
+        let nonce = [0x42u8; 16];
+        svc_a.peers[0].failover_nonce = Some(nonce);
+        let pong_frame = crate::protobuf::PathSample {
+            channel: CHANNEL_PATH_PONG.into(),
+            nonce: &nonce,
+        }
+        .encode();
+        let n = svc_b
+            .hub
+            .send_raw_data(0, &pong_frame, &mut tx, now + 6_100)
+            .unwrap();
+        svc_a
+            .handle_session_packet(&tx[..n], &direct_a, None, now + 6_100)
+            .await;
+
+        assert!(
+            !svc_a.peers[0].speculative_redial,
+            "authenticated S1 PathPong must abort a pending speculative redial"
+        );
+        assert_eq!(svc_a.hub.links[0].phase, sys::MESH_LINK_PHASE_IDLE);
+        let cur_sid_a =
+            svc_a.hub.links[0].session.slot[svc_a.hub.links[0].session.current as usize].sid;
+        assert_eq!(
+            cur_sid_a, orig_sid_a,
+            "live session S1 must not be replaced"
+        );
+
+        // 2. Even if PROBE -> COOKIE -> M1 arrives at a still-connected Side B first,
+        //    Side B emits an authenticated S1 Hints packet on `in_path` BEFORE M2 so
+        //    Side A aborts the speculative redial before sending M3.
+        svc_a.peers[0].heard(now + 6_200);
+        for ping in 0..Liveness::min_pings() {
+            svc_a.peers[0].pinged(now + 7_000 + u64::from(ping) * Liveness::retry_ms());
+        }
+        svc_a.redial_silent_peer(0, now + 13_000).await;
+        assert!(svc_a.peers[0].speculative_redial);
+
+        // Drive PROBE -> COOKIE -> M1 directly into svc_b.handle_session_packet (skipping
+        // svc_a's accompanying S1 ping to simulate packet loss of that first ping).
+        let (probe_len, _) = svc_a
+            .hub
+            .poll_to(0, &mut tx, now + 13_000)
+            .unwrap()
+            .expect("PROBE");
+        assert_eq!(
+            unsafe { sys::mesh_datagram_kind(tx.as_ptr(), probe_len as u32) },
+            sys::MESH_KIND_PROBE
+        );
+        let out_cookie = svc_b
+            .hub
+            .receive(
+                &tx[..probe_len],
+                &direct_b,
+                &mut pt,
+                &mut reply,
+                now + 13_010,
+            )
+            .unwrap();
+        assert!(out_cookie.reply_len > 0);
+        svc_a
+            .hub
+            .receive(
+                &reply[..out_cookie.reply_len],
+                &direct_a,
+                &mut pt,
+                &mut reply2,
+                now + 13_020,
+            )
+            .unwrap();
+        // Drain any stale datagrams from svc_a's socket before feeding M1 to svc_b.
+        let mut raw_udp = [0u8; crate::cover::UDP_DATAGRAM_CAP];
+        while svc_a.socket.try_recv_from(&mut raw_udp).is_ok() {}
+        // Feed all M1 fragments into svc_b.handle_session_packet; on the last fragment
+        // svc_b sends an S1 Hints record to addr_a BEFORE polling M2.
+        while let Ok(Some((m1_len, _))) = svc_a.hub.poll_to(0, &mut tx, now + 13_020) {
+            svc_b
+                .handle_session_packet(&tx[..m1_len], &direct_b, None, now + 13_030)
+                .await;
+        }
+        // Receive the first datagram sent by svc_b on UDP (unwrapping cover) and feed it to svc_a.
+        let mut first_inner = None;
+        for _ in 0..8 {
+            let Ok(Ok((n_udp, from))) = tokio::time::timeout(
+                Duration::from_millis(200),
+                svc_a.socket.recv_from(&mut raw_udp),
+            )
+            .await
+            else {
+                break;
+            };
+            let incoming = {
+                let mut cover = svc_a.cover.lock().unwrap_or_else(|e| e.into_inner());
+                cover.incoming(from, &raw_udp[..n_udp], now + 13_040)
+            };
+            if let crate::cover::Incoming::Packet(pkt) = incoming {
+                first_inner = Some(pkt.to_vec());
+                break;
+            }
+        }
+        let first_pkt = first_inner.expect("Side B must emit an S1 Hints record before M2");
+        assert_eq!(
+            unsafe { sys::mesh_datagram_kind(first_pkt.as_ptr(), first_pkt.len() as u32) },
+            4,
+            "first packet from live Side B after M1 must be an S1 record (MESH_KIND_RECORD)"
+        );
+        svc_a
+            .handle_session_packet(&first_pkt, &direct_a, None, now + 13_050)
+            .await;
+        assert!(
+            !svc_a.peers[0].speculative_redial,
+            "Side B's S1 Hints on M1 must abort Side A's speculative redial before M3"
+        );
+        assert_eq!(svc_a.hub.links[0].phase, sys::MESH_LINK_PHASE_IDLE);
+        assert_eq!(
+            svc_a.hub.links[0].session.slot[svc_a.hub.links[0].session.current as usize].sid,
+            orig_sid_a
+        );
+
+        // 3. A real (non-speculative) rekey is NOT aborted by S1 traffic.
+        let rekey_seq = svc_a
+            .store
+            .reserve_next_seq_async(svc_a.peers[0].peer_id)
+            .await
+            .unwrap();
+        svc_a.peers[0].speculative_redial = false;
+        svc_a
+            .hub
+            .connect(0, rekey_seq, &direct_a, now + 14_000)
+            .unwrap();
+        let n_s1 = svc_b
+            .hub
+            .send_raw_data(0, &pong_frame, &mut tx, now + 14_010)
+            .unwrap();
+        svc_a
+            .handle_session_packet(&tx[..n_s1], &direct_a, None, now + 14_010)
+            .await;
+        assert_ne!(
+            svc_a.hub.links[0].phase,
+            sys::MESH_LINK_PHASE_IDLE,
+            "non-speculative rekey must NOT be aborted by S1 traffic"
+        );
     }
 }

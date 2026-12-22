@@ -120,6 +120,10 @@ func (e *Endpoint) enrolled(p *peer, r route) {
 		p.primary = r
 	}
 	if initiator(e.ID(), p.id) && p.hs == nil && (!p.current.valid() || time.Since(p.lastHeard) > 4*time.Second) {
-		e.startHandshake(p, r)
+		if p.current.valid() {
+			e.startSpeculativeHandshake(p, r)
+		} else {
+			e.startHandshake(p, r)
+		}
 	}
 }

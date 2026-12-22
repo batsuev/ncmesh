@@ -51,7 +51,7 @@ One gap remains. A node behind a UDP-blocking network prints an address that nam
 
 ## Known Failures And Quarantine
 
-A test that fails on every run for a known reason stays in the default run and fails CI until the reason is fixed. There is none at present.
+A test that fails on every run for a known reason stays in the default run and fails CI until the reason is fixed. At present these are `offline_9s_starting_peer_keeps_the_session` and `offline_9s_accepting_peer_keeps_the_session` in `mobile`: the redial after about 7 s of silence replaces the live session.
 
 A test that cannot pass yet carries `#[ignore = "quarantined: <reason>"]`: one that fails only on some runs, until the reason has a test that fails on every run, or one that waits for a feature. It keeps its full assertions and is left out of the default run. Run the quarantined tests with `-- --ignored`:
 
@@ -265,7 +265,9 @@ A restarted node must reach the expected path with no downgrade, no same-tier ch
 | `long_freeze_behind_a_short_nat_timeout_recovers` | the handshake-starting peer behind a 30 s NAT UDP timeout is frozen for `FREEZE_LONG` (40 s); the unfrozen peer closes the session, and after thaw both reconnect and return to direct |
 | `long_freeze_of_the_accepting_side_recovers` | the same `FREEZE_LONG` (40 s) freeze behind a 30 s NAT UDP timeout on the handshake-accepting peer |
 | `doze_cycles_keep_delivering_in_every_awake_window` | a relay-only pair undergoes `DOZE_CYCLES` (4) cycles of `DOZE_ASLEEP` (25 s) frozen and `DOZE_AWAKE` (5 s) thawed, delivering both ways in every awake window and holding relay afterward |
-| `offline_gap_then_another_network` | peer-b goes offline (`set_offline`) for `OFFLINE_SHORT` (6 s) or `OFFLINE_LONG` (60 s), moves to another `Easy` site, and comes back online; the short gap keeps the session and recovers within `RECOVERY_DEFAULT`, the long gap closes both sides before reconnecting, and both end direct to the new site's uplink |
+| `offline_6s_starting_peer_keeps_the_session`, `offline_6s_accepting_peer_keeps_the_session` | peer-b goes offline (`set_offline`) for `OFFLINE_SHORT` (6 s), moves to another `Easy` site and comes back online, once as the side that starts handshakes and once as the side that accepts them; both keep the session, delivery resumes within `RECOVERY_DEFAULT` and both return to direct at the new site's uplink |
+| `offline_9s_starting_peer_keeps_the_session`, `offline_9s_accepting_peer_keeps_the_session` | the same with `OFFLINE_KEEP_LIMIT` (9 s); both fail today because of the redial timing |
+| `offline_15s_closes_and_reconnects`, `offline_60s_closes_and_reconnects` | the same move after `OFFLINE_CLOSE` (15 s) or `OFFLINE_LONG` (60 s); both sides close during the gap, reconnect and return to direct at the new site's uplink |
 | `both_peers_roam_at_once` | both peers are replugged to fresh `Easy` sites at the same moment; delivery continues within `RECOVERY_DEFAULT`, the session survives, and both return to direct reporting each other's new uplink |
 | `roam_during_the_first_handshake` | peer-b starts behind a 100 ms link delay and is replugged to another `Easy` site (with no extra delay) after sending its first packet while neither side has connected; both reach `CONNECTED` with one session, direct to peer-b's new uplink |
 | `mobile_link_relayed_pair_roams` | a UDP-relayed `CgnatHard` and `Easy` pair with `MOBILE_LINK` on peer-a replugs peer-a to a second `CgnatHard` site with `MOBILE_LINK` re-applied; delivery resumes within `RECOVERY_DEFAULT`, the session survives, both stay on `Path::Relay` for `SETTLE_WINDOW`, and neither uses the TCP relay |
@@ -278,6 +280,8 @@ A restarted node must reach the expected path with no downgrade, no same-tier ch
 | `nat64_phone_reaches_an_ipv4_peer_through_the_relay` | peer-a on an IPv6-only NAT64 site using `nat64(relay_v4)` and peer-b on an IPv4-only `Home` site using `relay_v4` connect and hold `Path::Relay` for `SETTLE_WINDOW` with zero churn |
 | `nat64_phone_goes_direct_to_a_dual_stack_peer` | peer-a on an IPv6-only NAT64 site and peer-b on a dual-stack `Home` site reach and hold a direct IPv6 path on both sides within `DIRECT_RETURN` |
 | `roam_from_ipv4_wifi_to_nat64_cellular` | peer-a starts on an IPv4-only `Home` site with both `relay_v4` and `nat64(relay_v4)`, settles on `Path::Relay` with an IPv4-only peer-b, then replugs to a NAT64 site; delivery resumes within `RECOVERY_DEFAULT`, the session survives, and both hold `Path::Relay` |
+
+An offline gap of up to 9 s must keep the session: no new `CONNECTED`, no `CLOSED`, and delivery back within `RECOVERY_DEFAULT`. From about 9 to 11 s either outcome is allowed if the peers recover. Over 11 s both peers close during the gap, then reconnect. A peer that really restarted has lost its session and must still be offered a new one on time, about 7 s into the silence. **The 9 s limit does not hold today, so the two 9 s tests fail:** the side that starts handshakes offers a new one about 7 s into the silence, and it replaces the live session when the peer returns. The 6 s tests fail the same way in some runs, when delivery takes more than about 1 s to come back after the move.
 
 ### Storage (`tests/storage.rs`)
 

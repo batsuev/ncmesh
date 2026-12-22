@@ -4,7 +4,7 @@ GO_LIVE = NCMESH_PYTHON="$(CURDIR)/target/python-test/bin/python" \
           NCMESH_RELAY="$(CURDIR)/target/debug/mesh-relay" \
           NCMESH_NODE="$(CURDIR)/target/debug/mesh-node"
 
-.PHONY: build release fmt lint test test-browser test-python test-c test-go test-go-parity test-wasm browser protobuf-go check
+.PHONY: build release fmt lint test test-browser test-python test-c test-go test-go-parity test-wasm browser voice voice-app test-voice protobuf-go check
 
 build:
 	cargo build --workspace --locked
@@ -51,6 +51,17 @@ browser:
 	target/tools/bin/wasm-bindgen --target web --no-typescript --out-name ncmesh --out-dir target/browser \
 		target/wasm32-unknown-unknown/wasm/mesh_wasm.wasm
 	cp LICENSE $(addprefix src/bindings/browser/,package.json README.md peer.mjs peer.d.mts webrtc-relay.mjs webrtc-relay.d.mts ws-relay.mjs ws-relay.d.mts) target/browser/
+
+# Single self-contained HTML page for browser voice rooms, in target/voice.
+voice: browser
+	node examples/browser-voice/build-single.mjs --out target/voice/ncmesh-voice.html
+
+# Multi-file PWA static web app (.js + raw .wasm), in target/voice-app.
+voice-app: browser
+	node examples/browser-voice/build-webapp.mjs --out target/voice-app
+
+test-voice: voice voice-app
+	node --test examples/browser-voice/voice.test.mjs
 
 # The C suite on the WebAssembly crypto backend, then the browser peer against
 # native peers.

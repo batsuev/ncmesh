@@ -5,6 +5,10 @@ pub(crate) const fn socket_retry_delay() -> Duration {
     Duration::from_millis(100)
 }
 
+pub(crate) const fn command_queue() -> usize {
+    64
+}
+
 pub(crate) struct Federation;
 
 impl Federation {

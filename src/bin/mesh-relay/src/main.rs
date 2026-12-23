@@ -125,14 +125,19 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let (ips, peer_hosts) = ncmesh::dns::Hosts::parse(&cli.peer_relay, &cli.peer_tcp_relay, &[])?;
-    let mut allowed_relay_ids = Vec::with_capacity(cli.allow_relay_id.len());
+    let mut allowed_relay_ids = std::collections::HashSet::with_capacity(cli.allow_relay_id.len());
     for hex_id in &cli.allow_relay_id {
         let id = NodeId::from_hex(hex_id.trim())
             .map_err(|e| anyhow::anyhow!("invalid --allow-relay-id '{hex_id}': {e}"))?;
-        if !allowed_relay_ids.contains(&id) {
-            allowed_relay_ids.push(id);
-        }
+        allowed_relay_ids.insert(id);
     }
+    let relay_connect_hook: Option<mesh_relay::PeerConnectHook> = if allowed_relay_ids.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(move |id| {
+            allowed_relay_ids.contains(&id)
+        }))
+    };
 
     let tls = match (&cli.tls_cert, &cli.tls_key) {
         (Some(cert), Some(key)) => Some(TlsConfig::from_files(cert, key)?),
@@ -161,7 +166,8 @@ async fn main() -> Result<()> {
         peer_relays: ips.udp,
         peer_tcp_relays: ips.tcp,
         peer_hosts,
-        allowed_relay_ids,
+        client_connect_hook: None,
+        relay_connect_hook,
         enable_gossip: !cli.no_relay_gossip,
         tls,
     };

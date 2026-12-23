@@ -465,6 +465,7 @@ struct SpawnedRelay {
     id: NodeId,
     udp_addr: Option<SocketAddr>,
     tcp_addr: Option<SocketAddr>,
+    handle: mesh_relay::RelayHandle,
     stats: std::sync::Arc<mesh_relay::AtomicRelayStats>,
     stop: Option<oneshot::Sender<()>>,
     join: tokio::task::JoinHandle<mesh_relay::RelayStatsSnapshot>,
@@ -481,6 +482,7 @@ impl SpawnedRelay {
         let id = server.local_relay_id();
         let udp_addr = server.local_addrs().first().copied();
         let tcp_addr = server.tcp_local_addrs().first().copied();
+        let handle = server.handle();
         let stats = server.stats();
         let (stop_tx, stop_rx) = oneshot::channel();
         let join = tokio::spawn(async move {
@@ -495,6 +497,7 @@ impl SpawnedRelay {
             id,
             udp_addr,
             tcp_addr,
+            handle,
             stats,
             stop: Some(stop_tx),
             join,
@@ -1279,11 +1282,12 @@ async fn relay_allowlist_and_unauthenticated_trunk_spoofing_rejected() {
         .unwrap()
         .1;
 
-    // R1 explicitly allowlists ONLY R2's ML-DSA-65 NodeId!
+    // R1 explicitly allowlists ONLY R2's ML-DSA-65 NodeId via relay_connect_hook!
+    let r2_id = pk_r2.node_id();
     let r1 = SpawnedRelay::start(
         RelayConfig {
             listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            allowed_relay_ids: vec![pk_r2.node_id()],
+            relay_connect_hook: Some(std::sync::Arc::new(move |id| id == r2_id)),
             slots: 32,
             per_ip: 8,
             ..RelayConfig::default()
@@ -1292,12 +1296,13 @@ async fn relay_allowlist_and_unauthenticated_trunk_spoofing_rejected() {
     )
     .await;
     let r1_udp = r1.udp_addr.unwrap();
+    let r1_id = r1.id;
 
     let r2 = SpawnedRelay::start(
         RelayConfig {
             listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
             peer_relays: vec![r1_udp],
-            allowed_relay_ids: vec![r1.id],
+            relay_connect_hook: Some(std::sync::Arc::new(move |id| id == r1_id)),
             slots: 32,
             per_ip: 8,
             ..RelayConfig::default()
@@ -1932,6 +1937,154 @@ fn probe() -> Vec<u8> {
         padding: &[0; 71],
     }
     .encode()
+}
+
+#[tokio::test]
+async fn relay_handle_client_hook_and_disconnect_peer_breaks_tcp_and_udp_clients() {
+    use ncmesh::cover;
+
+    let relay = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            enable_gossip: false,
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        None,
+    )
+    .await;
+    let udp_addr = relay.udp_addr.unwrap();
+    let tcp_addr = relay.tcp_addr.unwrap();
+
+    let id_a = SigningSeed::generate()
+        .unwrap()
+        .public_key()
+        .unwrap()
+        .node_id();
+    let id_b = SigningSeed::generate()
+        .unwrap()
+        .public_key()
+        .unwrap()
+        .node_id();
+
+    // Client B binds over UDP.
+    let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let _peers_b = bind_client_to_relay(&sock_b, udp_addr, &id_b, &id_a).await;
+
+    // Client A binds over Tier-3 TCP.
+    let mut tcp_a = cover::connect(tcp_addr, cover::server_name())
+        .await
+        .unwrap();
+    let mut nonce_a = [0u8; 16];
+    random_bytes(&mut nonce_a).unwrap();
+    let mut hello_a = [0u8; RELAY_HELLO_SIZE];
+    relay_hello_encode(&id_a, &nonce_a, &mut hello_a);
+    cover::write_tls_frame(&mut tcp_a, &hello_a).await.unwrap();
+    let mut rx = [0u8; UDP_CAP];
+    let clen = tokio::time::timeout(
+        Duration::from_secs(2),
+        cover::read_tls_frame(&mut tcp_a, &mut rx),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    relay_challenge_check(&rx[..clen], &id_a, &nonce_a).unwrap();
+    let mut bind_a = [0u8; RELAY_BIND_SIZE];
+    relay_bind_encode(&rx[..clen], &id_a, &nonce_a, &id_b, &mut bind_a).unwrap();
+    cover::write_tls_frame(&mut tcp_a, &bind_a).await.unwrap();
+    let plen = tokio::time::timeout(
+        Duration::from_secs(2),
+        cover::read_tls_frame(&mut tcp_a, &mut rx),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let peers_a = relay_peers_decode(&rx[..plen], &nonce_a).unwrap();
+    assert_eq!(peers_a.candidates.len(), 1);
+
+    // Ban A via hook and tear down A's active connections by public NodeId.
+    relay
+        .handle
+        .set_client_connect_hook(Some(std::sync::Arc::new(move |id| id != id_a)))
+        .await
+        .unwrap();
+    relay.handle.disconnect_peer(id_a).await.unwrap();
+
+    // A's TCP connection must close immediately (EOF), leaving only B bound.
+    let closed = tokio::time::timeout(
+        Duration::from_secs(2),
+        cover::read_tls_frame(&mut tcp_a, &mut rx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(closed.is_none(), "expected TCP client socket to close");
+    assert_eq!(relay.stats.snapshot().active_circuits, 1);
+
+    // A attempting to re-connect over UDP is rejected by the hook.
+    let before_rej = relay.stats.snapshot().rejected;
+    let sock_a_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock_a_udp.send_to(&hello_a, udp_addr).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while relay.stats.snapshot().rejected <= before_rej {
+        assert!(Instant::now() < deadline, "expected hook rejection");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_handle_disconnect_peer_breaks_federated_trunk_and_blocks_reauth() {
+    let r1 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        None,
+    )
+    .await;
+    let r1_udp = r1.udp_addr.unwrap();
+
+    let r2 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![r1_udp],
+            slots: 32,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        None,
+    )
+    .await;
+    let r2_id = r2.id;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r1.stats.snapshot().active_peer_relays < 1 || r2.stats.snapshot().active_peer_relays < 1 {
+        assert!(Instant::now() < deadline, "R1<->R2 trunk timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Revoke R2 by public NodeId on R1 (exercises single-UDP fast-path loop!).
+    r1.handle
+        .set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id != r2_id)))
+        .await
+        .unwrap();
+    r1.handle.disconnect_peer(r2_id).await.unwrap();
+    assert_eq!(r1.stats.snapshot().active_peer_relays, 0);
+
+    // Trigger another federation tick on R2; R1 must keep R2 out.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(r1.stats.snapshot().active_peer_relays, 0);
+
+    let _ = r1.shutdown().await;
+    let _ = r2.shutdown().await;
 }
 
 #[cfg(windows)]

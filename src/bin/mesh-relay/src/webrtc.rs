@@ -42,8 +42,11 @@ pub const WEBRTC_CERT_SHA256: [u8; 32] = [
     0xde, 0x26, 0x82, 0xb3, 0x8f, 0xa6, 0x17, 0x2d, 0xd5, 0xc2, 0xc7, 0xb0, 0xb3, 0xff, 0xef, 0xb3,
 ];
 
-/// A datagram for the client with this connection ID.
-pub(crate) type Outbound = (u64, Box<[u8]>);
+/// A control or datagram message for a WebRTC client connection.
+pub(crate) enum Outbound {
+    Send(u64, Box<[u8]>),
+    Close(u64),
+}
 
 pub(crate) struct BoundWebRtcListener {
     pub(crate) udp: BoundUdpSocket,
@@ -598,7 +601,16 @@ impl Worker {
         SocketAddr::new(ip, local.port())
     }
 
-    async fn send(&mut self, (id, payload): Outbound) {
+    async fn send(&mut self, msg: Outbound) {
+        let (id, payload) = match msg {
+            Outbound::Send(id, payload) => (id, payload),
+            Outbound::Close(id) => {
+                if let Some(conn) = self.take(id) {
+                    self.close(id, conn).await;
+                }
+                return;
+            }
+        };
         let Some(mut conn) = self.take(id) else {
             self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
             return;

@@ -112,6 +112,7 @@ type peer struct {
 	resolved                          map[route]bool
 	routes                            map[route]time.Time
 	primary                           route
+	replacedRoute                     route
 	trace                             []RelayHop
 	samples                           measurements
 	challenges                        map[route]challenge

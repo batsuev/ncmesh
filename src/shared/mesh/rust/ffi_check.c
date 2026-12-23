@@ -233,6 +233,26 @@ void mesh_ffi_link_teardown(mesh_link *l, uint64_t restore_floor)
     mesh_crypto_wipe(l->response_token, MESH_NONCE_SIZE);
 }
 
+mesh_status mesh_ffi_link_close_previous(mesh_link *l, uint8_t reason,
+                                         uint8_t *out, uint32_t cap,
+                                         uint32_t *written, uint64_t now)
+{
+    uint8_t body[1];
+    uint8_t saved;
+    mesh_status rc;
+
+    if (l == NULL || l->session.previous >= MESH_NO_SLOT) {
+        return MESH_REJECT;
+    }
+    body[0] = reason;
+    saved = l->session.current;
+    l->session.current = l->session.previous;
+    rc = mesh_session_seal(&l->session, out, cap, written, MESH_RECORD_CLOSE,
+                           body, 1, now);
+    l->session.current = saved;
+    return rc;
+}
+
 int mesh_ffi_continuous_ms(uint64_t *out_ms)
 {
     if (out_ms == NULL) {

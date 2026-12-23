@@ -525,6 +525,15 @@ async fn main() -> Result<()> {
                                 println!("PATH active {kind} hops={hops}");
                             }
                             Some(PeerEvent::Closed { .. }) => println!("PATH closed"),
+                            Some(PeerEvent::DuplicateDetected {
+                                peer_id,
+                                active_endpoint,
+                                conflicting_endpoint,
+                            }) => {
+                                warn!(
+                                    "DUPLICATE peer={peer_id} active={active_endpoint} conflicting={conflicting_endpoint}"
+                                );
+                            }
                             None => paths = None,
                         }
                     }
@@ -565,6 +574,15 @@ async fn main() -> Result<()> {
                             MeshEvent::PeerClosed { peer_id, reason } => {
                                 println!("CLOSED peer={peer_id} reason={reason}");
                                 let _ = io::stdout().flush();
+                            }
+                            MeshEvent::DuplicatePeerDetected {
+                                peer_id,
+                                active_endpoint,
+                                conflicting_endpoint,
+                            } => {
+                                warn!(
+                                    "DUPLICATE peer={peer_id} active={active_endpoint} conflicting={conflicting_endpoint}"
+                                );
                             }
                         }
                     }
@@ -717,6 +735,15 @@ async fn main() -> Result<()> {
                             }
                             MeshEvent::PeerClosed { peer_id, reason } => {
                                 warn!("target station {peer_id} closed session (reason={reason})");
+                            }
+                            MeshEvent::DuplicatePeerDetected {
+                                peer_id,
+                                active_endpoint,
+                                conflicting_endpoint,
+                            } => {
+                                warn!(
+                                    "duplicate M1 rejected for station {peer_id} from {conflicting_endpoint} (live on {active_endpoint})"
+                                );
                             }
                             MeshEvent::MessageReceived { .. } => {}
                         }

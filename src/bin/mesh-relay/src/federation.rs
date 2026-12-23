@@ -790,6 +790,25 @@ struct DiscoveredRelayTarget {
     failed_dials: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayDuplicateEvent {
+    /// An authenticated federation handshake arrived from `conflicting_endpoint`
+    /// for a relay `NodeId` that already has a live neighbor session on `active_endpoint`.
+    DuplicateRelayEndpoint {
+        relay_id: NodeId,
+        active_endpoint: SocketAddr,
+        conflicting_endpoint: SocketAddr,
+    },
+    /// Two distinct ML-DSA-65 signed LinkState advertisements arrived with the
+    /// same `(relay_id, sequence)` — cryptographic proof that two live relays
+    /// share the same private key.
+    RelayLsaEquivocation {
+        relay_id: NodeId,
+        sequence: u64,
+        via_neighbor: NodeId,
+    },
+}
+
 pub struct PendingBindLookup {
     pub(crate) client_listener: crate::ListenerRef,
     pub client_addr: SocketAddr,
@@ -846,6 +865,7 @@ pub struct FederationEngine {
     outbox: Vec<OutboundTrunkPacket>,
     newly_needed_tcp_peers: Vec<SocketAddr>,
     resolved_clients: Vec<NodeId>,
+    duplicate_events: Vec<RelayDuplicateEvent>,
 }
 
 impl FederationEngine {
@@ -909,6 +929,7 @@ impl FederationEngine {
             outbox: Vec::new(),
             newly_needed_tcp_peers: Vec::new(),
             resolved_clients: Vec::new(),
+            duplicate_events: Vec::new(),
         };
         engine.replace_seeds(seed_udp_peers, seed_tcp_peers, 0);
         Ok(engine)
@@ -1099,6 +1120,16 @@ impl FederationEngine {
 
     pub fn set_relay_connect_hook(&mut self, hook: Option<PeerConnectHook>) {
         self.relay_connect_hook = hook;
+    }
+
+    pub fn drain_duplicate_events(&mut self) -> Vec<RelayDuplicateEvent> {
+        std::mem::take(&mut self.duplicate_events)
+    }
+
+    fn record_duplicate(&mut self, ev: RelayDuplicateEvent) {
+        if self.duplicate_events.len() < Limits::max_duplicate_events() {
+            self.duplicate_events.push(ev);
+        }
     }
 
     pub fn purge_local_client_presence(&mut self, client_id: NodeId) {
@@ -1823,8 +1854,21 @@ impl FederationEngine {
             (None, sender_id, init_nonce),
             now_ms.saturating_add(2 * Limits::cookie_bucket_ms()),
         );
+        if !self.may_take_path(sender_id, ep, now_ms) {
+            if let Some(active) = self.neighbors.get(&sender_id)
+                && !active.expired(now_ms)
+                && active.ep != ep
+            {
+                let ev = RelayDuplicateEvent::DuplicateRelayEndpoint {
+                    relay_id: sender_id,
+                    active_endpoint: active.ep.addr,
+                    conflicting_endpoint: ep.addr,
+                };
+                self.record_duplicate(ev);
+            }
+            return;
+        }
         if !self.can_install(sender_id, ep)
-            || !self.may_take_path(sender_id, ep, now_ms)
             || self.outbox.len() + AUTH_CHUNKS > Limits::outbox_capacity()
         {
             return;
@@ -2023,10 +2067,25 @@ impl FederationEngine {
         if frame.source != p.relay_id.short_relay_id()
             || !ReplayWindow::valid(frame.sequence)
             || p.expired(now_ms)
-            || !self.may_take_path(p.relay_id, ep, now_ms)
             || !p.rx.authenticates(data, raw, tag)
-            || !self.can_install(p.relay_id, ep)
         {
+            return;
+        }
+        if !self.may_take_path(p.relay_id, ep, now_ms) {
+            if let Some(active) = self.neighbors.get(&p.relay_id)
+                && !active.expired(now_ms)
+                && active.ep != ep
+            {
+                let ev = RelayDuplicateEvent::DuplicateRelayEndpoint {
+                    relay_id: p.relay_id,
+                    active_endpoint: active.ep.addr,
+                    conflicting_endpoint: ep.addr,
+                };
+                self.record_duplicate(ev);
+            }
+            return;
+        }
+        if !self.can_install(p.relay_id, ep) {
             return;
         }
         let p = self.pending_neighbors.remove(&ep).unwrap();
@@ -2811,11 +2870,24 @@ impl FederationEngine {
             return;
         };
         let seq = lsa.sequence;
-        if !self.relay_allowed(&origin_id)
-            || self.lsas.get(&origin_id).is_some_and(|old| seq <= old.seq)
-        {
+        if !self.relay_allowed(&origin_id) {
             return;
         }
+        let same_seq_existing = if let Some(old) = self.lsas.get(&origin_id) {
+            if seq < old.seq {
+                return;
+            }
+            if seq == old.seq {
+                if old.raw_signed_blob == blob {
+                    return;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let Some(&origin_pk) = self
             .relay_pks
             .get(&origin_id)
@@ -2839,6 +2911,18 @@ impl FederationEngine {
                 return;
             };
             neighbors.push((id, cost.max(1)));
+        }
+        if same_seq_existing {
+            if let Some(old) = self.lsas.get(&origin_id)
+                && (old.adv_udp != adv_udp || old.adv_tcp != adv_tcp || old.neighbors != neighbors)
+            {
+                self.record_duplicate(RelayDuplicateEvent::RelayLsaEquivocation {
+                    relay_id: origin_id,
+                    sequence: seq,
+                    via_neighbor: from_neighbor,
+                });
+            }
+            return;
         }
         if neighbors.is_empty() && !self.relay_pks.contains_key(&origin_id) {
             return;
@@ -3562,6 +3646,90 @@ mod routing_tests {
         let dropped_pending = b.disconnect_relay(a_id, 2001);
         assert_eq!(dropped_pending, vec![ep]);
         assert!(b.pending_neighbors.get(&ep).is_none());
+    }
+
+    #[test]
+    fn duplicate_relay_endpoint_and_lsa_equivocation_are_identified() {
+        let mut r1 = FederationEngine::new(
+            SigningSeed::derive_from_root(&[0x77; 32]),
+            Some("192.0.2.1:47620".parse().unwrap()),
+            None,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut r2 = FederationEngine::new(
+            SigningSeed::derive_from_root(&[0x77; 32]),
+            Some("192.0.2.2:47620".parse().unwrap()),
+            None,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut host = test_relay();
+        let ep1 = udp_endpoint("192.0.2.1:47620");
+        let ep2 = udp_endpoint("198.51.100.2:47620");
+
+        // R1 connects to host; R2 (same seed) tries from ep2 -> rejected at AuthInit + DuplicateRelayEndpoint emitted.
+        assert!(handshake(&mut r1, &mut host, ep1, 1));
+        assert!(host.drain_duplicate_events().is_empty());
+
+        r2.start_handshake(ep2, 2);
+        deliver(&mut r2, &mut host, ep2, 2);
+        deliver(&mut host, &mut r2, ep2, 2);
+        deliver(&mut r2, &mut host, ep2, 2);
+        assert!(host.drain_outbox().is_empty());
+        assert_eq!(host.neighbor_id(ep1), Some(r1.local_id));
+        assert!(host.neighbor_id(ep2).is_none());
+        assert_eq!(
+            host.drain_duplicate_events(),
+            vec![RelayDuplicateEvent::DuplicateRelayEndpoint {
+                relay_id: r1.local_id,
+                active_endpoint: ep1.addr,
+                conflicting_endpoint: ep2.addr,
+            }]
+        );
+
+        // Two distinct signed LSAs with the same (origin_id, seq) trigger RelayLsaEquivocation.
+        let sign_lsa = |relay: &FederationEngine, seq: u64, udp: SocketAddr| {
+            let body = pb::LinkState {
+                domain: LSA,
+                origin: relay.local_id.as_bytes(),
+                sequence: seq,
+                udp: &encode_endpoint(Some(udp)),
+                tcp: &encode_endpoint(None),
+                neighbors: Vec::new(),
+            }
+            .encode();
+            let sig = relay.local_seed.sign(&body).unwrap();
+            pb::Signed {
+                message: &body,
+                signature: &sig,
+                public_key: &[],
+            }
+            .encode()
+        };
+        let lsa1 = sign_lsa(&r1, 7, ep1.addr);
+        let lsa2 = sign_lsa(&r2, 7, ep2.addr);
+        host.handle_complete_lsa(r1.local_id, lsa1.clone(), &[], 10);
+        assert!(host.drain_duplicate_events().is_empty());
+        // Identical retransmission must NOT emit equivocation.
+        host.handle_complete_lsa(r1.local_id, lsa1, &[], 11);
+        assert!(host.drain_duplicate_events().is_empty());
+        // Conflicting body at the same sequence proves duplicate private key.
+        host.handle_complete_lsa(r1.local_id, lsa2, &[], 12);
+        assert_eq!(
+            host.drain_duplicate_events(),
+            vec![RelayDuplicateEvent::RelayLsaEquivocation {
+                relay_id: r1.local_id,
+                sequence: 7,
+                via_neighbor: r1.local_id,
+            }]
+        );
     }
 
     #[test]

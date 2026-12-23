@@ -164,6 +164,11 @@ impl Federation {
     pub(crate) const fn max_trunk_hops() -> u8 {
         3
     }
+
+    /// Maximum queued duplicate-identity diagnostic events before flush.
+    pub(crate) const fn max_duplicate_events() -> usize {
+        64
+    }
 }
 
 /// TCP listener and outbound federation trunk socket settings.

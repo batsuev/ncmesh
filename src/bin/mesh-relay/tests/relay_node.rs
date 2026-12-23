@@ -2087,6 +2087,285 @@ async fn relay_handle_disconnect_peer_breaks_federated_trunk_and_blocks_reauth()
     let _ = r2.shutdown().await;
 }
 
+fn copy_state_dir_without_lock(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == ".store.lock" {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst.join(&name);
+        if sp.is_dir() {
+            copy_state_dir_without_lock(&sp, &dp);
+        } else {
+            std::fs::copy(&sp, &dp).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_peer_across_two_federated_relays_protects_live_session() {
+    use ncmesh::MeshAddress;
+    use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig};
+
+    let r1 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            slots: 64,
+            per_ip: 16,
+            ..RelayConfig::default()
+        },
+        None,
+    )
+    .await;
+    let r1_udp = r1.udp_addr.unwrap();
+
+    let r2 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![r1_udp],
+            slots: 64,
+            per_ip: 16,
+            ..RelayConfig::default()
+        },
+        None,
+    )
+    .await;
+    let r2_udp = r2.udp_addr.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r1.stats.snapshot().active_peer_relays < 1 || r2.stats.snapshot().active_peer_relays < 1 {
+        assert!(Instant::now() < deadline, "R1<->R2 trunk timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Create ordered (S1 < C) so S1/S2 is Initiator and C is Responder.
+    let d1 = TestTempDir::new("mrel-dup-1");
+    let d2 = TestTempDir::new("mrel-dup-2");
+    let id1 = ncmesh::store::DurableStore::open(d1.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1
+        .node_id();
+    let id2 = ncmesh::store::DurableStore::open(d2.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1
+        .node_id();
+    let (dir_s1, dir_c) = if id1.as_bytes() < id2.as_bytes() {
+        (d1, d2)
+    } else {
+        (d2, d1)
+    };
+
+    // Client C and Service S1 both use Relay R1 only (relay_only = true).
+    let mut cfg_c = MeshServiceConfig::new(dir_c.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_c.relays = vec![r1_udp];
+    cfg_c.relay_only = true;
+    cfg_c.auto_upgrade_direct = false;
+
+    let mut cfg_s1 = MeshServiceConfig::new(dir_s1.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_s1.relays = vec![r1_udp];
+    cfg_s1.relay_only = true;
+    cfg_s1.auto_upgrade_direct = false;
+
+    let (hc, mut evc, tc) = MeshService::start(cfg_c).await.unwrap();
+    let (hs1, mut evs1, ts1) = MeshService::start(cfg_s1).await.unwrap();
+    let id_s = hs1.local_node_id();
+    let id_c = hc.local_node_id();
+
+    let addr_c = hc.private_address(false).await.unwrap();
+    hs1.connect_address(addr_c).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(ev) = evc.recv().await {
+            if matches!(ev, MeshEvent::PeerConnected { peer_id, .. } if peer_id == id_s) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(ev) = evs1.recv().await {
+            if matches!(ev, MeshEvent::PeerConnected { peer_id, .. } if peer_id == id_c) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    hs1.send_message(id_c, b"via-r1-before".to_vec())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = evc.recv().await {
+            if matches!(ev, MeshEvent::MessageReceived { peer_id, ref payload, .. } if peer_id == id_s && payload == b"via-r1-before")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let floor_before = hc.peer_status(id_s).await.unwrap().floor;
+
+    // Cloned Service S2 binds ONLY to the second relay R2 and dials C across R2 -> R1 federation!
+    let dir_s2 = TestTempDir::new("mrel-dup-s2");
+    copy_state_dir_without_lock(dir_s1.path(), dir_s2.path());
+    let mut cfg_s2 = MeshServiceConfig::new(dir_s2.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_s2.relays = vec![r2_udp];
+    cfg_s2.relay_only = true;
+    cfg_s2.auto_upgrade_direct = false;
+
+    let (hs2, _evs2, ts2) = MeshService::start(cfg_s2).await.unwrap();
+    assert_eq!(hs2.local_node_id(), id_s);
+    hs2.connect_address(MeshAddress::new(id_c)).await.unwrap();
+
+    // Even across two separate relays (S1 on R1, S2 on R2), C deterministically rejects S2,
+    // emits DuplicatePeerDetected, preserves floor, and keeps S1's live session working!
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(MeshEvent::DuplicatePeerDetected { peer_id, .. }) = evc.recv().await
+                && peer_id == id_s
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let status_after = hc.peer_status(id_s).await.unwrap();
+    assert!(status_after.connected);
+    assert_eq!(status_after.floor, floor_before);
+
+    hs1.send_message(id_c, b"via-r1-after".to_vec())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = evc.recv().await {
+            if matches!(ev, MeshEvent::MessageReceived { peer_id, ref payload, .. } if peer_id == id_s && payload == b"via-r1-after")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    hs2.shutdown().await;
+    hs1.shutdown().await;
+    hc.shutdown().await;
+    ts2.await.unwrap();
+    ts1.await.unwrap();
+    tc.await.unwrap();
+    let _ = r1.shutdown().await;
+    let _ = r2.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_relay_id_across_live_relays_reports_conflict() {
+    use mesh_relay::DuplicateEvent;
+    use std::sync::{Arc, Mutex};
+
+    let dir_r1 = TestTempDir::new("dup-rel-1");
+    let dup_id = ncmesh::store::DurableStore::open(dir_r1.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1
+        .node_id();
+
+    let events = Arc::new(Mutex::new(Vec::<DuplicateEvent>::new()));
+    let events_cb = Arc::clone(&events);
+    let host = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            relay_connect_hook: Some(Arc::new(move |id| id == dup_id)),
+            duplicate_observer: Some(Arc::new(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            })),
+            enable_gossip: false,
+            slots: 32,
+            per_ip: 16,
+            ..RelayConfig::default()
+        },
+        None,
+    )
+    .await;
+    let host_udp = host.udp_addr.unwrap();
+
+    let r1 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![host_udp],
+            enable_gossip: false,
+            slots: 32,
+            per_ip: 16,
+            ..RelayConfig::default()
+        },
+        Some(dir_r1),
+    )
+    .await;
+    let r1_udp = r1.udp_addr.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.stats.snapshot().active_peer_relays < 1 || r1.stats.snapshot().active_peer_relays < 1
+    {
+        assert!(Instant::now() < deadline, "host<->r1 trunk timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Clone R1's .crypto_seed to R2 on a different port and dial host -> host keeps R1 and
+    // deterministically reports RelayEndpointConflict.
+    let dir_r2 = TestTempDir::new("dup-rel-2");
+    copy_state_dir_without_lock(r1._dir.as_ref().unwrap().path(), dir_r2.path());
+    let r2 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![host_udp],
+            enable_gossip: false,
+            slots: 32,
+            per_ip: 16,
+            ..RelayConfig::default()
+        },
+        Some(dir_r2),
+    )
+    .await;
+    let r2_udp = r2.udp_addr.unwrap();
+    assert_eq!(r2.id, r1.id);
+    assert_ne!(r2_udp, r1_udp);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.stats.snapshot().duplicate_relays == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "expected duplicate_relays conflict on host"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(host.stats.snapshot().active_peer_relays, 1);
+    assert_eq!(r2.stats.snapshot().active_peer_relays, 0);
+    let recorded = events.lock().unwrap().clone();
+    assert!(recorded.iter().any(|ev| {
+        *ev == DuplicateEvent::RelayEndpointConflict {
+            relay_id: r1.id,
+            active_endpoint: r1_udp,
+            conflicting_endpoint: r2_udp,
+        }
+    }));
+
+    let _ = r2.shutdown().await;
+    let _ = r1.shutdown().await;
+    let _ = host.shutdown().await;
+}
+
 #[cfg(windows)]
 async fn assert_oversized_datagram_does_not_delay_answer(tcp_listen_addrs: Vec<SocketAddr>) {
     /// Half of the relay's 100 ms socket retry pause.

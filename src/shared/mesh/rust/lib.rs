@@ -2216,6 +2216,37 @@ impl Hub {
         Ok(())
     }
 
+    /// Seals an authenticated `CLOSE(reason)` record on the retired previous
+    /// session slot (if present) without disturbing the newly activated session.
+    pub fn close_previous(
+        &mut self,
+        peer_idx: usize,
+        reason: u8,
+        out: &mut [u8],
+        now_ms: u64,
+    ) -> Result<usize, MeshError> {
+        let link = self
+            .links
+            .get_mut(peer_idx)
+            .ok_or(MeshError::InvalidArgument("peer index out of range"))?;
+        let cap = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let mut written = 0u32;
+        let rc = unsafe {
+            sys::mesh_ffi_link_close_previous(
+                link,
+                reason,
+                out.as_mut_ptr(),
+                cap,
+                &mut written,
+                now_ms,
+            )
+        };
+        if rc != sys::MESH_OK {
+            return Err(MeshError::Rejected);
+        }
+        Ok(written as usize)
+    }
+
     pub fn connect_due(&self, peer_idx: usize, now_ms: u64) -> Result<bool, MeshError> {
         let link = self
             .links

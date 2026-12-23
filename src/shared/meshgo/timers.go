@@ -12,6 +12,9 @@ type Timers struct {
 	// PeerTimeout ends a session, and its streams, after this much silence.
 	// Pings must go unanswered for at least half of it.
 	PeerTimeout time.Duration
+	// DuplicateGuard protects an active session from a fresh M1 handshake
+	// arriving on a different path (e.g. a cloned container or duplicate seed).
+	DuplicateGuard time.Duration
 }
 
 func (t *Timers) defaults() error {
@@ -22,6 +25,7 @@ func (t *Timers) defaults() error {
 		&t.DirectKeepaliveInterval:    2 * time.Second,
 		&t.DirectDeadTimeout:          3 * time.Second,
 		&t.PeerTimeout:                10 * time.Second,
+		&t.DuplicateGuard:             2500 * time.Millisecond,
 		&t.UpgradeRetryInterval:       30 * time.Second,
 	} {
 		if *field < 0 {

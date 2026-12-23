@@ -953,6 +953,14 @@ unsafe extern "C" {
     pub fn mesh_ffi_relay_wipe(r: *mut mesh_relay, slots: *mut mesh_relay_slot, slot_count: u32);
     pub fn mesh_ffi_link_abort_attempt(l: *mut mesh_link, restore_floor: u64);
     pub fn mesh_ffi_link_teardown(l: *mut mesh_link, restore_floor: u64);
+    pub fn mesh_ffi_link_close_previous(
+        l: *mut mesh_link,
+        reason: u8,
+        out: *mut u8,
+        cap: u32,
+        written: *mut u32,
+        now: u64,
+    ) -> mesh_status;
     pub fn mesh_ffi_continuous_ms(out_ms: *mut u64) -> i32;
     #[cfg(windows)]
     pub fn mesh_ffi_try_lock_handle(handle: *mut core::ffi::c_void) -> i32;

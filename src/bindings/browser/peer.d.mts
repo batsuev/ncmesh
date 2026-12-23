@@ -1,9 +1,17 @@
+/** Reserved CLOSE reason sent when a silent session is replaced by a fresh handshake. */
+export declare const CLOSE_REASON_SESSION_REPLACED: number;
+
+/** Thrown when another open peer already holds the same identity storage. */
+export declare class DuplicateIdentityError extends Error {}
+
 /** Where the app keeps a peer's identity, paired peers and replay counters. */
 export interface PeerStorage {
   /** Every record stored so far. */
   load(): Promise<Iterable<[name: string, bytes: Uint8Array]>>;
   /** Resolve only once the record is safe. Reject if it is not. */
   put(name: string, bytes: Uint8Array): Promise<void>;
+  /** Optional Web Lock name for cross-tab exclusive locking. */
+  readonly lockName?: string;
 }
 
 export interface PeerOptions {
@@ -17,6 +25,8 @@ export interface PeerOptions {
   lookup?: (hostname: string) => Promise<Iterable<string>>;
   /** Without it, the identity ends with the page. */
   storage?: PeerStorage;
+  /** Optional Web Lock name for cross-tab exclusive identity locking. */
+  lockName?: string;
   /** Label in this peer's address. */
   name?: string;
   /** Where to load `ncmesh_bg.wasm` from, if not next to this module. */
@@ -63,12 +73,18 @@ export declare class MeshListener implements AsyncIterable<MeshStream> {
   [Symbol.asyncIterator](): AsyncIterator<MeshStream>;
 }
 
+export interface DuplicatePeerInfo {
+  active: string;
+  conflicting: string;
+}
+
 export declare class MeshPeer {
   private constructor();
   static open(options: PeerOptions): Promise<MeshPeer>;
   readonly id: string;
   onconnect: ((peer: string) => void) | null;
-  ondisconnect: ((peer: string) => void) | null;
+  ondisconnect: ((peer: string, reason?: number) => void) | null;
+  onduplicate: ((peer: string, info: DuplicatePeerInfo) => void) | null;
   /** Messages may be lost. Use a stream for reliable data. */
   onmessage: ((peer: string, message: Uint8Array) => void) | null;
   /** Permanent. Anyone who has it can pair at any time. */

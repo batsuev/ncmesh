@@ -246,6 +246,18 @@ fn event(event: MeshEvent) -> JsValue {
         MeshEvent::PeerConnected { peer_id, .. } => ("connect", peer_id, JsValue::UNDEFINED),
         MeshEvent::PeerMigrated { peer_id, .. } => ("migrate", peer_id, JsValue::UNDEFINED),
         MeshEvent::PeerClosed { peer_id, reason } => ("close", peer_id, reason.into()),
+        MeshEvent::DuplicatePeerDetected {
+            peer_id,
+            active_endpoint,
+            conflicting_endpoint,
+        } => (
+            "duplicate",
+            peer_id,
+            object([
+                ("active", active_endpoint.to_string().into()),
+                ("conflicting", conflicting_endpoint.to_string().into()),
+            ]),
+        ),
         MeshEvent::MessageReceived {
             peer_id, payload, ..
         } => (

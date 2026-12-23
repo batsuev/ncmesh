@@ -414,3 +414,132 @@ func TestUnspecifiedIPv6ListenerServesBothFamilies(t *testing.T) {
 		roundTrip(t, c, a, 2, netip.AddrPortFrom(c.LocalAddr().Addr(), a.LocalAddr().Port()).String())
 	}
 }
+
+func copyDirWithoutLock(t *testing.T, src, dst string) {
+	t.Helper()
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dst, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() == ".store.lock" {
+			continue
+		}
+		sp := filepath.Join(src, entry.Name())
+		dp := filepath.Join(dst, entry.Name())
+		if entry.IsDir() {
+			copyDirWithoutLock(t, sp, dp)
+			continue
+		}
+		data, err := os.ReadFile(sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dp, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDuplicateIdentityLiveSessionProtectedAndSilentTakeover(t *testing.T) {
+	// Part 1: live session is protected from a cloned duplicate on a different port.
+	s1Dir := t.TempDir()
+	s1 := testPeer(t, Config{StateDir: s1Dir})
+	c := testPeer(t, Config{})
+	for !initiator(s1.ID(), c.ID()) {
+		c.Close()
+		c = testPeer(t, Config{})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	if _, err := s1.Connect(ctx, testShare(t, c), c.LocalAddr().String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.SendMessage(c.ID(), []byte("alive-before")); err != nil {
+		t.Fatal(err)
+	}
+	waitMsg := func(ep *Endpoint, want string) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-ep.Events():
+				if ev.Kind == MessageReceived && string(ev.Payload) == want {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for message %q", want)
+			}
+		}
+	}
+	waitMsg(c, "alive-before")
+	statusBefore, _ := c.PeerStatus(s1.ID())
+
+	s2Dir := t.TempDir()
+	copyDirWithoutLock(t, s1Dir, s2Dir)
+	s2 := testPeer(t, Config{StateDir: s2Dir})
+	if s2.ID() != s1.ID() {
+		t.Fatalf("cloned store produced different ID")
+	}
+
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 350*time.Millisecond)
+	defer cancelShort()
+	_, _ = s2.Connect(shortCtx, c.Address(), c.LocalAddr().String())
+
+	// Responder C must have emitted PeerDuplicateDetected and kept floor intact.
+	dupSeen := false
+	deadline := time.After(3 * time.Second)
+	for !dupSeen {
+		select {
+		case ev := <-c.Events():
+			if ev.Kind == PeerDuplicateDetected && ev.Peer.ID == s1.ID() && ev.DuplicateEndpoint == s2.LocalAddr() {
+				dupSeen = true
+			}
+		case <-deadline:
+			t.Fatal("expected PeerDuplicateDetected event on live session")
+		}
+	}
+	statusAfter, _ := c.PeerStatus(s1.ID())
+	if !statusAfter.Connected || statusAfter.Floor != statusBefore.Floor {
+		t.Fatalf("live session floor/state disrupted: before=%+v after=%+v", statusBefore, statusAfter)
+	}
+	if err := s1.SendMessage(c.ID(), []byte("alive-after")); err != nil {
+		t.Fatal(err)
+	}
+	waitMsg(c, "alive-after")
+	s2.Close()
+	s1.Close()
+	c.Close()
+
+	// Part 2: past DuplicateGuard (silent session), takeover succeeds and notifies old path with CloseReasonSessionReplaced.
+	s1Dir2 := t.TempDir()
+	s1b := testPeer(t, Config{StateDir: s1Dir2})
+	cb := testPeer(t, Config{Timers: Timers{DuplicateGuard: time.Nanosecond}})
+	for !initiator(s1b.ID(), cb.ID()) {
+		cb.Close()
+		cb = testPeer(t, Config{Timers: Timers{DuplicateGuard: time.Nanosecond}})
+	}
+	if _, err := s1b.Connect(ctx, testShare(t, cb), cb.LocalAddr().String()); err != nil {
+		t.Fatal(err)
+	}
+	s2Dir2 := t.TempDir()
+	copyDirWithoutLock(t, s1Dir2, s2Dir2)
+	s2b := testPeer(t, Config{StateDir: s2Dir2})
+	if _, err := s2b.Connect(ctx, cb.Address(), cb.LocalAddr().String()); err != nil {
+		t.Fatalf("expected silent takeover to succeed: %v", err)
+	}
+	deadline2 := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-s1b.Events():
+			if ev.Kind == PeerClosed && ev.Peer.ID == cb.ID() && ev.Reason == CloseReasonSessionReplaced {
+				return
+			}
+		case <-deadline2:
+			t.Fatal("expected old session to receive CloseReasonSessionReplaced")
+		}
+	}
+}

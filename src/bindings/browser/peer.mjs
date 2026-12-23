@@ -7,6 +7,59 @@ import { connectWsRelay, parseWsRelayUrl } from './ws-relay.mjs';
 
 const CONNECT_TIMEOUT_MS = 30_000;
 
+/** Reserved CLOSE reason sent when a silent session is replaced by a fresh handshake. */
+export const CLOSE_REASON_SESSION_REPLACED = 0xfe;
+
+/** Thrown when another open peer already holds the same identity storage. */
+export class DuplicateIdentityError extends Error {
+  constructor(message = 'another peer instance already holds this identity storage') {
+    super(message);
+    this.name = 'DuplicateIdentityError';
+  }
+}
+
+const activeStorages = new WeakSet();
+
+async function acquireIdentityLock(storage, lockName, explicitStorage) {
+  if (activeStorages.has(storage)) {
+    throw new DuplicateIdentityError();
+  }
+  activeStorages.add(storage);
+  let releaseWebLock = null;
+  const webLockName =
+    lockName ??
+    (typeof storage?.lockName === 'string' && storage.lockName
+      ? storage.lockName
+      : explicitStorage
+        ? 'ncmesh-peer-storage'
+        : null);
+  if (webLockName && typeof navigator !== 'undefined' && typeof navigator?.locks?.request === 'function') {
+    try {
+      releaseWebLock = await new Promise((resolve, reject) => {
+        navigator.locks
+          .request(webLockName, { ifAvailable: true }, (lock) => {
+            if (!lock) {
+              reject(new DuplicateIdentityError(`identity lock "${webLockName}" is already held by another tab`));
+              return;
+            }
+            return new Promise((release) => resolve(release));
+          })
+          .catch(reject);
+      });
+    } catch (err) {
+      activeStorages.delete(storage);
+      throw err;
+    }
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeStorages.delete(storage);
+    releaseWebLock?.();
+  };
+}
+
 /** One reliable two-way byte stream to a peer. */
 export class MeshStream {
   #core;
@@ -74,10 +127,13 @@ export class MeshPeer {
   /** Called with a peer ID when its session starts or ends. */
   onconnect = null;
   ondisconnect = null;
+  /** Called with a peer ID and `{ active, conflicting }` when a live duplicate M1 is rejected. */
+  onduplicate = null;
   /** Called with a peer ID and a Uint8Array. Messages may be lost. */
   onmessage = null;
   #core;
   #host;
+  #releaseLock;
   #closing = null;
 
   /**
@@ -92,10 +148,13 @@ export class MeshPeer {
    *   every `[name, Uint8Array]` stored so far. `put` must resolve only once
    *   the record is safe, and reject if it is not. Never open two peers on the
    *   same records at once. Without it, the identity ends with the page.
+   * - `lockName`: optional Web Lock name for cross-tab exclusive identity locking.
    * - `name`: optional label in this peer's address.
    */
-  static async open({ relays, lookup, storage = new MemoryStorage(), name, module } = {}) {
+  static async open({ relays, lookup, storage, lockName, name, module } = {}) {
     if (!relays?.length) throw new TypeError('expected at least one relay URL');
+    const explicitStorage = storage !== undefined;
+    const store = storage ?? new MemoryStorage();
     const wsRelays = new Map();
     let wsIndex = 0;
     const addresses = relays.map((url) => {
@@ -116,20 +175,27 @@ export class MeshPeer {
       const { ip, family, port } = parseRelayUrl(url);
       return family === 6 ? `[${ip}]:${port}` : `${ip}:${port}`;
     });
-    await init(module && { module_or_path: module });
-    const host = new Host(storage, { lookup, wsRelays });
+    const releaseLock = await acquireIdentityLock(store, lockName, explicitStorage);
     try {
-      return new MeshPeer(await Core.open(host, addresses, name), host);
+      await init(module && { module_or_path: module });
+      const host = new Host(store, { lookup, wsRelays });
+      try {
+        return new MeshPeer(await Core.open(host, addresses, name), host, releaseLock);
+      } catch (err) {
+        host.close();
+        throw err;
+      }
     } catch (err) {
-      host.close();
+      releaseLock();
       throw err;
     }
   }
 
   /** Use `MeshPeer.open`. */
-  constructor(core, host) {
+  constructor(core, host, releaseLock = () => {}) {
     this.#core = core;
     this.#host = host;
+    this.#releaseLock = releaseLock;
     this.id = core.id;
     this.#dispatch();
   }
@@ -182,7 +248,10 @@ export class MeshPeer {
 
   /** End every session. The storage is free again once this resolves. */
   close() {
-    this.#closing ??= this.#core.close().finally(() => this.#host.close());
+    this.#closing ??= this.#core.close().finally(() => {
+      this.#host.close();
+      this.#releaseLock();
+    });
     return this.#closing;
   }
 
@@ -190,7 +259,8 @@ export class MeshPeer {
     for (let event; (event = await this.#core.nextEvent());) {
       try {
         if (event.type === 'connect') this.onconnect?.(event.peer);
-        if (event.type === 'close') this.ondisconnect?.(event.peer);
+        if (event.type === 'close') this.ondisconnect?.(event.peer, event.data);
+        if (event.type === 'duplicate') this.onduplicate?.(event.peer, event.data);
         if (event.type === 'message') this.onmessage?.(event.peer, event.data);
       } catch (err) {
         // As for any event handler: report it and carry on.

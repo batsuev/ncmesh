@@ -79,6 +79,10 @@ pub struct PeerStatus {
     pub loss_bp: Option<u32>,
 }
 
+/// Reserved `CLOSE` reason sent on the superseded path when a silent session
+/// is replaced by a fresh handshake from a different endpoint/circuit.
+pub const CLOSE_REASON_SESSION_REPLACED: u8 = 0xFE;
+
 /// Changes on the selected session, in service order. This channel carries
 /// neither application messages nor periodic RTT and loss measurements.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +94,15 @@ pub enum PeerEvent {
     Closed {
         peer_id: NodeId,
         peer_code: Option<u8>,
+    },
+    /// A fresh authenticated `M1` handshake arrived from a different path while
+    /// this peer already had a freshly active session on `active_endpoint`.
+    /// The duplicate attempt was rejected without advancing `floor` or
+    /// disturbing the live session.
+    DuplicateDetected {
+        peer_id: NodeId,
+        active_endpoint: SocketAddr,
+        conflicting_endpoint: SocketAddr,
     },
 }
 
@@ -114,6 +127,15 @@ pub enum MeshEvent {
     /// close, when the peer stops answering, or on hard expiry. Use PeerEvent::Closed to distinguish a received
     /// CLOSE with code zero from a local end of session.
     PeerClosed { peer_id: NodeId, reason: u8 },
+    /// A fresh authenticated `M1` handshake arrived from a different path while
+    /// this peer already had a freshly active session on `active_endpoint`.
+    /// The duplicate attempt was rejected without advancing `floor` or
+    /// disrupting the live session.
+    DuplicatePeerDetected {
+        peer_id: NodeId,
+        active_endpoint: SocketAddr,
+        conflicting_endpoint: SocketAddr,
+    },
 }
 
 /// Lifecycle events that did not fit in the event queue. Each peer keeps its
@@ -138,7 +160,7 @@ impl LifecycleBacklog {
 
     fn push(&mut self, event: MeshEvent) {
         let peer_id = match &event {
-            MeshEvent::MessageReceived { .. } => return,
+            MeshEvent::MessageReceived { .. } | MeshEvent::DuplicatePeerDetected { .. } => return,
             MeshEvent::PeerConnected { peer_id, .. }
             | MeshEvent::PeerMigrated { peer_id, .. }
             | MeshEvent::PeerClosed { peer_id, .. } => *peer_id,
@@ -231,6 +253,9 @@ pub struct MeshServiceConfig {
     /// Pings must go unanswered for the part of this window after the
     /// keepalive interval, and for at least half of it.
     pub peer_timeout: Duration,
+    /// Freshness window protecting a live session from a fresh `M1` handshake
+    /// arriving from a different path (e.g. a cloned container or duplicate seed).
+    pub duplicate_guard: Duration,
     /// Periodic background upgrade re-probing interval while on a relay (`RS-3` / `RS-4`).
     pub upgrade_retry_interval: Duration,
     /// Optional peer authorization hook evaluated with each peer's 48-byte public [`NodeId`].
@@ -317,6 +342,7 @@ impl MeshServiceConfig {
             direct_keepalive_interval: Liveness::keepalive(),
             direct_dead_timeout: Liveness::failover(),
             peer_timeout: Liveness::peer_timeout(),
+            duplicate_guard: Liveness::duplicate_guard(),
             upgrade_retry_interval: Duration::from_secs(30),
             connect_hook: None,
         }
@@ -1010,6 +1036,11 @@ struct PeerRuntime {
     /// to an initial connect or scheduled/requested rekey). Aborted immediately
     /// if any authenticated record arrives on the current session.
     speculative_redial: bool,
+    /// When a silent live session on a different path is being replaced by a
+    /// fresh `M1` handshake, remembers the old route so we send an authenticated
+    /// `CLOSE(CLOSE_REASON_SESSION_REPLACED)` to any waking zombie once the new
+    /// session activates.
+    replaced_route: Option<EncodedPath>,
     /// When a new handshake went to the path the silent peer enrolled from.
     /// An enrollment is not authenticated, so that one does not use up the
     /// handshake over a relay: it only delays it.
@@ -2358,6 +2389,7 @@ impl MeshService {
                 failover_nonce: None,
                 redialed: false,
                 speculative_redial: false,
+                replaced_route: None,
                 redialed_enrolled_ms: None,
                 tcp_reconnected_ms: None,
                 last_hints_sent_ms: 0,
@@ -2454,6 +2486,7 @@ impl MeshService {
                     failover_nonce: None,
                     redialed: false,
                     speculative_redial: false,
+                    replaced_route: None,
                     redialed_enrolled_ms: None,
                     tcp_reconnected_ms: None,
                     last_hints_sent_ms: 0,
@@ -3992,6 +4025,7 @@ impl MeshService {
             failover_nonce: None,
             redialed: false,
             speculative_redial: false,
+            replaced_route: None,
             redialed_enrolled_ms: None,
             tcp_reconnected_ms: None,
             last_hints_sent_ms: 0,
@@ -5298,6 +5332,47 @@ impl MeshService {
                 let _ = self.hub.abort_pending_handshake(idx, prev);
                 return;
             }
+            if self.hub.link_is_connected(idx).unwrap_or(false)
+                && let Ok(Some(active_route)) = self.hub.route(idx)
+                && active_route != *in_path
+            {
+                let idle_ms = now.saturating_sub(self.peers[idx].last_inbound_ms);
+                let guard_ms =
+                    u64::try_from(self.config.duplicate_guard.as_millis()).unwrap_or(u64::MAX);
+                if idle_ms < guard_ms {
+                    let prev = self.peers[idx].persisted_floor;
+                    let _ = self.hub.abort_pending_handshake(idx, prev);
+                    let active_ep = active_route
+                        .decode()
+                        .map(|d| d.remote)
+                        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+                    let conflict_ep = in_path
+                        .decode()
+                        .map(|d| d.remote)
+                        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+                    warn!(
+                        "rejected duplicate M1 for active peer {} from {} (live session on {}, idle={}ms)",
+                        self.peers[idx].name, conflict_ep, active_ep, idle_ms
+                    );
+                    let _ = self
+                        .send_endpoint_hints_on_path(idx, true, &active_route, now)
+                        .await;
+                    self.observe(PeerEvent::DuplicateDetected {
+                        peer_id: pid,
+                        active_endpoint: active_ep,
+                        conflicting_endpoint: conflict_ep,
+                    });
+                    self.emit_event(MeshEvent::DuplicatePeerDetected {
+                        peer_id: pid,
+                        active_endpoint: active_ep,
+                        conflicting_endpoint: conflict_ep,
+                    });
+                    return;
+                }
+                self.peers[idx].replaced_route = Some(active_route);
+            } else {
+                self.peers[idx].replaced_route = None;
+            }
             match self.store.raise_floor_async(pid, floor).await {
                 Ok(()) => {
                     self.peers[idx].persisted_floor = self.peers[idx].persisted_floor.max(floor);
@@ -5461,7 +5536,9 @@ impl MeshService {
                 LinkEvent::Floor(_) => {}
                 LinkEvent::Connected => {
                     self.peers[idx].speculative_redial = false;
+                    self.peers[idx].heard(now);
                     if !self.is_peer_allowed(pid) {
+                        self.peers[idx].replaced_route = None;
                         let mut close_pkt = [0u8; UDP_CAP];
                         if let Ok(Some(route)) = self.hub.route(idx)
                             && let Ok(n) = self.hub.close(idx, 1, &mut close_pkt, now)
@@ -5475,6 +5552,19 @@ impl MeshService {
                             self.remove_peer_slot(idx);
                         }
                         return;
+                    }
+                    if let Some(old_route) = self.peers[idx].replaced_route.take()
+                        && old_route != *in_path
+                    {
+                        let mut close_pkt = [0u8; UDP_CAP];
+                        if let Ok(n) = self.hub.close_previous(
+                            idx,
+                            CLOSE_REASON_SESSION_REPLACED,
+                            &mut close_pkt,
+                            now,
+                        ) {
+                            self.send_on_path(&close_pkt[..n], &old_route).await;
+                        }
                     }
                     self.peers[idx].measurements = PathMeasurements {
                         // Wait for the peer to advertise RTT sampling in its first Hints packet.
@@ -8451,5 +8541,247 @@ mod tests {
         h2.shutdown().await;
         t1.await.unwrap();
         t2.await.unwrap();
+    }
+
+    fn copy_state_dir_without_lock(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == ".store.lock" {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = dst.join(&name);
+            if src_path.is_dir() {
+                copy_state_dir_without_lock(&src_path, &dst_path);
+            } else {
+                std::fs::copy(&src_path, &dst_path).unwrap();
+            }
+        }
+    }
+
+    async fn ordered_initiator_responder_dirs() -> (tempfile::TempDir, tempfile::TempDir) {
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let id1 = DurableStore::open(d1.path())
+            .unwrap()
+            .load_or_generate_identity()
+            .unwrap()
+            .1
+            .node_id();
+        let id2 = DurableStore::open(d2.path())
+            .unwrap()
+            .load_or_generate_identity()
+            .unwrap()
+            .1
+            .node_id();
+        if id1.as_bytes() < id2.as_bytes() {
+            (d1, d2)
+        } else {
+            (d2, d1)
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_m1_rejected_while_live_session_fresh_and_emits_duplicate_event() {
+        let (dir_s1, dir_c) = ordered_initiator_responder_dirs().await;
+        let cfg_c = MeshServiceConfig::new(dir_c.path(), "127.0.0.1:0".parse().unwrap());
+        let cfg_s1 = MeshServiceConfig::new(dir_s1.path(), "127.0.0.1:0".parse().unwrap());
+
+        let (hc, mut evc, mut obs_rx, tc) = MeshService::start_observed(cfg_c).await.unwrap();
+        let (hs1, mut evs1, ts1) = MeshService::start(cfg_s1).await.unwrap();
+        let id_s = hs1.local_node_id();
+        let id_c = hc.local_node_id();
+
+        let mut addr_c = hc.private_address(false).await.unwrap();
+        addr_c.direct_addrs.push(hc.local_addr());
+        hs1.connect_address(addr_c).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = evc.recv().await {
+                if matches!(ev, MeshEvent::PeerConnected { peer_id, .. } if peer_id == id_s) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = evs1.recv().await {
+                if matches!(ev, MeshEvent::PeerConnected { peer_id, .. } if peer_id == id_c) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        hs1.send_message(id_c, b"before".to_vec()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = evc.recv().await {
+                if matches!(ev, MeshEvent::MessageReceived { peer_id, ref payload, .. } if peer_id == id_s && payload == b"before")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let floor_before = hc.peer_status(id_s).await.unwrap().floor;
+
+        // Clone S1's state_dir (excluding .store.lock) to S2 on a different port.
+        let dir_s2 = tempfile::tempdir().unwrap();
+        copy_state_dir_without_lock(dir_s1.path(), dir_s2.path());
+        let cfg_s2 = MeshServiceConfig::new(dir_s2.path(), "127.0.0.1:0".parse().unwrap());
+        let (hs2, _evs2, ts2) = MeshService::start(cfg_s2).await.unwrap();
+        assert_eq!(hs2.local_node_id(), id_s);
+        assert_ne!(hs2.local_addr(), hs1.local_addr());
+
+        // S2 dials C -> C must reject duplicate M1, keep floor intact, and emit DuplicatePeerDetected.
+        let mut pub_c = MeshAddress::new(id_c);
+        pub_c.direct_addrs.push(hc.local_addr());
+        hs2.connect_address(pub_c).await.unwrap();
+
+        let (active_ep, conflict_ep) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(MeshEvent::DuplicatePeerDetected {
+                    peer_id,
+                    active_endpoint,
+                    conflicting_endpoint,
+                }) = evc.recv().await
+                    && peer_id == id_s
+                {
+                    break (active_endpoint, conflicting_endpoint);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(active_ep, hs1.local_addr());
+        assert_eq!(conflict_ep, hs2.local_addr());
+
+        // Observer also receives PeerEvent::DuplicateDetected.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(PeerEvent::DuplicateDetected {
+                    peer_id,
+                    active_endpoint,
+                    conflicting_endpoint,
+                }) = obs_rx.recv().await
+                    && peer_id == id_s
+                {
+                    assert_eq!(active_endpoint, hs1.local_addr());
+                    assert_eq!(conflicting_endpoint, hs2.local_addr());
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Floor was NOT jumped by S2's +64 seq, and S1's live session still delivers messages!
+        let status_after = hc.peer_status(id_s).await.unwrap();
+        assert!(status_after.connected);
+        assert_eq!(status_after.floor, floor_before);
+
+        hs1.send_message(id_c, b"still-alive".to_vec())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = evc.recv().await {
+                if matches!(ev, MeshEvent::MessageReceived { peer_id, ref payload, .. } if peer_id == id_s && payload == b"still-alive")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        hs2.shutdown().await;
+        hs1.shutdown().await;
+        hc.shutdown().await;
+        ts2.await.unwrap();
+        ts1.await.unwrap();
+        tc.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_session_takeover_sends_session_replaced_close_to_old_path() {
+        let (dir_s1, dir_c) = ordered_initiator_responder_dirs().await;
+        let mut cfg_c = MeshServiceConfig::new(dir_c.path(), "127.0.0.1:0".parse().unwrap());
+        // Zero guard simulates a session already past the silence threshold without sleeping.
+        cfg_c.duplicate_guard = Duration::ZERO;
+        let cfg_s1 = MeshServiceConfig::new(dir_s1.path(), "127.0.0.1:0".parse().unwrap());
+
+        let (hc, mut evc, tc) = MeshService::start(cfg_c).await.unwrap();
+        let (hs1, mut evs1, ts1) = MeshService::start(cfg_s1).await.unwrap();
+        let id_s = hs1.local_node_id();
+        let id_c = hc.local_node_id();
+
+        let mut addr_c = hc.private_address(false).await.unwrap();
+        addr_c.direct_addrs.push(hc.local_addr());
+        hs1.connect_address(addr_c).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = evc.recv().await {
+                if matches!(ev, MeshEvent::PeerConnected { peer_id, .. } if peer_id == id_s) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = evs1.recv().await {
+                if matches!(ev, MeshEvent::PeerConnected { peer_id, .. } if peer_id == id_c) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Clone S1 -> S2 on a different port; since guard == 0, S2 takes over cleanly and
+        // S1 receives an explicit authenticated CLOSE(CLOSE_REASON_SESSION_REPLACED).
+        let dir_s2 = tempfile::tempdir().unwrap();
+        copy_state_dir_without_lock(dir_s1.path(), dir_s2.path());
+        let cfg_s2 = MeshServiceConfig::new(dir_s2.path(), "127.0.0.1:0".parse().unwrap());
+        let (hs2, mut evs2, ts2) = MeshService::start(cfg_s2).await.unwrap();
+
+        let mut pub_c = MeshAddress::new(id_c);
+        pub_c.direct_addrs.push(hc.local_addr());
+        hs2.connect_address(pub_c).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = evs2.recv().await {
+                if matches!(ev, MeshEvent::PeerConnected { peer_id, .. } if peer_id == id_c) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(MeshEvent::PeerClosed { peer_id, reason }) = evs1.recv().await
+                    && peer_id == id_c
+                {
+                    assert_eq!(reason, CLOSE_REASON_SESSION_REPLACED);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        hs2.shutdown().await;
+        hs1.shutdown().await;
+        hc.shutdown().await;
+        ts2.await.unwrap();
+        ts1.await.unwrap();
+        tc.await.unwrap();
     }
 }

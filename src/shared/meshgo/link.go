@@ -213,6 +213,12 @@ func (e *Endpoint) activate(p *peer, r route, report *w.Forward) {
 	p.pending = nil
 	p.hs = nil
 	p.primary = r
+	if oldRoute := p.replacedRoute; oldRoute != (route{}) {
+		p.replacedRoute = route{}
+		if oldRoute != r && p.old.valid() {
+			e.transmit(oldRoute, p.old.seal(w.RecordType_RECORD_CLOSE, []byte{CloseReasonSessionReplaced}))
+		}
+	}
 	p.trace = reportedHops(report)
 	p.lastHeard = time.Now()
 	p.alive()

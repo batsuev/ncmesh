@@ -1604,3 +1604,29 @@ test('a page is a full peer and keeps its identity across a reload', { skip, tim
   assert.equal(reply, 'hello native');
   assert.equal(clientTransport, 'webrtc');
 });
+
+test('opening two browser peers on the same storage fails fast with DuplicateIdentityError', async () => {
+  const { MeshPeer, DuplicateIdentityError } = await import(new URL('peer.mjs', BUILT));
+  const records = new Map();
+  const storage = {
+    async load() { return [...records]; },
+    async put(name, bytes) { records.set(name, bytes); },
+  };
+  const relays = ['webrtc://127.0.0.1:47621'];
+  const first = await MeshPeer.open({ relays, storage });
+  try {
+    await assert.rejects(
+      () => MeshPeer.open({ relays, storage }),
+      (err) => err instanceof DuplicateIdentityError,
+    );
+  } finally {
+    await first.close();
+  }
+  // Once closed, the storage lock is released and reopening succeeds with the same ID.
+  const reopened = await MeshPeer.open({ relays, storage });
+  try {
+    assert.equal(reopened.id, first.id);
+  } finally {
+    await reopened.close();
+  }
+});

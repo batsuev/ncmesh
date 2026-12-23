@@ -168,6 +168,7 @@ async fn main() -> Result<()> {
         peer_hosts,
         client_connect_hook: None,
         relay_connect_hook,
+        duplicate_observer: None,
         enable_gossip: !cli.no_relay_gossip,
         tls,
     };

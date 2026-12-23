@@ -31,13 +31,43 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::federation::{
-    BridgeTable, FederationEngine, OutboundTrunkPacket, PendingBindLookup, TrunkEndpoint,
-    is_federation_packet,
+    BridgeTable, FederationEngine, OutboundTrunkPacket, PendingBindLookup, RelayDuplicateEvent,
+    TrunkEndpoint, is_federation_packet,
 };
 pub use crate::webrtc::WEBRTC_CERT_SHA256;
 use crate::webrtc::{BoundWebRtcListener, Outbound as WebRtcOutbound};
 pub use crate::ws::TlsConfig;
 use crate::ws::WsServer;
+
+/// Diagnostic event emitted when a relay observes conflicting live endpoints
+/// for the same `NodeId` (client or federated relay).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DuplicateEvent {
+    /// A client `NodeId` bound a new slot (not a handover) from `conflicting_ip`
+    /// while already holding a live slot on this relay from `active_ip`.
+    ClientMultiIpBind {
+        node_id: NodeId,
+        active_ip: IpAddr,
+        conflicting_ip: IpAddr,
+    },
+    /// An authenticated relay handshake from `conflicting_endpoint` was rejected
+    /// because `relay_id` already has a live trunk on `active_endpoint`.
+    RelayEndpointConflict {
+        relay_id: NodeId,
+        active_endpoint: SocketAddr,
+        conflicting_endpoint: SocketAddr,
+    },
+    /// Two distinct ML-DSA-65 signed LinkState advertisements arrived with the
+    /// same `(relay_id, sequence)`.
+    RelayLsaEquivocation {
+        relay_id: NodeId,
+        sequence: u64,
+        via_neighbor: NodeId,
+    },
+}
+
+/// Optional observer notified when duplicate-identity conflicts are detected.
+pub type DuplicateObserver = Arc<dyn Fn(DuplicateEvent) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RelayConfig {
@@ -74,6 +104,10 @@ pub struct RelayConfig {
     /// gossip, LSAs, and presence from that relay. `None` uses the open `/24` & `/48`
     /// subnet-diversity mesh policy.
     pub relay_connect_hook: Option<PeerConnectHook>,
+    /// Optional observer invoked when duplicate-identity conflicts are detected
+    /// (multi-IP client binds without handover, duplicate relay endpoints, or
+    /// relay LSA equivocation).
+    pub duplicate_observer: Option<DuplicateObserver>,
     /// Enable automatic transitive relay discovery and peering via gossip.
     pub enable_gossip: bool,
     /// Optional real TLS 1.3 + WebSocket (`wss://`) configuration multiplexed on `--tcp-listen`.
@@ -100,6 +134,7 @@ impl fmt::Debug for RelayConfig {
             .field("peer_tcp_relays", &self.peer_tcp_relays)
             .field("client_connect_hook", &self.client_connect_hook.is_some())
             .field("relay_connect_hook", &self.relay_connect_hook.is_some())
+            .field("duplicate_observer", &self.duplicate_observer.is_some())
             .field("enable_gossip", &self.enable_gossip)
             .field("tls", &self.tls)
             .finish()
@@ -127,6 +162,7 @@ impl Default for RelayConfig {
             peer_tcp_relays: Vec::new(),
             client_connect_hook: None,
             relay_connect_hook: None,
+            duplicate_observer: None,
             enable_gossip: true,
             tls: None,
         }
@@ -179,6 +215,8 @@ pub struct AtomicRelayStats {
     pub active_peer_relays: AtomicU64,
     /// Sampled during maintenance, periodic reporting and shutdown.
     pub active_bridges: AtomicU64,
+    pub duplicate_client_binds: AtomicU64,
+    pub duplicate_relays: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -195,6 +233,8 @@ pub struct RelayStatsSnapshot {
     pub active_webrtc_conns: u64,
     pub active_peer_relays: u64,
     pub active_bridges: u64,
+    pub duplicate_client_binds: u64,
+    pub duplicate_relays: u64,
 }
 
 impl AtomicRelayStats {
@@ -212,6 +252,8 @@ impl AtomicRelayStats {
             active_webrtc_conns: self.active_webrtc_conns.load(Ordering::Relaxed),
             active_peer_relays: self.active_peer_relays.load(Ordering::Relaxed),
             active_bridges: self.active_bridges.load(Ordering::Relaxed),
+            duplicate_client_binds: self.duplicate_client_binds.load(Ordering::Relaxed),
+            duplicate_relays: self.duplicate_relays.load(Ordering::Relaxed),
         }
     }
 }
@@ -490,6 +532,10 @@ pub struct RelayServer {
     out_tcp_in_tx: mpsc::Sender<OutboundTcpFrame>,
     out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
     client_connect_hook: Option<PeerConnectHook>,
+    duplicate_observer: Option<DuplicateObserver>,
+    /// O(1) index of active client `(slot_idx, ip)` per `NodeId` for detecting
+    /// concurrent multi-IP binds without scanning the relay slot table.
+    client_slots_by_node: HashMap<NodeId, Vec<(u16, IpAddr)>>,
     cmd_tx: mpsc::Sender<RelayCommand>,
     cmd_rx: Option<mpsc::Receiver<RelayCommand>>,
     live_clients: Vec<(NodeId, u16)>,
@@ -929,6 +975,7 @@ impl RelayServer {
         let (out_tcp_in_tx, out_tcp_in_rx) = mpsc::channel(512);
         let (cmd_tx, cmd_rx) = mpsc::channel(settings::command_queue());
         let client_connect_hook = config.client_connect_hook.clone();
+        let duplicate_observer = config.duplicate_observer.clone();
 
         let mut dns = Dns::default();
         dns.track([&config.peer_hosts]);
@@ -946,6 +993,8 @@ impl RelayServer {
             out_tcp_in_tx,
             out_tcp_in_rx: Some(out_tcp_in_rx),
             client_connect_hook,
+            duplicate_observer,
+            client_slots_by_node: HashMap::new(),
             cmd_tx,
             cmd_rx: Some(cmd_rx),
             live_clients: Vec::new(),
@@ -1253,6 +1302,7 @@ impl RelayServer {
 
         // 1. Tear down any local client circuits, TCP/WebRTC sessions, and pending binds.
         let cleared_paths = self.state.release_node(&peer_id);
+        self.client_slots_by_node.remove(&peer_id);
         for path in cleared_paths {
             if let Ok(dec) = path.decode()
                 && let Some(listener) = self.resolve_listener_by_id(&dec.socket_id)
@@ -1348,10 +1398,103 @@ impl RelayServer {
         if !resolved.is_empty() && !self.pending_bind_lookups.is_empty() {
             self.complete_ready_bind_lookups(&resolved, now_ms).await;
         }
+        for dup in self.federation.drain_duplicate_events() {
+            self.stats.duplicate_relays.fetch_add(1, Ordering::Relaxed);
+            let ev = match dup {
+                RelayDuplicateEvent::DuplicateRelayEndpoint {
+                    relay_id,
+                    active_endpoint,
+                    conflicting_endpoint,
+                } => {
+                    warn!(
+                        "duplicate relay {} handshake from {} rejected (live trunk on {})",
+                        &relay_id.to_string()[..12],
+                        conflicting_endpoint,
+                        active_endpoint
+                    );
+                    DuplicateEvent::RelayEndpointConflict {
+                        relay_id,
+                        active_endpoint,
+                        conflicting_endpoint,
+                    }
+                }
+                RelayDuplicateEvent::RelayLsaEquivocation {
+                    relay_id,
+                    sequence,
+                    via_neighbor,
+                } => {
+                    warn!(
+                        "relay LSA equivocation detected for {} at seq={} via {}",
+                        &relay_id.to_string()[..12],
+                        sequence,
+                        &via_neighbor.to_string()[..12]
+                    );
+                    DuplicateEvent::RelayLsaEquivocation {
+                        relay_id,
+                        sequence,
+                        via_neighbor,
+                    }
+                }
+            };
+            if let Some(obs) = &self.duplicate_observer {
+                obs(ev);
+            }
+        }
         self.stats.active_peer_relays.store(
             self.federation.active_neighbor_count() as u64,
             Ordering::Relaxed,
         );
+    }
+
+    fn record_client_bind_slot(
+        &mut self,
+        node_id: NodeId,
+        slot_idx: u16,
+        client_ip: IpAddr,
+        is_handover: bool,
+        now_ms: u64,
+    ) {
+        let state_ref = &self.state;
+        let entry = self.client_slots_by_node.entry(node_id).or_default();
+        entry.retain(|(s, _)| {
+            state_ref
+                .live_slot(*s, now_ms)
+                .is_some_and(|snap| snap.node_id == node_id)
+        });
+        let already_known = entry.iter_mut().find(|(s, _)| *s == slot_idx);
+        let conflict_ip = if let Some((_, ip)) = already_known {
+            *ip = client_ip;
+            None
+        } else {
+            let other = if !is_handover {
+                entry
+                    .iter()
+                    .find(|(_, ip)| *ip != client_ip)
+                    .map(|(_, ip)| *ip)
+            } else {
+                None
+            };
+            entry.push((slot_idx, client_ip));
+            other
+        };
+        if let Some(active_ip) = conflict_ip {
+            self.stats
+                .duplicate_client_binds
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                "duplicate multi-IP client bind for {} from {} (live slot from {})",
+                &node_id.to_string()[..12],
+                client_ip,
+                active_ip
+            );
+            if let Some(obs) = &self.duplicate_observer {
+                obs(DuplicateEvent::ClientMultiIpBind {
+                    node_id,
+                    active_ip,
+                    conflicting_ip: client_ip,
+                });
+            }
+        }
     }
 
     async fn complete_ready_bind_lookups(&mut self, newly_resolved: &[NodeId], now_ms: u64) {
@@ -1703,6 +1846,16 @@ impl RelayServer {
                 {
                     retire_tcp = Some((old_tcp_idx, canonicalize_socket_addr(prev_dec.remote)));
                 }
+                let is_handover = handover_prev
+                    .as_ref()
+                    .is_some_and(|(prev_slot, _)| *prev_slot == slot_snap.slot_idx);
+                self.record_client_bind_slot(
+                    slot_snap.node_id,
+                    slot_snap.slot_idx,
+                    canonicalize_socket_addr(decoded_dst.remote).ip(),
+                    is_handover,
+                    now,
+                );
                 self.federation.publish_local_client_presence(
                     slot_snap.node_id,
                     slot_snap.slot_idx,
@@ -1819,6 +1972,15 @@ impl RelayServer {
         }
         self.trunk_budgets
             .retain(|id, _| self.federation.has_neighbor(id));
+        let state_ref = &self.state;
+        self.client_slots_by_node.retain(|node_id, slots| {
+            slots.retain(|(s, _)| {
+                state_ref
+                    .live_slot(*s, now)
+                    .is_some_and(|snap| snap.node_id == *node_id)
+            });
+            !slots.is_empty()
+        });
         self.flush_federation_io(now).await;
         let retired: Vec<_> = self
             .outbound_tcp_trunks
@@ -2400,6 +2562,56 @@ mod tests {
         assert_eq!(server.stats.snapshot().rejected, before_rej + 3);
         server.disconnect_peer_now(id_a).await;
         assert_eq!(server.state.active_circuits(server.now_ms()), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_multi_ip_client_bind_is_reported_without_handover() {
+        let events = Arc::new(Mutex::new(Vec::<DuplicateEvent>::new()));
+        let events_cb = Arc::clone(&events);
+        let mut server = RelayServer::bind(RelayConfig {
+            listen_addrs: vec!["0.0.0.0:0".parse().unwrap()],
+            stats_interval: Duration::ZERO,
+            duplicate_observer: Some(Arc::new(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let id = NodeId([0x44; 48]);
+        let do_bind = async |server: &mut RelayServer, addr: SocketAddr, nonce: [u8; 16]| {
+            let path = server.sockets[0].encode_client_path(addr).unwrap();
+            let now = server.now_ms();
+            let mut hello = [0u8; ncmesh::RELAY_HELLO_SIZE];
+            ncmesh::relay_hello_encode(&id, &nonce, &mut hello);
+            let mut ch = [0u8; UDP_CAP];
+            let (n, _) = server.state.receive(&hello, &path, &mut ch, now).unwrap();
+            let mut bind = [0u8; ncmesh::RELAY_BIND_SIZE];
+            ncmesh::relay_bind_encode(&ch[..n], &id, &nonce, &NodeId::ZERO, &mut bind).unwrap();
+            let mut out = [0u8; UDP_CAP];
+            server
+                .handle_datagram(ListenerRef::Udp(0), addr, &bind, &mut out)
+                .await;
+        };
+
+        // Two slots from the same IP (e.g. dual transport) must NOT trigger multi-IP warning.
+        do_bind(&mut server, "127.0.0.1:40001".parse().unwrap(), [1; 16]).await;
+        do_bind(&mut server, "127.0.0.1:40002".parse().unwrap(), [2; 16]).await;
+        assert_eq!(server.stats.snapshot().duplicate_client_binds, 0);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Binding the same NodeId from a different IP without a handover token reports ClientMultiIpBind.
+        do_bind(&mut server, "127.0.0.2:40003".parse().unwrap(), [3; 16]).await;
+        assert_eq!(server.stats.snapshot().duplicate_client_binds, 1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![DuplicateEvent::ClientMultiIpBind {
+                node_id: id,
+                active_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                conflicting_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            }]
+        );
     }
 
     #[tokio::test]

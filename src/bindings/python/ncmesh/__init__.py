@@ -9,10 +9,10 @@ from dataclasses import dataclass
 from typing import Literal
 
 from . import _native
-from ._native import PORT_NORMFS, PORT_WEB, parse_address
+from ._native import CLOSE_REASON_SESSION_REPLACED, PORT_NORMFS, PORT_WEB, parse_address
 
 __all__ = [
-    "MeshClient", "MeshListener", "MeshStream", "PeerStatus", "PORT_NORMFS", "PORT_WEB", "parse_address",
+    "CLOSE_REASON_SESSION_REPLACED", "MeshClient", "MeshListener", "MeshStream", "PeerStatus", "PORT_NORMFS", "PORT_WEB", "parse_address",
 ]
 
 

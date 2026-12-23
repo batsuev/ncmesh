@@ -1,6 +1,8 @@
 //! Asyncio bindings for ncmesh multiplexed streams.
 use ncmesh::dns::Hosts;
-use ncmesh::service::{MeshService, MeshServiceConfig, PeerConnectHook, TransportKind};
+use ncmesh::service::{
+    CLOSE_REASON_SESSION_REPLACED, MeshService, MeshServiceConfig, PeerConnectHook, TransportKind,
+};
 use ncmesh::stream::{MeshStream, MeshStreamListener, MeshStreamMux, PORT_NORMFS, PORT_WEB};
 use ncmesh::{MeshAddress, MeshError, NodeId};
 use pyo3::IntoPyObjectExt;
@@ -639,6 +641,10 @@ impl Stream {
 fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("PORT_NORMFS", PORT_NORMFS)?;
     module.add("PORT_WEB", PORT_WEB)?;
+    module.add(
+        "CLOSE_REASON_SESSION_REPLACED",
+        CLOSE_REASON_SESSION_REPLACED,
+    )?;
     module.add_function(wrap_pyfunction!(start, module)?)?;
     module.add_function(wrap_pyfunction!(parse_address, module)?)?;
     let shutdown_fn = wrap_pyfunction!(_shutdown_runtime, module)?;

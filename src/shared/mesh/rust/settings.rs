@@ -111,6 +111,14 @@ impl Liveness {
         600
     }
 
+    /// Freshness window protecting a live session from being displaced by a
+    /// fresh `M1` handshake arriving from a different path (e.g. a cloned
+    /// container or duplicate seed). Slightly longer than `keepalive()` (2 s)
+    /// so an idle healthy session stays continuously protected.
+    pub(crate) const fn duplicate_guard() -> Duration {
+        Duration::from_millis(2_500)
+    }
+
     /// Timeout for an active/alternate RTT path sample round.
     pub(crate) const fn path_sample_timeout_ms() -> u64 {
         2_000

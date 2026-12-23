@@ -10,6 +10,7 @@ use ncmesh::{
 
 use ncmesh::protobuf::{self as pb, decode_endpoint, encode_endpoint};
 use ncmesh::quality::ProbeLoss;
+use ncmesh::service::PeerConnectHook;
 
 use crate::settings::Federation as Limits;
 
@@ -367,6 +368,19 @@ impl PendingNeighbors {
             self.by_ep.remove(&ep);
         }
     }
+
+    fn remove_by_relay(&mut self, relay_id: NodeId) -> Vec<TrunkEndpoint> {
+        let eps: Vec<TrunkEndpoint> = self
+            .by_ep
+            .iter()
+            .filter(|(_, (_, p))| p.relay_id == relay_id)
+            .map(|(ep, _)| *ep)
+            .collect();
+        for ep in &eps {
+            self.remove(ep);
+        }
+        eps
+    }
 }
 
 impl PendingNeighbor {
@@ -633,6 +647,24 @@ impl BridgeTable {
             .retain(|_, vcid| self.by_vcid.contains_key(vcid));
     }
 
+    pub fn remove_relay(&mut self, relay_id: NodeId) {
+        let short = relay_id.short_relay_id();
+        let owners = &self.reverse_owners;
+        self.by_vcid.retain(|vcid, e| {
+            e.remote_relay != short && owners.get(vcid).copied() != Some(relay_id)
+        });
+        self.reverse_counts.clear();
+        self.reverse_owners.retain(|vcid, owner| {
+            if !self.by_vcid.contains_key(vcid) {
+                return false;
+            }
+            *self.reverse_counts.entry(*owner).or_default() += 1;
+            true
+        });
+        self.by_target
+            .retain(|_, vcid| self.by_vcid.contains_key(vcid));
+    }
+
     fn remove_owner(&mut self, vcid: &CircuitId) {
         if let Some(owner) = self.reverse_owners.remove(vcid)
             && let Some(n) = self.reverse_counts.get_mut(&owner)
@@ -761,6 +793,7 @@ struct DiscoveredRelayTarget {
 pub struct PendingBindLookup {
     pub(crate) client_listener: crate::ListenerRef,
     pub client_addr: SocketAddr,
+    pub client_node_id: NodeId,
     pub self_circuit: CircuitId,
     pub self_token: Option<[u8; ncmesh::RELAY_TOKEN_SIZE]>,
     pub bind_nonce: [u8; 16],
@@ -776,7 +809,7 @@ pub struct FederationEngine {
     cookie_secret: Secret<32>,
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
-    allowed_relay_ids: HashSet<NodeId>,
+    relay_connect_hook: Option<PeerConnectHook>,
     enable_gossip: bool,
 
     targets: HashMap<SocketAddr, DiscoveredRelayTarget>,
@@ -822,7 +855,7 @@ impl FederationEngine {
         adv_tcp: Option<SocketAddr>,
         seed_udp_peers: &[SocketAddr],
         seed_tcp_peers: &[SocketAddr],
-        allowed_relay_ids: &[NodeId],
+        relay_connect_hook: Option<PeerConnectHook>,
         enable_gossip: bool,
     ) -> Result<Self, ncmesh::MeshError> {
         let local_pk = local_seed.public_key()?;
@@ -844,7 +877,7 @@ impl FederationEngine {
             cookie_secret,
             adv_udp: adv_udp.map(canonicalize_socket_addr),
             adv_tcp: adv_tcp.map(canonicalize_socket_addr),
-            allowed_relay_ids: allowed_relay_ids.iter().copied().collect(),
+            relay_connect_hook,
             enable_gossip,
             targets: HashMap::new(),
             outbound_hs: HashMap::new(),
@@ -1064,16 +1097,90 @@ impl FederationEngine {
         id
     }
 
+    pub fn set_relay_connect_hook(&mut self, hook: Option<PeerConnectHook>) {
+        self.relay_connect_hook = hook;
+    }
+
+    pub fn purge_local_client_presence(&mut self, client_id: NodeId) {
+        self.local_published_at
+            .retain(|(id, _), _| *id != client_id);
+        if let Some(list) = self.presence_by_client.get_mut(&client_id) {
+            list.retain(|p| p.home_relay_id != self.local_id);
+            if list.is_empty() {
+                self.presence_by_client.remove(&client_id);
+            }
+        }
+    }
+
+    /// Idempotently breaks all active and pending federation state for `relay_id`
+    /// (wiping session keys on drop) and returns any disconnected trunk endpoints
+    /// so the server can close their backing TCP connections immediately.
+    pub fn disconnect_relay(&mut self, relay_id: NodeId, now_ms: u64) -> Vec<TrunkEndpoint> {
+        if relay_id == self.local_id {
+            return Vec::new();
+        }
+        let mut endpoints = Vec::new();
+        let mut topology_changed = false;
+
+        if let Some(removed) = self.neighbors.remove(&relay_id) {
+            if self.neighbor_by_ep.get(&removed.ep) == Some(&relay_id) {
+                self.neighbor_by_ep.remove(&removed.ep);
+            }
+            endpoints.push(removed.ep);
+            topology_changed = true;
+        }
+        for ep in self.pending_neighbors.remove_by_relay(relay_id) {
+            if !endpoints.contains(&ep) {
+                endpoints.push(ep);
+            }
+        }
+        self.inbound_hs.retain(|h| h.sender_id != relay_id);
+        self.outbound_hs
+            .retain(|ep, h| h.resp_sender_id != Some(relay_id) && !endpoints.contains(ep));
+        self.outbox.retain(|pkt| !endpoints.contains(&pkt.dst));
+
+        for ep in &endpoints {
+            self.targets.retain(|_, t| {
+                t.is_static || (t.udp_addr != Some(ep.addr) && t.tcp_addr != Some(ep.addr))
+            });
+            if ep.is_tcp {
+                self.newly_needed_tcp_peers.retain(|a| *a != ep.addr);
+            }
+        }
+
+        if self.lsas.remove(&relay_id).is_some() {
+            topology_changed = true;
+        }
+        self.pending_pks
+            .retain(|id, (_, _, via)| *id != relay_id && *via != relay_id);
+        let short = relay_id.short_relay_id();
+        self.reassemblies.retain(|(src, _, _), _| *src != short);
+        for list in self.presence_by_client.values_mut() {
+            list.retain(|p| p.home_relay_id != relay_id);
+        }
+        self.presence_by_client.retain(|_, list| !list.is_empty());
+        self.relay_pks.remove(&relay_id);
+        self.short_to_full.retain(|_, id| *id != relay_id);
+
+        if topology_changed {
+            self.recompute_routes(now_ms);
+            self.originate_and_flood_local_lsa(now_ms);
+        }
+        endpoints
+    }
+
     fn relay_allowed(&self, relay_id: &NodeId) -> bool {
         if *relay_id == self.local_id || relay_id.short_relay_id() == self.local_short {
             return false;
         }
-        self.allowed_relay_ids.is_empty() || self.allowed_relay_ids.contains(relay_id)
+        self.relay_connect_hook
+            .as_ref()
+            .is_none_or(|hook| hook(*relay_id))
     }
 
     fn can_accept_dynamic_subnet(&self, ep: TrunkEndpoint, relay_id: NodeId) -> bool {
-        if !self.allowed_relay_ids.is_empty() {
-            return self.allowed_relay_ids.contains(&relay_id);
+        if let Some(hook) = &self.relay_connect_hook {
+            return hook(relay_id);
         }
         if self.targets.get(&ep.addr).is_some_and(|t| t.is_static) {
             return true;
@@ -3082,7 +3189,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            &[],
+            None,
             false,
         )
         .unwrap();
@@ -3156,7 +3263,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            &[],
+            None,
             false,
         )
         .unwrap()
@@ -3349,8 +3456,10 @@ mod routing_tests {
     fn forwarded_handshake_cannot_displace_or_reserve_a_neighbor() {
         let mut a = test_relay();
         let mut b = test_relay();
-        a.allowed_relay_ids.insert(b.local_id);
-        b.allowed_relay_ids.insert(a.local_id);
+        let b_id = b.local_id;
+        let a_id = a.local_id;
+        a.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id == b_id)));
+        b.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id == a_id)));
         let real = udp_endpoint("192.0.2.1:42");
         let forwarder = udp_endpoint("198.51.100.9:666");
 
@@ -3407,6 +3516,52 @@ mod routing_tests {
         assert!(handshake(&mut a, &mut b, forwarder, moved));
         assert_eq!(b.neighbor_id(forwarder), Some(a.local_id));
         assert!(b.neighbor_id(real).is_none());
+    }
+
+    #[test]
+    fn disconnect_relay_clears_neighbor_pending_and_enforces_updated_hook() {
+        let mut a = test_relay();
+        let mut b = test_relay();
+        let ep = udp_endpoint("192.0.2.10:47620");
+        assert!(handshake(&mut a, &mut b, ep, 1));
+        assert!(b.has_neighbor(&a.local_id));
+        let data = a.wrap_trunk(ep, b"before", |_, _| true).unwrap();
+        assert_eq!(
+            b.on_packet(ep, &data[0].payload, &[], 2),
+            Some(b"before".to_vec())
+        );
+
+        let a_id = a.local_id;
+        b.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id != a_id)));
+        let dropped = b.disconnect_relay(a_id, 3);
+        assert_eq!(dropped, vec![ep]);
+        assert!(!b.has_neighbor(&a_id));
+        assert!(b.neighbor_id(ep).is_none());
+        assert!(b.disconnect_relay(a_id, 4).is_empty());
+
+        // Old session traffic and fresh handshakes from the banned relay both fail.
+        let after = a.wrap_trunk(ep, b"after", |_, _| true).unwrap();
+        assert!(b.on_packet(ep, &after[0].payload, &[], 5).is_none());
+        a.disconnect_relay(b.local_id, 6);
+        a.start_handshake(ep, 6);
+        let hello_out = a.drain_outbox();
+        assert!(!hello_out.is_empty());
+        for pkt in &hello_out {
+            b.on_packet(ep, &pkt.payload, &[], 6);
+        }
+        assert!(b.drain_outbox().is_empty());
+        assert!(!b.has_neighbor(&a_id));
+
+        // Re-allow, stage a pending neighbor, and confirm disconnect_relay clears pending state too.
+        b.set_relay_connect_hook(None);
+        a.start_handshake(ep, 2000);
+        deliver(&mut a, &mut b, ep, 2000);
+        deliver(&mut b, &mut a, ep, 2000);
+        deliver(&mut a, &mut b, ep, 2000);
+        assert!(b.pending_neighbors.get(&ep).is_some());
+        let dropped_pending = b.disconnect_relay(a_id, 2001);
+        assert_eq!(dropped_pending, vec![ep]);
+        assert!(b.pending_neighbors.get(&ep).is_none());
     }
 
     #[test]
@@ -3738,7 +3893,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            &[],
+            None,
             false,
         )
         .unwrap();
@@ -3748,7 +3903,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            &[],
+            None,
             false,
         )
         .unwrap();
@@ -3812,7 +3967,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            &[],
+            None,
             false,
         )
         .unwrap();
@@ -3822,7 +3977,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            &[],
+            None,
             false,
         )
         .unwrap();
@@ -3922,7 +4077,7 @@ mod routing_tests {
             None,
             &[a, b],
             &[a],
-            &[],
+            None,
             false,
         )
         .unwrap();
@@ -3952,7 +4107,7 @@ mod routing_tests {
                     None,
                     &addresses[i.saturating_sub(1)..i],
                     &[],
-                    &[],
+                    None,
                     false,
                 )
                 .unwrap()
@@ -4202,7 +4357,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            &[],
+            None,
             false,
         )
         .unwrap();
@@ -4428,7 +4583,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            &[],
+            None,
             true,
         )
         .unwrap();
@@ -4510,7 +4665,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            &[],
+            None,
             false,
         )
         .unwrap();
@@ -4615,7 +4770,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            &[],
+            None,
             false,
         )
         .unwrap();

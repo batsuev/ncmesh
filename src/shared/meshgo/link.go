@@ -54,7 +54,7 @@ func (e *Endpoint) tick(p *peer, now time.Time) {
 		}
 	}
 	if p.current == nil {
-		if !p.auto && p.waiters == 0 && p.hs == nil {
+		if !e.allowed(p.id) || !p.auto && p.waiters == 0 && p.hs == nil {
 			return
 		}
 		if now.Sub(p.lastEnroll) > 700*time.Millisecond && (p.hs == nil || p.hs.outgoing == w.Flight_FLIGHT_M1) {
@@ -190,6 +190,14 @@ func reportedHops(f *w.Forward) []RelayHop {
 }
 
 func (e *Endpoint) activate(p *peer, r route, report *w.Forward) {
+	if !e.allowed(p.id) {
+		if p.pending != nil {
+			e.transmit(r, p.pending.seal(w.RecordType_RECORD_CLOSE, []byte{1}))
+		}
+		p.hs = nil
+		p.pending = nil
+		return
+	}
 	if !e.commitPeer(p) {
 		p.hs = nil
 		p.pending = nil

@@ -176,6 +176,11 @@ impl LifecycleBacklog {
     }
 }
 
+/// Synchronous admission predicate evaluated with a peer's 48-byte public [`NodeId`]
+/// before accepting an inbound enrollment or handshake, or initiating an outbound one.
+/// Returning `false` forbids the connection.
+pub type PeerConnectHook = Arc<dyn Fn(NodeId) -> bool + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
     pub public_key: PublicKey,
@@ -228,6 +233,10 @@ pub struct MeshServiceConfig {
     pub peer_timeout: Duration,
     /// Periodic background upgrade re-probing interval while on a relay (`RS-3` / `RS-4`).
     pub upgrade_retry_interval: Duration,
+    /// Optional peer authorization hook evaluated with each peer's 48-byte public [`NodeId`].
+    /// Returning `false` forbids inbound enrollments/handshakes and outbound connections for
+    /// that peer. `None` allows all peers (default).
+    pub connect_hook: Option<PeerConnectHook>,
 }
 
 impl std::fmt::Debug for MeshServiceConfig {
@@ -241,6 +250,7 @@ impl std::fmt::Debug for MeshServiceConfig {
             .field("relay_hosts", &self.relay_hosts)
             .field("use_default_relays", &self.use_default_relays)
             .field("max_peers", &self.max_peers)
+            .field("has_connect_hook", &self.connect_hook.is_some())
             .finish()
     }
 }
@@ -308,6 +318,7 @@ impl MeshServiceConfig {
             direct_dead_timeout: Liveness::failover(),
             peer_timeout: Liveness::peer_timeout(),
             upgrade_retry_interval: Duration::from_secs(30),
+            connect_hook: None,
         }
     }
 }
@@ -330,6 +341,15 @@ enum Command {
         peer_id: NodeId,
         reason: u8,
         resp: oneshot::Sender<Result<(), MeshError>>,
+    },
+    DisconnectPeer {
+        peer_id: NodeId,
+        reason: u8,
+        resp: oneshot::Sender<()>,
+    },
+    SetConnectHook {
+        hook: Option<PeerConnectHook>,
+        resp: oneshot::Sender<()>,
     },
     ShareableAddress {
         include_relays: bool,
@@ -513,6 +533,35 @@ impl MeshHandle {
             .await
             .map_err(|_| MeshError::Rejected)?;
         rx.await.map_err(|_| MeshError::Rejected)?
+    }
+
+    /// Breaks every active session, in-flight handshake, and pending enrollment with `peer_id`
+    /// and disables automatic redialing for that peer until an explicit reconnect.
+    ///
+    /// Unlike [`Self::close_peer`], this is idempotent and succeeds even if `peer_id` is
+    /// mid-handshake, enrolling, or currently unknown.
+    pub async fn disconnect_peer(&self, peer_id: NodeId, reason: u8) -> Result<(), MeshError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::DisconnectPeer {
+                peer_id,
+                reason,
+                resp: tx,
+            })
+            .await
+            .map_err(|_| MeshError::Rejected)?;
+        rx.await.map_err(|_| MeshError::Rejected)
+    }
+
+    /// Installs, replaces, or clears (`None`) the synchronous peer connect hook evaluated
+    /// with each peer's 48-byte public [`NodeId`].
+    pub async fn set_connect_hook(&self, hook: Option<PeerConnectHook>) -> Result<(), MeshError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::SetConnectHook { hook, resp: tx })
+            .await
+            .map_err(|_| MeshError::Rejected)?;
+        rx.await.map_err(|_| MeshError::Rejected)
     }
 
     pub async fn peer_status(&self, peer_id: NodeId) -> Option<PeerStatus> {
@@ -2516,6 +2565,13 @@ impl MeshService {
         self.clock.now_ms()
     }
 
+    fn is_peer_allowed(&self, peer_id: NodeId) -> bool {
+        self.config
+            .connect_hook
+            .as_ref()
+            .is_none_or(|hook| hook(peer_id))
+    }
+
     fn ensure_udp_relay(&mut self, addr: SocketAddr) -> bool {
         push_unique_sock(&mut self.known_relays, addr)
     }
@@ -2734,6 +2790,9 @@ impl MeshService {
         now: u64,
     ) -> Result<NodeId, MeshError> {
         let target_id = addr.node_id;
+        if !self.is_peer_allowed(target_id) {
+            return Err(MeshError::Rejected);
+        }
         if let Some(&idx) = self.peer_by_id.get(&target_id) {
             let peer = &self.peers[idx];
             if addr.invite.is_none() && peer.durable_committed {
@@ -3405,6 +3464,41 @@ impl MeshService {
         Ok(())
     }
 
+    async fn disconnect_peer_all(&mut self, peer_id: NodeId, reason: u8, now: u64) {
+        self.outbound_enrolls.remove(&peer_id);
+        self.inbound_enrolls.retain(|e| e.sender_id != peer_id);
+
+        let Some(&idx) = self.peer_by_id.get(&peer_id) else {
+            return;
+        };
+        let was_connected = self.hub.link_is_connected(idx).unwrap_or(false);
+        let mut sent_close = false;
+        if was_connected && let Ok(Some(route)) = self.hub.route(idx) {
+            let mut out = [0u8; UDP_CAP];
+            if let Ok(n) = self.hub.close(idx, reason, &mut out, now) {
+                self.send_on_path(&out[..n], &route).await;
+                sent_close = true;
+            }
+        }
+        if !sent_close {
+            let prev = self.peers[idx].persisted_floor;
+            let _ = self.hub.teardown_peer(idx, prev);
+        }
+        if was_connected {
+            self.end_session(idx, now, None);
+        } else {
+            self.peers[idx].session_closed(now);
+        }
+        self.peers[idx].reassembler = MessageReassembler::new(DEFAULT_REASSEMBLY_SLOTS);
+        self.peers[idx].enroll_bootstrap_path = None;
+        self.peers[idx].requeue_outbound_on_expiry = false;
+        self.peers[idx].pending_outbound_invite = None;
+        self.peers[idx].redial_after_ms = u64::MAX;
+        if !self.peers[idx].durable_committed {
+            self.remove_peer_slot(idx);
+        }
+    }
+
     /// Never blocks packet intake. A full queue drops messages. Lifecycle
     /// events wait, and later messages are dropped until they are delivered, so
     /// no message can overtake the session boundary before it.
@@ -3465,6 +3559,9 @@ impl MeshService {
             // A silent peer may have restarted and registered anew: its old
             // circuits then lead nowhere.
             let silent = p.keepalive_unanswered >= Liveness::min_pings();
+            if !connected && !self.is_peer_allowed(p.peer_id) {
+                continue;
+            }
             if silent || !connected {
                 retries.insert(p.peer_id);
             }
@@ -3474,6 +3571,9 @@ impl MeshService {
             targets.insert(p.peer_id);
         }
         for &id in self.outbound_enrolls.keys() {
+            if !self.is_peer_allowed(id) {
+                continue;
+            }
             retries.insert(id);
             targets.insert(id);
         }
@@ -3505,6 +3605,14 @@ impl MeshService {
         }
 
         for p in &self.peers {
+            if !self.is_peer_allowed(p.peer_id)
+                && !self
+                    .peer_by_id
+                    .get(&p.peer_id)
+                    .is_some_and(|&idx| self.hub.link_is_connected(idx).unwrap_or(false))
+            {
+                continue;
+            }
             for &r in &p.extra_relays {
                 push_pair(
                     RelayEndpointKey {
@@ -3529,6 +3637,9 @@ impl MeshService {
         }
 
         for e in self.outbound_enrolls.values() {
+            if !self.is_peer_allowed(e.target_id) {
+                continue;
+            }
             for &r in &e.extra_relays {
                 push_pair(
                     RelayEndpointKey {
@@ -3553,6 +3664,14 @@ impl MeshService {
         }
 
         for (&peer, (_, ips)) in &self.peer_hosts {
+            if !self.is_peer_allowed(peer)
+                && !self
+                    .peer_by_id
+                    .get(&peer)
+                    .is_some_and(|&idx| self.hub.link_is_connected(idx).unwrap_or(false))
+            {
+                continue;
+            }
             for (is_tcp, addrs) in [(false, &ips.udp), (true, &ips.tcp)] {
                 for &addr in addrs {
                     push_pair(RelayEndpointKey { addr, is_tcp }, peer);
@@ -3913,7 +4032,14 @@ impl MeshService {
         let mut to_send: Vec<(SocketAddr, Option<CircuitId>, bool, [u8; ENROLL_HELLO_SIZE])> =
             Vec::new();
 
+        let connect_hook = self.config.connect_hook.clone();
         for enroll in self.outbound_enrolls.values_mut() {
+            if connect_hook
+                .as_ref()
+                .is_some_and(|hook| !hook(enroll.target_id))
+            {
+                continue;
+            }
             enroll.candidates.retain(|c| {
                 now.saturating_sub(c.last_seen_ms) <= settings::Discovery::candidate_stale_ms()
             });
@@ -3979,6 +4105,12 @@ impl MeshService {
 
         match kind {
             EnrollDatagramKind::Probe => {
+                let Some(sender_id) = crate::enroll_probe_sender(datagram) else {
+                    return;
+                };
+                if !self.is_peer_allowed(sender_id) {
+                    return;
+                }
                 let mut cookie = [0u8; ENROLL_HELLO_SIZE];
                 if self
                     .enroll_cookies
@@ -3995,6 +4127,10 @@ impl MeshService {
                 let Some(target_id) = crate::enrollment_peer(datagram) else {
                     return;
                 };
+                if !self.is_peer_allowed(target_id) {
+                    self.outbound_enrolls.remove(&target_id);
+                    return;
+                }
                 let Some(out_e) = self.outbound_enrolls.get_mut(&target_id) else {
                     return;
                 };
@@ -4054,6 +4190,11 @@ impl MeshService {
                 };
 
                 // Check admission policy BEFORE allocating or replying!
+                if !self.is_peer_allowed(verified.sender_id) {
+                    self.inbound_enrolls
+                        .retain(|e| e.sender_id != verified.sender_id);
+                    return;
+                }
                 let already_known = self.peer_by_id.contains_key(&verified.sender_id);
                 if !already_known && self.peers.len() >= self.config.max_peers {
                     return;
@@ -4418,6 +4559,9 @@ impl MeshService {
     /// one is known: after a restart its direct port is another. The
     /// session in use stays until the new one is complete.
     async fn redial_silent_peer(&mut self, idx: usize, now: u64) {
+        if !self.is_peer_allowed(self.peers[idx].peer_id) {
+            return;
+        }
         self.peers[idx].prune_stale_candidates(now);
         // The circuit a relay reported last: a restarted peer has a new one.
         let relay = self.peers[idx]
@@ -4660,7 +4804,7 @@ impl MeshService {
                 }
             }
 
-            if should_connect {
+            if should_connect && self.is_peer_allowed(self.peers[idx].peer_id) {
                 if !connected {
                     self.peers[idx].record_failed_pending_attempt();
                 }
@@ -5149,6 +5293,11 @@ impl MeshService {
 
         if let (Some(idx), LinkEvent::Floor(floor)) = (outcome.peer_index, outcome.event) {
             let pid = self.peers[idx].peer_id;
+            if !self.is_peer_allowed(pid) {
+                let prev = self.peers[idx].persisted_floor;
+                let _ = self.hub.abort_pending_handshake(idx, prev);
+                return;
+            }
             match self.store.raise_floor_async(pid, floor).await {
                 Ok(()) => {
                     self.peers[idx].persisted_floor = self.peers[idx].persisted_floor.max(floor);
@@ -5298,9 +5447,35 @@ impl MeshService {
 
             let pid = self.peers[idx].peer_id;
             match outcome.event {
-                LinkEvent::None | LinkEvent::Floor(_) => {}
+                LinkEvent::None => {
+                    if !self.hub.link_is_connected(idx).unwrap_or(false)
+                        && !self.is_peer_allowed(pid)
+                    {
+                        let prev = self.peers[idx].persisted_floor;
+                        let _ = self.hub.teardown_peer(idx, prev);
+                        if !self.peers[idx].durable_committed {
+                            self.remove_peer_slot(idx);
+                        }
+                    }
+                }
+                LinkEvent::Floor(_) => {}
                 LinkEvent::Connected => {
                     self.peers[idx].speculative_redial = false;
+                    if !self.is_peer_allowed(pid) {
+                        let mut close_pkt = [0u8; UDP_CAP];
+                        if let Ok(Some(route)) = self.hub.route(idx)
+                            && let Ok(n) = self.hub.close(idx, 1, &mut close_pkt, now)
+                        {
+                            self.send_on_path(&close_pkt[..n], &route).await;
+                        } else {
+                            let prev = self.peers[idx].persisted_floor;
+                            let _ = self.hub.teardown_peer(idx, prev);
+                        }
+                        if !self.peers[idx].durable_committed {
+                            self.remove_peer_slot(idx);
+                        }
+                        return;
+                    }
                     self.peers[idx].measurements = PathMeasurements {
                         // Wait for the peer to advertise RTT sampling in its first Hints packet.
                         next_ms: now.saturating_add(Liveness::path_sample_timeout_ms()),
@@ -5601,6 +5776,9 @@ impl MeshService {
             }
             Command::RekeyPeer { peer_id, resp } => {
                 let res = async {
+                    if !self.is_peer_allowed(peer_id) {
+                        return Err(MeshError::Rejected);
+                    }
                     let &idx = self
                         .peer_by_id
                         .get(&peer_id)
@@ -5643,6 +5821,20 @@ impl MeshService {
                 }
                 .await;
                 let _ = resp.send(res);
+                false
+            }
+            Command::DisconnectPeer {
+                peer_id,
+                reason,
+                resp,
+            } => {
+                self.disconnect_peer_all(peer_id, reason, now).await;
+                let _ = resp.send(());
+                false
+            }
+            Command::SetConnectHook { hook, resp } => {
+                self.config.connect_hook = hook;
+                let _ = resp.send(());
                 false
             }
             Command::ShareableAddress {
@@ -7978,5 +8170,286 @@ mod tests {
             sys::MESH_LINK_PHASE_IDLE,
             "non-speculative rekey must NOT be aborted by S1 traffic"
         );
+    }
+
+    #[tokio::test]
+    async fn connect_hook_blocks_inbound_enroll_probe_and_push_by_public_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked_seed = SigningSeed::generate().unwrap();
+        let blocked_pk = blocked_seed.public_key().unwrap();
+        let blocked_id = blocked_pk.node_id();
+        let allowed_seed = SigningSeed::generate().unwrap();
+        let allowed_pk = allowed_seed.public_key().unwrap();
+        let allowed_id = allowed_pk.node_id();
+
+        let allow_blocked = Arc::new(AtomicBool::new(false));
+        let allow_flag = Arc::clone(&allow_blocked);
+
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.connect_hook = Some(Arc::new(move |pid| {
+            pid != blocked_id || allow_flag.load(Ordering::SeqCst)
+        }));
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let local_id = svc.hub.local_node_id();
+        let path = svc
+            .encode_path("127.0.0.1:41234".parse().unwrap(), &[])
+            .unwrap();
+        let nonce = [0x42u8; sys::MESH_ENROLL_NONCE_SIZE];
+
+        // 1. Forbidden peer's EnrollProbe is dropped before issuing a cookie.
+        let mut probe = [0u8; ENROLL_HELLO_SIZE];
+        enroll_probe_encode(&nonce, &blocked_id, &local_id, &mut probe);
+        // Issue a valid cookie beforehand to also test EnrollPush rejection directly.
+        let mut pre_cookie = [0u8; ENROLL_HELLO_SIZE];
+        svc.enroll_cookies
+            .issue_cookie(&probe, &local_id, &path, 100, &mut pre_cookie)
+            .unwrap();
+
+        svc.handle_enroll_packet(&probe, &path, EnrollDatagramKind::Probe, 101)
+            .await;
+        assert!(svc.peers.is_empty());
+        assert!(svc.inbound_enrolls.is_empty());
+
+        // 2. Even with a valid cookie and invite secret, EnrollPush from a forbidden peer is dropped
+        // before buffering or installing a provisional peer.
+        let contact = Contact::new(svc.local_pk);
+        let sealed = contact.seal(&blocked_pk, &nonce).unwrap();
+        let pushes = introduction::pushes(
+            &pre_cookie,
+            &blocked_id,
+            &local_id,
+            &nonce,
+            &sealed,
+            svc.contact_key.as_bytes(),
+        )
+        .unwrap();
+        for pkt in &pushes {
+            svc.handle_enroll_packet(pkt, &path, EnrollDatagramKind::Push, 102)
+                .await;
+        }
+        assert!(
+            svc.inbound_enrolls.is_empty(),
+            "forbidden EnrollPush must not allocate inbound_enrolls"
+        );
+        assert!(
+            !svc.peer_by_id.contains_key(&blocked_id),
+            "forbidden peer must not be installed"
+        );
+
+        // 3. Allowed peer succeeds cleanly with the same hook active.
+        let mut allowed_probe = [0u8; ENROLL_HELLO_SIZE];
+        enroll_probe_encode(&nonce, &allowed_id, &local_id, &mut allowed_probe);
+        let mut allowed_cookie = [0u8; ENROLL_HELLO_SIZE];
+        svc.enroll_cookies
+            .issue_cookie(&allowed_probe, &local_id, &path, 103, &mut allowed_cookie)
+            .unwrap();
+        let allowed_sealed = contact.seal(&allowed_pk, &nonce).unwrap();
+        let allowed_pushes = introduction::pushes(
+            &allowed_cookie,
+            &allowed_id,
+            &local_id,
+            &nonce,
+            &allowed_sealed,
+            svc.contact_key.as_bytes(),
+        )
+        .unwrap();
+        for pkt in &allowed_pushes {
+            svc.handle_enroll_packet(pkt, &path, EnrollDatagramKind::Push, 104)
+                .await;
+        }
+        assert!(svc.peer_by_id.contains_key(&allowed_id));
+
+        // 4. Re-allowing the previously blocked peer lets it enroll.
+        allow_blocked.store(true, Ordering::SeqCst);
+        for pkt in &pushes {
+            svc.handle_enroll_packet(pkt, &path, EnrollDatagramKind::Push, 105)
+                .await;
+        }
+        assert!(svc.peer_by_id.contains_key(&blocked_id));
+    }
+
+    #[tokio::test]
+    async fn connect_hook_blocks_outbound_connect_and_already_paired_m1() {
+        let relay: SocketAddr = "127.0.0.1:47620".parse().unwrap();
+        let (_dir_a, _dir_b, mut svc_a, mut svc_b) = prepare_linked_pair(relay).await;
+        let id_a = svc_a.hub.local_node_id();
+        let id_b = svc_b.hub.local_node_id();
+        let path_ab = svc_a.encode_path(svc_b.local_addr, &[]).unwrap();
+        let path_ba = svc_b.encode_path(svc_a.local_addr, &[]).unwrap();
+
+        // Outbound register_target_address is rejected when hook forbids the target.
+        let target_addr = svc_b
+            .build_local_address(false)
+            .with_invite(svc_b.contact_key.clone());
+        svc_a.config.connect_hook = Some(Arc::new(move |pid| pid != id_b));
+        assert!(svc_a.register_target_address(target_addr, 10).is_err());
+
+        // Auto-connect must not initiate a handshake to a forbidden peer.
+        svc_a.peers[0].static_direct = Some(svc_b.local_addr);
+        svc_a.drive_connects_and_upgrades(20).await;
+        let mut out = [0u8; UDP_CAP];
+        assert!(svc_a.hub.poll_to(0, &mut out, 20).unwrap().is_none());
+
+        // Now allow on A, forbid A on B, and feed A's full M1 into B.
+        svc_a.config.connect_hook = None;
+        svc_b.config.connect_hook = Some(Arc::new(move |pid| pid != id_a));
+        svc_a.hub.connect(0, 1, &path_ab, 30).unwrap();
+
+        // Drive PROBE -> COOKIE -> M1 fragments from A into B.
+        let (probe_len, _) = svc_a.hub.poll_to(0, &mut out, 30).unwrap().unwrap();
+        let mut pt = [0u8; RECORD_MAX_PLAINTEXT];
+        let mut reply = [0u8; 160];
+        let outcome = svc_b
+            .hub
+            .receive(&out[..probe_len], &path_ba, &mut pt, &mut reply, 31)
+            .unwrap();
+        assert_eq!(outcome.reply_len, 160);
+        let cookie = reply;
+        svc_a
+            .hub
+            .receive(&cookie[..160], &path_ab, &mut pt, &mut reply, 32)
+            .unwrap();
+
+        let floor_before = svc_b.peers[0].persisted_floor;
+        while let Some((n, _)) = svc_a.hub.poll_to(0, &mut out, 33).unwrap() {
+            svc_b
+                .handle_session_packet(&out[..n], &path_ba, None, 34)
+                .await;
+        }
+        assert_eq!(svc_b.peers[0].persisted_floor, floor_before);
+        assert!(
+            svc_b.hub.poll_to(0, &mut out, 35).unwrap().is_none(),
+            "forbidden peer's M1 must be aborted before queuing M2"
+        );
+        assert!(!svc_b.hub.link_is_connected(0).unwrap());
+    }
+
+    #[tokio::test]
+    async fn disconnect_peer_breaks_enrolls_handshakes_and_live_sessions_idempotently() {
+        // Part 1: state-machine checks for unknown peer, pending enrolls, and mid-handshake teardown.
+        let relay: SocketAddr = "127.0.0.1:47620".parse().unwrap();
+        let (_dir_a, _dir_b, mut svc_a, svc_b) = prepare_linked_pair(relay).await;
+        let id_b = svc_b.hub.local_node_id();
+        let unknown_id = NodeId([0x99u8; sys::MESH_ID_SIZE]);
+
+        // Idempotent for an unknown peer.
+        svc_a.disconnect_peer_all(unknown_id, 7, 10).await;
+
+        // Pending outbound/inbound enrollments and mid-handshake state are all torn down.
+        let path_ab = svc_a.encode_path(svc_b.local_addr, &[]).unwrap();
+        svc_a.outbound_enrolls.insert(
+            id_b,
+            OutboundEnroll {
+                sealed: None,
+                target_id: id_b,
+                name: None,
+                invite: None,
+                direct_addrs: vec![svc_b.local_addr],
+                extra_relays: Vec::new(),
+                extra_tcp_relays: Vec::new(),
+                candidates: Vec::new(),
+                tcp_wait: TcpDialWait::default(),
+                nonce: [1u8; sys::MESH_ENROLL_NONCE_SIZE],
+                last_probe_ms: 0,
+                attempt_step: 0,
+            },
+        );
+        svc_a.inbound_enrolls.push(InboundEnrollPartial {
+            sender_id: id_b,
+            nonce: [2u8; sys::MESH_ENROLL_NONCE_SIZE],
+            have_part: [false; sys::MESH_INTRO_PARTS],
+            buf: Box::new([0u8; sys::MESH_INTRO_SIZE]),
+            created_ms: 10,
+        });
+        svc_a.hub.connect(0, 1, &path_ab, 10).unwrap();
+        assert!(svc_a.hub.link_probing_started_ms(0).unwrap().is_some());
+
+        svc_a.disconnect_peer_all(id_b, 9, 11).await;
+        assert!(!svc_a.outbound_enrolls.contains_key(&id_b));
+        assert!(svc_a.inbound_enrolls.is_empty());
+        assert!(svc_a.hub.link_probing_started_ms(0).unwrap().is_none());
+        let mut out = [0u8; UDP_CAP];
+        assert!(svc_a.hub.poll_to(0, &mut out, 12).unwrap().is_none());
+        assert_eq!(svc_a.peers[0].redial_after_ms, u64::MAX);
+        // Ensure auto-connect does not redial after disconnect_peer.
+        svc_a.peers[0].static_direct = Some(svc_b.local_addr);
+        svc_a.drive_connects_and_upgrades(50_000).await;
+        assert!(svc_a.hub.poll_to(0, &mut out, 50_000).unwrap().is_none());
+        drop(svc_a);
+        drop(svc_b);
+
+        // Part 2: live loopback session broken via MeshHandle::disconnect_peer + runtime hook update.
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg1 = MeshServiceConfig::new(dir1.path(), "127.0.0.1:0".parse().unwrap());
+        let cfg2 = MeshServiceConfig::new(dir2.path(), "127.0.0.1:0".parse().unwrap());
+        let (h1, mut ev1, t1) = MeshService::start(cfg1).await.unwrap();
+        let (h2, mut ev2, t2) = MeshService::start(cfg2).await.unwrap();
+        let id1 = h1.local_node_id();
+        let id2 = h2.local_node_id();
+
+        let mut addr2 = h2.private_address(false).await.unwrap();
+        addr2.direct_addrs.push(h2.local_addr());
+        h1.connect_address(addr2.clone()).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(MeshEvent::PeerConnected { peer_id, .. }) = ev1.recv().await
+                    && peer_id == id2
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(MeshEvent::PeerConnected { peer_id, .. }) = ev2.recv().await
+                    && peer_id == id1
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Forbid id1 on node 2 and break all connections with id1.
+        h2.set_connect_hook(Some(Arc::new(move |pid| pid != id1)))
+            .await
+            .unwrap();
+        h2.disconnect_peer(id1, 42).await.unwrap();
+
+        // Both sides observe PeerClosed and node 2 reports disconnected.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(MeshEvent::PeerClosed { peer_id, .. }) = ev2.recv().await
+                    && peer_id == id1
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(MeshEvent::PeerClosed { peer_id, reason }) = ev1.recv().await
+                    && peer_id == id2
+                {
+                    assert_eq!(reason, 42);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!h2.peer_status(id1).await.unwrap().connected);
+
+        h1.shutdown().await;
+        h2.shutdown().await;
+        t1.await.unwrap();
+        t2.await.unwrap();
     }
 }

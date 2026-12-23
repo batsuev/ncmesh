@@ -10,7 +10,10 @@ import (
 	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
 )
 
-var ErrDisconnected = errors.New("peer has no active session")
+var (
+	ErrDisconnected  = errors.New("peer has no active session")
+	ErrPeerForbidden = errors.New("peer connection forbidden by policy")
+)
 
 type Transport string
 
@@ -200,6 +203,9 @@ func (e *Endpoint) RekeyPeer(id ID) error {
 	if p == nil || !p.current.valid() {
 		return ErrDisconnected
 	}
+	if !e.allowed(id) {
+		return ErrPeerForbidden
+	}
 	p.rekey = true
 	p.lastTry = time.Time{}
 	e.tick(p, time.Now())
@@ -218,6 +224,59 @@ func (e *Endpoint) ClosePeer(id ID, reason byte) error {
 	}
 	e.transmit(p.primary, p.current.seal(w.RecordType_RECORD_CLOSE, []byte{reason}))
 	e.disconnect(p, reason)
+	return nil
+}
+
+// SetAllowPeer installs, replaces, or clears (nil) the synchronous peer connect hook.
+func (e *Endpoint) SetAllowPeer(fn func(ID) bool) {
+	e.mu.Lock()
+	e.allowPeer = fn
+	e.signal()
+	e.mu.Unlock()
+}
+
+// DisconnectPeer breaks every active session, in-flight handshake, pending enrollment,
+// and open or pending stream associated with id. Unlike ClosePeer, it is idempotent and
+// succeeds even when id is mid-handshake, enrolling, or unknown.
+func (e *Endpoint) DisconnectPeer(id ID, reason byte) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return net.ErrClosed
+	}
+	p := e.peers[id]
+	if p == nil {
+		return nil
+	}
+	wasConnected := p.current.valid()
+	if wasConnected {
+		e.transmit(p.primary, p.current.seal(w.RecordType_RECORD_CLOSE, []byte{reason}))
+	}
+	p.contact = nil
+	clear(p.outbound)
+	p.outbound = nil
+	p.sealed = nil
+	p.intro = [introParts][]byte{}
+	p.nonce = nil
+	p.introNonce = nil
+	p.disconnects++
+	if wasConnected {
+		e.disconnect(p, reason)
+	} else {
+		p.current, p.pending, p.old, p.hs = nil, nil, nil, nil
+		p.lastTry = time.Time{}
+		p.primary = route{}
+		p.trace = nil
+		p.rekey = false
+		p.auto = false
+		p.failStreams(ErrDisconnected)
+		clear(p.closed)
+		e.signal()
+	}
+	if !p.pinned && !p.saved && p.waiters == 0 {
+		e.forgetPeer(id)
+		e.reconfigure()
+	}
 	return nil
 }
 

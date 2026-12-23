@@ -739,6 +739,20 @@ pub fn relay_bind_nonce(d: &[u8]) -> Option<[u8; 16]> {
     (rc == sys::MESH_OK).then_some(nonce)
 }
 
+/// Extracts the 48-byte client `NodeId` from a syntactically valid `Hello`.
+pub fn relay_hello_node(d: &[u8]) -> Option<NodeId> {
+    let hello = protobuf::Hello::read(d)?;
+    let node: [u8; sys::MESH_ID_SIZE] = hello.node.try_into().ok()?;
+    Some(NodeId(node))
+}
+
+/// Extracts the 48-byte client `NodeId` from a syntactically valid `Bind`.
+pub fn relay_bind_node(d: &[u8]) -> Option<NodeId> {
+    let bind = protobuf::Bind::read(d)?;
+    let node: [u8; sys::MESH_ID_SIZE] = bind.node.try_into().ok()?;
+    Some(NodeId(node))
+}
+
 /// Extracts the 16-byte circuit hand-over token from a syntactically valid `Bind`,
 /// if present and non-zero.
 pub fn relay_bind_token(d: &[u8]) -> Option<[u8; RELAY_TOKEN_SIZE]> {
@@ -759,6 +773,12 @@ fn enrollment_peer(d: &[u8]) -> Option<NodeId> {
     let len = u32::try_from(d.len()).ok()?;
     let rc = unsafe { sys::mesh_enroll_peer(d.as_ptr(), len, id.as_mut_ptr()) };
     (rc == sys::MESH_OK).then_some(NodeId(id))
+}
+
+fn enroll_probe_sender(d: &[u8]) -> Option<NodeId> {
+    let probe = protobuf::EnrollProbe::read(d)?;
+    let sender: [u8; sys::MESH_ID_SIZE] = probe.sender.try_into().ok()?;
+    Some(NodeId(sender))
 }
 
 /* ------------------------------ Layer-2 untrusted relay & discovery (relay) */
@@ -1566,6 +1586,27 @@ impl RelayState {
         }
     }
 
+    /// Clears every circuit bound by `node_id` (wiping hand-over tokens) and
+    /// returns the cleared client paths so the caller can close any backing
+    /// stream sockets immediately.
+    pub fn release_node(&mut self, node_id: &NodeId) -> Vec<EncodedPath> {
+        let mut paths = Vec::new();
+        for s in &mut self.slots {
+            if s.active != 0 && s.node_id == node_id.0 {
+                if let Ok(plen) = usize::try_from(s.path_len)
+                    && (1..=sys::MESH_PATH_MAX_SIZE).contains(&plen)
+                    && let Ok(path) = EncodedPath::from_raw(&s.path[..plen])
+                {
+                    paths.push(path);
+                }
+                unsafe {
+                    sys::mesh_relay_slots_init(s, 1);
+                }
+            }
+        }
+        paths
+    }
+
     /// Configures open-relay per-circuit and global `FORWARD` packet and byte rate limits.
     /// Any `*_per_ms == 0` disables that specific cap.
     pub fn set_limits(&mut self, limits: RelayRateLimits, now_ms: u64) -> Result<(), MeshError> {
@@ -2157,6 +2198,20 @@ impl Hub {
             .ok_or(MeshError::InvalidArgument("peer index out of range"))?;
         unsafe {
             sys::mesh_ffi_link_abort_attempt(link, restore_floor.max(1));
+        }
+        Ok(())
+    }
+
+    /// Wipes every session slot (current, candidate, previous), any pending handshake
+    /// attempt, and path probe state for `peer_idx`, preserving `session.activated`
+    /// and restoring `floor`.
+    pub fn teardown_peer(&mut self, peer_idx: usize, restore_floor: u64) -> Result<(), MeshError> {
+        let link = self
+            .links
+            .get_mut(peer_idx)
+            .ok_or(MeshError::InvalidArgument("peer index out of range"))?;
+        unsafe {
+            sys::mesh_ffi_link_teardown(link, restore_floor.max(1));
         }
         Ok(())
     }

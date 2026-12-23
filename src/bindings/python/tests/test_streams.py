@@ -131,3 +131,69 @@ class Streams(unittest.IsolatedAsyncioTestCase):
             )
             _, stderr = await asyncio.wait_for(proc.communicate(), 15)
             self.assertEqual(proc.returncode, 0, stderr.decode(errors="replace"))
+
+    async def test_allow_peer_hook_and_disconnect_peer(self):
+        with self.assertRaises(ValueError):
+            await self.start("bad-hook", allow_peer="not-callable")
+
+        allowed = set()
+        server = await self.start("hook-server", allow_peer=lambda pid: pid in allowed)
+        peer = await self.start("hook-peer")
+        contact = await server.private_address()
+
+        with self.assertRaises(ValueError):
+            server.set_allow_peer(123)
+        with self.assertRaises(ValueError):
+            await server.disconnect_peer("invalid")
+        with self.assertRaises(ValueError):
+            await server.disconnect_peer(peer.mesh_id, reason=300)
+
+        # Unknown peer disconnect is idempotent.
+        await server.disconnect_peer(peer.mesh_id)
+
+        # Forbidden peer cannot enroll or connect even with the private contact.
+        listener = await server.listen(111)
+        with self.assertRaises(TimeoutError):
+            await peer.open_stream(
+                contact, 111, direct_addrs=[server.local_addr], timeout=0.35,
+            )
+        self.assertIsNone(await server.peer_status(peer.mesh_id))
+
+        # Allow peer dynamically, establish two streams, then ban and disconnect.
+        allowed.add(peer.mesh_id)
+        listener2 = await server.listen(112)
+        s1_out = await peer.open_stream(
+            contact, 111, direct_addrs=[server.local_addr], timeout=5,
+        )
+        s1_in = await asyncio.wait_for(listener.accept(), 3)
+        s2_out = await peer.open_stream(
+            server.address, 112, direct_addrs=[server.local_addr], timeout=5,
+        )
+        s2_in = await asyncio.wait_for(listener2.accept(), 3)
+        self.addCleanup(s1_out.close)
+        self.addCleanup(s1_in.close)
+        self.addCleanup(s2_out.close)
+        self.addCleanup(s2_in.close)
+
+        await s1_out.write_all(b"ok")
+        self.assertEqual(await asyncio.wait_for(s1_in.readexactly(2), 2), b"ok")
+
+        # Ban via hook and break all connections/streams with peer.
+        server.set_allow_peer(lambda pid: False)
+        await server.disconnect_peer(peer.mesh_id, reason=7)
+
+        status = await server.peer_status(peer.mesh_id)
+        self.assertIsNotNone(status)
+        self.assertFalse(status.connected)
+
+        for stream in (s1_in, s2_in, s1_out, s2_out):
+            with self.assertRaises((ConnectionError, OSError, asyncio.IncompleteReadError)):
+                await asyncio.wait_for(stream.readexactly(1), 3)
+
+        # Banned peer cannot reconnect even after previously pairing.
+        with self.assertRaises(TimeoutError):
+            await peer.open_stream(
+                server.address, 111, direct_addrs=[server.local_addr], timeout=0.35,
+            )
+        status = await server.peer_status(peer.mesh_id)
+        self.assertFalse(status.connected)

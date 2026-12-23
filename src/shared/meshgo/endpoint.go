@@ -46,6 +46,11 @@ type Config struct {
 
 	Timers        Timers
 	VerifyHorizon uint64 // Lifetime AEAD verification budget. Defaults to 2^50.
+	// AllowPeer is an optional synchronous connect hook evaluated with each
+	// peer's 48-byte public ID before accepting an inbound enrollment/handshake
+	// or initiating an outbound connection. Returning false forbids the peer.
+	// A nil hook allows all peers.
+	AllowPeer func(ID) bool
 }
 
 // Endpoint multiplexes peer sessions, datagrams and virtual listeners.
@@ -72,6 +77,7 @@ type Endpoint struct {
 	// application backpressure run outside the critical section.
 	mu        sync.Mutex
 	closed    bool
+	allowPeer func(ID) bool
 	changed   chan struct{}
 	relayOnly bool
 	cookieKey []byte
@@ -90,6 +96,7 @@ type peer struct {
 	ek                  *mlkem.EncapsulationKey768
 	pinned, saved, auto bool
 	waiters             int
+	disconnects         uint64
 	err                 error
 
 	// Enrollment state, discarded once a session is established.
@@ -178,7 +185,8 @@ func Open(cfg Config) (*Endpoint, error) {
 		events: make(chan Event, 256),
 		local:  local, store: store, socket: socket, cover: newCover(cfg.Timers), ctx: ctx, cancel: cancel,
 		changed: make(chan struct{}), cookieKey: random(48),
-		peers: make(map[ID]*peer), listeners: make(map[uint16]*listener),
+		allowPeer: cfg.AllowPeer,
+		peers:     make(map[ID]*peer), listeners: make(map[uint16]*listener),
 		relays: make(map[route]*relay), fragments: make(map[assemblyKey]*assembly),
 		budget: 64, refill: time.Now(),
 	}
@@ -197,6 +205,10 @@ func Open(cfg Config) (*Endpoint, error) {
 
 func (e *Endpoint) ID() ID          { return e.local.id }
 func (e *Endpoint) Address() string { return e.ID().Address() }
+
+func (e *Endpoint) allowed(id ID) bool {
+	return e.allowPeer == nil || e.allowPeer(id)
+}
 
 // listenUDP binds [::] for both families, or for IPv4 alone where IPv6 is
 // disabled.
@@ -324,6 +336,9 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 	if e.closed {
 		return ID{}, net.ErrClosed
 	}
+	if !e.allowed(d.id) {
+		return ID{}, ErrPeerForbidden
+	}
 	if d.contact == nil {
 		p := e.peers[d.id]
 		if p == nil || !p.pinned || p.ek == nil {
@@ -334,6 +349,7 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 	if p == nil {
 		return ID{}, errors.New("peer limit reached")
 	}
+	startDisconnects := p.disconnects
 	p.waiters++
 	defer func() {
 		p.waiters--
@@ -358,6 +374,12 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 	for !p.current.valid() {
 		if e.closed {
 			return ID{}, net.ErrClosed
+		}
+		if !e.allowed(d.id) {
+			return ID{}, ErrPeerForbidden
+		}
+		if p.disconnects != startDisconnects {
+			return ID{}, ErrDisconnected
 		}
 		if p.err != nil {
 			return ID{}, p.err

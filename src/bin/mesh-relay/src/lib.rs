@@ -4,6 +4,7 @@ mod webrtc;
 mod ws;
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
@@ -16,27 +17,29 @@ use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
 use ncmesh::cover;
 use ncmesh::dns::{Dns, Hosts};
+pub use ncmesh::service::PeerConnectHook;
 use ncmesh::store::DurableStore;
 use ncmesh::{
     EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT, RelayCandidate,
     RelayDatagramKind, RelayHop, RelayLink, RelayPeers, RelayRateLimits, RelayState,
     RelayTransport, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes,
-    relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode, relay_peers_encode,
-    relay_trunk_decode, relay_trunk_encode, relay_trunk_step,
+    relay_bind_node, relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_hello_node,
+    relay_peers_decode, relay_peers_encode, relay_trunk_decode, relay_trunk_encode,
+    relay_trunk_step,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::federation::{
     BridgeTable, FederationEngine, OutboundTrunkPacket, PendingBindLookup, TrunkEndpoint,
     is_federation_packet,
 };
-use crate::webrtc::BoundWebRtcListener;
 pub use crate::webrtc::WEBRTC_CERT_SHA256;
+use crate::webrtc::{BoundWebRtcListener, Outbound as WebRtcOutbound};
 pub use crate::ws::TlsConfig;
 use crate::ws::WsServer;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayConfig {
     /// Tier-2 UDP listener addresses (e.g. `0.0.0.0:47620` or `0.0.0.0:443`).
     pub listen_addrs: Vec<SocketAddr>,
@@ -62,12 +65,45 @@ pub struct RelayConfig {
     pub peer_hosts: Hosts,
     /// Seed neighbor relays dialed over Tier-3 TCP trunks (supports NATed/UDP-blocked edge relays).
     pub peer_tcp_relays: Vec<SocketAddr>,
-    /// Optional operator allowlist of trusted relay `NodeId`s (empty = open `/24` & `/48` diverse mesh).
-    pub allowed_relay_ids: Vec<NodeId>,
+    /// Optional hook invoked before admitting a client `HELLO` or `BIND`, keyed by
+    /// the client's 48-byte public `NodeId`. Returning `false` drops the request
+    /// immediately before cookie/slot processing. `None` admits all clients.
+    pub client_connect_hook: Option<PeerConnectHook>,
+    /// Optional hook invoked before admitting a peer relay into federation, keyed by
+    /// the peer relay's 48-byte public `NodeId`. Returning `false` rejects handshakes,
+    /// gossip, LSAs, and presence from that relay. `None` uses the open `/24` & `/48`
+    /// subnet-diversity mesh policy.
+    pub relay_connect_hook: Option<PeerConnectHook>,
     /// Enable automatic transitive relay discovery and peering via gossip.
     pub enable_gossip: bool,
     /// Optional real TLS 1.3 + WebSocket (`wss://`) configuration multiplexed on `--tcp-listen`.
     pub tls: Option<TlsConfig>,
+}
+
+impl fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayConfig")
+            .field("listen_addrs", &self.listen_addrs)
+            .field("tcp_listen_addrs", &self.tcp_listen_addrs)
+            .field("webrtc_listen_addrs", &self.webrtc_listen_addrs)
+            .field("slots", &self.slots)
+            .field("per_ip", &self.per_ip)
+            .field("work_capacity", &self.work_capacity)
+            .field("work_interval_ms", &self.work_interval_ms)
+            .field("rate_limits", &self.rate_limits)
+            .field("stats_interval", &self.stats_interval)
+            .field("state_dir", &self.state_dir)
+            .field("advertise_udp_addrs", &self.advertise_udp_addrs)
+            .field("advertise_tcp_addrs", &self.advertise_tcp_addrs)
+            .field("peer_relays", &self.peer_relays)
+            .field("peer_hosts", &self.peer_hosts)
+            .field("peer_tcp_relays", &self.peer_tcp_relays)
+            .field("client_connect_hook", &self.client_connect_hook.is_some())
+            .field("relay_connect_hook", &self.relay_connect_hook.is_some())
+            .field("enable_gossip", &self.enable_gossip)
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 impl Default for RelayConfig {
@@ -89,7 +125,8 @@ impl Default for RelayConfig {
             peer_relays: Vec::new(),
             peer_hosts: Hosts::default(),
             peer_tcp_relays: Vec::new(),
-            allowed_relay_ids: Vec::new(),
+            client_connect_hook: None,
+            relay_connect_hook: None,
             enable_gossip: true,
             tls: None,
         }
@@ -380,6 +417,64 @@ pub(crate) enum ListenerRef {
     WebRtc(usize),
 }
 
+enum RelayCommand {
+    SetClientConnectHook {
+        hook: Option<PeerConnectHook>,
+        done: oneshot::Sender<()>,
+    },
+    SetRelayConnectHook {
+        hook: Option<PeerConnectHook>,
+        done: oneshot::Sender<()>,
+    },
+    DisconnectPeer {
+        peer_id: NodeId,
+        done: oneshot::Sender<()>,
+    },
+}
+
+/// Runtime control handle for a running [`RelayServer`].
+#[derive(Clone)]
+pub struct RelayHandle {
+    cmd_tx: mpsc::Sender<RelayCommand>,
+}
+
+impl RelayHandle {
+    /// Installs or clears the client connect hook (keyed by 48-byte public `NodeId`).
+    pub async fn set_client_connect_hook(&self, hook: Option<PeerConnectHook>) -> Result<()> {
+        let (done, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RelayCommand::SetClientConnectHook { hook, done })
+            .await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))
+    }
+
+    /// Installs or clears the federation relay connect hook (keyed by 48-byte public `NodeId`).
+    pub async fn set_relay_connect_hook(&self, hook: Option<PeerConnectHook>) -> Result<()> {
+        let (done, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RelayCommand::SetRelayConnectHook { hook, done })
+            .await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))
+    }
+
+    /// Idempotently breaks all active client circuits, client TCP/WebRTC sockets,
+    /// pending bind lookups, and federated relay trunks/handshakes associated with
+    /// `peer_id`.
+    pub async fn disconnect_peer(&self, peer_id: NodeId) -> Result<()> {
+        let (done, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RelayCommand::DisconnectPeer { peer_id, done })
+            .await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))
+    }
+}
+
 pub struct RelayServer {
     dns: Dns,
     config: RelayConfig,
@@ -394,6 +489,9 @@ pub struct RelayServer {
     outbound_tcp_trunks: HashMap<SocketAddr, OutboundTcpTrunk>,
     out_tcp_in_tx: mpsc::Sender<OutboundTcpFrame>,
     out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
+    client_connect_hook: Option<PeerConnectHook>,
+    cmd_tx: mpsc::Sender<RelayCommand>,
+    cmd_rx: Option<mpsc::Receiver<RelayCommand>>,
     live_clients: Vec<(NodeId, u16)>,
     state: RelayState,
     federation: FederationEngine,
@@ -823,12 +921,14 @@ impl RelayServer {
             adv_tcp,
             &config.peer_relays,
             &config.peer_tcp_relays,
-            &config.allowed_relay_ids,
+            config.relay_connect_hook.clone(),
             config.enable_gossip,
         )
         .context("failed to initialize relay federation engine")?;
 
         let (out_tcp_in_tx, out_tcp_in_rx) = mpsc::channel(512);
+        let (cmd_tx, cmd_rx) = mpsc::channel(settings::command_queue());
+        let client_connect_hook = config.client_connect_hook.clone();
 
         let mut dns = Dns::default();
         dns.track([&config.peer_hosts]);
@@ -845,6 +945,9 @@ impl RelayServer {
             outbound_tcp_trunks: HashMap::new(),
             out_tcp_in_tx,
             out_tcp_in_rx: Some(out_tcp_in_rx),
+            client_connect_hook,
+            cmd_tx,
+            cmd_rx: Some(cmd_rx),
             live_clients: Vec::new(),
             state,
             federation,
@@ -854,6 +957,14 @@ impl RelayServer {
             clock,
             stats: Arc::new(AtomicRelayStats::default()),
         })
+    }
+
+    /// Returns a cloneable runtime control handle for updating connect hooks
+    /// and disconnecting peers by public `NodeId` while `run()` is executing.
+    pub fn handle(&self) -> RelayHandle {
+        RelayHandle {
+            cmd_tx: self.cmd_tx.clone(),
+        }
     }
 
     /// This relay's self-certifying 48-byte `ML-DSA-65` `NodeId`.
@@ -1101,9 +1212,95 @@ impl RelayServer {
             .is_some_and(|id| {
                 self.webrtc_listeners[idx]
                     .tx
-                    .try_send((*id, payload.into()))
+                    .try_send(WebRtcOutbound::Send(*id, payload.into()))
                     .is_ok()
             })
+    }
+
+    fn close_webrtc_client(&mut self, idx: usize, remote: SocketAddr) {
+        if let Some(id) = self
+            .webrtc_clients
+            .remove(&(idx, canonicalize_socket_addr(remote)))
+        {
+            let _ = self.webrtc_listeners[idx]
+                .tx
+                .try_send(WebRtcOutbound::Close(id));
+            self.stats
+                .active_webrtc_conns
+                .store(self.webrtc_clients.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    async fn handle_command(&mut self, cmd: RelayCommand) {
+        match cmd {
+            RelayCommand::SetClientConnectHook { hook, done } => {
+                self.client_connect_hook = hook;
+                let _ = done.send(());
+            }
+            RelayCommand::SetRelayConnectHook { hook, done } => {
+                self.federation.set_relay_connect_hook(hook);
+                let _ = done.send(());
+            }
+            RelayCommand::DisconnectPeer { peer_id, done } => {
+                self.disconnect_peer_now(peer_id).await;
+                let _ = done.send(());
+            }
+        }
+    }
+
+    async fn disconnect_peer_now(&mut self, peer_id: NodeId) {
+        let now = self.now_ms();
+
+        // 1. Tear down any local client circuits, TCP/WebRTC sessions, and pending binds.
+        let cleared_paths = self.state.release_node(&peer_id);
+        for path in cleared_paths {
+            if let Ok(dec) = path.decode()
+                && let Some(listener) = self.resolve_listener_by_id(&dec.socket_id)
+            {
+                match listener {
+                    ListenerRef::Udp(_) => {}
+                    ListenerRef::Tcp(tcp_idx) => {
+                        let remote_canon = canonicalize_socket_addr(dec.remote);
+                        self.tcp_clients.remove(&(tcp_idx, remote_canon));
+                    }
+                    ListenerRef::WebRtc(idx) => {
+                        self.close_webrtc_client(idx, dec.remote);
+                    }
+                }
+            }
+        }
+        self.pending_bind_lookups
+            .retain(|p| p.client_node_id != peer_id);
+        self.live_clients.retain(|(id, _)| *id != peer_id);
+        self.federation.purge_local_client_presence(peer_id);
+
+        // 2. Tear down any federated peer relay neighbor, pending auth, bridges, and TCP trunks.
+        let disconnected_trunks = self.federation.disconnect_relay(peer_id, now);
+        self.trunk_budgets.remove(&peer_id);
+        self.bridges.remove_relay(peer_id);
+        for ep in disconnected_trunks {
+            if ep.is_tcp {
+                if let Some(conn) = self.outbound_tcp_trunks.remove(&ep.addr) {
+                    conn.stop().await;
+                }
+                self.tcp_clients.retain(|(_, peer), _| *peer != ep.addr);
+            }
+        }
+
+        // 3. Refresh gauges and push any topology updates to remaining neighbors.
+        self.stats
+            .active_circuits
+            .store(self.state.active_circuits(now) as u64, Ordering::Relaxed);
+        self.stats
+            .active_tcp_conns
+            .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
+        self.stats
+            .active_webrtc_conns
+            .store(self.webrtc_clients.len() as u64, Ordering::Relaxed);
+        self.stats
+            .active_bridges
+            .store(self.bridges.retained_count() as u64, Ordering::Relaxed);
+        self.flush_federation_io(now).await;
     }
 
     fn build_remote_candidates(
@@ -1444,6 +1641,19 @@ impl RelayServer {
         }
 
         // 4. Local C11 relay engine (`HELLO`, `BIND`, or 1-hop local `FORWARD`).
+        if let Some(hook) = &self.client_connect_hook {
+            let client_id = match in_kind {
+                Some(RelayDatagramKind::Hello) => relay_hello_node(datagram),
+                Some(RelayDatagramKind::Bind) => relay_bind_node(datagram),
+                _ => None,
+            };
+            if let Some(id) = client_id
+                && !hook(id)
+            {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
         let bind_nonce_opt = if in_kind == Some(RelayDatagramKind::Bind) {
             ncmesh::relay_bind_nonce(datagram)
         } else {
@@ -1480,7 +1690,9 @@ impl RelayServer {
         //    queued on the new socket so the old FIN does not race ahead of Peers.
         let mut retire_tcp = None;
         if let Some(bind_nonce) = bind_nonce_opt {
+            let mut bound_node_id = NodeId::ZERO;
             if let Some(slot_snap) = self.state.find_slot_by_path(&client_path, now) {
+                bound_node_id = slot_snap.node_id;
                 if let Some((prev_slot, prev_path)) = handover_prev
                     && prev_slot == slot_snap.slot_idx
                     && prev_path != client_path
@@ -1517,6 +1729,7 @@ impl RelayServer {
                     self.pending_bind_lookups.push(PendingBindLookup {
                         client_listener: target_listener,
                         client_addr: decoded_dst.remote,
+                        client_node_id: bound_node_id,
                         self_circuit: peers_msg.self_circuit,
                         self_token: peers_msg.self_token,
                         bind_nonce,
@@ -1681,6 +1894,7 @@ impl RelayServer {
             .out_tcp_in_rx
             .take()
             .expect("out_tcp_in_rx initialized in bind");
+        let mut cmd_rx = self.cmd_rx.take().expect("cmd_rx initialized in bind");
 
         let stats_enabled = !self.config.stats_interval.is_zero();
         let mut stats_ticker = tokio::time::interval(if stats_enabled {
@@ -1712,6 +1926,9 @@ impl RelayServer {
                 tokio::select! {
                     _ = &mut shutdown => {
                         break;
+                    }
+                    Some(cmd) = cmd_rx.recv() => {
+                        self.handle_command(cmd).await;
                     }
                     _ = async { tokio::time::sleep_until(udp_retry.unwrap()).await }, if udp_retry.is_some() => udp_retry = None,
                     res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
@@ -1875,6 +2092,9 @@ impl RelayServer {
                 tokio::select! {
                     _ = &mut shutdown => {
                         break;
+                    }
+                    Some(cmd) = cmd_rx.recv() => {
+                        self.handle_command(cmd).await;
                     }
                     Some(stopped) = acceptors.join_next(), if !acceptors.is_empty() => {
                         listener_result=stopped.context("TCP accept task failed").and_then(|r| r.context("TCP listener failed"));
@@ -2063,6 +2283,123 @@ mod tests {
         server.on_federation_tick().await;
         let stats = server.stats.snapshot();
         assert_eq!((stats.active_circuits, stats.active_bridges), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn client_connect_hook_and_disconnect_peer_enforced_deterministically() {
+        let id_a = NodeId([0x11; 48]);
+        let id_b = NodeId([0x22; 48]);
+        let id_denied = NodeId([0x33; 48]);
+
+        let mut server = RelayServer::bind(RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            stats_interval: Duration::ZERO,
+            client_connect_hook: Some(Arc::new(move |id| id == id_a || id == id_b)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_denied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let addr_denied = sock_denied.local_addr().unwrap();
+
+        let mut buf = [0u8; UDP_CAP];
+        let mut hello = [0u8; ncmesh::RELAY_HELLO_SIZE];
+        let nonce_denied = [0x99; 16];
+        ncmesh::relay_hello_encode(&id_denied, &nonce_denied, &mut hello);
+        server
+            .handle_datagram(ListenerRef::Udp(0), addr_denied, &hello, &mut buf)
+            .await;
+        let snap = server.stats.snapshot();
+        assert_eq!(snap.challenges_sent, 0);
+        assert_eq!(snap.rejected, 1);
+
+        // Bind A and B (both allowed).
+        let bind_pair = async |server: &mut RelayServer,
+                               addr: SocketAddr,
+                               self_id: &NodeId,
+                               peer_id: &NodeId,
+                               nonce: [u8; 16]|
+               -> ncmesh::CircuitId {
+            let path = server.sockets[0].encode_client_path(addr).unwrap();
+            let now = server.now_ms();
+            let mut hello = [0u8; ncmesh::RELAY_HELLO_SIZE];
+            ncmesh::relay_hello_encode(self_id, &nonce, &mut hello);
+            let mut ch = [0u8; UDP_CAP];
+            let (n, _) = server.state.receive(&hello, &path, &mut ch, now).unwrap();
+            let mut bind = [0u8; ncmesh::RELAY_BIND_SIZE];
+            ncmesh::relay_bind_encode(&ch[..n], self_id, &nonce, peer_id, &mut bind).unwrap();
+            let mut out = [0u8; UDP_CAP];
+            server
+                .handle_datagram(ListenerRef::Udp(0), addr, &bind, &mut out)
+                .await;
+            server
+                .state
+                .find_slot_by_path(&path, server.now_ms())
+                .unwrap()
+                .circuit_id
+        };
+        let cid_a = bind_pair(&mut server, addr_a, &id_a, &id_b, [0x01; 16]).await;
+        let cid_b = bind_pair(&mut server, addr_b, &id_b, &id_a, [0x02; 16]).await;
+        assert_eq!(server.state.active_circuits(server.now_ms()), 2);
+
+        // Forward A -> B succeeds while both are active.
+        let inner = ncmesh::protobuf::Probe {
+            nonce: &[1; 32],
+            commitment: &[2; 48],
+            padding: &[0; 71],
+        }
+        .encode();
+        let mut fwd = [0u8; UDP_CAP];
+        let flen = ncmesh::relay_forward_wrap(&cid_b, &inner, &mut fwd).unwrap();
+        server
+            .handle_datagram(ListenerRef::Udp(0), addr_a, &fwd[..flen], &mut buf)
+            .await;
+        assert_eq!(server.stats.snapshot().forwards_sent, 1);
+
+        // Revoke A via runtime hook and disconnect_peer.
+        let (done_tx, _done_rx) = oneshot::channel();
+        server
+            .handle_command(RelayCommand::SetClientConnectHook {
+                hook: Some(Arc::new(move |id| id == id_b)),
+                done: done_tx,
+            })
+            .await;
+        let (done_tx, _done_rx) = oneshot::channel();
+        server
+            .handle_command(RelayCommand::DisconnectPeer {
+                peer_id: id_a,
+                done: done_tx,
+            })
+            .await;
+        assert_eq!(server.state.active_circuits(server.now_ms()), 1);
+        assert_eq!(server.stats.snapshot().active_circuits, 1);
+
+        // Forwarding from A or to A's old circuit is immediately rejected.
+        let before_rej = server.stats.snapshot().rejected;
+        server
+            .handle_datagram(ListenerRef::Udp(0), addr_a, &fwd[..flen], &mut buf)
+            .await;
+        let flen_to_a = ncmesh::relay_forward_wrap(&cid_a, &inner, &mut fwd).unwrap();
+        server
+            .handle_datagram(ListenerRef::Udp(0), addr_b, &fwd[..flen_to_a], &mut buf)
+            .await;
+        assert_eq!(server.stats.snapshot().forwards_sent, 1);
+        assert_eq!(server.stats.snapshot().rejected, before_rej + 2);
+
+        // New HELLO from A is rejected by the updated hook, and disconnect_peer is idempotent.
+        ncmesh::relay_hello_encode(&id_a, &[0x03; 16], &mut hello);
+        server
+            .handle_datagram(ListenerRef::Udp(0), addr_a, &hello, &mut buf)
+            .await;
+        assert_eq!(server.stats.snapshot().challenges_sent, 0);
+        assert_eq!(server.stats.snapshot().rejected, before_rej + 3);
+        server.disconnect_peer_now(id_a).await;
+        assert_eq!(server.state.active_circuits(server.now_ms()), 1);
     }
 
     #[tokio::test]

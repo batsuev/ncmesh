@@ -214,6 +214,25 @@ void mesh_ffi_link_abort_attempt(mesh_link *l, uint64_t restore_floor)
     l->floor = restore_floor;
 }
 
+void mesh_ffi_link_teardown(mesh_link *l, uint64_t restore_floor)
+{
+    mesh_ffi_link_abort_attempt(l, restore_floor);
+    mesh_session_close(&l->session);
+    l->ack_due = 0;
+    l->rekey_requested = 0;
+    l->rekey_req_active = 0;
+    l->probing = 0;
+    l->response_due = 0;
+    l->tx_route = 0;
+    l->cand_path_len = 0;
+    l->active_path_len = 0;
+    l->probe_path_len = 0;
+    l->response_path_len = 0;
+    l->active_num = 0;
+    mesh_crypto_wipe(l->probe_token, MESH_NONCE_SIZE);
+    mesh_crypto_wipe(l->response_token, MESH_NONCE_SIZE);
+}
+
 int mesh_ffi_continuous_ms(uint64_t *out_ms)
 {
     if (out_ms == NULL) {

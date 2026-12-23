@@ -52,6 +52,8 @@ struct RawAuth {
     struct gremlin_bytes kem;
     struct gremlin_bytes udp;
     struct gremlin_bytes tcp;
+    struct gremlin_bytes webrtc;
+    struct gremlin_bytes wss;
 };
 struct RawSigned {
     struct gremlin_bytes message;
@@ -87,6 +89,8 @@ struct RawRelaysReply {
     struct gremlin_bytes nonce;
     struct spans udp;
     struct spans tcp;
+    struct spans webrtc;
+    struct spans wss;
 };
 struct RawPart {
     uint64_t id;
@@ -266,6 +270,8 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawAuth, kem),
     offsetof(struct RawAuth, udp),
     offsetof(struct RawAuth, tcp),
+    offsetof(struct RawAuth, webrtc),
+    offsetof(struct RawAuth, wss),
     sizeof(struct RawSigned), _Alignof(struct RawSigned),
     offsetof(struct RawSigned, message),
     offsetof(struct RawSigned, signature),
@@ -293,6 +299,8 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawRelaysReply, nonce),
     offsetof(struct RawRelaysReply, udp),
     offsetof(struct RawRelaysReply, tcp),
+    offsetof(struct RawRelaysReply, webrtc),
+    offsetof(struct RawRelaysReply, wss),
     sizeof(struct RawPart), _Alignof(struct RawPart),
     offsetof(struct RawPart, id),
     offsetof(struct RawPart, index),

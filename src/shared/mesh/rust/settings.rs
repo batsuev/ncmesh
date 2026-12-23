@@ -180,6 +180,12 @@ impl Discovery {
         2
     }
 
+    /// Maximum active community relays per transport advertised to paired peers
+    /// inside encrypted `ENDPOINT_HINTS` (leaving room for pinned seed relays).
+    pub(crate) const fn max_hint_community_relays() -> usize {
+        2
+    }
+
     /// Maximum community relay candidates retained in the local Explore/Exploit catalog.
     pub(crate) const fn max_community_catalog() -> usize {
         128

@@ -44,6 +44,14 @@ struct Cli {
     #[arg(long = "advertise-tcp")]
     advertise_tcp: Vec<SocketAddr>,
 
+    /// Public WebRTC UDP endpoint(s) advertised to Core relays for browser peer discovery.
+    #[arg(long = "advertise-webrtc")]
+    advertise_webrtc: Vec<SocketAddr>,
+
+    /// Public TLS WebSocket (`wss://`) `host:port` advertised to Core relays for browser discovery.
+    #[arg(long = "advertise-wss")]
+    advertise_wss: Option<String>,
+
     /// Seed peer relay endpoint(s) (`host:port`, `udp://host:port`, or `tcp://host:port`).
     #[arg(long = "peer-relay")]
     peer_relay: Vec<String>,
@@ -167,6 +175,8 @@ async fn main() -> Result<()> {
         state_dir: cli.state_dir,
         advertise_udp_addrs: cli.advertise_udp,
         advertise_tcp_addrs: cli.advertise_tcp,
+        advertise_webrtc_addrs: cli.advertise_webrtc,
+        advertise_wss: cli.advertise_wss,
         peer_relays: ips.udp,
         peer_tcp_relays: ips.tcp,
         peer_hosts,

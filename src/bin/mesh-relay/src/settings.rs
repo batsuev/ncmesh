@@ -230,6 +230,37 @@ impl Volunteer {
     pub(crate) const fn max_reply_entries() -> usize {
         24
     }
+
+    /// Interval between active end-to-end forwarding canary probes per volunteer.
+    pub(crate) const fn canary_interval_ms() -> u64 {
+        60_000
+    }
+
+    /// Retry interval after a failed forwarding canary probe.
+    pub(crate) const fn canary_retry_ms() -> u64 {
+        10_000
+    }
+
+    /// Maximum age of a passing forwarding canary before re-verification is required.
+    pub(crate) const fn canary_ttl_ms() -> u64 {
+        180_000
+    }
+
+    /// End-to-end timeout for a single volunteer forwarding canary probe.
+    pub(crate) const fn canary_timeout() -> Duration {
+        Duration::from_secs(3)
+    }
+
+    /// Maximum concurrent background canary tasks per Core relay.
+    pub(crate) const fn max_concurrent_canaries() -> usize {
+        4
+    }
+
+    /// Maximum distinct `A`/`AAAA` records accepted when verifying a volunteer's
+    /// advertised `wss://` hostname (caps multi-DNS canary fan-out).
+    pub(crate) const fn max_wss_dns_addrs() -> usize {
+        8
+    }
 }
 
 /// TCP listener and outbound federation trunk socket settings.

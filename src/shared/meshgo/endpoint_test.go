@@ -593,3 +593,33 @@ func TestCommunityProbeAndPickHysteresisAndTimeout(t *testing.T) {
 	}
 	e.mu.Unlock()
 }
+
+func TestCommunityRelaysCappedInHintsOrder(t *testing.T) {
+	seedUDP := "127.0.0.1:47620"
+	e := testPeer(t, Config{
+		Listen: "127.0.0.1:0",
+		Relays: []string{seedUDP},
+	})
+	c1 := netip.MustParseAddrPort("198.51.100.1:47620")
+	c2 := netip.MustParseAddrPort("198.51.101.1:47620")
+	c3 := netip.MustParseAddrPort("198.51.102.1:47620")
+	n, err := e.AddCommunityRelays([]CommunityRelay{
+		{Addr: c1, TCP: false},
+		{Addr: c2, TCP: false},
+		{Addr: c3, TCP: false},
+	})
+	if err != nil || n != 3 {
+		t.Fatalf("expected 3 community relays admitted, got %d (%v)", n, err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.timers.maxHintCommunityRelays() != 2 {
+		t.Fatalf("unexpected hint cap: %d", e.timers.maxHintCommunityRelays())
+	}
+	if !e.isPinnedSeedRoute(route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}) {
+		t.Fatal("pinned seed route not recognized")
+	}
+	if e.isPinnedSeedRoute(route{addr: c1, tcp: false}) {
+		t.Fatal("community relay must not be classified as pinned seed")
+	}
+}

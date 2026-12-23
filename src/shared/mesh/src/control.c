@@ -229,6 +229,8 @@ size_t mesh_pb_write_Auth(struct RawAuth *src,uint8_t *dst,size_t cap) {
     m.kem=src->kem;
     m.udp=src->udp;
     m.tcp=src->tcp;
+    m.webrtc=src->webrtc;
+    m.wss=src->wss;
     size_t n=wire_Auth_size(&m);
     if(dst==NULL || n>cap) return n;
     return wire_Auth_encode_at(&m,dst,0);
@@ -246,6 +248,8 @@ bool mesh_pb_read_Auth(struct RawAuth *dst,const uint8_t *src,size_t len) {
     dst->kem=r.kem;
     dst->udp=r.udp;
     dst->tcp=r.tcp;
+    dst->webrtc=r.webrtc;
+    dst->wss=r.wss;
     return true;
 }
 /*@ requires \valid_read(src);
@@ -414,6 +418,10 @@ size_t mesh_pb_write_RelaysReply(struct RawRelaysReply *src,uint8_t *dst,size_t 
     m.udp=src->udp.items; m.udp_count=src->udp.count;
     if (src->tcp.count>24) return 0;
     m.tcp=src->tcp.items; m.tcp_count=src->tcp.count;
+    if (src->webrtc.count>24) return 0;
+    m.webrtc=src->webrtc.items; m.webrtc_count=src->webrtc.count;
+    if (src->wss.count>24) return 0;
+    m.wss=src->wss.items; m.wss_count=src->wss.count;
     size_t left = PTRDIFF_MAX - 4096;
     if (m.nonce.len>left) return 0;
     left-=m.nonce.len;
@@ -424,6 +432,14 @@ size_t mesh_pb_write_RelaysReply(struct RawRelaysReply *src,uint8_t *dst,size_t 
     for (size_t i=0; i<m.tcp_count; i++) {
         if (m.tcp[i].len>left) return 0;
         left-=m.tcp[i].len;
+    }
+    for (size_t i=0; i<m.webrtc_count; i++) {
+        if (m.webrtc[i].len>left) return 0;
+        left-=m.webrtc[i].len;
+    }
+    for (size_t i=0; i<m.wss_count; i++) {
+        if (m.wss[i].len>left) return 0;
+        left-=m.wss[i].len;
     }
     wire_Packet p={.relays_reply=&m};
     size_t n=wire_Packet_size(&p);
@@ -446,6 +462,16 @@ bool mesh_pb_read_RelaysReply(struct RawRelaysReply *dst,const uint8_t *src,size
     wire_RelaysReply_reader_tcp_iter tcp=wire_RelaysReply_reader_tcp_begin(&r);
     for(size_t i=0;i<r.tcp_count;i++)
         if(wire_RelaysReply_reader_tcp_next(&tcp,&dst->tcp.items[i])!=GREMLIN_OK) return false;
+    if(r.webrtc_count>24) return false;
+    dst->webrtc.count=r.webrtc_count;
+    wire_RelaysReply_reader_webrtc_iter webrtc=wire_RelaysReply_reader_webrtc_begin(&r);
+    for(size_t i=0;i<r.webrtc_count;i++)
+        if(wire_RelaysReply_reader_webrtc_next(&webrtc,&dst->webrtc.items[i])!=GREMLIN_OK) return false;
+    if(r.wss_count>24) return false;
+    dst->wss.count=r.wss_count;
+    wire_RelaysReply_reader_wss_iter wss=wire_RelaysReply_reader_wss_begin(&r);
+    for(size_t i=0;i<r.wss_count;i++)
+        if(wire_RelaysReply_reader_wss_next(&wss,&dst->wss.items[i])!=GREMLIN_OK) return false;
     return true;
 }
 /*@ requires \valid_read(src);

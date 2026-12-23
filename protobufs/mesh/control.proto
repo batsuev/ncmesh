@@ -75,10 +75,12 @@ message Auth {
     bytes signer          = 2;
     bytes peer            = 3; // recipient ID in both directions
     bytes nonce           = 4;
-    bytes responder_nonce = 5; // 48-byte cookie in init, 16-byte nonce in response
-    bytes kem             = 6; // encapsulation key in init, ciphertext in response
-    bytes udp             = 7; // optional Endpoint
-    bytes tcp             = 8; // optional Endpoint
+    bytes responder_nonce = 5;  // 48-byte cookie in init, 16-byte nonce in response
+    bytes kem             = 6;  // encapsulation key in init, ciphertext in response
+    bytes udp             = 7;  // optional Endpoint
+    bytes tcp             = 8;  // optional Endpoint
+    bytes webrtc          = 9;  // optional Endpoint (UDP WebRTC data-channel listener)
+    bytes wss             = 10; // optional UTF-8 "host:port" (TLS WebSocket listener)
 }
 
 // Origin signature for Auth, LinkState or Presence. Preserve the exact
@@ -152,9 +154,11 @@ message RelaysRequest {
 // Used for both Core-to-Core catalog sync (CONTROL_VOLUNTEERS, empty nonce)
 // and Client <- Core directory replies (echoing RelaysRequest.nonce).
 message RelaysReply {
-    bytes          nonce = 1; // 16-byte request nonce, or empty for Core sync
-    repeated bytes udp   = 2; // up to 24 serialized Endpoint entries
-    repeated bytes tcp   = 3; // up to 24 serialized Endpoint entries
+    bytes          nonce  = 1; // 16-byte request nonce, or empty for Core sync
+    repeated bytes udp    = 2; // up to 24 serialized Endpoint entries
+    repeated bytes tcp    = 3; // up to 24 serialized Endpoint entries
+    repeated bytes webrtc = 4; // up to 24 serialized Endpoint entries (browser WebRTC)
+    repeated bytes wss    = 5; // up to 24 UTF-8 "host:port" entries (browser WSS)
 }
 
 // Reassemble by sender, kind and id. In v0 a relay key uses two 976-byte

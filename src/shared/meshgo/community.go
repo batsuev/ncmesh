@@ -428,6 +428,13 @@ func (e *Endpoint) reconcileCommunityRelays(now time.Time) {
 		e.communityUDP = nextUDP
 		e.communityTCP = nextTCP
 		e.updateRoutes()
+		if !e.relayOnly {
+			for _, p := range e.peers {
+				if p.current.valid() {
+					e.hints(p, false)
+				}
+			}
+		}
 	}
 	_ = now
 }

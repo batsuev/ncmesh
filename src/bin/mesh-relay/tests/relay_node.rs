@@ -2432,3 +2432,261 @@ async fn pure_mesh_global_catalog_sync_and_automatic_peer_probe_and_pick() {
     let _ = c1_task.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn blackhole_volunteer_fails_live_canary_while_honest_webrtc_volunteer_graduates() {
+    use std::sync::Arc;
+
+    // 1. Core relay with volunteer pool + live forwarding canary enabled automatically.
+    let core = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        relay_connect_hook: Some(Arc::new(|_| false)),
+        allow_volunteer_relays: true,
+        allow_non_global_volunteers: true,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let core_addr = core.local_addrs()[0];
+    let core_handle = core.handle();
+    let core_stats = core.stats();
+    let (core_tx, core_rx) = tokio::sync::oneshot::channel::<()>();
+    let core_task = tokio::spawn(async move {
+        let _ = core
+            .run(async {
+                let _ = core_rx.await;
+            })
+            .await;
+    });
+
+    // 2. Blackhole volunteer: answers Core federation trunks & pings normally,
+    //    but drops all client HELLO/BIND/FORWARD traffic via client_connect_hook.
+    let blackhole = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![core_addr],
+        client_connect_hook: Some(Arc::new(|_| false)),
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let blackhole_id = blackhole.local_relay_id();
+    let (bh_tx, bh_rx) = tokio::sync::oneshot::channel::<()>();
+    let bh_task = tokio::spawn(async move {
+        let _ = blackhole
+            .run(async {
+                let _ = bh_rx.await;
+            })
+            .await;
+    });
+
+    // 3. Honest volunteer with both UDP and WebRTC listeners.
+    let honest = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        webrtc_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![core_addr],
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let honest_id = honest.local_relay_id();
+    let honest_udp = honest.local_addrs()[0];
+    let honest_webrtc = honest.webrtc_local_addrs()[0];
+    let (h_tx, h_rx) = tokio::sync::oneshot::channel::<()>();
+    let h_task = tokio::spawn(async move {
+        let _ = honest
+            .run(async {
+                let _ = h_rx.await;
+            })
+            .await;
+    });
+
+    // 4. Wait until both volunteers are active and the honest one graduates via live canary.
+    let verified = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let snap = core_stats.snapshot();
+            let list = core_handle.verified_volunteers().await.unwrap();
+            if snap.active_volunteers == 2 && !list.is_empty() {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("honest volunteer did not graduate via live canary in time");
+
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].relay_id, honest_id);
+    assert_eq!(verified[0].udp_addr, Some(honest_udp));
+    assert_eq!(verified[0].webrtc_addr, Some(honest_webrtc));
+    assert!(
+        verified.iter().all(|v| v.relay_id != blackhole_id),
+        "blackhole volunteer must never graduate to verified"
+    );
+
+    let _ = h_tx.send(());
+    let _ = bh_tx.send(());
+    let _ = core_tx.send(());
+    let _ = h_task.await;
+    let _ = bh_task.await;
+    let _ = core_task.await;
+}
+
+#[tokio::test]
+async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_dead_wss() {
+    use ncmesh::protobuf as pb;
+    use std::sync::Arc;
+
+    // 1. Core relay with volunteer pool + live forwarding & WSS canary enabled.
+    let core = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        relay_connect_hook: Some(Arc::new(|_| false)),
+        allow_volunteer_relays: true,
+        allow_non_global_volunteers: true,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let core_addr = core.local_addrs()[0];
+    let core_handle = core.handle();
+    let (core_tx, core_rx) = tokio::sync::oneshot::channel::<()>();
+    let core_task = tokio::spawn(async move {
+        let _ = core
+            .run(async {
+                let _ = core_rx.await;
+            })
+            .await;
+    });
+
+    // 2. Volunteer A: working UDP + TCP listener, advertising its loopback TCP endpoint as WSS.
+    let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vol_a_tcp = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+    let vol_a_wss = vol_a_tcp.to_string();
+    let vol_a = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        tcp_listen_addrs: vec![vol_a_tcp],
+        advertise_wss: Some(vol_a_wss.clone()),
+        peer_relays: vec![core_addr],
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let vol_a_id = vol_a.local_relay_id();
+    let (va_tx, va_rx) = tokio::sync::oneshot::channel::<()>();
+    let va_task = tokio::spawn(async move {
+        let _ = vol_a
+            .run(async {
+                let _ = va_rx.await;
+            })
+            .await;
+    });
+
+    // 3. Volunteer B: working UDP listener, but advertising a WSS TCP endpoint that
+    //    immediately closes connections (simulating a dead/blackhole WSS listener).
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_wss = dead_listener.local_addr().unwrap().to_string();
+    let dead_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = dead_listener.accept().await {
+            drop(stream);
+        }
+    });
+    let vol_b = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        advertise_wss: Some(dead_wss.clone()),
+        peer_relays: vec![core_addr],
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let vol_b_id = vol_b.local_relay_id();
+    let (vb_tx, vb_rx) = tokio::sync::oneshot::channel::<()>();
+    let vb_task = tokio::spawn(async move {
+        let _ = vol_b
+            .run(async {
+                let _ = vb_rx.await;
+            })
+            .await;
+    });
+
+    // 4. Both volunteers graduate on UDP, while ONLY Volunteer A's WSS passes verification.
+    let verified = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = core_handle.verified_volunteers().await.unwrap();
+            if list.len() == 2 {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("both volunteers did not graduate in time");
+
+    let va = verified.iter().find(|v| v.relay_id == vol_a_id).unwrap();
+    let vb = verified.iter().find(|v| v.relay_id == vol_b_id).unwrap();
+    assert_eq!(va.wss_addr.as_deref(), Some(vol_a_wss.as_str()));
+    assert_eq!(
+        vb.wss_addr, None,
+        "dead WSS listener must not be advertised even when UDP is honest"
+    );
+
+    // 5. Bound client querying RelaysRequest receives Volunteer A's WSS and never dead_wss.
+    let client = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
+    let client_id = NodeId([0x5a; 48]);
+    let mut nonce = [0u8; 16];
+    random_bytes(&mut nonce).unwrap();
+    let mut hello = [0u8; RELAY_HELLO_SIZE];
+    relay_hello_encode(&client_id, &nonce, &mut hello);
+    client.send_to(&hello, core_addr).await.unwrap();
+    let mut rx = [0u8; UDP_CAP];
+    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rx))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut bind = [0u8; RELAY_BIND_SIZE];
+    relay_bind_encode(&rx[..clen], &client_id, &nonce, &NodeId::ZERO, &mut bind).unwrap();
+    client.send_to(&bind, core_addr).await.unwrap();
+    let (plen, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rx))
+        .await
+        .unwrap()
+        .unwrap();
+    let peers = relay_peers_decode(&rx[..plen], &nonce).unwrap();
+
+    let mut req_nonce = [0u8; 16];
+    random_bytes(&mut req_nonce).unwrap();
+    let req = pb::RelaysRequest {
+        nonce: &req_nonce,
+        circuit: &peers.self_circuit.0,
+    }
+    .encode();
+    client.send_to(&req, core_addr).await.unwrap();
+    let (rlen, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rx))
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = pb::RelaysReply::read(&rx[..rlen]).expect("valid RelaysReply");
+    assert_eq!(reply.nonce, req_nonce);
+    let wss_list: Vec<&str> = reply
+        .wss
+        .iter()
+        .map(|b| std::str::from_utf8(b).unwrap())
+        .collect();
+    assert_eq!(wss_list, vec![vol_a_wss.as_str()]);
+
+    dead_task.abort();
+    let _ = vb_tx.send(());
+    let _ = va_tx.send(());
+    let _ = core_tx.send(());
+    let _ = vb_task.await;
+    let _ = va_task.await;
+    let _ = core_task.await;
+}

@@ -61,6 +61,7 @@ func (Timers) queryTTL() time.Duration               { return 5 * time.Second }
 func (Timers) pendingQueries() int                   { return 512 }
 func (Timers) maxCommunityUDPRelays() int            { return 4 }
 func (Timers) maxCommunityTCPRelays() int            { return 2 }
+func (Timers) maxHintCommunityRelays() int           { return 2 }
 func (Timers) maxCommunityCatalog() int              { return 128 }
 func (Timers) communityCatalogTTL() time.Duration    { return 5 * time.Minute }
 func (Timers) communityDirectoryPoll() time.Duration { return time.Minute }

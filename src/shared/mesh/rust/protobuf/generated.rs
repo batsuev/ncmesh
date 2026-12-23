@@ -380,6 +380,8 @@ pub struct Auth<'a> {
     pub kem: &'a [u8],
     pub udp: &'a [u8],
     pub tcp: &'a [u8],
+    pub webrtc: &'a [u8],
+    pub wss: &'a [u8],
 }
 #[repr(C)]
 #[derive(Default)]
@@ -392,6 +394,8 @@ struct RawAuth {
     kem: Span,
     udp: Span,
     tcp: Span,
+    webrtc: Span,
+    wss: Span,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Auth(m: *mut RawAuth, dst: *mut u8, cap: usize) -> usize;
@@ -408,6 +412,8 @@ impl<'a> Auth<'a> {
             kem: self.kem.into(),
             udp: self.udp.into(),
             tcp: self.tcp.into(),
+            webrtc: self.webrtc.into(),
+            wss: self.wss.into(),
         };
         write_message(&mut raw, mesh_pb_write_Auth)
     }
@@ -425,6 +431,8 @@ impl<'a> Auth<'a> {
             kem: raw.kem.borrow(input)?,
             udp: raw.udp.borrow(input)?,
             tcp: raw.tcp.borrow(input)?,
+            webrtc: raw.webrtc.borrow(input)?,
+            wss: raw.wss.borrow(input)?,
         })
     }
 }
@@ -688,6 +696,8 @@ pub struct RelaysReply<'a> {
     pub nonce: &'a [u8],
     pub udp: Vec<&'a [u8]>,
     pub tcp: Vec<&'a [u8]>,
+    pub webrtc: Vec<&'a [u8]>,
+    pub wss: Vec<&'a [u8]>,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -695,6 +705,8 @@ struct RawRelaysReply {
     nonce: Span,
     udp: Spans,
     tcp: Spans,
+    webrtc: Spans,
+    wss: Spans,
 }
 unsafe extern "C" {
     fn mesh_pb_write_RelaysReply(m: *mut RawRelaysReply, dst: *mut u8, cap: usize) -> usize;
@@ -705,7 +717,11 @@ impl<'a> RelaysReply<'a> {
         self.try_encode().expect("too many repeated fields")
     }
     pub fn try_encode(&self) -> Result<Vec<u8>, crate::MeshError> {
-        if self.udp.len() > MAX_SPANS || self.tcp.len() > MAX_SPANS {
+        if self.udp.len() > MAX_SPANS
+            || self.tcp.len() > MAX_SPANS
+            || self.webrtc.len() > MAX_SPANS
+            || self.wss.len() > MAX_SPANS
+        {
             return Err(crate::MeshError::InvalidArgument(
                 "repeated field exceeds 24 entries",
             ));
@@ -713,12 +729,16 @@ impl<'a> RelaysReply<'a> {
         check_byte_lengths(
             std::iter::once(self.nonce.len())
                 .chain(self.udp.iter().map(|b| b.len()))
-                .chain(self.tcp.iter().map(|b| b.len())),
+                .chain(self.tcp.iter().map(|b| b.len()))
+                .chain(self.webrtc.iter().map(|b| b.len()))
+                .chain(self.wss.iter().map(|b| b.len())),
         )?;
         let mut raw = RawRelaysReply {
             nonce: self.nonce.into(),
             udp: Spans::from_slices(&self.udp),
             tcp: Spans::from_slices(&self.tcp),
+            webrtc: Spans::from_slices(&self.webrtc),
+            wss: Spans::from_slices(&self.wss),
         };
         Ok(write_message(&mut raw, mesh_pb_write_RelaysReply))
     }
@@ -731,6 +751,8 @@ impl<'a> RelaysReply<'a> {
             nonce: raw.nonce.borrow(input)?,
             udp: raw.udp.borrow(input)?,
             tcp: raw.tcp.borrow(input)?,
+            webrtc: raw.webrtc.borrow(input)?,
+            wss: raw.wss.borrow(input)?,
         })
     }
 }
@@ -1645,6 +1667,8 @@ fn check_control_layouts() {
         offset_of!(RawAuth, kem),
         offset_of!(RawAuth, udp),
         offset_of!(RawAuth, tcp),
+        offset_of!(RawAuth, webrtc),
+        offset_of!(RawAuth, wss),
         size_of::<RawSigned>(),
         align_of::<RawSigned>(),
         offset_of!(RawSigned, message),
@@ -1680,6 +1704,8 @@ fn check_control_layouts() {
         offset_of!(RawRelaysReply, nonce),
         offset_of!(RawRelaysReply, udp),
         offset_of!(RawRelaysReply, tcp),
+        offset_of!(RawRelaysReply, webrtc),
+        offset_of!(RawRelaysReply, wss),
         size_of::<RawPart>(),
         align_of::<RawPart>(),
         offset_of!(RawPart, id),

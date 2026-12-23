@@ -89,6 +89,54 @@ pub(crate) fn add_endpoint(
     Ok(())
 }
 
+/// Validates and canonicalizes a `wss://` endpoint spec (`host:port` or literal
+/// `ip:port` / `[ipv6]:port`, without scheme or path) in `O(1)` without DNS.
+/// Returns canonical lowercase `"host:port"` (or canonical `SocketAddr` string).
+pub fn parse_wss_host_port(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() || raw.len() > 259 {
+        return None;
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    if s.bytes().any(|b| {
+        b.is_ascii_whitespace() || matches!(b, b'/' | b'@' | b'?' | b'#' | b'\\' | b'%' | 0..=0x1f)
+    }) {
+        return None;
+    }
+    if let Ok(addr) = s.parse::<SocketAddr>() {
+        let canon = canonicalize_socket_addr(addr);
+        if canon.ip().is_unspecified() || canon.port() == 0 {
+            return None;
+        }
+        return Some(canon.to_string());
+    }
+    let (name, port_str) = s.rsplit_once(':')?;
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0
+        || name.is_empty()
+        || name.len() > 253
+        || name.ends_with('.')
+        || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || name.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return None;
+    }
+    Some(format!("{}:{port}", name.to_ascii_lowercase()))
+}
+
 impl Hosts {
     pub fn parse(
         udp: &[String],
@@ -386,6 +434,45 @@ mod tests {
             "1.2.3.400:9",
         ] {
             assert!(Hosts::parse(&[s.into()], &[], &[]).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn parse_wss_host_port_canonicalizes_and_rejects_malformed() {
+        assert_eq!(
+            parse_wss_host_port(b"Edge-1.Example.COM:443").as_deref(),
+            Some("edge-1.example.com:443")
+        );
+        assert_eq!(
+            parse_wss_host_port(b"127.0.0.1:8443").as_deref(),
+            Some("127.0.0.1:8443")
+        );
+        assert_eq!(
+            parse_wss_host_port(b"[2001:db8::1]:443").as_deref(),
+            Some("[2001:db8::1]:443")
+        );
+        for bad in [
+            b"".as_slice(),
+            b"wss://relay.example.com:443",
+            b"relay.example.com:443/ws",
+            b"relay.example.com:0",
+            b"relay.example.com:0443",
+            b"relay.example.com.:443",
+            b"relay.example.com",
+            b"0.0.0.0:443",
+            b"[::]:443",
+            b"user@relay.example.com:443",
+            b"relay.example.com:443?x=1",
+            b"-bad.example.com:443",
+            b"1.2.3.400:443",
+            b"relay.example.com:443 ",
+        ] {
+            assert_eq!(
+                parse_wss_host_port(bad),
+                None,
+                "should reject {:?}",
+                std::str::from_utf8(bad)
+            );
         }
     }
 }

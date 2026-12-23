@@ -8,6 +8,7 @@ use ncmesh::{
     hmac_sha384, kem_decaps, kem_encaps, kem_keygen, random_bytes, sha384,
 };
 
+use ncmesh::dns::parse_wss_host_port;
 use ncmesh::protobuf::{self as pb, decode_endpoint, encode_endpoint};
 use ncmesh::quality::ProbeLoss;
 use ncmesh::service::PeerConnectHook;
@@ -138,6 +139,8 @@ struct AuthenticatedPeer<const N: usize> {
     kem: [u8; N],
     udp: Option<SocketAddr>,
     tcp: Option<SocketAddr>,
+    webrtc: Option<SocketAddr>,
+    wss: Option<String>,
 }
 
 fn verify_auth<const N: usize>(
@@ -162,11 +165,18 @@ fn verify_auth<const N: usize>(
     if !verified(&key, &s) {
         return None;
     }
+    let wss = if a.wss.is_empty() {
+        None
+    } else {
+        Some(parse_wss_host_port(a.wss)?)
+    };
     Some(AuthenticatedPeer {
         key,
         kem: a.kem.try_into().ok()?,
         udp: decode_endpoint(a.udp)?,
         tcp: decode_endpoint(a.tcp)?,
+        webrtc: decode_endpoint(a.webrtc)?,
+        wss,
     })
 }
 
@@ -333,6 +343,9 @@ pub struct VolunteerPolicy {
     /// Allow loopback/private/CGNAT volunteer addresses (for local loopback tests only).
     /// Keep `false` in production WAN deployments to prevent LAN SSRF and reflection.
     pub allow_non_global: bool,
+    /// Require a passing end-to-end client `HELLO -> BIND -> FORWARD` canary probe
+    /// before a volunteer graduates to `Verified` (enabled by `RelayServer`).
+    pub require_canary: bool,
 }
 
 /// Health-verified Tier-1 volunteer relay eligible for peer directory distribution.
@@ -341,15 +354,38 @@ pub struct VerifiedVolunteer {
     pub relay_id: NodeId,
     pub udp_addr: Option<SocketAddr>,
     pub tcp_addr: Option<SocketAddr>,
+    pub webrtc_addr: Option<SocketAddr>,
+    pub wss_addr: Option<String>,
     pub rtt_ms: u32,
     pub loss_bp: u32,
     pub connected_since_ms: u64,
+}
+
+/// Scheduled target for a Core background forwarding canary task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CanaryTarget {
+    pub relay_id: NodeId,
+    pub addr: SocketAddr,
+    pub ep_ip: IpAddr,
+    pub is_tcp: bool,
+    pub wss: Option<String>,
+}
+
+/// Compact `/24`+`/48`-diverse global sample of verified volunteer endpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolunteerSample {
+    pub udp: Vec<SocketAddr>,
+    pub tcp: Vec<SocketAddr>,
+    pub webrtc: Vec<SocketAddr>,
+    pub wss: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 struct RemoteCoreCatalog {
     udp: Vec<SocketAddr>,
     tcp: Vec<SocketAddr>,
+    webrtc: Vec<SocketAddr>,
+    wss: Vec<String>,
     updated_ms: u64,
 }
 
@@ -361,6 +397,8 @@ struct PendingNeighbor {
     pk: PublicKey,
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
+    adv_webrtc: Option<SocketAddr>,
+    adv_wss: Option<String>,
     tx_key: Secret<32>,
     rx: ReceiveKey,
     created_ms: u64,
@@ -437,6 +475,8 @@ struct AuthenticatedNeighbor {
     ep: TrunkEndpoint,
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
+    adv_webrtc: Option<SocketAddr>,
+    adv_wss: Option<String>,
     tx_key: Secret<32>,
     tx_data_key: Secret<32>,
     tx_data_seq: u64,
@@ -448,6 +488,9 @@ struct AuthenticatedNeighbor {
     quality: TrunkQuality,
     connected_ms: u64,
     verified_pongs: u32,
+    canary_passed_ms: Option<u64>,
+    wss_verified_ms: Option<u64>,
+    last_canary_attempt_ms: u64,
     last_rx_ms: u64,
     last_ping_ms: u64,
     pongs: WorkWindow,
@@ -474,13 +517,39 @@ impl AuthenticatedNeighbor {
             .or_else(|| (!self.ep.is_tcp).then_some(self.ep.addr))
     }
 
-    fn is_verified_volunteer(&self, now_ms: u64) -> bool {
+    fn is_verified_volunteer(&self, now_ms: u64, require_canary: bool) -> bool {
+        let canary_ok = !require_canary
+            || self
+                .canary_passed_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) <= VolunteerLimits::canary_ttl_ms());
         self.tier == RelayTier::Volunteer
             && !self.expired(now_ms)
             && self.verified_pongs >= VolunteerLimits::probation_pongs()
+            && canary_ok
             && self.quality.loss.basis_points() <= VolunteerLimits::max_loss_bp()
             && self.quality.rtt_ms <= VolunteerLimits::max_rtt_ms()
-            && (self.effective_udp_addr().is_some() || self.adv_tcp.is_some())
+            && (self.effective_udp_addr().is_some()
+                || self.adv_tcp.is_some()
+                || self.adv_webrtc.is_some())
+    }
+
+    fn has_verified_wss(&self, now_ms: u64, require_canary: bool) -> bool {
+        if self.adv_wss.is_none() {
+            return false;
+        }
+        if !require_canary {
+            return true;
+        }
+        self.wss_verified_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= VolunteerLimits::canary_ttl_ms())
+    }
+
+    fn canary_target(&self) -> Option<(SocketAddr, bool)> {
+        if let Some(udp) = self.effective_udp_addr() {
+            Some((udp, false))
+        } else {
+            self.adv_tcp.map(|tcp| (tcp, true))
+        }
     }
 }
 
@@ -488,6 +557,7 @@ fn validate_volunteer_endpoints(
     ep: TrunkEndpoint,
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
+    adv_webrtc: Option<SocketAddr>,
     allow_non_global: bool,
 ) -> bool {
     let ep_canon = canonicalize_socket_addr(ep.addr);
@@ -498,7 +568,7 @@ fn validate_volunteer_endpoints(
     if !allow_non_global && !ncmesh::service::is_global_wan_ip(ep_ip) {
         return false;
     }
-    for adv in [adv_udp, adv_tcp].into_iter().flatten() {
+    for adv in [adv_udp, adv_tcp, adv_webrtc].into_iter().flatten() {
         let canon = canonicalize_socket_addr(adv);
         if canon.port() == 0 || canon.ip() != ep_ip {
             return false;
@@ -893,6 +963,8 @@ pub struct FederationEngine {
     cookie_secret: Secret<32>,
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
+    adv_webrtc: Option<SocketAddr>,
+    adv_wss: Option<String>,
     relay_connect_hook: Option<PeerConnectHook>,
     volunteer_policy: VolunteerPolicy,
     enable_gossip: bool,
@@ -966,6 +1038,8 @@ impl FederationEngine {
             cookie_secret,
             adv_udp: adv_udp.map(canonicalize_socket_addr),
             adv_tcp: adv_tcp.map(canonicalize_socket_addr),
+            adv_webrtc: None,
+            adv_wss: None,
             relay_connect_hook,
             volunteer_policy: VolunteerPolicy::default(),
             enable_gossip,
@@ -1107,6 +1181,14 @@ impl FederationEngine {
         self.volunteer_policy = policy;
     }
 
+    pub fn set_adv_webrtc(&mut self, addr: Option<SocketAddr>) {
+        self.adv_webrtc = addr.map(canonicalize_socket_addr);
+    }
+
+    pub fn set_adv_wss(&mut self, addr: Option<String>) {
+        self.adv_wss = addr.and_then(|raw| parse_wss_host_port(raw.as_bytes()));
+    }
+
     pub fn active_neighbor_count(&self) -> usize {
         self.neighbors.len()
     }
@@ -1116,17 +1198,19 @@ impl FederationEngine {
     }
 
     pub fn verified_volunteer_count(&self, now_ms: u64) -> usize {
+        let req_canary = self.volunteer_policy.require_canary;
         self.neighbors
             .values()
-            .filter(|n| n.is_verified_volunteer(now_ms))
+            .filter(|n| n.is_verified_volunteer(now_ms, req_canary))
             .count()
     }
 
     pub fn verified_volunteers(&self, now_ms: u64) -> Vec<VerifiedVolunteer> {
+        let req_canary = self.volunteer_policy.require_canary;
         let mut out: Vec<(u32, u64, VerifiedVolunteer)> = self
             .neighbors
             .values()
-            .filter(|n| n.is_verified_volunteer(now_ms))
+            .filter(|n| n.is_verified_volunteer(now_ms, req_canary))
             .map(|n| {
                 (
                     n.quality.cost_ms(),
@@ -1135,6 +1219,11 @@ impl FederationEngine {
                         relay_id: n.relay_id,
                         udp_addr: n.effective_udp_addr(),
                         tcp_addr: n.adv_tcp,
+                        webrtc_addr: n.adv_webrtc,
+                        wss_addr: n
+                            .has_verified_wss(now_ms, req_canary)
+                            .then(|| n.adv_wss.clone())
+                            .flatten(),
                         rtt_ms: n.quality.rtt_ms,
                         loss_bp: n.quality.loss.basis_points(),
                         connected_since_ms: n.connected_ms,
@@ -1147,41 +1236,136 @@ impl FederationEngine {
         out.into_iter().map(|(_, _, v)| v).collect()
     }
 
+    pub(crate) fn volunteers_needing_canary(
+        &self,
+        now_ms: u64,
+        in_flight: &HashSet<NodeId>,
+        limit: usize,
+    ) -> Vec<CanaryTarget> {
+        if !self.volunteer_policy.enabled || !self.volunteer_policy.require_canary || limit == 0 {
+            return Vec::new();
+        }
+        let mut due: Vec<(u64, CanaryTarget)> = self
+            .neighbors
+            .values()
+            .filter(|n| {
+                n.tier == RelayTier::Volunteer
+                    && !n.expired(now_ms)
+                    && n.verified_pongs >= VolunteerLimits::probation_pongs()
+                    && !in_flight.contains(&n.relay_id)
+            })
+            .filter_map(|n| {
+                let (addr, is_tcp) = n.canary_target()?;
+                let interval = if n.canary_passed_ms.is_some() {
+                    VolunteerLimits::canary_interval_ms()
+                } else {
+                    VolunteerLimits::canary_retry_ms()
+                };
+                let ready = n.last_canary_attempt_ms == 0
+                    || now_ms.saturating_sub(n.last_canary_attempt_ms) >= interval;
+                ready.then(|| {
+                    (
+                        n.last_canary_attempt_ms,
+                        CanaryTarget {
+                            relay_id: n.relay_id,
+                            addr,
+                            ep_ip: canonicalize_socket_addr(n.ep.addr).ip(),
+                            is_tcp,
+                            wss: n.adv_wss.clone(),
+                        },
+                    )
+                })
+            })
+            .collect();
+        due.sort_by_key(|(last, target)| (*last, target.relay_id));
+        due.truncate(limit);
+        due.into_iter().map(|(_, target)| target).collect()
+    }
+
+    pub(crate) fn mark_canary_started(&mut self, relay_id: NodeId, now_ms: u64) {
+        if let Some(n) = self.neighbors.get_mut(&relay_id)
+            && n.tier == RelayTier::Volunteer
+        {
+            n.last_canary_attempt_ms = now_ms;
+        }
+    }
+
+    pub fn record_canary_result(
+        &mut self,
+        relay_id: NodeId,
+        passed: bool,
+        wss_passed: bool,
+        now_ms: u64,
+    ) {
+        let Some(n) = self.neighbors.get_mut(&relay_id) else {
+            return;
+        };
+        if n.tier != RelayTier::Volunteer {
+            return;
+        }
+        n.last_canary_attempt_ms = now_ms;
+        if passed {
+            n.canary_passed_ms = Some(now_ms);
+            if wss_passed && n.adv_wss.is_some() {
+                n.wss_verified_ms = Some(now_ms);
+            } else {
+                n.wss_verified_ms = None;
+            }
+        } else {
+            n.canary_passed_ms = None;
+            n.wss_verified_ms = None;
+        }
+    }
+
     pub fn is_volunteer_neighbor(&self, relay_id: &NodeId) -> bool {
         self.neighbors
             .get(relay_id)
             .is_some_and(|n| n.tier == RelayTier::Volunteer)
     }
 
-    /// Samples up to 24 UDP and 24 TCP `/24`+`/48`-diverse verified volunteer
-    /// endpoints from the merged local + Core-synced global catalog, ranked
-    /// deterministically by `SHA-384(seed || addr)` so each peer query gets a
-    /// fresh worldwide cross-section.
-    pub fn sample_global_volunteers(
-        &self,
-        now_ms: u64,
-        seed: &[u8; 16],
-    ) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    /// Samples up to 24 UDP, 24 TCP, 24 WebRTC, and 24 WSS `/24`+`/48`-diverse
+    /// verified volunteer endpoints from the merged local + Core-synced global
+    /// catalog, ranked deterministically by `SHA-384(seed || addr)`.
+    pub fn sample_global_volunteers(&self, now_ms: u64, seed: &[u8; 16]) -> VolunteerSample {
         let mut udp_pool: Vec<SocketAddr> = Vec::new();
         let mut tcp_pool: Vec<SocketAddr> = Vec::new();
+        let mut webrtc_pool: Vec<SocketAddr> = Vec::new();
+        let mut wss_pool: Vec<String> = Vec::new();
         let push_unique = |list: &mut Vec<SocketAddr>, addr: SocketAddr| {
             let canon = canonicalize_socket_addr(addr);
-            if Some(canon) != self.adv_udp && Some(canon) != self.adv_tcp && !list.contains(&canon)
+            if Some(canon) != self.adv_udp
+                && Some(canon) != self.adv_tcp
+                && Some(canon) != self.adv_webrtc
+                && !list.contains(&canon)
             {
                 list.push(canon);
             }
         };
+        let push_unique_wss = |list: &mut Vec<String>, host: &str| {
+            if self.adv_wss.as_deref() != Some(host) && !list.iter().any(|x| x == host) {
+                list.push(host.to_string());
+            }
+        };
 
+        let req_canary = self.volunteer_policy.require_canary;
         for n in self
             .neighbors
             .values()
-            .filter(|n| n.is_verified_volunteer(now_ms))
+            .filter(|n| n.is_verified_volunteer(now_ms, req_canary))
         {
             if let Some(u) = n.effective_udp_addr() {
                 push_unique(&mut udp_pool, u);
             }
             if let Some(t) = n.adv_tcp {
                 push_unique(&mut tcp_pool, t);
+            }
+            if let Some(w) = n.adv_webrtc {
+                push_unique(&mut webrtc_pool, w);
+            }
+            if n.has_verified_wss(now_ms, req_canary)
+                && let Some(wss) = n.adv_wss.as_deref()
+            {
+                push_unique_wss(&mut wss_pool, wss);
             }
         }
         for cat in self.remote_catalog.values() {
@@ -1193,6 +1377,12 @@ impl FederationEngine {
             }
             for &t in &cat.tcp {
                 push_unique(&mut tcp_pool, t);
+            }
+            for &w in &cat.webrtc {
+                push_unique(&mut webrtc_pool, w);
+            }
+            for wss in &cat.wss {
+                push_unique_wss(&mut wss_pool, wss);
             }
         }
 
@@ -1221,10 +1411,26 @@ impl FederationEngine {
             chosen
         };
 
-        (
-            pick(udp_pool, VolunteerLimits::max_reply_entries()),
-            pick(tcp_pool, VolunteerLimits::max_reply_entries()),
-        )
+        let mut ranked_wss: Vec<(u64, String)> = wss_pool
+            .into_iter()
+            .map(|host| {
+                let mut buf = Vec::with_capacity(16 + host.len());
+                buf.extend_from_slice(seed);
+                buf.extend_from_slice(host.as_bytes());
+                let d = sha384(&buf);
+                (u64::from_be_bytes(d[..8].try_into().unwrap()), host)
+            })
+            .collect();
+        ranked_wss.sort_by(|(ha, a), (hb, b)| ha.cmp(hb).then_with(|| a.cmp(b)));
+        ranked_wss.truncate(VolunteerLimits::max_reply_entries());
+        let wss = ranked_wss.into_iter().map(|(_, h)| h).collect();
+
+        VolunteerSample {
+            udp: pick(udp_pool, VolunteerLimits::max_reply_entries()),
+            tcp: pick(tcp_pool, VolunteerLimits::max_reply_entries()),
+            webrtc: pick(webrtc_pool, VolunteerLimits::max_reply_entries()),
+            wss,
+        }
     }
 
     pub fn known_graph_relays(&self) -> usize {
@@ -2001,6 +2207,8 @@ impl FederationEngine {
             kem: &ek,
             udp: &encode_endpoint(self.adv_udp),
             tcp: &encode_endpoint(self.adv_tcp),
+            webrtc: &encode_endpoint(self.adv_webrtc),
+            wss: self.adv_wss.as_deref().map(str::as_bytes).unwrap_or(&[]),
         }
         .encode();
         let Some(blob) = signed(&self.local_seed, &transcript, self.local_pk.as_bytes()) else {
@@ -2139,6 +2347,8 @@ impl FederationEngine {
             kem: ek,
             udp: peer_adv_udp,
             tcp: peer_adv_tcp,
+            webrtc: peer_adv_webrtc,
+            wss: peer_adv_wss,
         }) =
             verify_auth::<KEM_EK_SIZE>(&blob, &sender_id, &self.local_id, &init_nonce, INIT, &ctag)
         else {
@@ -2155,6 +2365,7 @@ impl FederationEngine {
                 ep,
                 peer_adv_udp,
                 peer_adv_tcp,
+                peer_adv_webrtc,
                 self.volunteer_policy.allow_non_global,
             )
         {
@@ -2183,6 +2394,8 @@ impl FederationEngine {
             kem: &ct,
             udp: &encode_endpoint(self.adv_udp),
             tcp: &encode_endpoint(self.adv_tcp),
+            webrtc: &encode_endpoint(self.adv_webrtc),
+            wss: self.adv_wss.as_deref().map(str::as_bytes).unwrap_or(&[]),
         }
         .encode();
         let Some(resp_blob) = signed(&self.local_seed, &transcript, self.local_pk.as_bytes())
@@ -2222,6 +2435,8 @@ impl FederationEngine {
                 pk: peer_pk,
                 adv_udp: peer_adv_udp,
                 adv_tcp: peer_adv_tcp,
+                adv_webrtc: peer_adv_webrtc,
+                adv_wss: peer_adv_wss,
                 tx_key,
                 rx: ReceiveKey::new(rx_key),
                 created_ms: now_ms,
@@ -2286,6 +2501,8 @@ impl FederationEngine {
             kem: ct,
             udp: peer_adv_udp,
             tcp: peer_adv_tcp,
+            webrtc: peer_adv_webrtc,
+            wss: peer_adv_wss,
         }) = verify_auth::<KEM_CT_SIZE>(
             &blob,
             &sender_id,
@@ -2320,6 +2537,8 @@ impl FederationEngine {
             ep,
             peer_adv_udp,
             peer_adv_tcp,
+            peer_adv_webrtc,
+            peer_adv_wss,
             tx_key,
             rx_key,
             init_rtt,
@@ -2378,6 +2597,8 @@ impl FederationEngine {
             ep,
             p.adv_udp,
             p.adv_tcp,
+            p.adv_webrtc,
+            p.adv_wss,
             p.tx_key,
             p.rx.key,
             10,
@@ -2483,6 +2704,8 @@ impl FederationEngine {
         ep: TrunkEndpoint,
         adv_udp: Option<SocketAddr>,
         adv_tcp: Option<SocketAddr>,
+        adv_webrtc: Option<SocketAddr>,
+        adv_wss: Option<String>,
         tx_key: Secret<32>,
         rx_key: Secret<32>,
         init_rtt_ms: u32,
@@ -2519,10 +2742,18 @@ impl FederationEngine {
 
         let mut connected_ms = now_ms;
         let mut verified_pongs = 0;
+        let mut canary_passed_ms = None;
+        let mut wss_verified_ms = None;
+        let mut last_canary_attempt_ms = 0;
         let prev_rx = if let Some(old) = self.remove_neighbor(&relay_id) {
             if old.tier == tier && old.ep == ep {
                 connected_ms = old.connected_ms;
                 verified_pongs = old.verified_pongs;
+                canary_passed_ms = old.canary_passed_ms;
+                if old.adv_wss == adv_wss {
+                    wss_verified_ms = old.wss_verified_ms;
+                }
+                last_canary_attempt_ms = old.last_canary_attempt_ms;
             }
             Some((old.rx, now_ms.saturating_add(10_000)))
         } else {
@@ -2550,6 +2781,8 @@ impl FederationEngine {
                 ep,
                 adv_udp,
                 adv_tcp,
+                adv_webrtc,
+                adv_wss,
                 tx_data_key: tx_key.data_key(),
                 tx_data_seq: 1,
                 tx_key,
@@ -2560,6 +2793,9 @@ impl FederationEngine {
                 quality: TrunkQuality::new(init_rtt_ms),
                 connected_ms,
                 verified_pongs,
+                canary_passed_ms,
+                wss_verified_ms,
+                last_canary_attempt_ms,
                 last_rx_ms: now_ms,
                 last_ping_ms: now_ms,
                 pongs: WorkWindow::default(),
@@ -2887,25 +3123,56 @@ impl FederationEngine {
         let mut seed = [0u8; 16];
         seed[..8].copy_from_slice(&self.local_short);
         seed[8..].copy_from_slice(&now_ms.to_be_bytes());
-        let (udp, tcp) = self.sample_global_volunteers(now_ms, &seed);
-        if udp.is_empty() && tcp.is_empty() {
+        let sample = self.sample_global_volunteers(now_ms, &seed);
+        if sample.udp.is_empty()
+            && sample.tcp.is_empty()
+            && sample.webrtc.is_empty()
+            && sample.wss.is_empty()
+        {
             return;
         }
         self.last_catalog_sync_ms = now_ms;
-        let mut udp_enc: Vec<Vec<u8>> = udp.into_iter().map(|a| encode_endpoint(Some(a))).collect();
-        let mut tcp_enc: Vec<Vec<u8>> = tcp.into_iter().map(|a| encode_endpoint(Some(a))).collect();
+        let mut udp_enc: Vec<Vec<u8>> = sample
+            .udp
+            .into_iter()
+            .map(|a| encode_endpoint(Some(a)))
+            .collect();
+        let mut tcp_enc: Vec<Vec<u8>> = sample
+            .tcp
+            .into_iter()
+            .map(|a| encode_endpoint(Some(a)))
+            .collect();
+        let mut webrtc_enc: Vec<Vec<u8>> = sample
+            .webrtc
+            .into_iter()
+            .map(|a| encode_endpoint(Some(a)))
+            .collect();
+        let mut wss_enc: Vec<Vec<u8>> = sample.wss.into_iter().map(String::into_bytes).collect();
         let body = loop {
             let msg = pb::RelaysReply {
                 nonce: &[],
                 udp: udp_enc.iter().map(Vec::as_slice).collect(),
                 tcp: tcp_enc.iter().map(Vec::as_slice).collect(),
+                webrtc: webrtc_enc.iter().map(Vec::as_slice).collect(),
+                wss: wss_enc.iter().map(Vec::as_slice).collect(),
             };
             if let Ok(encoded) = msg.try_encode()
                 && encoded.len() <= UDP_CAP - 64
             {
                 break encoded;
             }
-            if tcp_enc.len() >= udp_enc.len() && !tcp_enc.is_empty() {
+            if wss_enc.len() >= webrtc_enc.len()
+                && wss_enc.len() >= tcp_enc.len()
+                && wss_enc.len() >= udp_enc.len()
+                && !wss_enc.is_empty()
+            {
+                wss_enc.pop();
+            } else if webrtc_enc.len() >= tcp_enc.len()
+                && webrtc_enc.len() >= udp_enc.len()
+                && !webrtc_enc.is_empty()
+            {
+                webrtc_enc.pop();
+            } else if tcp_enc.len() >= udp_enc.len() && !tcp_enc.is_empty() {
                 tcp_enc.pop();
             } else if !udp_enc.is_empty() {
                 udp_enc.pop();
@@ -2938,6 +3205,7 @@ impl FederationEngine {
             if canon.port() == 0
                 || Some(canon) == self.adv_udp
                 || Some(canon) == self.adv_tcp
+                || Some(canon) == self.adv_webrtc
                 || (!allow_non_global && !ncmesh::service::is_global_wan_ip(canon.ip()))
             {
                 return None;
@@ -2969,7 +3237,41 @@ impl FederationEngine {
                 tcp.push(a);
             }
         }
-        if udp.is_empty() && tcp.is_empty() {
+        let mut used_webrtc = HashSet::new();
+        let mut webrtc = Vec::new();
+        for raw in reply
+            .webrtc
+            .into_iter()
+            .take(VolunteerLimits::max_remote_volunteers_per_core())
+        {
+            if let Some(a) = validate(raw, &mut used_webrtc) {
+                webrtc.push(a);
+            }
+        }
+        let mut used_wss = HashSet::new();
+        let mut wss = Vec::new();
+        for raw in reply
+            .wss
+            .into_iter()
+            .take(VolunteerLimits::max_remote_volunteers_per_core())
+        {
+            let Some(canon) = parse_wss_host_port(raw) else {
+                continue;
+            };
+            if self.adv_wss.as_deref() == Some(canon.as_str()) {
+                continue;
+            }
+            if let Ok(addr) = canon.parse::<SocketAddr>()
+                && !allow_non_global
+                && !ncmesh::service::is_global_wan_ip(addr.ip())
+            {
+                continue;
+            }
+            if used_wss.insert(canon.clone()) {
+                wss.push(canon);
+            }
+        }
+        if udp.is_empty() && tcp.is_empty() && webrtc.is_empty() && wss.is_empty() {
             self.remote_catalog.remove(&from_neighbor);
         } else {
             self.remote_catalog.insert(
@@ -2977,6 +3279,8 @@ impl FederationEngine {
                 RemoteCoreCatalog {
                     udp,
                     tcp,
+                    webrtc,
+                    wss,
                     updated_ms: now_ms,
                 },
             );
@@ -4269,6 +4573,8 @@ mod routing_tests {
             pk,
             adv_udp: None,
             adv_tcp: None,
+            adv_webrtc: None,
+            adv_wss: None,
             tx_key: Secret::zeroed(),
             rx: ReceiveKey::new(Secret::zeroed()),
             created_ms: now,
@@ -4506,6 +4812,8 @@ mod routing_tests {
                 ep,
                 None,
                 None,
+                None,
+                None,
                 Secret(Box::new([key; 32])),
                 Secret(Box::new([key; 32])),
                 1,
@@ -4580,6 +4888,8 @@ mod routing_tests {
             ep,
             None,
             None,
+            None,
+            None,
             Secret(Box::new([1; 32])),
             Secret(Box::new([2; 32])),
             1,
@@ -4591,6 +4901,8 @@ mod routing_tests {
             RelayTier::Core,
             a.local_pk,
             ep,
+            None,
+            None,
             None,
             None,
             Secret(Box::new([2; 32])),
@@ -5275,6 +5587,8 @@ mod routing_tests {
                 ep,
                 None,
                 None,
+                None,
+                None,
                 Secret::zeroed(),
                 Secret::zeroed(),
                 1,
@@ -5452,6 +5766,7 @@ mod routing_tests {
         core.set_volunteer_policy(VolunteerPolicy {
             enabled: true,
             allow_non_global: false,
+            require_canary: false,
         });
 
         // 1. Non-global (RFC1918, CGNAT, loopback, link-local) volunteers are rejected.
@@ -5602,6 +5917,7 @@ mod routing_tests {
         core.set_volunteer_policy(VolunteerPolicy {
             enabled: true,
             allow_non_global: false,
+            require_canary: false,
         });
         let mut vol = FederationEngine::new(
             SigningSeed::generate().unwrap(),
@@ -5688,6 +6004,7 @@ mod routing_tests {
         core1.set_volunteer_policy(VolunteerPolicy {
             enabled: true,
             allow_non_global: false,
+            require_canary: false,
         });
         let mut core2 = FederationEngine::new(
             core2_seed,
@@ -5831,6 +6148,7 @@ mod routing_tests {
         core.set_volunteer_policy(VolunteerPolicy {
             enabled: true,
             allow_non_global: false,
+            require_canary: false,
         });
         let vol_root = [0x42u8; 32];
         let mut vol = FederationEngine::new(
@@ -5939,6 +6257,7 @@ mod routing_tests {
         core1.set_volunteer_policy(VolunteerPolicy {
             enabled: true,
             allow_non_global: false,
+            require_canary: false,
         });
         let mut core2 = FederationEngine::new(
             core2_seed,
@@ -5953,6 +6272,7 @@ mod routing_tests {
         core2.set_volunteer_policy(VolunteerPolicy {
             enabled: true,
             allow_non_global: false,
+            require_canary: false,
         });
 
         let mut now = 1_000;
@@ -5989,8 +6309,8 @@ mod routing_tests {
         // Core1 syncs catalog to Core2 over authenticated Core trunk.
         core1.broadcast_volunteer_catalog(now + 10);
         drive_handshake_step(&mut core1, core1_ep, &mut core2, core2_ep, now + 20);
-        let (udp_sample, _tcp_sample) = core2.sample_global_volunteers(now + 20, &[7u8; 16]);
-        assert_eq!(udp_sample, vec![vol_addr]);
+        let sample = core2.sample_global_volunteers(now + 20, &[7u8; 16]);
+        assert_eq!(sample.udp, vec![vol_addr]);
         // Volunteer still never enters Core2's LSA/HRW/relay_pks.
         assert!(!core2.relay_pks.contains_key(&vol.local_id));
         assert!(!core2.lsas.contains_key(&vol.local_id));
@@ -6001,16 +6321,181 @@ mod routing_tests {
             nonce: &[],
             udp: vec![fake_ep.as_slice()],
             tcp: vec![],
+            webrtc: vec![],
+            wss: vec![],
         }
         .try_encode()
         .unwrap();
         core1.on_volunteer_catalog(vol.local_id, &fake_body, now + 30);
-        let (c1_udp, _) = core1.sample_global_volunteers(now + 30, &[9u8; 16]);
-        assert!(!c1_udp.contains(&"203.0.114.99:47620".parse().unwrap()));
+        let c1_sample = core1.sample_global_volunteers(now + 30, &[9u8; 16]);
+        assert!(
+            !c1_sample
+                .udp
+                .contains(&"203.0.114.99:47620".parse().unwrap())
+        );
 
         // Remote catalog entry expires cleanly on Core2 after remote_catalog_ttl_ms().
         let later = now + VolunteerLimits::remote_catalog_ttl_ms() + 1_000;
-        let (expired_udp, _) = core2.sample_global_volunteers(later, &[7u8; 16]);
-        assert!(expired_udp.is_empty());
+        let expired = core2.sample_global_volunteers(later, &[7u8; 16]);
+        assert!(expired.udp.is_empty());
+    }
+
+    #[test]
+    fn volunteer_canary_gating_demotes_blackhole_and_syncs_webrtc_endpoints() {
+        let core1_seed = SigningSeed::generate().unwrap();
+        let core2_seed = SigningSeed::generate().unwrap();
+        let core1_id = core1_seed.public_key().unwrap().node_id();
+        let core2_id = core2_seed.public_key().unwrap().node_id();
+        let core1_addr: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let core2_addr: SocketAddr = "198.51.100.2:47620".parse().unwrap();
+        let vol_addr: SocketAddr = "203.0.113.40:47620".parse().unwrap();
+        let vol_webrtc: SocketAddr = "203.0.113.40:47621".parse().unwrap();
+        let core1_ep = TrunkEndpoint {
+            addr: core1_addr,
+            is_tcp: false,
+        };
+        let core2_ep = TrunkEndpoint {
+            addr: core2_addr,
+            is_tcp: false,
+        };
+        let vol_ep = TrunkEndpoint {
+            addr: vol_addr,
+            is_tcp: false,
+        };
+
+        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == core1_id || id == core2_id);
+        let mut core1 = FederationEngine::new(
+            core1_seed,
+            Some(core1_addr),
+            None,
+            &[core2_addr],
+            &[],
+            Some(hook.clone()),
+            true,
+        )
+        .unwrap();
+        core1.set_volunteer_policy(VolunteerPolicy {
+            enabled: true,
+            allow_non_global: false,
+            require_canary: true,
+        });
+        let mut core2 = FederationEngine::new(
+            core2_seed,
+            Some(core2_addr),
+            None,
+            &[core1_addr],
+            &[],
+            Some(hook),
+            true,
+        )
+        .unwrap();
+        core2.set_volunteer_policy(VolunteerPolicy {
+            enabled: true,
+            allow_non_global: false,
+            require_canary: true,
+        });
+
+        let mut now = 1_000;
+        core1.on_tick(&[], now);
+        drive_handshake_step(&mut core1, core1_ep, &mut core2, core2_ep, now);
+        now += Limits::ping_interval_ms();
+        core1.on_tick(&[], now);
+        drive_handshake_step(&mut core1, core1_ep, &mut core2, core2_ep, now);
+
+        // 1. Spoofed WebRTC IP (different from observed source IP) is rejected.
+        let mut spoofer = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(vol_addr),
+            None,
+            &[core1_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        spoofer.set_adv_webrtc(Some("198.51.100.99:47621".parse().unwrap()));
+        spoofer.on_tick(&[], now);
+        drive_handshake_step(&mut spoofer, vol_ep, &mut core1, core1_ep, now);
+        assert_eq!(core1.active_volunteer_count(), 0);
+
+        // 2. Honest volunteer with matching UDP + WebRTC passes 3 trunk pongs,
+        //    but stays unverified until its canary passes.
+        let mut vol = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(vol_addr),
+            None,
+            &[core1_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        vol.set_adv_webrtc(Some(vol_webrtc));
+        vol.set_adv_wss(Some("Edge-Pool.Example.COM:443".to_string()));
+        now += 1_000;
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core1, core1_ep, now);
+        now += Limits::ping_interval_ms();
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core1, core1_ep, now);
+        for _ in 0..VolunteerLimits::probation_pongs() {
+            now += Limits::ping_interval_ms();
+            core1.on_tick(&[], now);
+            drive_handshake_step(&mut core1, core1_ep, &mut vol, vol_ep, now + 10);
+        }
+        assert!(core1.verified_volunteers(now + 10).is_empty());
+
+        let due = core1.volunteers_needing_canary(now + 10, &HashSet::new(), 4);
+        assert_eq!(
+            due,
+            vec![CanaryTarget {
+                relay_id: vol.local_id,
+                addr: vol_addr,
+                ep_ip: vol_addr.ip(),
+                is_tcp: false,
+                wss: Some("edge-pool.example.com:443".to_string()),
+            }]
+        );
+        core1.mark_canary_started(vol.local_id, now + 10);
+
+        // 2b. Primary canary passes while WSS multi-DNS fails: UDP+WebRTC graduate,
+        //     but WSS stays excluded until its own multi-DNS check passes.
+        core1.record_canary_result(vol.local_id, true, false, now + 15);
+        let verified_no_wss = core1.verified_volunteers(now + 15);
+        assert_eq!(verified_no_wss.len(), 1);
+        assert_eq!(verified_no_wss[0].webrtc_addr, Some(vol_webrtc));
+        assert_eq!(verified_no_wss[0].wss_addr, None);
+        assert!(
+            core1
+                .sample_global_volunteers(now + 15, &[3u8; 16])
+                .wss
+                .is_empty()
+        );
+
+        // 2c. Once WSS multi-DNS passes, wss_addr is exposed and synced to Core2.
+        core1.record_canary_result(vol.local_id, true, true, now + 20);
+
+        let verified = core1.verified_volunteers(now + 20);
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].webrtc_addr, Some(vol_webrtc));
+        assert_eq!(
+            verified[0].wss_addr.as_deref(),
+            Some("edge-pool.example.com:443")
+        );
+
+        // 3. Core1 syncs UDP, WebRTC, and WSS endpoints to Core2.
+        core1.broadcast_volunteer_catalog(now + 20);
+        drive_handshake_step(&mut core1, core1_ep, &mut core2, core2_ep, now + 30);
+        let c2_sample = core2.sample_global_volunteers(now + 30, &[3u8; 16]);
+        assert_eq!(c2_sample.udp, vec![vol_addr]);
+        assert_eq!(c2_sample.webrtc, vec![vol_webrtc]);
+        assert_eq!(c2_sample.wss, vec!["edge-pool.example.com:443".to_string()]);
+
+        // 4. Failed canary immediately demotes volunteer (including WSS) back to unverified.
+        core1.record_canary_result(vol.local_id, false, false, now + 40);
+        assert!(core1.verified_volunteers(now + 40).is_empty());
+        let demoted = core1.sample_global_volunteers(now + 40, &[3u8; 16]);
+        assert!(demoted.webrtc.is_empty());
+        assert!(demoted.wss.is_empty());
     }
 }

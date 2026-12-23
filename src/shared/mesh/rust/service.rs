@@ -1499,10 +1499,12 @@ impl Standby {
 }
 
 impl TcpRelayConnector {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         config: &MeshServiceConfig,
         relay: SocketAddr,
         #[cfg(target_family = "wasm")] is_tcp: bool,
+        #[cfg(target_family = "wasm")] custom_url: Option<String>,
         inbound: mpsc::Sender<InboundTcpRelayFrame>,
         local_id: NodeId,
         is_global: bool,
@@ -1529,6 +1531,7 @@ impl TcpRelayConnector {
             config.host.clone(),
             relay,
             is_tcp,
+            custom_url,
             outbound,
             inbound,
             keepalive,
@@ -2129,6 +2132,7 @@ enum CommunitySubnetBucket {
     LoopbackPort(u16),
     Ipv4Slash24([u8; 3]),
     Ipv6Slash48([u8; 6]),
+    SyntheticWss([u16; 4]),
 }
 
 impl CommunitySubnetBucket {
@@ -2143,11 +2147,42 @@ impl CommunitySubnetBucket {
                 Self::Ipv4Slash24([o[0], o[1], o[2]])
             }
             IpAddr::V6(v6) => {
+                let seg = v6.segments();
+                if seg[0] == 0x2001 && seg[1] == 0x0db8 && seg[2] == 0x4d53 && seg[3] == 0x0001 {
+                    return Self::SyntheticWss([seg[4], seg[5], seg[6], seg[7]]);
+                }
                 let o = v6.octets();
                 Self::Ipv6Slash48([o[0], o[1], o[2], o[3], o[4], o[5]])
             }
         }
     }
+}
+
+/// Deterministic synthetic IPv6 address under `2001:db8:4d53:1::/64` keying a
+/// community `wss://host:port` relay inside `MeshService` (disjoint from
+/// `peer.mjs`'s `2001:db8:4d53:0::/64` pinned WebSocket map).
+#[cfg(any(target_family = "wasm", test))]
+fn synthetic_wss_addr(canon_host_port: &str) -> Option<SocketAddr> {
+    let (_, port_str) = canon_host_port.rsplit_once(':')?;
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let mut input = Vec::with_capacity(14 + canon_host_port.len());
+    input.extend_from_slice(b"mesh/wss-synth");
+    input.extend_from_slice(canon_host_port.as_bytes());
+    let digest = crate::sha384(&input);
+    let ip = std::net::Ipv6Addr::new(
+        0x2001,
+        0x0db8,
+        0x4d53,
+        0x0001,
+        u16::from_be_bytes([digest[0], digest[1]]),
+        u16::from_be_bytes([digest[2], digest[3]]),
+        u16::from_be_bytes([digest[4], digest[5]]),
+        u16::from_be_bytes([digest[6], digest[7]]),
+    );
+    Some(SocketAddr::new(IpAddr::V6(ip), port))
 }
 
 fn is_valid_hint_addr(addr: SocketAddr, allow_loopback: bool) -> bool {
@@ -2225,6 +2260,8 @@ pub struct MeshService {
     community_udp_relays: Vec<SocketAddr>,
     community_tcp_relays: Vec<SocketAddr>,
     community_catalog: HashMap<(SocketAddr, bool), CommunityCandidate>,
+    #[cfg(target_family = "wasm")]
+    community_wss_urls: HashMap<SocketAddr, String>,
     community_dir_requests: HashMap<(RelayEndpointKey, [u8; 16]), u64>,
     community_probes: HashMap<(SocketAddr, [u8; 16]), u64>,
     last_community_dir_poll_ms: u64,
@@ -2379,6 +2416,8 @@ impl MeshService {
                     tcp_canon,
                     #[cfg(target_family = "wasm")]
                     true,
+                    #[cfg(target_family = "wasm")]
+                    None,
                     tcp_in_tx.clone(),
                     local_id,
                     true,
@@ -2395,6 +2434,7 @@ impl MeshService {
                     &config,
                     canon,
                     false,
+                    None,
                     tcp_in_tx.clone(),
                     local_id,
                     true,
@@ -2621,6 +2661,8 @@ impl MeshService {
             community_udp_relays: Vec::new(),
             community_tcp_relays: Vec::new(),
             community_catalog: HashMap::new(),
+            #[cfg(target_family = "wasm")]
+            community_wss_urls: HashMap::new(),
             community_dir_requests: HashMap::new(),
             community_probes: HashMap::new(),
             last_community_dir_poll_ms: 0,
@@ -2930,11 +2972,74 @@ impl MeshService {
             }
         };
 
-        for raw_udp in reply.udp {
-            ingest(raw_udp, false);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            for raw_udp in reply.udp {
+                ingest(raw_udp, false);
+            }
+            for raw_tcp in reply.tcp {
+                ingest(raw_tcp, true);
+            }
         }
-        for raw_tcp in reply.tcp {
-            ingest(raw_tcp, true);
+        #[cfg(target_family = "wasm")]
+        {
+            for raw_webrtc in reply.webrtc {
+                ingest(raw_webrtc, false);
+            }
+            for raw_wss in reply.wss {
+                let Some(canon_wss) = crate::dns::parse_wss_host_port(raw_wss) else {
+                    continue;
+                };
+                if let Ok(ip_addr) = canon_wss.parse::<SocketAddr>()
+                    && (is_non_routable_special_ip(ip_addr.ip())
+                        || (!self.config.allow_non_global_community_relays
+                            && !is_global_wan_ip(ip_addr.ip())))
+                {
+                    continue;
+                }
+                if self
+                    .config
+                    .relay_hosts
+                    .tcp
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(&canon_wss))
+                {
+                    continue;
+                }
+                let Some(synth) = synthetic_wss_addr(&canon_wss) else {
+                    continue;
+                };
+                let key = (synth, true);
+                if let Some(entry) = self.community_catalog.get_mut(&key) {
+                    entry.last_seen_ms = now;
+                } else {
+                    if self.community_catalog.len() >= settings::Discovery::max_community_catalog()
+                        && let Some(&oldest_key) = self
+                            .community_catalog
+                            .iter()
+                            .min_by_key(|(_, c)| c.last_seen_ms)
+                            .map(|(k, _)| k)
+                    {
+                        self.community_catalog.remove(&oldest_key);
+                    }
+                    self.community_catalog.insert(
+                        key,
+                        CommunityCandidate {
+                            addr: synth,
+                            is_tcp: true,
+                            rtt_ms: None,
+                            last_seen_ms: now,
+                            failures: 0,
+                        },
+                    );
+                }
+                self.community_wss_urls
+                    .insert(synth, format!("wss://{canon_wss}"));
+            }
+            self.community_wss_urls.retain(|addr, _| {
+                self.community_catalog.contains_key(&(*addr, true))
+                    || self.community_tcp_relays.contains(addr)
+            });
         }
 
         self.launch_community_probes(now, true).await;
@@ -3030,6 +3135,11 @@ impl MeshService {
         let before = self.community_catalog.len();
         self.community_catalog
             .retain(|_, c| now.saturating_sub(c.last_seen_ms) <= catalog_ttl);
+        #[cfg(target_family = "wasm")]
+        self.community_wss_urls.retain(|addr, _| {
+            self.community_catalog.contains_key(&(*addr, true))
+                || self.community_tcp_relays.contains(addr)
+        });
         if self.community_catalog.len() != before {
             changed = true;
         }
@@ -3053,64 +3163,94 @@ impl MeshService {
         let max_udp = settings::Discovery::max_community_udp_relays();
         let max_tcp = settings::Discovery::max_community_tcp_relays();
 
-        // 1. UDP selection: keep active healthy community relays, fill open slots by lowest RTT,
-        //    and swap in a faster /24-diverse challenger only when it wins by hysteresis.
-        let mut selected_udp: Vec<(SocketAddr, u32)> = self
-            .community_udp_relays
-            .iter()
-            .filter_map(|&addr| {
-                self.community_catalog
-                    .get(&(addr, false))
-                    .and_then(|c| c.rtt_ms.map(|rtt| (addr, rtt)))
-            })
-            .collect();
+        // 1. UDP / browser-WebRTC selection:
+        //    Native peers rank by measured stateless HELLO/CHALLENGE RTT with hysteresis;
+        //    browser peers (wasm) pick /24+/48-diverse WebRTC volunteers directly.
+        #[cfg(not(target_family = "wasm"))]
+        let next_udp: Vec<SocketAddr> = {
+            let mut selected_udp: Vec<(SocketAddr, u32)> = self
+                .community_udp_relays
+                .iter()
+                .filter_map(|&addr| {
+                    self.community_catalog
+                        .get(&(addr, false))
+                        .and_then(|c| c.rtt_ms.map(|rtt| (addr, rtt)))
+                })
+                .collect();
 
-        let mut ranked_udp: Vec<(u32, SocketAddr)> = self
-            .community_catalog
-            .values()
-            .filter(|c| !c.is_tcp)
-            .filter_map(|c| c.rtt_ms.map(|rtt| (rtt, c.addr)))
-            .collect();
-        ranked_udp.sort_by_key(|&(rtt, addr)| (rtt, addr));
+            let mut ranked_udp: Vec<(u32, SocketAddr)> = self
+                .community_catalog
+                .values()
+                .filter(|c| !c.is_tcp)
+                .filter_map(|c| c.rtt_ms.map(|rtt| (rtt, c.addr)))
+                .collect();
+            ranked_udp.sort_by_key(|&(rtt, addr)| (rtt, addr));
 
-        let bucket_taken = |list: &[(SocketAddr, u32)], addr: SocketAddr| {
-            let b = CommunitySubnetBucket::from_addr(addr);
-            list.iter()
-                .any(|(a, _)| CommunitySubnetBucket::from_addr(*a) == b)
-        };
+            let bucket_taken = |list: &[(SocketAddr, u32)], addr: SocketAddr| {
+                let b = CommunitySubnetBucket::from_addr(addr);
+                list.iter()
+                    .any(|(a, _)| CommunitySubnetBucket::from_addr(*a) == b)
+            };
 
-        for &(rtt, addr) in &ranked_udp {
-            if selected_udp.len() >= max_udp {
-                break;
-            }
-            if !selected_udp.iter().any(|(a, _)| *a == addr) && !bucket_taken(&selected_udp, addr) {
-                selected_udp.push((addr, rtt));
-            }
-        }
-
-        // Hysteresis challenger swap: replace the worst active community UDP relay
-        // only when an unused /24-diverse challenger beats it by >= 8 ms and >= 15%.
-        if selected_udp.len() == max_udp {
-            for &(cand_rtt, cand_addr) in &ranked_udp {
-                if selected_udp.iter().any(|(a, _)| *a == cand_addr)
-                    || bucket_taken(&selected_udp, cand_addr)
-                {
-                    continue;
-                }
-                if let Some((worst_idx, &(_, worst_rtt))) = selected_udp
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|&(_, &(a, r))| (r, a))
-                    && crate::quality::wins(worst_rtt, cand_rtt)
-                {
-                    selected_udp[worst_idx] = (cand_addr, cand_rtt);
-                } else {
+            for &(rtt, addr) in &ranked_udp {
+                if selected_udp.len() >= max_udp {
                     break;
                 }
+                if !selected_udp.iter().any(|(a, _)| *a == addr)
+                    && !bucket_taken(&selected_udp, addr)
+                {
+                    selected_udp.push((addr, rtt));
+                }
             }
-        }
-        selected_udp.sort_by_key(|&(addr, rtt)| (rtt, addr));
-        let next_udp: Vec<SocketAddr> = selected_udp.into_iter().map(|(a, _)| a).collect();
+
+            // Hysteresis challenger swap: replace the worst active community UDP relay
+            // only when an unused /24-diverse challenger beats it by >= 8 ms and >= 15%.
+            if selected_udp.len() == max_udp {
+                for &(cand_rtt, cand_addr) in &ranked_udp {
+                    if selected_udp.iter().any(|(a, _)| *a == cand_addr)
+                        || bucket_taken(&selected_udp, cand_addr)
+                    {
+                        continue;
+                    }
+                    if let Some((worst_idx, &(_, worst_rtt))) = selected_udp
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|&(_, &(a, r))| (r, a))
+                        && crate::quality::wins(worst_rtt, cand_rtt)
+                    {
+                        selected_udp[worst_idx] = (cand_addr, cand_rtt);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            selected_udp.sort_by_key(|&(addr, rtt)| (rtt, addr));
+            selected_udp.into_iter().map(|(a, _)| a).collect()
+        };
+        #[cfg(target_family = "wasm")]
+        let next_udp: Vec<SocketAddr> = {
+            let mut ranked_webrtc: Vec<(u8, SocketAddr)> = self
+                .community_catalog
+                .values()
+                .filter(|c| !c.is_tcp)
+                .map(|c| (c.failures, c.addr))
+                .collect();
+            ranked_webrtc.sort_by_key(|&(f, addr)| (f, addr));
+            let mut chosen = Vec::with_capacity(max_udp);
+            for (_, addr) in ranked_webrtc {
+                if chosen.len() >= max_udp {
+                    break;
+                }
+                let b = CommunitySubnetBucket::from_addr(addr);
+                if !chosen
+                    .iter()
+                    .any(|a| CommunitySubnetBucket::from_addr(*a) == b)
+                {
+                    chosen.push(addr);
+                }
+            }
+            chosen
+        };
 
         // 2. TCP selection: prefer TCP candidates sharing an IP with a fast probed UDP relay,
         //    then fewest failures, bounded by max_community_tcp_relays() and /24+/48 diversity.
@@ -3156,6 +3296,13 @@ impl MeshService {
             if count > 0 {
                 self.send_relay_hellos(now).await;
             }
+            if !self.config.relay_only {
+                for idx in 0..self.peers.len() {
+                    if self.hub.link_is_connected(idx).unwrap_or(false) {
+                        self.send_endpoint_hints(idx, now).await;
+                    }
+                }
+            }
         }
     }
 
@@ -3166,11 +3313,15 @@ impl MeshService {
                 o.get_mut().is_global = true;
             }
             std::collections::hash_map::Entry::Vacant(v) => {
+                #[cfg(target_family = "wasm")]
+                let custom_url = self.community_wss_urls.get(&canon).cloned();
                 v.insert(TcpRelayConnector::open(
                     &self.config,
                     canon,
                     #[cfg(target_family = "wasm")]
                     true,
+                    #[cfg(target_family = "wasm")]
+                    custom_url,
                     self.tcp_in_tx.clone(),
                     self.hub.local_node_id(),
                     true,
@@ -3191,6 +3342,7 @@ impl MeshService {
                     &self.config,
                     canon,
                     false,
+                    None,
                     self.tcp_in_tx.clone(),
                     self.hub.local_node_id(),
                     true,
@@ -3347,6 +3499,8 @@ impl MeshService {
             canon,
             #[cfg(target_family = "wasm")]
             true,
+            #[cfg(target_family = "wasm")]
+            None,
             self.tcp_in_tx.clone(),
             self.hub.local_node_id(),
             false,
@@ -4930,7 +5084,16 @@ impl MeshService {
             encode_endpoint_hints_frame(&[], &[], &[], ping)
         } else {
             let direct = self.direct_hint_addrs();
-            encode_endpoint_hints_frame(&direct, &self.config.relays, &self.config.tcp_relays, ping)
+            let hint_cap = settings::Discovery::max_hint_community_relays();
+            let mut udp_relays = self.config.relays.clone();
+            for &addr in self.community_udp_relays.iter().take(hint_cap) {
+                push_capped_sock(&mut udp_relays, addr, 8);
+            }
+            let mut tcp_relays = self.config.tcp_relays.clone();
+            for &addr in self.community_tcp_relays.iter().take(hint_cap) {
+                push_capped_sock(&mut tcp_relays, addr, 8);
+            }
+            encode_endpoint_hints_frame(&direct, &udp_relays, &tcp_relays, ping)
         };
         let mut out = [0u8; UDP_CAP];
         if let Ok(n) = self.hub.send_raw_data(peer_idx, &frame, &mut out, now) {
@@ -9268,5 +9431,64 @@ mod tests {
             .await;
         assert!(!svc.community_udp_relays.contains(&a90));
         assert!(svc.known_relays.contains(&seed_udp));
+    }
+
+    #[tokio::test]
+    async fn endpoint_hints_include_top_community_relays_except_in_relay_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_udp: SocketAddr = "127.0.0.1:47620".parse().unwrap();
+        let c1: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let c2: SocketAddr = "198.51.101.1:47620".parse().unwrap();
+        let c3: SocketAddr = "198.51.102.1:47620".parse().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.relays = vec![seed_udp];
+        let (_h, _e, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        assert_eq!(
+            svc.admit_community_relays(&[(c1, false), (c2, false), (c3, false)]),
+            3
+        );
+
+        let hint_cap = settings::Discovery::max_hint_community_relays();
+        let mut udp_relays = svc.config.relays.clone();
+        for &addr in svc.community_udp_relays.iter().take(hint_cap) {
+            push_capped_sock(&mut udp_relays, addr, 8);
+        }
+        let frame = encode_endpoint_hints_frame(&[], &udp_relays, &[], false);
+        let parsed = crate::protobuf::Hints::read(&frame).unwrap();
+        let decoded: Vec<SocketAddr> = parsed
+            .udp
+            .into_iter()
+            .filter_map(|b| crate::protobuf::decode_endpoint(b).flatten())
+            .collect();
+        assert_eq!(decoded, vec![seed_udp, c1, c2]);
+        assert!(!decoded.contains(&c3));
+    }
+
+    #[tokio::test]
+    async fn synthetic_wss_addresses_have_distinct_buckets_and_global_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_tcp: SocketAddr = "127.0.0.1:47620".parse().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.tcp_relays = vec![seed_tcp];
+        let (_h, _e, mut svc) = MeshService::prepare(cfg).await.unwrap();
+
+        let w1 = synthetic_wss_addr("edge-1.example.com:443").unwrap();
+        let w2 = synthetic_wss_addr("edge-2.example.com:443").unwrap();
+        let w3 = synthetic_wss_addr("edge-3.example.com:443").unwrap();
+        let pinned_js_synth: SocketAddr = "[2001:db8:4d53::1]:443".parse().unwrap();
+
+        assert_ne!(w1, w2);
+        assert_ne!(w1, pinned_js_synth);
+        assert!(is_global_wan_ip(w1.ip()));
+        assert!(is_global_wan_ip(w2.ip()));
+        assert_ne!(
+            CommunitySubnetBucket::from_addr(w1),
+            CommunitySubnetBucket::from_addr(w2)
+        );
+        // Up to max_community_tcp_relays() (2) distinct WSS relays are admitted alongside seed.
+        let kept = svc.replace_community_relays(&[(w1, true), (w2, true), (w3, true)]);
+        assert_eq!(kept, settings::Discovery::max_community_tcp_relays());
+        assert_eq!(svc.community_tcp_relays, vec![w1, w2]);
+        assert!(svc.known_tcp_relays.contains(&seed_tcp));
     }
 }

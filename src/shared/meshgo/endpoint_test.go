@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -529,4 +530,66 @@ func TestAddCommunityRelaysGuardsAndPreservesSeeds(t *testing.T) {
 	if e.relays[route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}] == nil || e.relays[route{addr: netip.MustParseAddrPort(seedTCP), tcp: true}] == nil {
 		t.Fatal("pinned seeds were displaced on clear")
 	}
+}
+
+func TestCommunityProbeAndPickHysteresisAndTimeout(t *testing.T) {
+	seedUDP := "127.0.0.1:47620"
+	e := testPeer(t, Config{
+		Listen:                "127.0.0.1:0",
+		Relays:                []string{seedUDP},
+		EnableCommunityRelays: true,
+	})
+
+	now := time.Now()
+	put := func(s string, rtt uint32) netip.AddrPort {
+		ap := netip.MustParseAddrPort(s)
+		e.communityCatalog[communityKey{addr: ap, tcp: false}] = &communityCandidate{
+			addr:       ap,
+			rttMS:      rtt,
+			hasRTT:     true,
+			lastProbed: now,
+			lastSeen:   now,
+		}
+		return ap
+	}
+
+	e.mu.Lock()
+	a120 := put("198.51.100.1:47620", 120)
+	a90 := put("198.51.101.1:47620", 90)
+	put("198.51.102.1:47620", 80)
+	put("198.51.103.1:47620", 60)
+	e.reconcileCommunityRelays(now)
+	if len(e.communityUDP) != 4 {
+		e.mu.Unlock()
+		t.Fatalf("expected 4 UDP relays, got %d", len(e.communityUDP))
+	}
+
+	// Marginal challenger (115ms vs worst 120ms) is ignored by hysteresis.
+	a115 := put("198.51.104.1:47620", 115)
+	e.reconcileCommunityRelays(now)
+	if slices.Contains(e.communityUDP, a115) {
+		e.mu.Unlock()
+		t.Fatal("marginal challenger should not displace active relay")
+	}
+
+	// Much faster challenger (25ms vs worst 120ms) wins and swaps out 120ms.
+	a25 := put("198.51.105.1:47620", 25)
+	e.reconcileCommunityRelays(now)
+	if !slices.Contains(e.communityUDP, a25) || slices.Contains(e.communityUDP, a120) {
+		e.mu.Unlock()
+		t.Fatalf("expected 25ms challenger to displace 120ms relay: %v", e.communityUDP)
+	}
+
+	// Probe timeout evicts a90 while preserving pinned seed.
+	e.communityProbes[communityProbeKey{addr: a90, nonce: [16]byte{9}}] = now
+	e.tickCommunityRelays(now.Add(e.timers.communityProbeTimeout() + 10*time.Millisecond))
+	if slices.Contains(e.communityUDP, a90) {
+		e.mu.Unlock()
+		t.Fatal("timed-out community relay should have been evicted")
+	}
+	if e.relays[route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}] == nil {
+		e.mu.Unlock()
+		t.Fatal("pinned seed was displaced")
+	}
+	e.mu.Unlock()
 }

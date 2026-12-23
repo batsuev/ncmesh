@@ -29,6 +29,7 @@ const INNER_PK_CHUNK: u8 = pb::CONTROL_PUBLIC_KEY as u8;
 const INNER_LSA_CHUNK: u8 = pb::CONTROL_LINK_STATE as u8;
 const INNER_PRESENCE_CHUNK: u8 = pb::CONTROL_PRESENCE as u8;
 const INNER_ROUTE_QUERY: u8 = pb::CONTROL_QUERY as u8;
+const INNER_VOLUNTEERS: u8 = pb::CONTROL_VOLUNTEERS as u8;
 
 // Reserve space for both nested protobuf headers and the 32-byte MAC.
 const TRUNK_BODY: usize = 1120;
@@ -343,6 +344,13 @@ pub struct VerifiedVolunteer {
     pub rtt_ms: u32,
     pub loss_bp: u32,
     pub connected_since_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+struct RemoteCoreCatalog {
+    udp: Vec<SocketAddr>,
+    tcp: Vec<SocketAddr>,
+    updated_ms: u64,
 }
 
 /// A verified `AuthInit` whose sender has not yet used the new key. It owns no
@@ -900,6 +908,8 @@ pub struct FederationEngine {
     neighbor_by_ep: HashMap<TrunkEndpoint, NodeId>,
     volunteer_short_to_full: HashMap<[u8; RELAY_SHORT_ID_SIZE], NodeId>,
     volunteer_subnets: HashMap<SubnetBucket, NodeId>,
+    remote_catalog: HashMap<NodeId, RemoteCoreCatalog>,
+    last_catalog_sync_ms: u64,
     pending_neighbors: PendingNeighbors,
 
     // Matching the self-certifying ID does not prove possession.
@@ -970,6 +980,8 @@ impl FederationEngine {
             neighbor_by_ep: HashMap::new(),
             volunteer_short_to_full: HashMap::new(),
             volunteer_subnets: HashMap::new(),
+            remote_catalog: HashMap::new(),
+            last_catalog_sync_ms: 0,
             pending_neighbors: PendingNeighbors::default(),
             pending_pks: HashMap::new(),
             relay_pks,
@@ -1141,6 +1153,80 @@ impl FederationEngine {
             .is_some_and(|n| n.tier == RelayTier::Volunteer)
     }
 
+    /// Samples up to 24 UDP and 24 TCP `/24`+`/48`-diverse verified volunteer
+    /// endpoints from the merged local + Core-synced global catalog, ranked
+    /// deterministically by `SHA-384(seed || addr)` so each peer query gets a
+    /// fresh worldwide cross-section.
+    pub fn sample_global_volunteers(
+        &self,
+        now_ms: u64,
+        seed: &[u8; 16],
+    ) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+        let mut udp_pool: Vec<SocketAddr> = Vec::new();
+        let mut tcp_pool: Vec<SocketAddr> = Vec::new();
+        let push_unique = |list: &mut Vec<SocketAddr>, addr: SocketAddr| {
+            let canon = canonicalize_socket_addr(addr);
+            if Some(canon) != self.adv_udp && Some(canon) != self.adv_tcp && !list.contains(&canon)
+            {
+                list.push(canon);
+            }
+        };
+
+        for n in self
+            .neighbors
+            .values()
+            .filter(|n| n.is_verified_volunteer(now_ms))
+        {
+            if let Some(u) = n.effective_udp_addr() {
+                push_unique(&mut udp_pool, u);
+            }
+            if let Some(t) = n.adv_tcp {
+                push_unique(&mut tcp_pool, t);
+            }
+        }
+        for cat in self.remote_catalog.values() {
+            if now_ms.saturating_sub(cat.updated_ms) > VolunteerLimits::remote_catalog_ttl_ms() {
+                continue;
+            }
+            for &u in &cat.udp {
+                push_unique(&mut udp_pool, u);
+            }
+            for &t in &cat.tcp {
+                push_unique(&mut tcp_pool, t);
+            }
+        }
+
+        let pick = |pool: Vec<SocketAddr>, limit: usize| -> Vec<SocketAddr> {
+            let mut ranked: Vec<(u64, SocketAddr)> = pool
+                .into_iter()
+                .map(|addr| {
+                    let mut buf = Vec::with_capacity(16 + 24);
+                    buf.extend_from_slice(seed);
+                    buf.extend_from_slice(&encode_endpoint(Some(addr)));
+                    let d = sha384(&buf);
+                    (u64::from_be_bytes(d[..8].try_into().unwrap()), addr)
+                })
+                .collect();
+            ranked.sort_by_key(|&(h, addr)| (h, addr));
+            let mut chosen = Vec::with_capacity(limit);
+            let mut used = HashSet::new();
+            for (_, addr) in ranked {
+                if chosen.len() >= limit {
+                    break;
+                }
+                if used.insert(SubnetBucket::from_addr(addr)) {
+                    chosen.push(addr);
+                }
+            }
+            chosen
+        };
+
+        (
+            pick(udp_pool, VolunteerLimits::max_reply_entries()),
+            pick(tcp_pool, VolunteerLimits::max_reply_entries()),
+        )
+    }
+
     pub fn known_graph_relays(&self) -> usize {
         self.directory
             .keys()
@@ -1297,6 +1383,7 @@ impl FederationEngine {
         self.presence_by_client.retain(|_, list| !list.is_empty());
         self.relay_pks.remove(&relay_id);
         self.short_to_full.retain(|_, id| *id != relay_id);
+        self.remote_catalog.remove(&relay_id);
 
         if route_changed {
             self.recompute_routes(now_ms);
@@ -1558,6 +1645,12 @@ impl FederationEngine {
         let before_lsas = self.lsas.len();
         self.lsas
             .retain(|_, lsa| now_ms.saturating_sub(lsa.received_ms) <= Limits::lsa_ttl_ms());
+        self.remote_catalog.retain(|id, cat| {
+            self.neighbors
+                .get(id)
+                .is_some_and(|n| n.tier == RelayTier::Core)
+                && now_ms.saturating_sub(cat.updated_ms) <= VolunteerLimits::remote_catalog_ttl_ms()
+        });
         self.relay_pks.retain(|id, _| {
             *id == self.local_id
                 || self
@@ -1675,6 +1768,14 @@ impl FederationEngine {
                 || now_ms.saturating_sub(self.last_gossip_ms) >= Limits::gossip_interval_ms())
         {
             self.broadcast_gossip(now_ms);
+        }
+
+        if has_core
+            && (self.last_catalog_sync_ms == 0
+                || now_ms.saturating_sub(self.last_catalog_sync_ms)
+                    >= VolunteerLimits::catalog_sync_interval_ms())
+        {
+            self.broadcast_volunteer_catalog(now_ms);
         }
 
         self.publications_left = Limits::presence_batch() + Limits::bind_reserve();
@@ -2683,6 +2784,9 @@ impl FederationEngine {
             INNER_GOSSIP_RELAYS if !self.is_volunteer_neighbor(&neighbor_id) => {
                 self.on_gossip_relays(ep, body)
             }
+            INNER_VOLUNTEERS if !self.is_volunteer_neighbor(&neighbor_id) => {
+                self.on_volunteer_catalog(neighbor_id, body, now_ms)
+            }
             INNER_PK_CHUNK if !self.is_volunteer_neighbor(&neighbor_id) => {
                 self.on_pk_chunk(neighbor_id, body, now_ms)
             }
@@ -2776,6 +2880,106 @@ impl FederationEngine {
             .collect();
         for nid in nids {
             self.send_mac_frame_to_neighbor(nid, INNER_GOSSIP_RELAYS, &body);
+        }
+    }
+
+    fn broadcast_volunteer_catalog(&mut self, now_ms: u64) {
+        let mut seed = [0u8; 16];
+        seed[..8].copy_from_slice(&self.local_short);
+        seed[8..].copy_from_slice(&now_ms.to_be_bytes());
+        let (udp, tcp) = self.sample_global_volunteers(now_ms, &seed);
+        if udp.is_empty() && tcp.is_empty() {
+            return;
+        }
+        self.last_catalog_sync_ms = now_ms;
+        let mut udp_enc: Vec<Vec<u8>> = udp.into_iter().map(|a| encode_endpoint(Some(a))).collect();
+        let mut tcp_enc: Vec<Vec<u8>> = tcp.into_iter().map(|a| encode_endpoint(Some(a))).collect();
+        let body = loop {
+            let msg = pb::RelaysReply {
+                nonce: &[],
+                udp: udp_enc.iter().map(Vec::as_slice).collect(),
+                tcp: tcp_enc.iter().map(Vec::as_slice).collect(),
+            };
+            if let Ok(encoded) = msg.try_encode()
+                && encoded.len() <= UDP_CAP - 64
+            {
+                break encoded;
+            }
+            if tcp_enc.len() >= udp_enc.len() && !tcp_enc.is_empty() {
+                tcp_enc.pop();
+            } else if !udp_enc.is_empty() {
+                udp_enc.pop();
+            } else {
+                return;
+            }
+        };
+        let nids: Vec<NodeId> = self
+            .neighbors
+            .values()
+            .filter(|n| n.tier == RelayTier::Core)
+            .map(|n| n.relay_id)
+            .collect();
+        for nid in nids {
+            self.send_mac_frame_to_neighbor(nid, INNER_VOLUNTEERS, &body);
+        }
+    }
+
+    fn on_volunteer_catalog(&mut self, from_neighbor: NodeId, body: &[u8], now_ms: u64) {
+        if body.is_empty() || self.is_volunteer_neighbor(&from_neighbor) {
+            return;
+        }
+        let Some(reply) = pb::RelaysReply::read(body) else {
+            return;
+        };
+        let allow_non_global = self.volunteer_policy.allow_non_global;
+        let validate = |raw: &[u8], used: &mut HashSet<SubnetBucket>| -> Option<SocketAddr> {
+            let addr = decode_endpoint(raw)??;
+            let canon = canonicalize_socket_addr(addr);
+            if canon.port() == 0
+                || Some(canon) == self.adv_udp
+                || Some(canon) == self.adv_tcp
+                || (!allow_non_global && !ncmesh::service::is_global_wan_ip(canon.ip()))
+            {
+                return None;
+            }
+            if !used.insert(SubnetBucket::from_addr(canon)) {
+                return None;
+            }
+            Some(canon)
+        };
+        let mut used_udp = HashSet::new();
+        let mut udp = Vec::new();
+        for raw in reply
+            .udp
+            .into_iter()
+            .take(VolunteerLimits::max_remote_volunteers_per_core())
+        {
+            if let Some(a) = validate(raw, &mut used_udp) {
+                udp.push(a);
+            }
+        }
+        let mut used_tcp = HashSet::new();
+        let mut tcp = Vec::new();
+        for raw in reply
+            .tcp
+            .into_iter()
+            .take(VolunteerLimits::max_remote_volunteers_per_core())
+        {
+            if let Some(a) = validate(raw, &mut used_tcp) {
+                tcp.push(a);
+            }
+        }
+        if udp.is_empty() && tcp.is_empty() {
+            self.remote_catalog.remove(&from_neighbor);
+        } else {
+            self.remote_catalog.insert(
+                from_neighbor,
+                RemoteCoreCatalog {
+                    udp,
+                    tcp,
+                    updated_ms: now_ms,
+                },
+            );
         }
     }
 
@@ -5697,5 +5901,116 @@ mod routing_tests {
         let verified = core.verified_volunteers(now + 10);
         assert_eq!(verified.len(), 1);
         assert_eq!(verified[0].relay_id, vol_restarted.local_id);
+    }
+
+    #[test]
+    fn core_catalog_syncs_verified_volunteers_worldwide_and_expires_offline() {
+        let core1_seed = SigningSeed::generate().unwrap();
+        let core2_seed = SigningSeed::generate().unwrap();
+        let core1_id = core1_seed.public_key().unwrap().node_id();
+        let core2_id = core2_seed.public_key().unwrap().node_id();
+        let core1_addr: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let core2_addr: SocketAddr = "198.51.100.2:47620".parse().unwrap();
+        let vol_addr: SocketAddr = "203.0.113.88:47620".parse().unwrap();
+        let core1_ep = TrunkEndpoint {
+            addr: core1_addr,
+            is_tcp: false,
+        };
+        let core2_ep = TrunkEndpoint {
+            addr: core2_addr,
+            is_tcp: false,
+        };
+        let vol_ep = TrunkEndpoint {
+            addr: vol_addr,
+            is_tcp: false,
+        };
+
+        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == core1_id || id == core2_id);
+        let mut core1 = FederationEngine::new(
+            core1_seed,
+            Some(core1_addr),
+            None,
+            &[core2_addr],
+            &[],
+            Some(hook.clone()),
+            true,
+        )
+        .unwrap();
+        core1.set_volunteer_policy(VolunteerPolicy {
+            enabled: true,
+            allow_non_global: false,
+        });
+        let mut core2 = FederationEngine::new(
+            core2_seed,
+            Some(core2_addr),
+            None,
+            &[core1_addr],
+            &[],
+            Some(hook),
+            true,
+        )
+        .unwrap();
+        core2.set_volunteer_policy(VolunteerPolicy {
+            enabled: true,
+            allow_non_global: false,
+        });
+
+        let mut now = 1_000;
+        core1.on_tick(&[], now);
+        drive_handshake_step(&mut core1, core1_ep, &mut core2, core2_ep, now);
+        now += Limits::ping_interval_ms();
+        core1.on_tick(&[], now);
+        drive_handshake_step(&mut core1, core1_ep, &mut core2, core2_ep, now);
+
+        // Volunteer connects to core1 and graduates to Verified.
+        let mut vol = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(vol_addr),
+            None,
+            &[core1_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        now += 1_000;
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core1, core1_ep, now);
+        now += Limits::ping_interval_ms();
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core1, core1_ep, now);
+        for _ in 0..VolunteerLimits::probation_pongs() {
+            now += Limits::ping_interval_ms();
+            core1.on_tick(&[], now);
+            drive_handshake_step(&mut core1, core1_ep, &mut vol, vol_ep, now + 10);
+        }
+        assert_eq!(core1.verified_volunteers(now + 10).len(), 1);
+
+        // Core1 syncs catalog to Core2 over authenticated Core trunk.
+        core1.broadcast_volunteer_catalog(now + 10);
+        drive_handshake_step(&mut core1, core1_ep, &mut core2, core2_ep, now + 20);
+        let (udp_sample, _tcp_sample) = core2.sample_global_volunteers(now + 20, &[7u8; 16]);
+        assert_eq!(udp_sample, vec![vol_addr]);
+        // Volunteer still never enters Core2's LSA/HRW/relay_pks.
+        assert!(!core2.relay_pks.contains_key(&vol.local_id));
+        assert!(!core2.lsas.contains_key(&vol.local_id));
+
+        // Volunteer attempting to inject a fake catalog into Core1 is ignored.
+        let fake_ep = encode_endpoint(Some("203.0.114.99:47620".parse().unwrap()));
+        let fake_body = pb::RelaysReply {
+            nonce: &[],
+            udp: vec![fake_ep.as_slice()],
+            tcp: vec![],
+        }
+        .try_encode()
+        .unwrap();
+        core1.on_volunteer_catalog(vol.local_id, &fake_body, now + 30);
+        let (c1_udp, _) = core1.sample_global_volunteers(now + 30, &[9u8; 16]);
+        assert!(!c1_udp.contains(&"203.0.114.99:47620".parse().unwrap()));
+
+        // Remote catalog entry expires cleanly on Core2 after remote_catalog_ttl_ms().
+        let later = now + VolunteerLimits::remote_catalog_ttl_ms() + 1_000;
+        let (expired_udp, _) = core2.sample_global_volunteers(later, &[7u8; 16]);
+        assert!(expired_udp.is_empty());
     }
 }

@@ -9,6 +9,8 @@ pub const PACKET_BIND: u32 = 13;
 pub const PACKET_PEERS: u32 = 14;
 pub const PACKET_FORWARD: u32 = 15;
 pub const PACKET_TRUNK: u32 = 16;
+pub const PACKET_RELAYS_REQUEST: u32 = 17;
+pub const PACKET_RELAYS_REPLY: u32 = 18;
 pub const PACKET_ENROLL_PROBE: u32 = 21;
 pub const PACKET_ENROLL_COOKIE: u32 = 22;
 pub const PACKET_ENROLL_PUSH: u32 = 23;
@@ -61,6 +63,7 @@ pub const CONTROL_QUERY: u32 = 7;
 pub const CONTROL_TRUNK: u32 = 8;
 pub const CONTROL_TRUNK_HEAD: u32 = 9;
 pub const CONTROL_TRUNK_TAIL: u32 = 10;
+pub const CONTROL_VOLUNTEERS: u32 = 11;
 #[derive(Debug, Default)]
 pub struct PathSample<'a> {
     pub channel: u32,
@@ -643,6 +646,91 @@ impl<'a> Gossip<'a> {
         }
         Some(Self {
             entries: raw.entries.borrow(input)?,
+        })
+    }
+}
+#[derive(Debug, Default)]
+pub struct RelaysRequest<'a> {
+    pub nonce: &'a [u8],
+    pub circuit: &'a [u8],
+}
+#[repr(C)]
+#[derive(Default)]
+struct RawRelaysRequest {
+    nonce: Span,
+    circuit: Span,
+}
+unsafe extern "C" {
+    fn mesh_pb_write_RelaysRequest(m: *mut RawRelaysRequest, dst: *mut u8, cap: usize) -> usize;
+    fn mesh_pb_read_RelaysRequest(m: *mut RawRelaysRequest, src: *const u8, len: usize) -> bool;
+}
+impl<'a> RelaysRequest<'a> {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut raw = RawRelaysRequest {
+            nonce: self.nonce.into(),
+            circuit: self.circuit.into(),
+        };
+        write_message(&mut raw, mesh_pb_write_RelaysRequest)
+    }
+    pub fn read(input: &'a [u8]) -> Option<Self> {
+        let mut raw = RawRelaysRequest::default();
+        if !unsafe { mesh_pb_read_RelaysRequest(&mut raw, input.as_ptr(), input.len()) } {
+            return None;
+        }
+        Some(Self {
+            nonce: raw.nonce.borrow(input)?,
+            circuit: raw.circuit.borrow(input)?,
+        })
+    }
+}
+#[derive(Debug, Default)]
+pub struct RelaysReply<'a> {
+    pub nonce: &'a [u8],
+    pub udp: Vec<&'a [u8]>,
+    pub tcp: Vec<&'a [u8]>,
+}
+#[repr(C)]
+#[derive(Default)]
+struct RawRelaysReply {
+    nonce: Span,
+    udp: Spans,
+    tcp: Spans,
+}
+unsafe extern "C" {
+    fn mesh_pb_write_RelaysReply(m: *mut RawRelaysReply, dst: *mut u8, cap: usize) -> usize;
+    fn mesh_pb_read_RelaysReply(m: *mut RawRelaysReply, src: *const u8, len: usize) -> bool;
+}
+impl<'a> RelaysReply<'a> {
+    pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().expect("too many repeated fields")
+    }
+    pub fn try_encode(&self) -> Result<Vec<u8>, crate::MeshError> {
+        if self.udp.len() > MAX_SPANS || self.tcp.len() > MAX_SPANS {
+            return Err(crate::MeshError::InvalidArgument(
+                "repeated field exceeds 24 entries",
+            ));
+        }
+        check_byte_lengths(
+            std::iter::once(self.nonce.len())
+                .chain(self.udp.iter().map(|b| b.len()))
+                .chain(self.tcp.iter().map(|b| b.len())),
+        )?;
+        let mut raw = RawRelaysReply {
+            nonce: self.nonce.into(),
+            udp: Spans::from_slices(&self.udp),
+            tcp: Spans::from_slices(&self.tcp),
+        };
+        Ok(write_message(&mut raw, mesh_pb_write_RelaysReply))
+    }
+    pub fn read(input: &'a [u8]) -> Option<Self> {
+        let mut raw = RawRelaysReply::default();
+        if !unsafe { mesh_pb_read_RelaysReply(&mut raw, input.as_ptr(), input.len()) } {
+            return None;
+        }
+        Some(Self {
+            nonce: raw.nonce.borrow(input)?,
+            udp: raw.udp.borrow(input)?,
+            tcp: raw.tcp.borrow(input)?,
         })
     }
 }
@@ -1583,6 +1671,15 @@ fn check_control_layouts() {
         size_of::<RawGossip>(),
         align_of::<RawGossip>(),
         offset_of!(RawGossip, entries),
+        size_of::<RawRelaysRequest>(),
+        align_of::<RawRelaysRequest>(),
+        offset_of!(RawRelaysRequest, nonce),
+        offset_of!(RawRelaysRequest, circuit),
+        size_of::<RawRelaysReply>(),
+        align_of::<RawRelaysReply>(),
+        offset_of!(RawRelaysReply, nonce),
+        offset_of!(RawRelaysReply, udp),
+        offset_of!(RawRelaysReply, tcp),
         size_of::<RawPart>(),
         align_of::<RawPart>(),
         offset_of!(RawPart, id),

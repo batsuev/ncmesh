@@ -19,13 +19,15 @@ message Packet {
     Fragment fragment = 4;
     Record   record   = 5;
 
-    // Relay binding and delivery (relay.proto).
-    Hello     hello     = 11;
-    Challenge challenge = 12;
-    Bind      bind      = 13;
-    Peers     peers     = 14;
-    Forward   forward   = 15;
-    Trunk     trunk     = 16;
+    // Relay binding and delivery (relay.proto, control.proto).
+    Hello         hello          = 11;
+    Challenge     challenge      = 12;
+    Bind          bind           = 13;
+    Peers         peers          = 14;
+    Forward       forward        = 15;
+    Trunk         trunk          = 16;
+    RelaysRequest relays_request = 17;
+    RelaysReply   relays_reply   = 18;
 
     // Encrypted contact delivery (relay.proto).
     EnrollProbe  enroll_probe  = 21;

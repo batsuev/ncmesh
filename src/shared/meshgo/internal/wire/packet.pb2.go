@@ -17,6 +17,8 @@ const (
 	wirePacket_Peers          gremlin.ProtoWireNumber = 14
 	wirePacket_Forward        gremlin.ProtoWireNumber = 15
 	wirePacket_Trunk          gremlin.ProtoWireNumber = 16
+	wirePacket_RelaysRequest  gremlin.ProtoWireNumber = 17
+	wirePacket_RelaysReply    gremlin.ProtoWireNumber = 18
 	wirePacket_EnrollProbe    gremlin.ProtoWireNumber = 21
 	wirePacket_EnrollCookie   gremlin.ProtoWireNumber = 22
 	wirePacket_EnrollPush     gremlin.ProtoWireNumber = 23
@@ -41,6 +43,8 @@ type PacketReader struct {
 	dataPeers          *PeersReader
 	dataForward        *ForwardReader
 	dataTrunk          *TrunkReader
+	dataRelaysRequest  *RelaysRequestReader
+	dataRelaysReply    *RelaysReplyReader
 	dataEnrollProbe    *EnrollProbeReader
 	dataEnrollCookie   *EnrollCookieReader
 	dataEnrollPush     *EnrollPushReader
@@ -61,6 +65,8 @@ type PacketReader struct {
 	offsetPeers          int
 	offsetForward        int
 	offsetTrunk          int
+	offsetRelaysRequest  int
+	offsetRelaysReply    int
 	offsetEnrollProbe    int
 	offsetEnrollCookie   int
 	offsetEnrollPush     int
@@ -81,6 +87,8 @@ type PacketReader struct {
 	parsedPeers          bool
 	parsedForward        bool
 	parsedTrunk          bool
+	parsedRelaysRequest  bool
+	parsedRelaysReply    bool
 	parsedEnrollProbe    bool
 	parsedEnrollCookie   bool
 	parsedEnrollPush     bool
@@ -388,6 +396,60 @@ func (m *PacketReader) readTrunk() *TrunkReader {
 	return entry
 }
 
+func (m *PacketReader) GetRelaysRequest() *RelaysRequestReader {
+	if m == nil {
+		return nil
+	}
+	return m.readRelaysRequest()
+}
+
+func (m *PacketReader) readRelaysRequest() *RelaysRequestReader {
+	if m.parsedRelaysRequest {
+		return m.dataRelaysRequest
+	}
+	wOffset := m.offsetRelaysRequest
+
+	var entry *RelaysRequestReader
+	if wOffset > 0 {
+		var entryData = m.buf.ReadBytes(wOffset)
+		if len(entryData) > 0 {
+			entry = NewRelaysRequestReader()
+			entry.Unmarshal(entryData)
+		}
+	}
+
+	m.dataRelaysRequest = entry
+	m.parsedRelaysRequest = true
+	return entry
+}
+
+func (m *PacketReader) GetRelaysReply() *RelaysReplyReader {
+	if m == nil {
+		return nil
+	}
+	return m.readRelaysReply()
+}
+
+func (m *PacketReader) readRelaysReply() *RelaysReplyReader {
+	if m.parsedRelaysReply {
+		return m.dataRelaysReply
+	}
+	wOffset := m.offsetRelaysReply
+
+	var entry *RelaysReplyReader
+	if wOffset > 0 {
+		var entryData = m.buf.ReadBytes(wOffset)
+		if len(entryData) > 0 {
+			entry = NewRelaysReplyReader()
+			entry.Unmarshal(entryData)
+		}
+	}
+
+	m.dataRelaysReply = entry
+	m.parsedRelaysReply = true
+	return entry
+}
+
 func (m *PacketReader) GetEnrollProbe() *EnrollProbeReader {
 	if m == nil {
 		return nil
@@ -637,6 +699,10 @@ func (m *PacketReader) Unmarshal(data []byte) error {
 			m.offsetForward = offset
 		case wirePacket_Trunk:
 			m.offsetTrunk = offset
+		case wirePacket_RelaysRequest:
+			m.offsetRelaysRequest = offset
+		case wirePacket_RelaysReply:
+			m.offsetRelaysReply = offset
 		case wirePacket_EnrollProbe:
 			m.offsetEnrollProbe = offset
 		case wirePacket_EnrollCookie:
@@ -761,6 +827,24 @@ func (m *PacketReader) ToStruct() *Packet {
 	}
 
 	{
+		var data = m.GetRelaysRequest()
+		var structData *RelaysRequest
+		if data != nil {
+			structData = data.ToStruct()
+		}
+		res.RelaysRequest = structData
+	}
+
+	{
+		var data = m.GetRelaysReply()
+		var structData *RelaysReply
+		if data != nil {
+			structData = data.ToStruct()
+		}
+		res.RelaysReply = structData
+	}
+
+	{
 		var data = m.GetEnrollProbe()
 		var structData *EnrollProbe
 		if data != nil {
@@ -854,6 +938,8 @@ type Packet struct {
 	Peers          *Peers          `json:"peers,omitempty"`
 	Forward        *Forward        `json:"forward,omitempty"`
 	Trunk          *Trunk          `json:"trunk,omitempty"`
+	RelaysRequest  *RelaysRequest  `json:"relays_request,omitempty"`
+	RelaysReply    *RelaysReply    `json:"relays_reply,omitempty"`
 	EnrollProbe    *EnrollProbe    `json:"enroll_probe,omitempty"`
 	EnrollCookie   *EnrollCookie   `json:"enroll_cookie,omitempty"`
 	EnrollPush     *EnrollPush     `json:"enroll_push,omitempty"`
@@ -935,6 +1021,16 @@ func (s *Packet) MarshalTo(res *gremlin.Writer) {
 		res.AppendBytesTag(wirePacket_Trunk, structSize)
 		s.Trunk.MarshalTo(res)
 	}
+	if s.RelaysRequest != nil {
+		structSize := s.RelaysRequest.XXX_PbContentSize()
+		res.AppendBytesTag(wirePacket_RelaysRequest, structSize)
+		s.RelaysRequest.MarshalTo(res)
+	}
+	if s.RelaysReply != nil {
+		structSize := s.RelaysReply.XXX_PbContentSize()
+		res.AppendBytesTag(wirePacket_RelaysReply, structSize)
+		s.RelaysReply.MarshalTo(res)
+	}
 	if s.EnrollProbe != nil {
 		structSize := s.EnrollProbe.XXX_PbContentSize()
 		res.AppendBytesTag(wirePacket_EnrollProbe, structSize)
@@ -1012,6 +1108,12 @@ func (s *Packet) Copy() *Packet {
 	}
 	if s.Trunk != nil {
 		res.Trunk = s.Trunk.Copy()
+	}
+	if s.RelaysRequest != nil {
+		res.RelaysRequest = s.RelaysRequest.Copy()
+	}
+	if s.RelaysReply != nil {
+		res.RelaysReply = s.RelaysReply.Copy()
 	}
 	if s.EnrollProbe != nil {
 		res.EnrollProbe = s.EnrollProbe.Copy()
@@ -1129,6 +1231,22 @@ func (s *Packet) XXX_PbContentSize() int {
 		var entrySize = 0
 		entrySize = s.Trunk.XXX_PbContentSize()
 		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wirePacket_Trunk)
+
+		size += entrySize
+	}
+
+	if s.RelaysRequest != nil {
+		var entrySize = 0
+		entrySize = s.RelaysRequest.XXX_PbContentSize()
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wirePacket_RelaysRequest)
+
+		size += entrySize
+	}
+
+	if s.RelaysReply != nil {
+		var entrySize = 0
+		entrySize = s.RelaysReply.XXX_PbContentSize()
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wirePacket_RelaysReply)
 
 		size += entrySize
 	}

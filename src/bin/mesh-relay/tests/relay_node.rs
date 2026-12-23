@@ -2289,3 +2289,146 @@ async fn volunteer_relay_graduates_and_serves_peers_via_community_admission() {
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+#[tokio::test]
+async fn pure_mesh_global_catalog_sync_and_automatic_peer_probe_and_pick() {
+    use std::sync::Arc;
+
+    use ncmesh::protobuf as pb;
+    use ncmesh::service::{MeshService, MeshServiceConfig};
+
+    // 1. Start Core 1 and Core 2 forming a federated Core backbone.
+    let core1 = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        allow_volunteer_relays: true,
+        allow_non_global_volunteers: true,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let core1_id = core1.local_relay_id();
+    let core1_addr = core1.local_addrs()[0];
+
+    let core2 = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![core1_addr],
+        relay_connect_hook: Some(Arc::new(move |id| id == core1_id)),
+        allow_volunteer_relays: true,
+        allow_non_global_volunteers: true,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let core2_id = core2.local_relay_id();
+    let core2_addr = core2.local_addrs()[0];
+    let core1_handle = core1.handle();
+    let (c1_tx, c1_rx) = tokio::sync::oneshot::channel::<()>();
+    let c1_task = tokio::spawn(async move {
+        let _ = core1
+            .run(async {
+                let _ = c1_rx.await;
+            })
+            .await;
+    });
+    let (c2_tx, c2_rx) = tokio::sync::oneshot::channel::<()>();
+    let c2_task = tokio::spawn(async move {
+        let _ = core2
+            .run(async {
+                let _ = c2_rx.await;
+            })
+            .await;
+    });
+    core1_handle
+        .set_relay_connect_hook(Some(Arc::new(move |id| id == core2_id)))
+        .await
+        .unwrap();
+
+    // 2. Start Volunteer V dialing ONLY Core 1 (NOT Core 2).
+    let vol = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![core1_addr],
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let vol_addr = vol.local_addrs()[0];
+    let (v_tx, v_rx) = tokio::sync::oneshot::channel::<()>();
+    let v_task = tokio::spawn(async move {
+        let _ = vol
+            .run(async {
+                let _ = v_rx.await;
+            })
+            .await;
+    });
+
+    // Wait for Volunteer V to graduate on Core 1.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if !core1_handle.verified_volunteers().await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("volunteer did not graduate on Core 1");
+
+    // 3. Anti-amplification check: an unbound client sending RelaysRequest with a bogus
+    //    circuit to Core 2 must receive NO reply.
+    let rogue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bogus_req = pb::RelaysRequest {
+        nonce: &[0x11; 16],
+        circuit: &[0x22; 16],
+    }
+    .encode();
+    rogue.send_to(&bogus_req, core2_addr).await.unwrap();
+    let mut rx = [0u8; UDP_CAP];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), rogue.recv_from(&mut rx))
+            .await
+            .is_err(),
+        "unbound RelaysRequest must not elicit a reply"
+    );
+
+    // 4. Peer knows ONLY Core 2 (zero knowledge of Core 1 or Volunteer V).
+    //    With enable_community_relays = true, Peer automatically pulls the global
+    //    catalog from Core 2 over pure mesh, probes Volunteer V via stateless
+    //    HELLO -> CHALLENGE, and admits Volunteer V!
+    let mut suffix = [0u8; 8];
+    random_bytes(&mut suffix).unwrap();
+    let tag: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("ncmesh-auto-vol-test-{tag}"));
+    let mut cfg = MeshServiceConfig::new(&dir, "127.0.0.1:0".parse().unwrap());
+    cfg.relays = vec![core2_addr];
+    cfg.relay_only = true;
+    cfg.enable_community_relays = true;
+    cfg.allow_non_global_community_relays = true;
+    let (peer, _ev, peer_task) = MeshService::start(cfg).await.unwrap();
+
+    let discovered = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = peer.community_relays().await.unwrap();
+            if list.contains(&(vol_addr, false)) {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("peer did not automatically discover and probe Volunteer V via Core 2");
+    assert_eq!(discovered, vec![(vol_addr, false)]);
+
+    peer.shutdown().await;
+    peer_task.await.unwrap();
+    let _ = v_tx.send(());
+    let _ = c2_tx.send(());
+    let _ = c1_tx.send(());
+    let _ = v_task.await;
+    let _ = c2_task.await;
+    let _ = c1_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

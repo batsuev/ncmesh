@@ -20,6 +20,7 @@ type relay struct {
 	next              time.Time
 	retryRegistration time.Time
 	observed          netip.AddrPort
+	circuit           [16]byte
 	token             [16]byte
 	out               chan []byte
 	health            uint8 // guarded by Endpoint.mu, zero until the first forward
@@ -189,6 +190,10 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 	delete(r.pending, key)
 	if q.id == (ID{}) {
 		r.retryRegistration = time.Time{}
+	}
+	r.circuit = [16]byte(m.Circuit)
+	if e.enableCommunityRelays && e.lastCommunityDirPoll.IsZero() && e.isPinnedSeedRoute(r.route) {
+		e.maybePollCommunityDirectory(time.Now())
 	}
 	if !r.tcp && !e.relayOnly {
 		if obs := hostPort(m.Ip, m.Port); safeHint(obs, r.addr, true) && r.observed != obs {

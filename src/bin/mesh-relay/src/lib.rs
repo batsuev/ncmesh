@@ -17,15 +17,16 @@ use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
 use ncmesh::cover;
 use ncmesh::dns::{Dns, Hosts};
+use ncmesh::protobuf::{self as pb, encode_endpoint};
 pub use ncmesh::service::PeerConnectHook;
 use ncmesh::store::DurableStore;
 use ncmesh::{
-    EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT, RelayCandidate,
-    RelayDatagramKind, RelayHop, RelayLink, RelayPeers, RelayRateLimits, RelayState,
-    RelayTransport, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes,
-    relay_bind_node, relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_hello_node,
-    relay_peers_decode, relay_peers_encode, relay_trunk_decode, relay_trunk_encode,
-    relay_trunk_step,
+    CircuitId, EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT,
+    RelayCandidate, RelayDatagramKind, RelayHop, RelayLink, RelayPeers, RelayRateLimits,
+    RelayState, RelayTransport, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr,
+    random_bytes, relay_bind_node, relay_forward_unwrap_ttl, relay_forward_wrap_ttl,
+    relay_hello_node, relay_peers_decode, relay_peers_encode, relay_trunk_decode,
+    relay_trunk_encode, relay_trunk_step,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -511,6 +512,13 @@ impl RelayHandle {
     }
 }
 
+struct ClientCircuitMeta {
+    node_id: NodeId,
+    addr: SocketAddr,
+    expires_ms: u64,
+    last_dir_ms: u64,
+}
+
 pub struct RelayServer {
     dns: Dns,
     config: RelayConfig,
@@ -529,6 +537,9 @@ pub struct RelayServer {
     cmd_tx: mpsc::Sender<RelayCommand>,
     cmd_rx: Option<mpsc::Receiver<RelayCommand>>,
     live_clients: Vec<(NodeId, u16)>,
+    /// O(1) index of active client circuits for authenticating `RelaysRequest`
+    /// without scanning the relay slot table.
+    live_client_circuits: HashMap<CircuitId, ClientCircuitMeta>,
     state: RelayState,
     federation: FederationEngine,
     trunk_budgets: HashMap<NodeId, ncmesh::TrunkBudget>,
@@ -989,6 +1000,7 @@ impl RelayServer {
             cmd_tx,
             cmd_rx: Some(cmd_rx),
             live_clients: Vec::new(),
+            live_client_circuits: HashMap::new(),
             state,
             federation,
             trunk_budgets: HashMap::new(),
@@ -1316,6 +1328,8 @@ impl RelayServer {
         self.pending_bind_lookups
             .retain(|p| p.client_node_id != peer_id);
         self.live_clients.retain(|(id, _)| *id != peer_id);
+        self.live_client_circuits
+            .retain(|_, meta| meta.node_id != peer_id);
         self.federation.purge_local_client_presence(peer_id);
 
         // 2. Tear down any federated peer relay neighbor, pending auth, bridges, and TCP trunks.
@@ -1597,6 +1611,68 @@ impl RelayServer {
         .await;
     }
 
+    async fn handle_relays_request(
+        &mut self,
+        src_listener: ListenerRef,
+        peer_addr: SocketAddr,
+        peer_canon: SocketAddr,
+        datagram: &[u8],
+        now: u64,
+    ) {
+        let Some(req) = pb::RelaysRequest::read(datagram) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let (Ok(nonce), Ok(circuit_raw)) = (
+            <[u8; 16]>::try_from(req.nonce),
+            <[u8; 16]>::try_from(req.circuit),
+        ) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let circuit = CircuitId(circuit_raw);
+        let Some(meta) = self.live_client_circuits.get_mut(&circuit) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if meta.addr != peer_canon || now >= meta.expires_ms {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if meta.last_dir_ms != 0
+            && now.saturating_sub(meta.last_dir_ms)
+                < settings::Volunteer::client_directory_interval_ms()
+        {
+            return;
+        }
+        meta.last_dir_ms = now;
+
+        let (udp, tcp) = self.federation.sample_global_volunteers(now, &nonce);
+        let mut udp_enc: Vec<Vec<u8>> = udp.into_iter().map(|a| encode_endpoint(Some(a))).collect();
+        let mut tcp_enc: Vec<Vec<u8>> = tcp.into_iter().map(|a| encode_endpoint(Some(a))).collect();
+        let payload = loop {
+            let msg = pb::RelaysReply {
+                nonce: &nonce,
+                udp: udp_enc.iter().map(Vec::as_slice).collect(),
+                tcp: tcp_enc.iter().map(Vec::as_slice).collect(),
+            };
+            if let Ok(encoded) = msg.try_encode()
+                && encoded.len() <= UDP_CAP
+            {
+                break encoded;
+            }
+            if tcp_enc.len() >= udp_enc.len() && !tcp_enc.is_empty() {
+                tcp_enc.pop();
+            } else if !udp_enc.is_empty() {
+                udp_enc.pop();
+            } else {
+                return;
+            }
+        };
+        self.send_to_listener_client(src_listener, peer_addr, &payload, None)
+            .await;
+    }
+
     async fn handle_datagram(
         &mut self,
         src_listener: ListenerRef,
@@ -1630,6 +1706,15 @@ impl RelayServer {
                     .await;
             }
             self.flush_federation_io(now).await;
+            return;
+        }
+
+        // 1b. Client in-band global verified volunteer catalog query (`RelaysRequest`).
+        //     Requires a live 16-byte bound circuit matching `peer_canon` (O(1) lookup,
+        //     proving IP return-routability with zero UDP amplification).
+        if pb::packet_kind(datagram) == pb::PACKET_RELAYS_REQUEST {
+            self.handle_relays_request(src_listener, peer_addr, peer_canon, datagram, now)
+                .await;
             return;
         }
 
@@ -1754,6 +1839,19 @@ impl RelayServer {
             let mut bound_node_id = NodeId::ZERO;
             if let Some(slot_snap) = self.state.find_slot_by_path(&client_path, now) {
                 bound_node_id = slot_snap.node_id;
+                let last_dir_ms = self
+                    .live_client_circuits
+                    .get(&slot_snap.circuit_id)
+                    .map_or(0, |m| m.last_dir_ms);
+                self.live_client_circuits.insert(
+                    slot_snap.circuit_id,
+                    ClientCircuitMeta {
+                        node_id: slot_snap.node_id,
+                        addr: peer_canon,
+                        expires_ms: slot_snap.expires_ms,
+                        last_dir_ms,
+                    },
+                );
                 if let Some((prev_slot, prev_path)) = handover_prev
                     && prev_slot == slot_snap.slot_idx
                     && prev_path != client_path
@@ -1880,6 +1978,8 @@ impl RelayServer {
         }
         self.trunk_budgets
             .retain(|id, _| self.federation.has_neighbor(id));
+        self.live_client_circuits
+            .retain(|_, meta| now < meta.expires_ms);
         self.flush_federation_io(now).await;
         let retired: Vec<_> = self
             .outbound_tcp_trunks

@@ -180,6 +180,42 @@ impl Discovery {
         2
     }
 
+    /// Maximum community relay candidates retained in the local Explore/Exploit catalog.
+    pub(crate) const fn max_community_catalog() -> usize {
+        128
+    }
+
+    /// Lifetime of a catalog entry without being re-seen in a Core `RelaysReply`.
+    pub(crate) const fn community_catalog_ttl_ms() -> u64 {
+        300_000
+    }
+
+    /// Steady-state interval between pure-mesh `RelaysRequest` polls to a Core relay.
+    pub(crate) const fn community_directory_poll_ms() -> u64 {
+        60_000
+    }
+
+    /// Faster retry interval while the peer has not yet admitted any community relay.
+    pub(crate) const fn community_directory_retry_ms() -> u64 {
+        3_000
+    }
+
+    /// Interval between periodic stateless `HELLO -> CHALLENGE` explore probe rounds.
+    pub(crate) const fn community_explore_interval_ms() -> u64 {
+        30_000
+    }
+
+    /// Maximum stateless UDP `HELLO` probes launched in one explore round.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) const fn community_probe_batch() -> usize {
+        16
+    }
+
+    /// Timeout before an unanswered stateless community relay probe counts as failed.
+    pub(crate) const fn community_probe_timeout_ms() -> u64 {
+        2_000
+    }
+
     pub(crate) const fn max_dynamic_tcp_connectors() -> usize {
         16
     }

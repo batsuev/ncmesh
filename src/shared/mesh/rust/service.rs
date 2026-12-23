@@ -237,8 +237,13 @@ pub struct MeshServiceConfig {
     /// Returning `false` forbids inbound enrollments/handshakes and outbound connections for
     /// that peer. `None` allows all peers (default).
     pub connect_hook: Option<PeerConnectHook>,
-    /// Allow loopback/private/CGNAT addresses in [`MeshHandle::add_community_relays`].
-    /// Keep `false` (default) on public meshes to block LAN SSRF and reflection.
+    /// Enable automatic pure-mesh discovery (`RelaysRequest` / `RelaysReply`) and
+    /// stateless RTT probe-and-pick of verified community/volunteer relays alongside
+    /// pinned seed relays.
+    pub enable_community_relays: bool,
+    /// Allow loopback/private/CGNAT addresses in [`MeshHandle::add_community_relays`]
+    /// and automatic community relay discovery. Keep `false` (default) on public meshes
+    /// to block LAN SSRF and reflection.
     pub allow_non_global_community_relays: bool,
 }
 
@@ -322,6 +327,7 @@ impl MeshServiceConfig {
             peer_timeout: Liveness::peer_timeout(),
             upgrade_retry_interval: Duration::from_secs(30),
             connect_hook: None,
+            enable_community_relays: false,
             allow_non_global_community_relays: false,
         }
     }
@@ -379,6 +385,9 @@ enum Command {
     SetCommunityRelays {
         candidates: Vec<(SocketAddr, bool)>,
         resp: oneshot::Sender<usize>,
+    },
+    CommunityRelays {
+        resp: oneshot::Sender<Vec<(SocketAddr, bool)>>,
     },
     PeerStatus {
         peer_id: NodeId,
@@ -509,6 +518,16 @@ impl MeshHandle {
                 candidates,
                 resp: tx,
             })
+            .await
+            .map_err(|_| MeshError::Rejected)?;
+        rx.await.map_err(|_| MeshError::Rejected)
+    }
+
+    /// Returns the currently active community/volunteer relays `(addr, is_tcp)`.
+    pub async fn community_relays(&self) -> Result<Vec<(SocketAddr, bool)>, MeshError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::CommunityRelays { resp: tx })
             .await
             .map_err(|_| MeshError::Rejected)?;
         rx.await.map_err(|_| MeshError::Rejected)
@@ -2178,6 +2197,17 @@ fn sanitize_relay_reported_direct_addr(
     canon
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CommunityCandidate {
+    addr: SocketAddr,
+    is_tcp: bool,
+    rtt_ms: Option<u32>,
+    #[cfg(not(target_family = "wasm"))]
+    last_probed_ms: u64,
+    last_seen_ms: u64,
+    failures: u8,
+}
+
 pub struct MeshService {
     dns: Dns,
     peer_hosts: HashMap<NodeId, (Hosts, Endpoints)>,
@@ -2194,6 +2224,11 @@ pub struct MeshService {
     known_tcp_relays: Vec<SocketAddr>,
     community_udp_relays: Vec<SocketAddr>,
     community_tcp_relays: Vec<SocketAddr>,
+    community_catalog: HashMap<(SocketAddr, bool), CommunityCandidate>,
+    community_dir_requests: HashMap<(RelayEndpointKey, [u8; 16]), u64>,
+    community_probes: HashMap<(SocketAddr, [u8; 16]), u64>,
+    last_community_dir_poll_ms: u64,
+    last_community_explore_ms: u64,
     relay_rtt_ms: HashMap<RelayEndpointKey, u64>,
     relay_slots: HashMap<RelayEndpointKey, (CircuitId, [u8; RELAY_TOKEN_SIZE])>,
     /// Own reflexive UDP address as observed by each UDP relay (`PEERS.self_addr`).
@@ -2585,6 +2620,11 @@ impl MeshService {
             known_tcp_relays,
             community_udp_relays: Vec::new(),
             community_tcp_relays: Vec::new(),
+            community_catalog: HashMap::new(),
+            community_dir_requests: HashMap::new(),
+            community_probes: HashMap::new(),
+            last_community_dir_poll_ms: 0,
+            last_community_explore_ms: 0,
             relay_rtt_ms: HashMap::new(),
             relay_slots: HashMap::new(),
             observed_udp_addrs: HashMap::new(),
@@ -2762,6 +2802,361 @@ impl MeshService {
         self.community_tcp_relays = next_tcp;
         self.apply_dns();
         count
+    }
+
+    fn is_pinned_seed_relay(&self, key: RelayEndpointKey) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        let family = Some(self.local_addr);
+        #[cfg(target_family = "wasm")]
+        let family = None;
+        let dns_global = self.dns.endpoints(&self.config.relay_hosts, family);
+        if key.is_tcp {
+            self.config.tcp_relays.contains(&key.addr) || dns_global.tcp.contains(&key.addr)
+        } else {
+            self.config.relays.contains(&key.addr) || dns_global.udp.contains(&key.addr)
+        }
+    }
+
+    async fn maybe_poll_community_directory(&mut self, now: u64) {
+        if !self.config.enable_community_relays {
+            return;
+        }
+        let interval =
+            if self.community_udp_relays.is_empty() && self.community_tcp_relays.is_empty() {
+                settings::Discovery::community_directory_retry_ms()
+            } else {
+                settings::Discovery::community_directory_poll_ms()
+            };
+        if self.last_community_dir_poll_ms != 0
+            && now.saturating_sub(self.last_community_dir_poll_ms) < interval
+        {
+            return;
+        }
+        let Some((&relay_ep, &(circuit, _))) = self
+            .relay_slots
+            .iter()
+            .find(|(ep, _)| self.is_pinned_seed_relay(**ep))
+        else {
+            return;
+        };
+        let mut nonce = [0u8; 16];
+        if random_bytes(&mut nonce).is_err() {
+            return;
+        }
+        let pkt = crate::protobuf::RelaysRequest {
+            nonce: &nonce,
+            circuit: circuit.as_bytes(),
+        }
+        .encode();
+        if pkt.is_empty() || pkt.len() > UDP_CAP {
+            return;
+        }
+        if self.community_dir_requests.len() >= 16 {
+            self.community_dir_requests
+                .retain(|_, &mut t| now.saturating_sub(t) < settings::Discovery::query_ttl_ms());
+        }
+        self.community_dir_requests.insert((relay_ep, nonce), now);
+        self.last_community_dir_poll_ms = now;
+        self.raw_send_relay(&pkt, relay_ep).await;
+    }
+
+    async fn handle_relays_reply(&mut self, from: SocketAddr, is_tcp: bool, raw: &[u8], now: u64) {
+        if !self.config.enable_community_relays {
+            return;
+        }
+        let relay_ep = RelayEndpointKey {
+            addr: canonicalize_socket_addr(from),
+            is_tcp,
+        };
+        let Some(reply) = crate::protobuf::RelaysReply::read(raw) else {
+            return;
+        };
+        let Ok(nonce) = <[u8; 16]>::try_from(reply.nonce) else {
+            return;
+        };
+        let Some(sent_at) = self.community_dir_requests.remove(&(relay_ep, nonce)) else {
+            return;
+        };
+        if now.saturating_sub(sent_at) >= settings::Discovery::query_ttl_ms() {
+            return;
+        }
+
+        let mut ingest = |raw_ep: &[u8], ep_is_tcp: bool| {
+            let Some(Some(parsed)) = crate::protobuf::decode_endpoint(raw_ep) else {
+                return;
+            };
+            let canon = canonicalize_socket_addr(parsed);
+            if canon.port() == 0 || is_non_routable_special_ip(canon.ip()) {
+                return;
+            }
+            if !self.config.allow_non_global_community_relays && !is_global_wan_ip(canon.ip()) {
+                return;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if !ep_is_tcp && !crate::socket_reaches(self.local_addr, canon) {
+                return;
+            }
+            if self.is_pinned_seed_relay(RelayEndpointKey {
+                addr: canon,
+                is_tcp: ep_is_tcp,
+            }) {
+                return;
+            }
+            let key = (canon, ep_is_tcp);
+            if let Some(entry) = self.community_catalog.get_mut(&key) {
+                entry.last_seen_ms = now;
+            } else {
+                if self.community_catalog.len() >= settings::Discovery::max_community_catalog()
+                    && let Some(&oldest_key) = self
+                        .community_catalog
+                        .iter()
+                        .min_by_key(|(_, c)| c.last_seen_ms)
+                        .map(|(k, _)| k)
+                {
+                    self.community_catalog.remove(&oldest_key);
+                }
+                self.community_catalog.insert(
+                    key,
+                    CommunityCandidate {
+                        addr: canon,
+                        is_tcp: ep_is_tcp,
+                        rtt_ms: None,
+                        #[cfg(not(target_family = "wasm"))]
+                        last_probed_ms: 0,
+                        last_seen_ms: now,
+                        failures: 0,
+                    },
+                );
+            }
+        };
+
+        for raw_udp in reply.udp {
+            ingest(raw_udp, false);
+        }
+        for raw_tcp in reply.tcp {
+            ingest(raw_tcp, true);
+        }
+
+        self.launch_community_probes(now, true).await;
+        self.reconcile_community_relays(now).await;
+    }
+
+    async fn launch_community_probes(&mut self, now: u64, unprobed_only: bool) {
+        if !self.config.enable_community_relays {
+            return;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (now, unprobed_only);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let explore_interval = settings::Discovery::community_explore_interval_ms();
+            let mut due: Vec<(u8, u64, SocketAddr)> = self
+                .community_catalog
+                .values()
+                .filter(|c| {
+                    !c.is_tcp
+                        && (c.last_probed_ms == 0
+                            || (!unprobed_only
+                                && now.saturating_sub(c.last_probed_ms) >= explore_interval))
+                })
+                .map(|c| {
+                    let priority = if c.last_probed_ms == 0 {
+                        0
+                    } else if self.community_udp_relays.contains(&c.addr) {
+                        1
+                    } else {
+                        2
+                    };
+                    (priority, c.last_probed_ms, c.addr)
+                })
+                .collect();
+            due.sort_by_key(|&(prio, last, addr)| (prio, last, addr));
+            due.truncate(settings::Discovery::community_probe_batch());
+            if due.is_empty() {
+                return;
+            }
+            if !unprobed_only {
+                self.last_community_explore_ms = now;
+            }
+            let local_id = self.hub.local_node_id();
+            for (_, _, addr) in due {
+                let mut nonce = [0u8; 16];
+                if random_bytes(&mut nonce).is_err() {
+                    continue;
+                }
+                let mut hello = [0u8; RELAY_HELLO_SIZE];
+                relay_hello_encode(&local_id, &nonce, &mut hello);
+                if let Some(c) = self.community_catalog.get_mut(&(addr, false)) {
+                    c.last_probed_ms = now;
+                }
+                if self.community_probes.len() < 64 {
+                    self.community_probes.insert((addr, nonce), now);
+                    self.raw_send_udp(&hello, addr, false).await;
+                }
+            }
+        }
+    }
+
+    async fn tick_community_relays(&mut self, now: u64) {
+        if !self.config.enable_community_relays {
+            return;
+        }
+        self.community_dir_requests
+            .retain(|_, &mut t| now.saturating_sub(t) < settings::Discovery::query_ttl_ms());
+
+        let timeout = settings::Discovery::community_probe_timeout_ms();
+        let mut timed_out_addrs = Vec::new();
+        self.community_probes.retain(|&(addr, _), &mut sent_ms| {
+            if now.saturating_sub(sent_ms) >= timeout {
+                timed_out_addrs.push(addr);
+                false
+            } else {
+                true
+            }
+        });
+        let mut changed = false;
+        for addr in timed_out_addrs {
+            if let Some(c) = self.community_catalog.get_mut(&(addr, false)) {
+                c.failures = c.failures.saturating_add(1);
+                if c.rtt_ms.take().is_some() {
+                    changed = true;
+                }
+            }
+        }
+
+        let catalog_ttl = settings::Discovery::community_catalog_ttl_ms();
+        let before = self.community_catalog.len();
+        self.community_catalog
+            .retain(|_, c| now.saturating_sub(c.last_seen_ms) <= catalog_ttl);
+        if self.community_catalog.len() != before {
+            changed = true;
+        }
+
+        if changed {
+            self.reconcile_community_relays(now).await;
+        }
+        self.maybe_poll_community_directory(now).await;
+        if self.last_community_explore_ms == 0
+            || now.saturating_sub(self.last_community_explore_ms)
+                >= settings::Discovery::community_explore_interval_ms()
+        {
+            self.launch_community_probes(now, false).await;
+        }
+    }
+
+    async fn reconcile_community_relays(&mut self, now: u64) {
+        if !self.config.enable_community_relays {
+            return;
+        }
+        let max_udp = settings::Discovery::max_community_udp_relays();
+        let max_tcp = settings::Discovery::max_community_tcp_relays();
+
+        // 1. UDP selection: keep active healthy community relays, fill open slots by lowest RTT,
+        //    and swap in a faster /24-diverse challenger only when it wins by hysteresis.
+        let mut selected_udp: Vec<(SocketAddr, u32)> = self
+            .community_udp_relays
+            .iter()
+            .filter_map(|&addr| {
+                self.community_catalog
+                    .get(&(addr, false))
+                    .and_then(|c| c.rtt_ms.map(|rtt| (addr, rtt)))
+            })
+            .collect();
+
+        let mut ranked_udp: Vec<(u32, SocketAddr)> = self
+            .community_catalog
+            .values()
+            .filter(|c| !c.is_tcp)
+            .filter_map(|c| c.rtt_ms.map(|rtt| (rtt, c.addr)))
+            .collect();
+        ranked_udp.sort_by_key(|&(rtt, addr)| (rtt, addr));
+
+        let bucket_taken = |list: &[(SocketAddr, u32)], addr: SocketAddr| {
+            let b = CommunitySubnetBucket::from_addr(addr);
+            list.iter()
+                .any(|(a, _)| CommunitySubnetBucket::from_addr(*a) == b)
+        };
+
+        for &(rtt, addr) in &ranked_udp {
+            if selected_udp.len() >= max_udp {
+                break;
+            }
+            if !selected_udp.iter().any(|(a, _)| *a == addr) && !bucket_taken(&selected_udp, addr) {
+                selected_udp.push((addr, rtt));
+            }
+        }
+
+        // Hysteresis challenger swap: replace the worst active community UDP relay
+        // only when an unused /24-diverse challenger beats it by >= 8 ms and >= 15%.
+        if selected_udp.len() == max_udp {
+            for &(cand_rtt, cand_addr) in &ranked_udp {
+                if selected_udp.iter().any(|(a, _)| *a == cand_addr)
+                    || bucket_taken(&selected_udp, cand_addr)
+                {
+                    continue;
+                }
+                if let Some((worst_idx, &(_, worst_rtt))) = selected_udp
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(_, &(a, r))| (r, a))
+                    && crate::quality::wins(worst_rtt, cand_rtt)
+                {
+                    selected_udp[worst_idx] = (cand_addr, cand_rtt);
+                } else {
+                    break;
+                }
+            }
+        }
+        selected_udp.sort_by_key(|&(addr, rtt)| (rtt, addr));
+        let next_udp: Vec<SocketAddr> = selected_udp.into_iter().map(|(a, _)| a).collect();
+
+        // 2. TCP selection: prefer TCP candidates sharing an IP with a fast probed UDP relay,
+        //    then fewest failures, bounded by max_community_tcp_relays() and /24+/48 diversity.
+        let mut ranked_tcp: Vec<(u8, u32, SocketAddr)> = self
+            .community_catalog
+            .values()
+            .filter(|c| c.is_tcp)
+            .map(|c| {
+                let ip_rtt = self
+                    .community_catalog
+                    .values()
+                    .filter(|u| !u.is_tcp && u.addr.ip() == c.addr.ip())
+                    .filter_map(|u| u.rtt_ms)
+                    .min()
+                    .unwrap_or(u32::MAX);
+                (c.failures, ip_rtt, c.addr)
+            })
+            .collect();
+        ranked_tcp.sort_by_key(|&(f, rtt, addr)| (f, rtt, addr));
+        let mut next_tcp: Vec<SocketAddr> = Vec::with_capacity(max_tcp);
+        for (_, _, addr) in ranked_tcp {
+            if next_tcp.len() >= max_tcp {
+                break;
+            }
+            let b = CommunitySubnetBucket::from_addr(addr);
+            if !next_tcp
+                .iter()
+                .any(|a| CommunitySubnetBucket::from_addr(*a) == b)
+            {
+                next_tcp.push(addr);
+            }
+        }
+
+        if next_udp != self.community_udp_relays || next_tcp != self.community_tcp_relays {
+            let mut combined = Vec::with_capacity(next_udp.len() + next_tcp.len());
+            for a in next_udp {
+                combined.push((a, false));
+            }
+            for a in next_tcp {
+                combined.push((a, true));
+            }
+            let count = self.replace_community_relays(&combined);
+            if count > 0 {
+                self.send_relay_hellos(now).await;
+            }
+        }
     }
 
     fn ensure_configured_tcp(&mut self, addr: SocketAddr) {
@@ -3350,11 +3745,16 @@ impl MeshService {
                 if trigger_proactive {
                     self.start_udp_handover(relay_addr, None, now);
                 }
-                if !payload.is_empty()
-                    && let Some(kind) = RelayDatagramKind::classify(&payload)
-                {
-                    self.handle_relay_packet(relay_addr, None, &payload, kind)
-                        .await;
+                if !payload.is_empty() {
+                    if crate::protobuf::packet_kind(&payload)
+                        == crate::protobuf::PACKET_RELAYS_REPLY
+                    {
+                        self.handle_relays_reply(relay_addr, false, &payload, now)
+                            .await;
+                    } else if let Some(kind) = RelayDatagramKind::classify(&payload) {
+                        self.handle_relay_packet(relay_addr, None, &payload, kind)
+                            .await;
+                    }
                 }
             }
             UdpRebindEvent::HandoverDone {
@@ -3420,7 +3820,12 @@ impl MeshService {
                         .push_back((now.saturating_add(UdpRelay::drain_timeout_ms()), old.reader));
                 }
                 for (buf, len) in ready.buffered_frames {
-                    if let Some(kind) = RelayDatagramKind::classify(&buf[..len]) {
+                    if crate::protobuf::packet_kind(&buf[..len])
+                        == crate::protobuf::PACKET_RELAYS_REPLY
+                    {
+                        self.handle_relays_reply(relay_addr, false, &buf[..len], now)
+                            .await;
+                    } else if let Some(kind) = RelayDatagramKind::classify(&buf[..len]) {
                         self.handle_relay_packet(relay_addr, None, &buf[..len], kind)
                             .await;
                     }
@@ -3997,6 +4402,7 @@ impl MeshService {
         if now >= self.next_retry_scan_ms {
             self.send_relay_hellos(now).await;
         }
+        self.tick_community_relays(now).await;
     }
 
     /// Return whether a newly authenticated direct route replaces a saved hint.
@@ -5214,6 +5620,24 @@ impl MeshService {
                 else {
                     return;
                 };
+                if !relay_ep.is_tcp
+                    && let Some(sent_ms) = self.community_probes.remove(&(relay_ep.addr, nonce))
+                {
+                    if crate::relay_challenge_check(raw, &local_id, &nonce).is_ok() {
+                        let sample_rtt =
+                            u32::try_from(now.saturating_sub(sent_ms).clamp(1, 10_000))
+                                .unwrap_or(10_000);
+                        if let Some(c) = self.community_catalog.get_mut(&(relay_ep.addr, false)) {
+                            c.rtt_ms = Some(match c.rtt_ms {
+                                Some(old) => (old * 3 + sample_rtt) / 4,
+                                None => sample_rtt,
+                            });
+                            c.failures = 0;
+                        }
+                        self.reconcile_community_relays(now).await;
+                    }
+                    return;
+                }
                 if let Some(q) = self.pending_queries.get_mut(&(relay_ep, nonce))
                     && !q.bound
                     && now.saturating_sub(q.sent_at_ms) < settings::Discovery::query_ttl_ms()
@@ -5320,6 +5744,12 @@ impl MeshService {
                                     circuit: peers_msg.self_circuit,
                                     token: tok,
                                 });
+                        }
+                        if self.config.enable_community_relays
+                            && self.last_community_dir_poll_ms == 0
+                            && self.is_pinned_seed_relay(relay_ep)
+                        {
+                            self.maybe_poll_community_directory(now).await;
                         }
                     }
                     let offered = !peers_msg.candidates.is_empty();
@@ -6087,6 +6517,19 @@ impl MeshService {
                 let _ = resp.send(count);
                 false
             }
+            Command::CommunityRelays { resp } => {
+                let mut out = Vec::with_capacity(
+                    self.community_udp_relays.len() + self.community_tcp_relays.len(),
+                );
+                for &a in &self.community_udp_relays {
+                    out.push((a, false));
+                }
+                for &a in &self.community_tcp_relays {
+                    out.push((a, true));
+                }
+                let _ = resp.send(out);
+                false
+            }
             Command::PeerStatus { peer_id, resp } => {
                 self.reap_expired_provisional_peers(now);
                 self.poll_all_peers(now).await;
@@ -6238,7 +6681,12 @@ impl MeshService {
                         && pkt.len() <= UDP_CAP
                     {
                         let (pkt, from) = (&pkt[..], *from);
-                        if let Some(kind) = RelayDatagramKind::classify(pkt) {
+                        if crate::protobuf::packet_kind(pkt)
+                            == crate::protobuf::PACKET_RELAYS_REPLY
+                        {
+                            let t = self.now_ms();
+                            self.handle_relays_reply(from, false, pkt, t).await;
+                        } else if let Some(kind) = RelayDatagramKind::classify(pkt) {
                             self.handle_relay_packet(from, None, pkt, kind).await;
                         } else if !self.config.relay_only
                             && let Ok(in_path) = self.encode_path(from, &[])
@@ -6313,7 +6761,12 @@ impl MeshService {
                                 continue;
                             }
                             let pkt = &frame.buf[..frame.len];
-                            if let Some(kind) = RelayDatagramKind::classify(pkt) {
+                            if crate::protobuf::packet_kind(pkt)
+                                == crate::protobuf::PACKET_RELAYS_REPLY
+                            {
+                                self.handle_relays_reply(frame.relay_addr, is_tcp, pkt, now)
+                                    .await;
+                            } else if let Some(kind) = RelayDatagramKind::classify(pkt) {
                                 let generation = is_tcp.then_some(connector.generation);
                                 self.handle_relay_packet(frame.relay_addr, generation, pkt, kind).await;
                             }
@@ -8754,5 +9207,66 @@ mod tests {
         assert!(svc.community_tcp_relays.is_empty());
         assert!(svc.known_relays.contains(&seed_udp));
         assert!(svc.known_tcp_relays.contains(&seed_tcp));
+    }
+
+    #[tokio::test]
+    async fn community_probe_and_pick_selects_fastest_and_rotates_with_hysteresis() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_udp: SocketAddr = "127.0.0.1:47620".parse().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.relays = vec![seed_udp];
+        cfg.enable_community_relays = true;
+        let (_handle, _events, mut svc) = MeshService::prepare(cfg).await.unwrap();
+
+        let mk = |ip: &str, rtt: u32| {
+            let addr: SocketAddr = ip.parse().unwrap();
+            (
+                (addr, false),
+                CommunityCandidate {
+                    addr,
+                    is_tcp: false,
+                    rtt_ms: Some(rtt),
+                    last_probed_ms: 1_000,
+                    last_seen_ms: 1_000,
+                    failures: 0,
+                },
+            )
+        };
+        let a120: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let a90: SocketAddr = "198.51.101.1:47620".parse().unwrap();
+        let a80: SocketAddr = "198.51.102.1:47620".parse().unwrap();
+        let a60: SocketAddr = "198.51.103.1:47620".parse().unwrap();
+        for item in [
+            mk("198.51.100.1:47620", 120),
+            mk("198.51.101.1:47620", 90),
+            mk("198.51.102.1:47620", 80),
+            mk("198.51.103.1:47620", 60),
+        ] {
+            svc.community_catalog.insert(item.0, item.1);
+        }
+        svc.reconcile_community_relays(1_000).await;
+        assert_eq!(svc.community_udp_relays, vec![a60, a80, a90, a120]);
+
+        // Marginal challenger (115ms vs worst 120ms): blocked by hysteresis (>=8ms & >=15%).
+        let a115: SocketAddr = "198.51.104.1:47620".parse().unwrap();
+        let (k, v) = mk("198.51.104.1:47620", 115);
+        svc.community_catalog.insert(k, v);
+        svc.reconcile_community_relays(1_100).await;
+        assert!(!svc.community_udp_relays.contains(&a115));
+
+        // Clearly faster challenger (25ms vs worst 120ms): wins and displaces 120ms.
+        let a25: SocketAddr = "198.51.105.1:47620".parse().unwrap();
+        let (k, v) = mk("198.51.105.1:47620", 25);
+        svc.community_catalog.insert(k, v);
+        svc.reconcile_community_relays(1_200).await;
+        assert!(svc.community_udp_relays.contains(&a25));
+        assert!(!svc.community_udp_relays.contains(&a120));
+
+        // Offline probe timeout evicts a90 cleanly while preserving pinned seed.
+        svc.community_probes.insert((a90, [9u8; 16]), 1_200);
+        svc.tick_community_relays(1_200 + settings::Discovery::community_probe_timeout_ms() + 10)
+            .await;
+        assert!(!svc.community_udp_relays.contains(&a90));
+        assert!(svc.known_relays.contains(&seed_udp));
     }
 }

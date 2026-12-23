@@ -112,6 +112,7 @@ enum ControlKind {
     CONTROL_TRUNK      = 8;  // complete Packet, 1..1120 bytes
     CONTROL_TRUNK_HEAD = 9;  // first 1120 bytes at sequence S
     CONTROL_TRUNK_TAIL = 10; // final 1..80 bytes at sequence S+1
+    CONTROL_VOLUNTEERS = 11; // RelaysReply (Core-to-Core verified volunteer catalog sync)
 }
 
 // Reject a source ID that differs from the authenticated neighbor and
@@ -138,6 +139,22 @@ message Advertisement {
 // Suggest relay neighbors without broadcasting client presence.
 message Gossip {
     repeated bytes entries = 1; // serialized Advertisement entries
+}
+
+// Client -> Core relay: request a sample of verified community relays.
+// Must carry the client's active 16-byte bound circuit on this relay.
+message RelaysRequest {
+    bytes nonce   = 1; // 16 random bytes
+    bytes circuit = 2; // 16-byte active bound circuit
+}
+
+// Compact list of verified community relay endpoints (each entry is a serialized Endpoint).
+// Used for both Core-to-Core catalog sync (CONTROL_VOLUNTEERS, empty nonce)
+// and Client <- Core directory replies (echoing RelaysRequest.nonce).
+message RelaysReply {
+    bytes          nonce = 1; // 16-byte request nonce, or empty for Core sync
+    repeated bytes udp   = 2; // up to 24 serialized Endpoint entries
+    repeated bytes tcp   = 3; // up to 24 serialized Endpoint entries
 }
 
 // Reassemble by sender, kind and id. In v0 a relay key uses two 976-byte

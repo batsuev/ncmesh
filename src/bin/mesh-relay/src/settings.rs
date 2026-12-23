@@ -204,6 +204,32 @@ impl Volunteer {
     pub(crate) const fn max_presence_per_volunteer() -> usize {
         128
     }
+
+    /// Interval between Core-to-Core verified volunteer catalog sync frames.
+    pub(crate) const fn catalog_sync_interval_ms() -> u64 {
+        15_000
+    }
+
+    /// Lifetime of verified volunteer entries learned from another Core relay.
+    pub(crate) const fn remote_catalog_ttl_ms() -> u64 {
+        60_000
+    }
+
+    /// Maximum UDP or TCP volunteer addresses accepted from a single Core neighbor.
+    pub(crate) const fn max_remote_volunteers_per_core() -> usize {
+        24
+    }
+
+    /// Minimum interval between `RelaysReply` responses for one bound client circuit.
+    pub(crate) const fn client_directory_interval_ms() -> u64 {
+        2_000
+    }
+
+    /// Maximum UDP or TCP endpoints returned in a single `RelaysReply` packet
+    /// (matches Gremlin's 24-span repeated field bound).
+    pub(crate) const fn max_reply_entries() -> usize {
+        24
+    }
 }
 
 /// TCP listener and outbound federation trunk socket settings.

@@ -14,6 +14,8 @@ uint32_t mesh_packet_kind(const uint8_t *d, uint32_t len) {
     if (p._has.peers) return packet_single(&p, p.peers, PACKET_PEERS) ? PACKET_PEERS : 0;
     if (p._has.forward) return packet_single(&p, p.forward, PACKET_FORWARD) ? PACKET_FORWARD : 0;
     if (p._has.trunk) return packet_single(&p, p.trunk, PACKET_TRUNK) ? PACKET_TRUNK : 0;
+    if (p._has.relays_request) return packet_single(&p, p.relays_request, PACKET_RELAYS_REQUEST) ? PACKET_RELAYS_REQUEST : 0;
+    if (p._has.relays_reply) return packet_single(&p, p.relays_reply, PACKET_RELAYS_REPLY) ? PACKET_RELAYS_REPLY : 0;
     if (p._has.enroll_probe) return packet_single(&p, p.enroll_probe, PACKET_ENROLL_PROBE) ? PACKET_ENROLL_PROBE : 0;
     if (p._has.enroll_cookie) return packet_single(&p, p.enroll_cookie, PACKET_ENROLL_COOKIE) ? PACKET_ENROLL_COOKIE : 0;
     if (p._has.enroll_push) return packet_single(&p, p.enroll_push, PACKET_ENROLL_PUSH) ? PACKET_ENROLL_PUSH : 0;
@@ -381,6 +383,69 @@ bool mesh_pb_read_Gossip(struct RawGossip *dst,const uint8_t *src,size_t len) {
     wire_Gossip_reader_entries_iter entries=wire_Gossip_reader_entries_begin(&r);
     for(size_t i=0;i<r.entries_count;i++)
         if(wire_Gossip_reader_entries_next(&entries,&dst->entries.items[i])!=GREMLIN_OK) return false;
+    return true;
+}
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
+size_t mesh_pb_write_RelaysRequest(struct RawRelaysRequest *src,uint8_t *dst,size_t cap) {
+    wire_RelaysRequest m={0};
+    m.nonce=src->nonce;
+    m.circuit=src->circuit;
+    wire_Packet p={.relays_request=&m};
+    size_t n=wire_Packet_size(&p);
+    if(dst==NULL || n>cap) return n;
+    return wire_Packet_encode_at(&p,dst,0);
+}
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
+bool mesh_pb_read_RelaysRequest(struct RawRelaysRequest *dst,const uint8_t *src,size_t len) {
+    wire_RelaysRequest_reader r;
+    if(!packet_read_RelaysRequest(&r,src,len)) return false;
+    dst->nonce=r.nonce;
+    dst->circuit=r.circuit;
+    return true;
+}
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
+size_t mesh_pb_write_RelaysReply(struct RawRelaysReply *src,uint8_t *dst,size_t cap) {
+    wire_RelaysReply m={0};
+    m.nonce=src->nonce;
+    if (src->udp.count>24) return 0;
+    m.udp=src->udp.items; m.udp_count=src->udp.count;
+    if (src->tcp.count>24) return 0;
+    m.tcp=src->tcp.items; m.tcp_count=src->tcp.count;
+    size_t left = PTRDIFF_MAX - 4096;
+    if (m.nonce.len>left) return 0;
+    left-=m.nonce.len;
+    for (size_t i=0; i<m.udp_count; i++) {
+        if (m.udp[i].len>left) return 0;
+        left-=m.udp[i].len;
+    }
+    for (size_t i=0; i<m.tcp_count; i++) {
+        if (m.tcp[i].len>left) return 0;
+        left-=m.tcp[i].len;
+    }
+    wire_Packet p={.relays_reply=&m};
+    size_t n=wire_Packet_size(&p);
+    if(dst==NULL || n>cap) return n;
+    return wire_Packet_encode_at(&p,dst,0);
+}
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
+bool mesh_pb_read_RelaysReply(struct RawRelaysReply *dst,const uint8_t *src,size_t len) {
+    wire_RelaysReply_reader r;
+    if(!packet_read_RelaysReply(&r,src,len)) return false;
+    dst->nonce=r.nonce;
+    if(r.udp_count>24) return false;
+    dst->udp.count=r.udp_count;
+    wire_RelaysReply_reader_udp_iter udp=wire_RelaysReply_reader_udp_begin(&r);
+    for(size_t i=0;i<r.udp_count;i++)
+        if(wire_RelaysReply_reader_udp_next(&udp,&dst->udp.items[i])!=GREMLIN_OK) return false;
+    if(r.tcp_count>24) return false;
+    dst->tcp.count=r.tcp_count;
+    wire_RelaysReply_reader_tcp_iter tcp=wire_RelaysReply_reader_tcp_begin(&r);
+    for(size_t i=0;i<r.tcp_count;i++)
+        if(wire_RelaysReply_reader_tcp_next(&tcp,&dst->tcp.items[i])!=GREMLIN_OK) return false;
     return true;
 }
 /*@ requires \valid_read(src);

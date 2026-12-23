@@ -61,9 +61,18 @@ func (Timers) queryTTL() time.Duration               { return 5 * time.Second }
 func (Timers) pendingQueries() int                   { return 512 }
 func (Timers) maxCommunityUDPRelays() int            { return 4 }
 func (Timers) maxCommunityTCPRelays() int            { return 2 }
-func (Timers) streamStallTimeout() time.Duration     { return 30 * time.Second }
-func (Timers) windowProbeInterval() time.Duration    { return 200 * time.Millisecond }
-func (Timers) maxWindowProbeInterval() time.Duration { return 2 * time.Second }
+func (Timers) maxCommunityCatalog() int              { return 128 }
+func (Timers) communityCatalogTTL() time.Duration    { return 5 * time.Minute }
+func (Timers) communityDirectoryPoll() time.Duration { return time.Minute }
+func (Timers) communityDirectoryRetry() time.Duration {
+	return 3 * time.Second
+}
+func (Timers) communityExploreInterval() time.Duration { return 30 * time.Second }
+func (Timers) communityProbeBatch() int                { return 16 }
+func (Timers) communityProbeTimeout() time.Duration    { return 2 * time.Second }
+func (Timers) streamStallTimeout() time.Duration       { return 30 * time.Second }
+func (Timers) windowProbeInterval() time.Duration      { return 200 * time.Millisecond }
+func (Timers) maxWindowProbeInterval() time.Duration   { return 2 * time.Second }
 
 // At most eight fast intervals between retries, bounded by the ordinary
 // keepalive. Clamp before doubling to handle large custom durations.

@@ -44,6 +44,9 @@ func (e *Endpoint) validTag(r route, gen, nonce, binding, tag []byte) bool {
 }
 
 func (e *Endpoint) enroll(p *peer) {
+	if !e.allowed(p.id) {
+		return
+	}
 	p.lastEnroll = time.Now()
 	for r := range p.routes {
 		e.sendProbe(p, r)
@@ -62,7 +65,7 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 			return
 		}
 		id := ID(v.Sender)
-		if id == (ID{}) || id == e.ID() {
+		if id == (ID{}) || id == e.ID() || !e.allowed(id) {
 			return
 		}
 		gen := binary.BigEndian.AppendUint64(nil, generation())
@@ -72,7 +75,11 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 		if len(v.Target) != 48 || len(v.Generation) != 8 || len(v.Cookie) != 48 || !bytes.Equal(v.Sender, e.local.id[:]) {
 			return
 		}
-		p := e.peers[ID(v.Target)]
+		target := ID(v.Target)
+		if !e.allowed(target) {
+			return
+		}
+		p := e.peers[target]
 		if p == nil || !bytes.Equal(p.nonce, v.Nonce) {
 			return
 		}
@@ -106,7 +113,8 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 		if len(v.Sender) != 48 || len(v.Nonce) != 16 || !e.validTag(r, v.Generation, v.Nonce, v.Sender, v.Cookie) {
 			return
 		}
-		if ID(v.Sender) != (ID{}) && ID(v.Sender) != e.ID() {
+		sender := ID(v.Sender)
+		if sender != (ID{}) && sender != e.ID() && e.allowed(sender) {
 			e.receiveSealed(r, v)
 		}
 	}

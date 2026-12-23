@@ -139,6 +139,9 @@ func (e *Endpoint) receiveSealed(r route, v *w.EnrollPush) {
 	if v.Part < firstSealed || v.Part >= firstSealed+introParts || len(v.Chunk) != introPartSize || len(v.Tag) != 48 {
 		return
 	}
+	if !e.allowed(ID(v.Sender)) {
+		return
+	}
 	if !hmac.Equal(v.Tag, sealedTag(e.local.auth, v, e.ID())) {
 		return
 	}

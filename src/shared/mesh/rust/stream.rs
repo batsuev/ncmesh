@@ -393,6 +393,10 @@ enum MuxCommand {
         peer_id: NodeId,
         resp: oneshot::Sender<Result<(), MeshError>>,
     },
+    DisconnectPeer {
+        peer_id: NodeId,
+        resp: oneshot::Sender<()>,
+    },
     Shutdown {
         resp: oneshot::Sender<()>,
     },
@@ -511,6 +515,19 @@ impl MeshStreamMux {
             .await
             .map_err(|_| MeshError::Timeout)?
             .map_err(|_| MeshError::Rejected)?
+    }
+
+    /// Breaks every active session, pending handshake, pending enrollment, open stream,
+    /// and pending stream dial associated with `peer_id`.
+    pub async fn disconnect_peer(&self, peer_id: NodeId, reason: u8) -> Result<(), MeshError> {
+        self.handle.disconnect_peer(peer_id, reason).await?;
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(MuxCommand::DisconnectPeer { peer_id, resp: tx })
+            .await
+            .map_err(|_| MeshError::Rejected)?;
+        self.mux_notify.notify_one();
+        rx.await.map_err(|_| MeshError::Rejected)
     }
 
     pub async fn shutdown(&self) {
@@ -947,6 +964,18 @@ impl MuxWorker {
                 } else {
                     self.peer_waiters.entry(peer_id).or_default().push(resp);
                 }
+                false
+            }
+            MuxCommand::DisconnectPeer { peer_id, resp } => {
+                self.connected_peers.remove(&peer_id);
+                self.immediate_ctrl.retain(|(peer, _)| *peer != peer_id);
+                self.abort_peer_streams(peer_id, io::ErrorKind::ConnectionReset);
+                if let Some(waiters) = self.peer_waiters.remove(&peer_id) {
+                    for w in waiters {
+                        let _ = w.send(Err(MeshError::Rejected));
+                    }
+                }
+                let _ = resp.send(());
                 false
             }
             MuxCommand::Shutdown { resp } => {
@@ -3082,5 +3111,91 @@ mod tests {
         );
         m.handle.shutdown().await;
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mux_disconnect_peer_aborts_all_streams_and_waiters() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg1 = MeshServiceConfig::new(dir1.path(), "127.0.0.1:0".parse().unwrap());
+        let cfg2 = MeshServiceConfig::new(dir2.path(), "127.0.0.1:0".parse().unwrap());
+        let (h1, ev1, t1) = MeshService::start(cfg1).await.unwrap();
+        let (h2, ev2, t2) = MeshService::start(cfg2).await.unwrap();
+        let id1 = h1.local_node_id();
+        let id2 = h2.local_node_id();
+
+        let (mux1, _pass1) = MeshStreamMux::new(h1.clone(), ev1);
+        let (mux2, _pass2) = MeshStreamMux::new(h2.clone(), ev2);
+
+        let mut l2_a = mux2.listen(31).await.unwrap();
+        let mut l2_b = mux2.listen(32).await.unwrap();
+
+        let mut addr2 = h2.private_address(false).await.unwrap();
+        addr2.direct_addrs.push(h2.local_addr());
+        h1.connect_address(addr2).await.unwrap();
+
+        let mut s1_a = mux1.connect(id2, 31).await.unwrap();
+        let mut s2_a = l2_a.accept().await.unwrap().1;
+        let mut s1_b = mux1.connect(id2, 32).await.unwrap();
+        let mut s2_b = l2_b.accept().await.unwrap().1;
+
+        s1_a.write_all(b"ping-a").await.unwrap();
+        s1_a.flush().await.unwrap();
+        s1_b.write_all(b"ping-b").await.unwrap();
+        s1_b.flush().await.unwrap();
+        let mut buf = [0u8; 6];
+        s2_a.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping-a");
+        s2_b.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping-b");
+
+        // Also register a waiter for a disconnected peer to verify disconnect_peer fails waiters.
+        let never_connected = NodeId([0x77u8; crate::sys::MESH_ID_SIZE]);
+        let mux2_wait = mux2.clone();
+        let wait_task = tokio::spawn(async move {
+            mux2_wait
+                .wait_peer_connected(never_connected, Duration::from_secs(10))
+                .await
+        });
+        tokio::task::yield_now().await;
+        mux2.disconnect_peer(never_connected, 1).await.unwrap();
+        assert!(matches!(wait_task.await.unwrap(), Err(MeshError::Rejected)));
+
+        // Forbid id1 on node 2 and break all connections & streams with id1.
+        h2.set_connect_hook(Some(Arc::new(move |pid| pid != id1)))
+            .await
+            .unwrap();
+        mux2.disconnect_peer(id1, 13).await.unwrap();
+
+        let mut tmp = [0u8; 8];
+        let err_a = tokio::time::timeout(Duration::from_secs(5), s2_a.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap_err();
+        let err_b = tokio::time::timeout(Duration::from_secs(5), s2_b.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err_a.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(err_b.kind(), io::ErrorKind::ConnectionReset);
+
+        // Remote peer also sees both streams broken when CLOSE arrives.
+        let r_err_a = tokio::time::timeout(Duration::from_secs(5), s1_a.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap_err();
+        let r_err_b = tokio::time::timeout(Duration::from_secs(5), s1_b.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(r_err_a.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(r_err_b.kind(), io::ErrorKind::ConnectionReset);
+
+        mux1.shutdown().await;
+        mux2.shutdown().await;
+        h1.shutdown().await;
+        h2.shutdown().await;
+        t1.await.unwrap();
+        t2.await.unwrap();
     }
 }

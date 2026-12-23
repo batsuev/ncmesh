@@ -761,6 +761,12 @@ fn enrollment_peer(d: &[u8]) -> Option<NodeId> {
     (rc == sys::MESH_OK).then_some(NodeId(id))
 }
 
+fn enroll_probe_sender(d: &[u8]) -> Option<NodeId> {
+    let probe = protobuf::EnrollProbe::read(d)?;
+    let sender: [u8; sys::MESH_ID_SIZE] = probe.sender.try_into().ok()?;
+    Some(NodeId(sender))
+}
+
 /* ------------------------------ Layer-2 untrusted relay & discovery (relay) */
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2157,6 +2163,20 @@ impl Hub {
             .ok_or(MeshError::InvalidArgument("peer index out of range"))?;
         unsafe {
             sys::mesh_ffi_link_abort_attempt(link, restore_floor.max(1));
+        }
+        Ok(())
+    }
+
+    /// Wipes every session slot (current, candidate, previous), any pending handshake
+    /// attempt, and path probe state for `peer_idx`, preserving `session.activated`
+    /// and restoring `floor`.
+    pub fn teardown_peer(&mut self, peer_idx: usize, restore_floor: u64) -> Result<(), MeshError> {
+        let link = self
+            .links
+            .get_mut(peer_idx)
+            .ok_or(MeshError::InvalidArgument("peer index out of range"))?;
+        unsafe {
+            sys::mesh_ffi_link_teardown(link, restore_floor.max(1));
         }
         Ok(())
     }

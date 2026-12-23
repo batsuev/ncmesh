@@ -56,6 +56,9 @@ func (e *Endpoint) sendHello(r *relay, nonce [16]byte) bool {
 }
 
 func (e *Endpoint) discover(p *peer) {
+	if !p.current.valid() && !e.allowed(p.id) {
+		return
+	}
 	now := time.Now()
 	for _, r := range e.relays {
 		if r.serves(p.id) && (!r.tcp || r.out != nil) {
@@ -129,7 +132,7 @@ func (e *Endpoint) refresh(r *relay, now time.Time) {
 	r.next = now.Add(regular)
 	active := false
 	for id, p := range e.peers {
-		if !r.serves(id) || !p.auto && p.waiters == 0 && p.current == nil && p.hs == nil {
+		if !r.serves(id) || (!p.current.valid() && !e.allowed(id)) || !p.auto && p.waiters == 0 && p.current == nil && p.hs == nil {
 			delete(r.schedules, id)
 			continue
 		}

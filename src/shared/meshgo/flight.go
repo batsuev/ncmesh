@@ -30,7 +30,7 @@ func (e *Endpoint) startSpeculativeHandshake(p *peer, r route) {
 }
 
 func (e *Endpoint) beginHandshake(p *peer, r route, speculative bool) {
-	if !r.addr.IsValid() && len(p.routes) == 0 || p.hs != nil || p.key == nil || time.Since(p.lastTry) < time.Second {
+	if !e.allowed(p.id) || !r.addr.IsValid() && len(p.routes) == 0 || p.hs != nil || p.key == nil || time.Since(p.lastTry) < time.Second {
 		return
 	}
 	p.lastTry = time.Now()
@@ -158,7 +158,7 @@ func (e *Endpoint) completeFlight(r route, f *w.Fragment, body []byte) {
 			return
 		}
 		p = e.peers[ID(i.Initiator)]
-		if p == nil || p.key == nil || i.Sequence < p.floor || p.err != nil {
+		if p == nil || p.key == nil || !e.allowed(p.id) || i.Sequence < p.floor || p.err != nil {
 			return
 		}
 		h, err := respond(e.local, p.key, p.ek, m, i)
@@ -181,6 +181,11 @@ func (e *Endpoint) completeFlight(r route, f *w.Fragment, body []byte) {
 		}
 	} else {
 		if p == nil || p.hs.outgoing != f.Flight-1 {
+			return
+		}
+		if !e.allowed(p.id) {
+			p.hs = nil
+			p.pending = nil
 			return
 		}
 		h := p.hs

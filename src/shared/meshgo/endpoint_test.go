@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -188,6 +189,120 @@ func TestDenied(t *testing.T) {
 	defer cancel()
 	if _, err := a.Dial(ctx, b.Address(), 1, b.LocalAddr().String()); !errors.Is(err, errContactRequired) {
 		t.Fatal(err)
+	}
+}
+
+func TestAllowPeerHookAndDisconnectPeer(t *testing.T) {
+	var allowB atomic.Bool
+	allowB.Store(false)
+
+	a := testPeer(t, Config{})
+	b := testPeer(t, Config{
+		AllowPeer: func(id ID) bool {
+			return id != a.ID() || allowB.Load()
+		},
+	})
+
+	// DisconnectPeer on an unknown peer is idempotent.
+	if err := b.DisconnectPeer(ID{0x55}, 1); err != nil {
+		t.Fatalf("DisconnectPeer unknown peer failed: %v", err)
+	}
+
+	// Outbound connect hook rejects locally before dialing.
+	a.SetAllowPeer(func(id ID) bool { return id != b.ID() })
+	if _, err := a.Connect(t.Context(), testShare(t, b), b.LocalAddr().String()); !errors.Is(err, ErrPeerForbidden) {
+		t.Fatalf("expected ErrPeerForbidden on outbound connect, got %v", err)
+	}
+	a.SetAllowPeer(nil)
+
+	// Inbound connect hook on b blocks a from enrolling/connecting.
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancelShort()
+	if _, err := a.Connect(shortCtx, testShare(t, b), b.LocalAddr().String()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected timeout while b forbids a, got %v", err)
+	}
+	if st, ok := b.PeerStatus(a.ID()); ok && st.Connected {
+		t.Fatalf("forbidden peer unexpectedly connected")
+	}
+
+	// Allow a on b and open two concurrent streams.
+	allowB.Store(true)
+	l1, err := b.Listen(21)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l1.Close()
+	l2, err := b.Listen(22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	c1, err := a.Dial(ctx, testShare(t, b), 21, b.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	s1, err := l1.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+	c2, err := a.Dial(ctx, testShare(t, b), 22, b.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	s2, err := l2.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	if _, err := c1.Write([]byte("hi1")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 3)
+	if _, err := io.ReadFull(s1, buf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c2.Write([]byte("hi2")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(s2, buf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ban a on b and break all connections with a.
+	allowB.Store(false)
+	if err := b.DisconnectPeer(a.ID(), 9); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := b.PeerStatus(a.ID()); ok && st.Connected {
+		t.Fatalf("peer still connected after DisconnectPeer")
+	}
+
+	// Both streams on b and a must break immediately.
+	s1.SetReadDeadline(time.Now().Add(3 * time.Second))
+	s2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	c1.SetReadDeadline(time.Now().Add(3 * time.Second))
+	c2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for name, conn := range map[string]net.Conn{"s1": s1, "s2": s2, "c1": c1, "c2": c2} {
+		if _, err := conn.Read(buf); err == nil {
+			t.Fatalf("stream %s did not break after DisconnectPeer", name)
+		}
+	}
+
+	// Banned peer cannot reconnect even with previously saved keys.
+	retryCtx, cancelRetry := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancelRetry()
+	if _, err := a.Connect(retryCtx, testShare(t, b), b.LocalAddr().String()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected banned peer reconnect to fail, got %v", err)
+	}
+	if st, ok := b.PeerStatus(a.ID()); ok && st.Connected {
+		t.Fatalf("banned peer reconnected unexpectedly")
 	}
 }
 

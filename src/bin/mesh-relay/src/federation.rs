@@ -382,6 +382,7 @@ pub struct VolunteerSample {
 
 #[derive(Clone, Debug)]
 struct RemoteCoreCatalog {
+    seq: u64,
     udp: Vec<SocketAddr>,
     tcp: Vec<SocketAddr>,
     webrtc: Vec<SocketAddr>,
@@ -491,6 +492,7 @@ struct AuthenticatedNeighbor {
     canary_passed_ms: Option<u64>,
     wss_verified_ms: Option<u64>,
     last_canary_attempt_ms: u64,
+    last_wss_attempt_ms: u64,
     last_rx_ms: u64,
     last_ping_ms: u64,
     pongs: WorkWindow,
@@ -553,31 +555,50 @@ impl AuthenticatedNeighbor {
     }
 }
 
-fn validate_volunteer_endpoints(
+/// Validates volunteer endpoints and resolves port-only advertisements
+/// (`0.0.0.0:<port>` / `[::]:<port>`) onto the verified trunk source IP so
+/// NATed/VPS volunteer relays can advertise TCP and WebRTC ports zero-config.
+fn resolve_volunteer_endpoints(
     ep: TrunkEndpoint,
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
     adv_webrtc: Option<SocketAddr>,
     allow_non_global: bool,
-) -> bool {
+) -> Option<(Option<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>)> {
     let ep_canon = canonicalize_socket_addr(ep.addr);
     let ep_ip = ep_canon.ip();
     if ep_canon.port() == 0 {
-        return false;
+        return None;
     }
     if !allow_non_global && !ncmesh::service::is_global_wan_ip(ep_ip) {
-        return false;
+        return None;
     }
-    for adv in [adv_udp, adv_tcp, adv_webrtc].into_iter().flatten() {
+    let resolve_one = |opt: Option<SocketAddr>| -> Option<Option<SocketAddr>> {
+        let Some(adv) = opt else {
+            return Some(None);
+        };
         let canon = canonicalize_socket_addr(adv);
-        if canon.port() == 0 || canon.ip() != ep_ip {
-            return false;
+        if canon.port() == 0 {
+            return None;
         }
-        if !allow_non_global && !ncmesh::service::is_global_wan_ip(canon.ip()) {
-            return false;
-        }
-    }
-    true
+        let resolved = if canon.ip().is_unspecified() {
+            SocketAddr::new(ep_ip, canon.port())
+        } else {
+            if canon.ip() != ep_ip {
+                return None;
+            }
+            if !allow_non_global && !ncmesh::service::is_global_wan_ip(canon.ip()) {
+                return None;
+            }
+            canon
+        };
+        Some(Some(resolved))
+    };
+    Some((
+        resolve_one(adv_udp)?,
+        resolve_one(adv_tcp)?,
+        resolve_one(adv_webrtc)?,
+    ))
 }
 
 impl ReceiveKey {
@@ -678,6 +699,7 @@ pub struct SignedPresence {
     pub seq: u64,
     pub raw_signed_blob: Vec<u8>,
     pub expires_ms: u64,
+    pub(crate) is_volunteer: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -980,7 +1002,9 @@ pub struct FederationEngine {
     neighbor_by_ep: HashMap<TrunkEndpoint, NodeId>,
     volunteer_short_to_full: HashMap<[u8; RELAY_SHORT_ID_SIZE], NodeId>,
     volunteer_subnets: HashMap<SubnetBucket, NodeId>,
-    remote_catalog: HashMap<NodeId, RemoteCoreCatalog>,
+    remote_catalog: HashMap<[u8; RELAY_SHORT_ID_SIZE], RemoteCoreCatalog>,
+    local_catalog_seq: u64,
+    last_catalog_nonempty: bool,
     last_catalog_sync_ms: u64,
     pending_neighbors: PendingNeighbors,
 
@@ -997,6 +1021,9 @@ pub struct FederationEngine {
 
     reassemblies: HashMap<([u8; RELAY_SHORT_ID_SIZE], u8, u64), ChunkAssembly>,
     presence_by_client: HashMap<NodeId, Vec<SignedPresence>>,
+    total_presence_records: usize,
+    total_volunteer_presence: usize,
+    volunteer_presence_counts: HashMap<NodeId, usize>,
     local_presence_seq: u64,
     local_published_at: HashMap<(NodeId, u16), u64>,
     presence_cursor: usize,
@@ -1055,6 +1082,8 @@ impl FederationEngine {
             volunteer_short_to_full: HashMap::new(),
             volunteer_subnets: HashMap::new(),
             remote_catalog: HashMap::new(),
+            local_catalog_seq: 0,
+            last_catalog_nonempty: false,
             last_catalog_sync_ms: 0,
             pending_neighbors: PendingNeighbors::default(),
             pending_pks: HashMap::new(),
@@ -1068,6 +1097,9 @@ impl FederationEngine {
             directory: HashMap::new(),
             reassemblies: HashMap::new(),
             presence_by_client: HashMap::new(),
+            total_presence_records: 0,
+            total_volunteer_presence: 0,
+            volunteer_presence_counts: HashMap::new(),
             local_presence_seq: 0,
             local_published_at: HashMap::new(),
             presence_cursor: 0,
@@ -1263,6 +1295,10 @@ impl FederationEngine {
                 };
                 let ready = n.last_canary_attempt_ms == 0
                     || now_ms.saturating_sub(n.last_canary_attempt_ms) >= interval;
+                let wss_due = n.adv_wss.is_some()
+                    && (n.last_wss_attempt_ms == 0
+                        || now_ms.saturating_sub(n.last_wss_attempt_ms)
+                            >= VolunteerLimits::canary_interval_ms());
                 ready.then(|| {
                     (
                         n.last_canary_attempt_ms,
@@ -1271,7 +1307,7 @@ impl FederationEngine {
                             addr,
                             ep_ip: canonicalize_socket_addr(n.ep.addr).ip(),
                             is_tcp,
-                            wss: n.adv_wss.clone(),
+                            wss: wss_due.then(|| n.adv_wss.clone()).flatten(),
                         },
                     )
                 })
@@ -1282,11 +1318,19 @@ impl FederationEngine {
         due.into_iter().map(|(_, target)| target).collect()
     }
 
-    pub(crate) fn mark_canary_started(&mut self, relay_id: NodeId, now_ms: u64) {
+    pub(crate) fn mark_canary_started(
+        &mut self,
+        relay_id: NodeId,
+        checking_wss: bool,
+        now_ms: u64,
+    ) {
         if let Some(n) = self.neighbors.get_mut(&relay_id)
             && n.tier == RelayTier::Volunteer
         {
             n.last_canary_attempt_ms = now_ms;
+            if checking_wss {
+                n.last_wss_attempt_ms = now_ms;
+            }
         }
     }
 
@@ -1294,7 +1338,7 @@ impl FederationEngine {
         &mut self,
         relay_id: NodeId,
         passed: bool,
-        wss_passed: bool,
+        wss_result: Option<bool>,
         now_ms: u64,
     ) {
         let Some(n) = self.neighbors.get_mut(&relay_id) else {
@@ -1303,17 +1347,30 @@ impl FederationEngine {
         if n.tier != RelayTier::Volunteer {
             return;
         }
+        let was_verified = n.canary_passed_ms.is_some();
         n.last_canary_attempt_ms = now_ms;
         if passed {
             n.canary_passed_ms = Some(now_ms);
-            if wss_passed && n.adv_wss.is_some() {
-                n.wss_verified_ms = Some(now_ms);
-            } else {
-                n.wss_verified_ms = None;
+            match wss_result {
+                Some(true) if n.adv_wss.is_some() => {
+                    n.wss_verified_ms = Some(now_ms);
+                    n.last_wss_attempt_ms = now_ms;
+                }
+                Some(false) => {
+                    n.wss_verified_ms = None;
+                    n.last_wss_attempt_ms = now_ms;
+                }
+                _ => {}
             }
         } else {
             n.canary_passed_ms = None;
             n.wss_verified_ms = None;
+            if wss_result.is_some() {
+                n.last_wss_attempt_ms = now_ms;
+            }
+            if was_verified && self.last_catalog_nonempty {
+                self.last_catalog_sync_ms = 0;
+            }
         }
     }
 
@@ -1327,6 +1384,19 @@ impl FederationEngine {
     /// verified volunteer endpoints from the merged local + Core-synced global
     /// catalog, ranked deterministically by `SHA-384(seed || addr)`.
     pub fn sample_global_volunteers(&self, now_ms: u64, seed: &[u8; 16]) -> VolunteerSample {
+        self.sample_volunteers_inner(now_ms, seed, true)
+    }
+
+    fn sample_local_volunteers(&self, now_ms: u64, seed: &[u8; 16]) -> VolunteerSample {
+        self.sample_volunteers_inner(now_ms, seed, false)
+    }
+
+    fn sample_volunteers_inner(
+        &self,
+        now_ms: u64,
+        seed: &[u8; 16],
+        include_remote: bool,
+    ) -> VolunteerSample {
         let mut udp_pool: Vec<SocketAddr> = Vec::new();
         let mut tcp_pool: Vec<SocketAddr> = Vec::new();
         let mut webrtc_pool: Vec<SocketAddr> = Vec::new();
@@ -1368,21 +1438,24 @@ impl FederationEngine {
                 push_unique_wss(&mut wss_pool, wss);
             }
         }
-        for cat in self.remote_catalog.values() {
-            if now_ms.saturating_sub(cat.updated_ms) > VolunteerLimits::remote_catalog_ttl_ms() {
-                continue;
-            }
-            for &u in &cat.udp {
-                push_unique(&mut udp_pool, u);
-            }
-            for &t in &cat.tcp {
-                push_unique(&mut tcp_pool, t);
-            }
-            for &w in &cat.webrtc {
-                push_unique(&mut webrtc_pool, w);
-            }
-            for wss in &cat.wss {
-                push_unique_wss(&mut wss_pool, wss);
+        if include_remote {
+            for cat in self.remote_catalog.values() {
+                if now_ms.saturating_sub(cat.updated_ms) > VolunteerLimits::remote_catalog_ttl_ms()
+                {
+                    continue;
+                }
+                for &u in &cat.udp {
+                    push_unique(&mut udp_pool, u);
+                }
+                for &t in &cat.tcp {
+                    push_unique(&mut tcp_pool, t);
+                }
+                for &w in &cat.webrtc {
+                    push_unique(&mut webrtc_pool, w);
+                }
+                for wss in &cat.wss {
+                    push_unique_wss(&mut wss_pool, wss);
+                }
             }
         }
 
@@ -1527,14 +1600,60 @@ impl FederationEngine {
         self.relay_connect_hook = hook;
     }
 
+    fn account_removed_presence(&mut self, removed: &SignedPresence) {
+        self.total_presence_records = self.total_presence_records.saturating_sub(1);
+        if removed.is_volunteer {
+            self.total_volunteer_presence = self.total_volunteer_presence.saturating_sub(1);
+            if let Some(count) = self
+                .volunteer_presence_counts
+                .get_mut(&removed.home_relay_id)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.volunteer_presence_counts
+                        .remove(&removed.home_relay_id);
+                }
+            }
+        }
+    }
+
+    fn retain_presence(&mut self, mut keep: impl FnMut(&SignedPresence) -> bool) {
+        let mut removed = Vec::new();
+        for list in self.presence_by_client.values_mut() {
+            let mut i = 0;
+            while i < list.len() {
+                if !keep(&list[i]) {
+                    removed.push(list.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        self.presence_by_client.retain(|_, list| !list.is_empty());
+        for rec in &removed {
+            self.account_removed_presence(rec);
+        }
+    }
+
     pub fn purge_local_client_presence(&mut self, client_id: NodeId) {
         self.local_published_at
             .retain(|(id, _), _| *id != client_id);
+        let mut removed = Vec::new();
         if let Some(list) = self.presence_by_client.get_mut(&client_id) {
-            list.retain(|p| p.home_relay_id != self.local_id);
+            let mut i = 0;
+            while i < list.len() {
+                if list[i].home_relay_id == self.local_id {
+                    removed.push(list.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
             if list.is_empty() {
                 self.presence_by_client.remove(&client_id);
             }
+        }
+        for rec in &removed {
+            self.account_removed_presence(rec);
         }
     }
 
@@ -1583,13 +1702,10 @@ impl FederationEngine {
             .retain(|id, (_, _, via)| *id != relay_id && *via != relay_id);
         let short = relay_id.short_relay_id();
         self.reassemblies.retain(|(src, _, _), _| *src != short);
-        for list in self.presence_by_client.values_mut() {
-            list.retain(|p| p.home_relay_id != relay_id);
-        }
-        self.presence_by_client.retain(|_, list| !list.is_empty());
+        self.retain_presence(|p| p.home_relay_id != relay_id);
         self.relay_pks.remove(&relay_id);
         self.short_to_full.retain(|_, id| *id != relay_id);
-        self.remote_catalog.remove(&relay_id);
+        self.remote_catalog.remove(&short);
 
         if route_changed {
             self.recompute_routes(now_ms);
@@ -1625,7 +1741,12 @@ impl FederationEngine {
         self.targets.values().any(|t| {
             t.is_static
                 && if ep.is_tcp {
-                    t.tcp_addr == Some(ep.addr)
+                    if ep.addr.ip().is_loopback() {
+                        t.tcp_addr == Some(ep.addr)
+                    } else {
+                        t.tcp_addr
+                            .is_some_and(|a| canonicalize_socket_addr(a).ip() == ep.addr.ip())
+                    }
                 } else {
                     t.udp_addr == Some(ep.addr)
                 }
@@ -1804,10 +1925,7 @@ impl FederationEngine {
         self.pending_neighbors.expire(now_ms);
         self.reassemblies
             .retain(|_, r| now_ms.saturating_sub(r.created_ms) <= Limits::reassembly_ttl_ms());
-        for list in self.presence_by_client.values_mut() {
-            list.retain(|p| now_ms < p.expires_ms);
-        }
-        self.presence_by_client.retain(|_, l| !l.is_empty());
+        self.retain_presence(|p| now_ms < p.expires_ms);
 
         for neighbor in self.neighbors.values_mut() {
             neighbor.replies_left = Limits::queries_per_neighbor();
@@ -1838,10 +1956,10 @@ impl FederationEngine {
                 if removed.tier == RelayTier::Core {
                     core_topology_changed = true;
                 } else {
-                    for list in self.presence_by_client.values_mut() {
-                        list.retain(|p| p.home_relay_id != id);
+                    self.retain_presence(|p| p.home_relay_id != id);
+                    if self.last_catalog_nonempty {
+                        self.last_catalog_sync_ms = 0;
                     }
-                    self.presence_by_client.retain(|_, list| !list.is_empty());
                 }
             }
         }
@@ -1851,12 +1969,6 @@ impl FederationEngine {
         let before_lsas = self.lsas.len();
         self.lsas
             .retain(|_, lsa| now_ms.saturating_sub(lsa.received_ms) <= Limits::lsa_ttl_ms());
-        self.remote_catalog.retain(|id, cat| {
-            self.neighbors
-                .get(id)
-                .is_some_and(|n| n.tier == RelayTier::Core)
-                && now_ms.saturating_sub(cat.updated_ms) <= VolunteerLimits::remote_catalog_ttl_ms()
-        });
         self.relay_pks.retain(|id, _| {
             *id == self.local_id
                 || self
@@ -1867,6 +1979,10 @@ impl FederationEngine {
         });
         self.short_to_full
             .retain(|_, id| self.relay_pks.contains_key(id));
+        self.remote_catalog.retain(|origin, cat| {
+            self.short_to_full.contains_key(origin)
+                && now_ms.saturating_sub(cat.updated_ms) <= VolunteerLimits::remote_catalog_ttl_ms()
+        });
         if self.lsas.len() != before_lsas {
             core_topology_changed = true;
             route_changed = true;
@@ -2360,17 +2476,24 @@ impl FederationEngine {
             (None, sender_id, init_nonce),
             now_ms.saturating_add(2 * Limits::cookie_bucket_ms()),
         );
-        if tier == RelayTier::Volunteer
-            && !validate_volunteer_endpoints(
+        let (peer_adv_udp, peer_adv_tcp, peer_adv_webrtc) = if tier == RelayTier::Volunteer {
+            let Some(resolved) = resolve_volunteer_endpoints(
                 ep,
                 peer_adv_udp,
                 peer_adv_tcp,
                 peer_adv_webrtc,
                 self.volunteer_policy.allow_non_global,
+            ) else {
+                return;
+            };
+            resolved
+        } else {
+            (
+                peer_adv_udp.filter(|a| !a.ip().is_unspecified()),
+                peer_adv_tcp.filter(|a| !a.ip().is_unspecified()),
+                peer_adv_webrtc.filter(|a| !a.ip().is_unspecified()),
             )
-        {
-            return;
-        }
+        };
         if !self.can_install_for_tier(sender_id, ep, tier)
             || !self.may_take_path(sender_id, ep, now_ms)
             || self.outbox.len() + AUTH_CHUNKS > Limits::outbox_capacity()
@@ -2745,6 +2868,7 @@ impl FederationEngine {
         let mut canary_passed_ms = None;
         let mut wss_verified_ms = None;
         let mut last_canary_attempt_ms = 0;
+        let mut last_wss_attempt_ms = 0;
         let prev_rx = if let Some(old) = self.remove_neighbor(&relay_id) {
             if old.tier == tier && old.ep == ep {
                 connected_ms = old.connected_ms;
@@ -2752,6 +2876,7 @@ impl FederationEngine {
                 canary_passed_ms = old.canary_passed_ms;
                 if old.adv_wss == adv_wss {
                     wss_verified_ms = old.wss_verified_ms;
+                    last_wss_attempt_ms = old.last_wss_attempt_ms;
                 }
                 last_canary_attempt_ms = old.last_canary_attempt_ms;
             }
@@ -2796,6 +2921,7 @@ impl FederationEngine {
                 canary_passed_ms,
                 wss_verified_ms,
                 last_canary_attempt_ms,
+                last_wss_attempt_ms,
                 last_rx_ms: now_ms,
                 last_ping_ms: now_ms,
                 pongs: WorkWindow::default(),
@@ -3058,8 +3184,10 @@ impl FederationEngine {
     fn broadcast_gossip(&mut self, now_ms: u64) {
         self.last_gossip_ms = now_ms;
         let mut entries: Vec<(NodeId, Option<SocketAddr>, Option<SocketAddr>)> = Vec::new();
-        if self.adv_udp.is_some() || self.adv_tcp.is_some() {
-            entries.push((self.local_id, self.adv_udp, self.adv_tcp));
+        let pub_udp = self.adv_udp.filter(|a| !a.ip().is_unspecified());
+        let pub_tcp = self.adv_tcp.filter(|a| !a.ip().is_unspecified());
+        if pub_udp.is_some() || pub_tcp.is_some() {
+            entries.push((self.local_id, pub_udp, pub_tcp));
         }
         for n in self
             .neighbors
@@ -3123,15 +3251,22 @@ impl FederationEngine {
         let mut seed = [0u8; 16];
         seed[..8].copy_from_slice(&self.local_short);
         seed[8..].copy_from_slice(&now_ms.to_be_bytes());
-        let sample = self.sample_global_volunteers(now_ms, &seed);
-        if sample.udp.is_empty()
+        // Broadcast ONLY locally attached verified volunteers keyed by our own
+        // origin short ID and monotonic sequence number so catalogs propagate
+        // across multi-hop Core graphs without ping-pong loops and withdraw
+        // offline volunteers immediately.
+        let sample = self.sample_local_volunteers(now_ms, &seed);
+        let is_empty = sample.udp.is_empty()
             && sample.tcp.is_empty()
             && sample.webrtc.is_empty()
-            && sample.wss.is_empty()
-        {
+            && sample.wss.is_empty();
+        if is_empty && !self.last_catalog_nonempty {
             return;
         }
+        self.last_catalog_nonempty = !is_empty;
         self.last_catalog_sync_ms = now_ms;
+        self.local_catalog_seq = self.local_catalog_seq.saturating_add(1);
+        let seq = self.local_catalog_seq;
         let mut udp_enc: Vec<Vec<u8>> = sample
             .udp
             .into_iter()
@@ -3155,6 +3290,9 @@ impl FederationEngine {
                 tcp: tcp_enc.iter().map(Vec::as_slice).collect(),
                 webrtc: webrtc_enc.iter().map(Vec::as_slice).collect(),
                 wss: wss_enc.iter().map(Vec::as_slice).collect(),
+                origin: &self.local_short,
+                sequence: seq,
+                mac: &[],
             };
             if let Ok(encoded) = msg.try_encode()
                 && encoded.len() <= UDP_CAP - 64
@@ -3198,6 +3336,25 @@ impl FederationEngine {
         let Some(reply) = pb::RelaysReply::read(body) else {
             return;
         };
+        let origin: [u8; RELAY_SHORT_ID_SIZE] = if reply.origin.len() == RELAY_SHORT_ID_SIZE {
+            reply.origin.try_into().unwrap()
+        } else if reply.origin.is_empty() {
+            from_neighbor.short_relay_id()
+        } else {
+            return;
+        };
+        if origin == self.local_short || !self.short_to_full.contains_key(&origin) {
+            return;
+        }
+        let seq = reply.sequence;
+        if seq > 0
+            && self
+                .remote_catalog
+                .get(&origin)
+                .is_some_and(|old| seq <= old.seq)
+        {
+            return;
+        }
         let allow_non_global = self.volunteer_policy.allow_non_global;
         let validate = |raw: &[u8], used: &mut HashSet<SubnetBucket>| -> Option<SocketAddr> {
             let addr = decode_endpoint(raw)??;
@@ -3271,12 +3428,15 @@ impl FederationEngine {
                 wss.push(canon);
             }
         }
-        if udp.is_empty() && tcp.is_empty() && webrtc.is_empty() && wss.is_empty() {
-            self.remote_catalog.remove(&from_neighbor);
+        if udp.is_empty() && tcp.is_empty() && webrtc.is_empty() && wss.is_empty() && seq == 0 {
+            self.remote_catalog.remove(&origin);
         } else {
+            // Keep sequenced empty tombstones until TTL so stale lower-seq frames
+            // cannot resurrect withdrawn volunteers during multi-hop flooding.
             self.remote_catalog.insert(
-                from_neighbor,
+                origin,
                 RemoteCoreCatalog {
+                    seq,
                     udp,
                     tcp,
                     webrtc,
@@ -3284,6 +3444,17 @@ impl FederationEngine {
                     updated_ms: now_ms,
                 },
             );
+        }
+        if reply.origin.len() == RELAY_SHORT_ID_SIZE && seq > 0 {
+            let forward_to: Vec<NodeId> = self
+                .neighbors
+                .values()
+                .filter(|n| n.tier == RelayTier::Core && n.relay_id != from_neighbor)
+                .map(|n| n.relay_id)
+                .collect();
+            for nid in forward_to {
+                self.send_mac_frame_to_neighbor(nid, INNER_VOLUNTEERS, body);
+            }
         }
     }
 
@@ -3525,8 +3696,8 @@ impl FederationEngine {
             domain: LSA,
             origin: self.local_id.as_bytes(),
             sequence: seq,
-            udp: &encode_endpoint(self.adv_udp),
-            tcp: &encode_endpoint(self.adv_tcp),
+            udp: &encode_endpoint(self.adv_udp.filter(|a| !a.ip().is_unspecified())),
+            tcp: &encode_endpoint(self.adv_tcp.filter(|a| !a.ip().is_unspecified())),
             neighbors: edges.iter().map(Vec::as_slice).collect(),
         }
         .encode();
@@ -3776,28 +3947,22 @@ impl FederationEngine {
                 .any(|r| r.home_relay_id == home_relay_id && r.slot_idx == slot_idx)
         });
         if !already_exists {
-            let (total_records, volunteer_records) =
-                self.presence_by_client
-                    .values()
-                    .fold((0usize, 0usize), |(tot, vol), list| {
-                        let v = if from_is_volunteer {
-                            list.iter()
-                                .filter(|r| r.home_relay_id == home_relay_id)
-                                .count()
-                        } else {
-                            0
-                        };
-                        (tot + list.len(), vol + v)
-                    });
-            if total_records >= Limits::max_presence_records()
+            if self.total_presence_records >= Limits::max_presence_records()
                 && !self.presence_by_client.contains_key(&client_id)
             {
                 return;
             }
-            if from_is_volunteer
-                && volunteer_records >= VolunteerLimits::max_presence_per_volunteer()
-            {
-                return;
+            if from_is_volunteer {
+                let volunteer_records = self
+                    .volunteer_presence_counts
+                    .get(&home_relay_id)
+                    .copied()
+                    .unwrap_or(0);
+                if self.total_volunteer_presence >= VolunteerLimits::max_total_volunteer_presence()
+                    || volunteer_records >= VolunteerLimits::max_presence_per_volunteer()
+                {
+                    return;
+                }
             }
         }
 
@@ -3809,7 +3974,10 @@ impl FederationEngine {
             seq,
             raw_signed_blob: blob,
             expires_ms: now_ms.saturating_add(Limits::presence_ttl_ms()),
+            is_volunteer: from_is_volunteer,
         };
+        let mut evicted: Option<SignedPresence> = None;
+        let mut inserted_new = false;
         let list = self.presence_by_client.entry(client_id).or_default();
         if let Some(existing) = list
             .iter_mut()
@@ -3818,11 +3986,48 @@ impl FederationEngine {
             if seq >= existing.seq {
                 *existing = rec;
             }
+        } else if from_is_volunteer {
+            let vol_count = list.iter().filter(|p| p.is_volunteer).count();
+            if vol_count >= VolunteerLimits::max_volunteer_presence_per_client() {
+                if let Some(pos) = list.iter().position(|p| p.is_volunteer) {
+                    evicted = Some(list.remove(pos));
+                }
+                list.push(rec);
+                inserted_new = true;
+            } else if list.len() >= 4 {
+                // Never allow a volunteer presence record to evict a Core presence record.
+                if let Some(pos) = list.iter().position(|p| p.is_volunteer) {
+                    evicted = Some(list.remove(pos));
+                    list.push(rec);
+                    inserted_new = true;
+                } else {
+                    return;
+                }
+            } else {
+                list.push(rec);
+                inserted_new = true;
+            }
         } else {
             if list.len() >= 4 {
-                list.remove(0);
+                // Core records evict volunteer records first before displacing another Core record.
+                let pos = list.iter().position(|p| p.is_volunteer).unwrap_or(0);
+                evicted = Some(list.remove(pos));
             }
             list.push(rec);
+            inserted_new = true;
+        }
+        if let Some(old) = evicted {
+            self.account_removed_presence(&old);
+        }
+        if inserted_new {
+            self.total_presence_records += 1;
+            if from_is_volunteer {
+                self.total_volunteer_presence += 1;
+                *self
+                    .volunteer_presence_counts
+                    .entry(home_relay_id)
+                    .or_default() += 1;
+            }
         }
         if !self.resolved_clients.contains(&client_id) {
             self.resolved_clients.push(client_id);
@@ -3983,7 +4188,11 @@ impl FederationEngine {
     fn select_hrw_relays(&self, target_client_id: &NodeId, k: usize) -> Vec<NodeId> {
         let mut candidates: Vec<(u64, NodeId, Option<SubnetBucket>)> = Vec::new();
 
-        let self_bucket = self.adv_udp.or(self.adv_tcp).map(SubnetBucket::from_addr);
+        let self_bucket = self
+            .adv_udp
+            .filter(|a| !a.ip().is_unspecified())
+            .or_else(|| self.adv_tcp.filter(|a| !a.ip().is_unspecified()))
+            .map(SubnetBucket::from_addr);
         candidates.push((
             hrw_score(target_client_id, &self.local_id),
             self.local_id,
@@ -5605,6 +5814,7 @@ mod routing_tests {
             seq: 1,
             raw_signed_blob: vec![0; 4 * SIGNED_BLOB_CHUNK_CAP],
             expires_ms: 1000,
+            is_volunteer: false,
         };
         engine.presence_by_client.insert(target, vec![cached; 4]);
         let live = [(target, 1)];
@@ -6323,6 +6533,9 @@ mod routing_tests {
             tcp: vec![],
             webrtc: vec![],
             wss: vec![],
+            origin: &[],
+            sequence: 0,
+            mac: &[],
         }
         .try_encode()
         .unwrap();
@@ -6456,11 +6669,11 @@ mod routing_tests {
                 wss: Some("edge-pool.example.com:443".to_string()),
             }]
         );
-        core1.mark_canary_started(vol.local_id, now + 10);
+        core1.mark_canary_started(vol.local_id, true, now + 10);
 
         // 2b. Primary canary passes while WSS multi-DNS fails: UDP+WebRTC graduate,
         //     but WSS stays excluded until its own multi-DNS check passes.
-        core1.record_canary_result(vol.local_id, true, false, now + 15);
+        core1.record_canary_result(vol.local_id, true, Some(false), now + 15);
         let verified_no_wss = core1.verified_volunteers(now + 15);
         assert_eq!(verified_no_wss.len(), 1);
         assert_eq!(verified_no_wss[0].webrtc_addr, Some(vol_webrtc));
@@ -6473,7 +6686,7 @@ mod routing_tests {
         );
 
         // 2c. Once WSS multi-DNS passes, wss_addr is exposed and synced to Core2.
-        core1.record_canary_result(vol.local_id, true, true, now + 20);
+        core1.record_canary_result(vol.local_id, true, Some(true), now + 20);
 
         let verified = core1.verified_volunteers(now + 20);
         assert_eq!(verified.len(), 1);
@@ -6492,10 +6705,283 @@ mod routing_tests {
         assert_eq!(c2_sample.wss, vec!["edge-pool.example.com:443".to_string()]);
 
         // 4. Failed canary immediately demotes volunteer (including WSS) back to unverified.
-        core1.record_canary_result(vol.local_id, false, false, now + 40);
+        core1.record_canary_result(vol.local_id, false, Some(false), now + 40);
         assert!(core1.verified_volunteers(now + 40).is_empty());
         let demoted = core1.sample_global_volunteers(now + 40, &[3u8; 16]);
         assert!(demoted.webrtc.is_empty());
         assert!(demoted.wss.is_empty());
+    }
+
+    #[test]
+    fn catalog_sync_prevents_ghost_ping_pong_and_withdraws_across_core_hops() {
+        let c1_seed = SigningSeed::generate().unwrap();
+        let c2_seed = SigningSeed::generate().unwrap();
+        let c3_seed = SigningSeed::generate().unwrap();
+        let c1_id = c1_seed.public_key().unwrap().node_id();
+        let c2_id = c2_seed.public_key().unwrap().node_id();
+        let c3_id = c3_seed.public_key().unwrap().node_id();
+        let c1_addr: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let c2_addr: SocketAddr = "198.51.100.2:47620".parse().unwrap();
+        let c3_addr: SocketAddr = "198.51.100.3:47620".parse().unwrap();
+        let vol_addr: SocketAddr = "203.0.113.55:47620".parse().unwrap();
+        let c1_ep = TrunkEndpoint {
+            addr: c1_addr,
+            is_tcp: false,
+        };
+        let c2_ep = TrunkEndpoint {
+            addr: c2_addr,
+            is_tcp: false,
+        };
+        let c3_ep = TrunkEndpoint {
+            addr: c3_addr,
+            is_tcp: false,
+        };
+        let vol_ep = TrunkEndpoint {
+            addr: vol_addr,
+            is_tcp: false,
+        };
+
+        let hook: PeerConnectHook =
+            std::sync::Arc::new(move |id| id == c1_id || id == c2_id || id == c3_id);
+        let mk_core = |seed, addr, peers: &[SocketAddr]| {
+            let mut e =
+                FederationEngine::new(seed, Some(addr), None, peers, &[], Some(hook.clone()), true)
+                    .unwrap();
+            e.set_volunteer_policy(VolunteerPolicy {
+                enabled: true,
+                allow_non_global: false,
+                require_canary: false,
+            });
+            e
+        };
+        // Chain topology: Core1 <-> Core2 <-> Core3 (Core1 and Core3 are NOT direct neighbors).
+        let mut core1 = mk_core(c1_seed, c1_addr, &[c2_addr]);
+        let mut core2 = mk_core(c2_seed, c2_addr, &[c1_addr, c3_addr]);
+        let mut core3 = mk_core(c3_seed, c3_addr, &[c2_addr]);
+
+        let mut now = 1_000;
+        for _ in 0..4 {
+            core1.on_tick(&[], now);
+            core2.on_tick(&[], now);
+            core3.on_tick(&[], now);
+            drive_handshake_step(&mut core1, c1_ep, &mut core2, c2_ep, now);
+            drive_handshake_step(&mut core2, c2_ep, &mut core3, c3_ep, now);
+            drive_handshake_step(&mut core1, c1_ep, &mut core2, c2_ep, now);
+            now += Limits::ping_interval_ms();
+        }
+        // Core3 must know Core1 via LSA so it accepts Core1's flooded volunteer catalog.
+        assert!(core3.short_to_full.contains_key(&core1.local_short));
+
+        // Attach Volunteer V to Core1 and graduate via 3 pongs.
+        let mut vol = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(vol_addr),
+            None,
+            &[c1_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core1, c1_ep, now);
+        now += Limits::ping_interval_ms();
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core1, c1_ep, now);
+        for _ in 0..VolunteerLimits::probation_pongs() {
+            now += Limits::ping_interval_ms();
+            core1.on_tick(&[], now);
+            drive_handshake_step(&mut core1, c1_ep, &mut vol, vol_ep, now + 10);
+        }
+
+        // Sync Core1 -> Core2 -> Core3 (multi-hop flood without dropping Core2's forward).
+        let deliver_chain = |c1: &mut FederationEngine,
+                             c2: &mut FederationEngine,
+                             c3: &mut FederationEngine,
+                             t: u64| {
+            for _ in 0..8 {
+                let p1 = c1.drain_outbox();
+                let p2 = c2.drain_outbox();
+                let p3 = c3.drain_outbox();
+                if p1.is_empty() && p2.is_empty() && p3.is_empty() {
+                    break;
+                }
+                for pkt in p1 {
+                    if pkt.dst == c2_ep {
+                        c2.on_packet(c1_ep, &pkt.payload, &[], t);
+                    }
+                }
+                for pkt in p2 {
+                    if pkt.dst == c1_ep {
+                        c1.on_packet(c2_ep, &pkt.payload, &[], t);
+                    } else if pkt.dst == c3_ep {
+                        c3.on_packet(c2_ep, &pkt.payload, &[], t);
+                    }
+                }
+                for pkt in p3 {
+                    if pkt.dst == c2_ep {
+                        c2.on_packet(c3_ep, &pkt.payload, &[], t);
+                    }
+                }
+            }
+        };
+        core1.broadcast_volunteer_catalog(now + 20);
+        deliver_chain(&mut core1, &mut core2, &mut core3, now + 40);
+        assert_eq!(
+            core2.sample_global_volunteers(now + 40, &[1u8; 16]).udp,
+            vec![vol_addr]
+        );
+        assert_eq!(
+            core3.sample_global_volunteers(now + 40, &[1u8; 16]).udp,
+            vec![vol_addr]
+        );
+
+        // Even after Core2 broadcasts its own catalog back to Core1, Core1 MUST NOT
+        // learn its own volunteer back into remote_catalog (zero ghost ping-pong!).
+        core2.broadcast_volunteer_catalog(now + 50);
+        deliver_chain(&mut core1, &mut core2, &mut core3, now + 60);
+
+        // Volunteer V dies on Core1 -> Core1 withdraws immediately across Core2 -> Core3.
+        core1.disconnect_relay(vol.local_id, now + 70);
+        core1.broadcast_volunteer_catalog(now + 80);
+        deliver_chain(&mut core1, &mut core2, &mut core3, now + 100);
+        assert!(
+            core1
+                .sample_global_volunteers(now + 100, &[1u8; 16])
+                .udp
+                .is_empty(),
+            "dead volunteer must not bounce back into Core1"
+        );
+        assert!(
+            core2
+                .sample_global_volunteers(now + 100, &[1u8; 16])
+                .udp
+                .is_empty(),
+            "dead volunteer must withdraw immediately on Core2"
+        );
+        assert!(
+            core3
+                .sample_global_volunteers(now + 100, &[1u8; 16])
+                .udp
+                .is_empty(),
+            "dead volunteer must withdraw immediately on Core3"
+        );
+    }
+
+    #[test]
+    fn volunteer_presence_cannot_evict_core_and_resolves_port_only_vps_ads() {
+        let c1_seed = SigningSeed::generate().unwrap();
+        let c2_seed = SigningSeed::generate().unwrap();
+        let c1_id = c1_seed.public_key().unwrap().node_id();
+        let c2_id = c2_seed.public_key().unwrap().node_id();
+        let c1_addr: SocketAddr = "198.51.100.10:47620".parse().unwrap();
+        let c2_addr: SocketAddr = "198.51.100.11:47620".parse().unwrap();
+        let vol_addr: SocketAddr = "203.0.113.50:47620".parse().unwrap();
+        let c1_ep = TrunkEndpoint {
+            addr: c1_addr,
+            is_tcp: false,
+        };
+        let c2_ep = TrunkEndpoint {
+            addr: c2_addr,
+            is_tcp: false,
+        };
+        let vol_ep = TrunkEndpoint {
+            addr: vol_addr,
+            is_tcp: false,
+        };
+        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == c1_id || id == c2_id);
+
+        let mut core1 = FederationEngine::new(
+            c1_seed,
+            Some(c1_addr),
+            None,
+            &[c2_addr],
+            &[],
+            Some(hook.clone()),
+            true,
+        )
+        .unwrap();
+        core1.set_volunteer_policy(VolunteerPolicy {
+            enabled: true,
+            allow_non_global: false,
+            require_canary: false,
+        });
+        let mut core2 = FederationEngine::new(
+            c2_seed,
+            Some(c2_addr),
+            None,
+            &[c1_addr],
+            &[],
+            Some(hook),
+            true,
+        )
+        .unwrap();
+
+        let mut now = 1_000;
+        core1.on_tick(&[], now);
+        drive_handshake_step(&mut core1, c1_ep, &mut core2, c2_ep, now);
+        now += Limits::ping_interval_ms();
+        core1.on_tick(&[], now);
+        drive_handshake_step(&mut core1, c1_ep, &mut core2, c2_ep, now);
+
+        // Volunteer on a VPS binds 0.0.0.0:443 (TCP) & 0.0.0.0:47621 (WebRTC) with no explicit public IP.
+        let mut vol = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            None,
+            Some("0.0.0.0:443".parse().unwrap()),
+            &[c1_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        vol.set_adv_webrtc(Some("0.0.0.0:47621".parse().unwrap()));
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core1, c1_ep, now);
+        now += Limits::ping_interval_ms();
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core1, c1_ep, now);
+        for _ in 0..VolunteerLimits::probation_pongs() {
+            now += Limits::ping_interval_ms();
+            core1.on_tick(&[], now);
+            drive_handshake_step(&mut core1, c1_ep, &mut vol, vol_ep, now + 10);
+        }
+        // Core1 automatically resolved the unspecified port-only ads onto the verified trunk IP.
+        let verified = core1.verified_volunteers(now + 10);
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].udp_addr, Some(vol_addr));
+        assert_eq!(
+            verified[0].tcp_addr,
+            Some("203.0.113.50:443".parse().unwrap())
+        );
+        assert_eq!(
+            verified[0].webrtc_addr,
+            Some("203.0.113.50:47621".parse().unwrap())
+        );
+
+        // Core2 publishes legitimate presence for `victim`, then malicious Volunteer floods
+        // 5 distinct fake slots for `victim` — Core2's record MUST survive intact!
+        let victim = NodeId([0xab; 48]);
+        let core_blob = core2.sign_presence(victim, 1, 1).unwrap();
+        core1.handle_complete_presence(c2_id, core_blob, now + 20);
+        for slot in 10..15u16 {
+            let fake_blob = vol.sign_presence(victim, slot, u64::from(slot)).unwrap();
+            core1.handle_complete_presence(vol.local_id, fake_blob, now + 25);
+        }
+        let cached = core1.cached_presence(&victim, now + 30);
+        assert!(
+            cached.iter().any(|p| p.home_relay_id == c2_id),
+            "volunteer presence flood must never evict a Core presence record"
+        );
+        let vol_slots = cached
+            .iter()
+            .filter(|p| p.home_relay_id == vol.local_id)
+            .count();
+        assert_eq!(
+            vol_slots,
+            VolunteerLimits::max_volunteer_presence_per_client()
+        );
+        assert_eq!(core1.total_volunteer_presence, vol_slots);
+        assert_eq!(core1.total_presence_records, cached.len());
     }
 }

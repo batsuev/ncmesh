@@ -84,6 +84,7 @@ struct RawGossip {
 struct RawRelaysRequest {
     struct gremlin_bytes nonce;
     struct gremlin_bytes circuit;
+    uint32_t transports;
 };
 struct RawRelaysReply {
     struct gremlin_bytes nonce;
@@ -91,6 +92,9 @@ struct RawRelaysReply {
     struct spans tcp;
     struct spans webrtc;
     struct spans wss;
+    struct gremlin_bytes origin;
+    uint64_t sequence;
+    struct gremlin_bytes mac;
 };
 struct RawPart {
     uint64_t id;
@@ -295,12 +299,16 @@ static const size_t mesh_control_layout[] = {
     sizeof(struct RawRelaysRequest), _Alignof(struct RawRelaysRequest),
     offsetof(struct RawRelaysRequest, nonce),
     offsetof(struct RawRelaysRequest, circuit),
+    offsetof(struct RawRelaysRequest, transports),
     sizeof(struct RawRelaysReply), _Alignof(struct RawRelaysReply),
     offsetof(struct RawRelaysReply, nonce),
     offsetof(struct RawRelaysReply, udp),
     offsetof(struct RawRelaysReply, tcp),
     offsetof(struct RawRelaysReply, webrtc),
     offsetof(struct RawRelaysReply, wss),
+    offsetof(struct RawRelaysReply, origin),
+    offsetof(struct RawRelaysReply, sequence),
+    offsetof(struct RawRelaysReply, mac),
     sizeof(struct RawPart), _Alignof(struct RawPart),
     offsetof(struct RawPart, id),
     offsetof(struct RawPart, index),

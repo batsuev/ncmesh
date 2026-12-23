@@ -93,8 +93,16 @@ export class MeshPeer {
    *   the record is safe, and reject if it is not. Never open two peers on the
    *   same records at once. Without it, the identity ends with the page.
    * - `name`: optional label in this peer's address.
+   * - `communityRelays`: opt in to pure-mesh community relay discovery (default false).
    */
-  static async open({ relays, lookup, storage = new MemoryStorage(), name, module } = {}) {
+  static async open({
+    relays,
+    lookup,
+    storage = new MemoryStorage(),
+    name,
+    module,
+    communityRelays = false,
+  } = {}) {
     if (!relays?.length) throw new TypeError('expected at least one relay URL');
     const wsRelays = new Map();
     let wsIndex = 0;
@@ -119,7 +127,7 @@ export class MeshPeer {
     await init(module && { module_or_path: module });
     const host = new Host(storage, { lookup, wsRelays });
     try {
-      return new MeshPeer(await Core.open(host, addresses, name), host);
+      return new MeshPeer(await Core.open(host, addresses, name, Boolean(communityRelays)), host);
     } catch (err) {
       host.close();
       throw err;

@@ -100,6 +100,10 @@ enum Commands {
         #[arg(long)]
         use_default_relays: bool,
 
+        /// Opt in to automatic pure-mesh discovery and RTT probing of verified community relays.
+        #[arg(long)]
+        community_relays: bool,
+
         /// Private two-key contact file with optional direct UDP address: `<CONTACT_PATH>[@HOST:PORT]`.
         #[arg(short = 'p', long = "peer")]
         peers: Vec<String>,
@@ -187,6 +191,10 @@ enum Commands {
         /// Opt in to resolving `DEFAULT_RELAY_HOSTS` (`mesh.normacore.dev`).
         #[arg(long)]
         use_default_relays: bool,
+
+        /// Opt in to automatic pure-mesh discovery and RTT probing of verified community relays.
+        #[arg(long)]
+        community_relays: bool,
 
         /// Use relayed transport and suppress local direct endpoint hints.
         #[arg(long)]
@@ -365,6 +373,7 @@ async fn main() -> Result<()> {
             relays,
             tcp_relays,
             use_default_relays,
+            community_relays,
             peers,
             connect_addrs,
             max_peers,
@@ -415,6 +424,7 @@ async fn main() -> Result<()> {
             cfg.node_name = name;
             cfg.set_relays(&relays, &tcp_relays)?;
             cfg.use_default_relays = use_default_relays;
+            cfg.enable_community_relays = community_relays;
             cfg.peers = parsed_peers;
             cfg.peer_addresses = parsed_addresses;
             cfg.max_peers = max_peers.max(1);
@@ -586,6 +596,7 @@ async fn main() -> Result<()> {
             relays,
             tcp_relays,
             use_default_relays,
+            community_relays,
             relay_only,
             connect,
             peer,
@@ -648,6 +659,7 @@ async fn main() -> Result<()> {
             cfg.node_name = name;
             cfg.set_relays(&relays, &tcp_relays)?;
             cfg.use_default_relays = use_default_relays;
+            cfg.enable_community_relays = community_relays;
             if relay_only {
                 cfg.relay_only = true;
                 cfg.auto_upgrade_direct = false;

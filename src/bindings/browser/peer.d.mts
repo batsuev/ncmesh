@@ -21,6 +21,8 @@ export interface PeerOptions {
   name?: string;
   /** Where to load `ncmesh_bg.wasm` from, if not next to this module. */
   module?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
+  /** Opt in to pure-mesh discovery of verified community WebRTC and `wss://` relays. */
+  communityRelays?: boolean;
 }
 
 export interface PeerStatus {

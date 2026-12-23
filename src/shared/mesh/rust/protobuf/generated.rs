@@ -661,12 +661,14 @@ impl<'a> Gossip<'a> {
 pub struct RelaysRequest<'a> {
     pub nonce: &'a [u8],
     pub circuit: &'a [u8],
+    pub transports: u32,
 }
 #[repr(C)]
 #[derive(Default)]
 struct RawRelaysRequest {
     nonce: Span,
     circuit: Span,
+    transports: u32,
 }
 unsafe extern "C" {
     fn mesh_pb_write_RelaysRequest(m: *mut RawRelaysRequest, dst: *mut u8, cap: usize) -> usize;
@@ -677,6 +679,7 @@ impl<'a> RelaysRequest<'a> {
         let mut raw = RawRelaysRequest {
             nonce: self.nonce.into(),
             circuit: self.circuit.into(),
+            transports: self.transports,
         };
         write_message(&mut raw, mesh_pb_write_RelaysRequest)
     }
@@ -688,6 +691,7 @@ impl<'a> RelaysRequest<'a> {
         Some(Self {
             nonce: raw.nonce.borrow(input)?,
             circuit: raw.circuit.borrow(input)?,
+            transports: raw.transports,
         })
     }
 }
@@ -698,6 +702,9 @@ pub struct RelaysReply<'a> {
     pub tcp: Vec<&'a [u8]>,
     pub webrtc: Vec<&'a [u8]>,
     pub wss: Vec<&'a [u8]>,
+    pub origin: &'a [u8],
+    pub sequence: u64,
+    pub mac: &'a [u8],
 }
 #[repr(C)]
 #[derive(Default)]
@@ -707,6 +714,9 @@ struct RawRelaysReply {
     tcp: Spans,
     webrtc: Spans,
     wss: Spans,
+    origin: Span,
+    sequence: u64,
+    mac: Span,
 }
 unsafe extern "C" {
     fn mesh_pb_write_RelaysReply(m: *mut RawRelaysReply, dst: *mut u8, cap: usize) -> usize;
@@ -731,7 +741,9 @@ impl<'a> RelaysReply<'a> {
                 .chain(self.udp.iter().map(|b| b.len()))
                 .chain(self.tcp.iter().map(|b| b.len()))
                 .chain(self.webrtc.iter().map(|b| b.len()))
-                .chain(self.wss.iter().map(|b| b.len())),
+                .chain(self.wss.iter().map(|b| b.len()))
+                .chain(std::iter::once(self.origin.len()))
+                .chain(std::iter::once(self.mac.len())),
         )?;
         let mut raw = RawRelaysReply {
             nonce: self.nonce.into(),
@@ -739,6 +751,9 @@ impl<'a> RelaysReply<'a> {
             tcp: Spans::from_slices(&self.tcp),
             webrtc: Spans::from_slices(&self.webrtc),
             wss: Spans::from_slices(&self.wss),
+            origin: self.origin.into(),
+            sequence: self.sequence,
+            mac: self.mac.into(),
         };
         Ok(write_message(&mut raw, mesh_pb_write_RelaysReply))
     }
@@ -753,6 +768,9 @@ impl<'a> RelaysReply<'a> {
             tcp: raw.tcp.borrow(input)?,
             webrtc: raw.webrtc.borrow(input)?,
             wss: raw.wss.borrow(input)?,
+            origin: raw.origin.borrow(input)?,
+            sequence: raw.sequence,
+            mac: raw.mac.borrow(input)?,
         })
     }
 }
@@ -1699,6 +1717,7 @@ fn check_control_layouts() {
         align_of::<RawRelaysRequest>(),
         offset_of!(RawRelaysRequest, nonce),
         offset_of!(RawRelaysRequest, circuit),
+        offset_of!(RawRelaysRequest, transports),
         size_of::<RawRelaysReply>(),
         align_of::<RawRelaysReply>(),
         offset_of!(RawRelaysReply, nonce),
@@ -1706,6 +1725,9 @@ fn check_control_layouts() {
         offset_of!(RawRelaysReply, tcp),
         offset_of!(RawRelaysReply, webrtc),
         offset_of!(RawRelaysReply, wss),
+        offset_of!(RawRelaysReply, origin),
+        offset_of!(RawRelaysReply, sequence),
+        offset_of!(RawRelaysReply, mac),
         size_of::<RawPart>(),
         align_of::<RawPart>(),
         offset_of!(RawPart, id),

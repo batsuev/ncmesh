@@ -6735,6 +6735,7 @@ wire_Gossip_reader_entries_next(wire_Gossip_reader_entries_iter *it, struct grem
 typedef struct wire_RelaysRequest {
 	struct gremlin_bytes	nonce;
 	struct gremlin_bytes	circuit;
+	uint32_t	transports;
 	size_t	_size;
 } wire_RelaysRequest;
 
@@ -6755,21 +6756,27 @@ wire_RelaysRequest_cached_size(const wire_RelaysRequest *m)
     logic integer wire_RelaysRequest_circuit_size{L}(wire_RelaysRequest *m) =
       m->circuit.len > 0 ? 1 + varint_size(m->circuit.len) + m->circuit.len : 0;
 
+    logic integer wire_RelaysRequest_transports_size{L}(wire_RelaysRequest *m) =
+      m->transports != 0 ? 1 + varint_size(m->transports) : 0;
+
     logic integer wire_RelaysRequest_tsize{L}(wire_RelaysRequest *m) =
       wire_RelaysRequest_nonce_size(m) +
-      wire_RelaysRequest_circuit_size(m);
+      wire_RelaysRequest_circuit_size(m) +
+      wire_RelaysRequest_transports_size(m);
 
     predicate wire_RelaysRequest_own{L1,L2}(wire_RelaysRequest *m) =
       \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
       \at(m->nonce.data, L1) == \at(m->nonce.data, L2) &&
       \at(m->circuit.len, L1) == \at(m->circuit.len, L2) &&
-      \at(m->circuit.data, L1) == \at(m->circuit.data, L2);
+      \at(m->circuit.data, L1) == \at(m->circuit.data, L2) &&
+      \at(m->transports, L1) == \at(m->transports, L2);
 
     predicate wire_RelaysRequest_nown{L1,L2}(wire_RelaysRequest *m) =
       \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
       \at(m->nonce.data, L1) == \at(m->nonce.data, L2) &&
       \at(m->circuit.len, L1) == \at(m->circuit.len, L2) &&
-      \at(m->circuit.data, L1) == \at(m->circuit.data, L2);
+      \at(m->circuit.data, L1) == \at(m->circuit.data, L2) &&
+      \at(m->transports, L1) == \at(m->transports, L2);
 
     predicate wire_RelaysRequest_dsame{L1,L2}(wire_RelaysRequest *m) =
       wire_RelaysRequest_own{L1,L2}(m);
@@ -6796,6 +6803,9 @@ wire_RelaysRequest_cached_size(const wire_RelaysRequest *m)
     lemma wire_RelaysRequest_circuit_size_frame{L1,L2}: \forall wire_RelaysRequest *m;
       wire_RelaysRequest_dsame{L1,L2}(m) ==> \at(wire_RelaysRequest_circuit_size(m), L1) == \at(wire_RelaysRequest_circuit_size(m), L2);
 
+    lemma wire_RelaysRequest_transports_size_frame{L1,L2}: \forall wire_RelaysRequest *m;
+      wire_RelaysRequest_dsame{L1,L2}(m) ==> \at(wire_RelaysRequest_transports_size(m), L1) == \at(wire_RelaysRequest_transports_size(m), L2);
+
     lemma wire_RelaysRequest_tsize_frame{L1,L2}: \forall wire_RelaysRequest *m;
       wire_RelaysRequest_dsame{L1,L2}(m) ==> \at(wire_RelaysRequest_tsize(m), L1) == \at(wire_RelaysRequest_tsize(m), L2);
 
@@ -6815,12 +6825,14 @@ wire_RelaysRequest_cached_size(const wire_RelaysRequest *m)
      assigns \nothing;
      ensures wire_RelaysRequest_nonce_size(m) >= 0;
      ensures wire_RelaysRequest_circuit_size(m) >= 0;
+     ensures wire_RelaysRequest_transports_size(m) >= 0;
      ensures wire_RelaysRequest_tsize(m) >= 0;
   @/
   void wire_RelaysRequest_tsize_nonneg(wire_RelaysRequest *m)
   {
     /@ assert wire_RelaysRequest_nonce_size(m) >= 0; @/
     /@ assert wire_RelaysRequest_circuit_size(m) >= 0; @/
+    /@ assert wire_RelaysRequest_transports_size(m) >= 0; @/
   }
 */
 
@@ -6852,6 +6864,12 @@ wire_RelaysRequest_size(const wire_RelaysRequest *m)
 		   + m->circuit.len;
 	}
 	/*@ assert s == \at(s, _A1) + \at(wire_RelaysRequest_circuit_size(m), Pre); */
+	/*@ ghost _A2: ; */
+	/*@ assert s + \at(wire_RelaysRequest_transports_size(m), Pre) <= \at(wire_RelaysRequest_tsize(m), Pre); */
+	if (m->transports != 0) {
+		s += 1 + gremlin_varint32_size(m->transports);
+	}
+	/*@ assert s == \at(s, _A2) + \at(wire_RelaysRequest_transports_size(m), Pre); */
 	/*@ assert s == \at(wire_RelaysRequest_tsize(m), Pre); */
 	/*@ assert wire_RelaysRequest_dsame{Pre,Here}(m); */
 	/*@ ghost _Aw: ; */
@@ -6907,6 +6925,25 @@ wire_RelaysRequest_encode_circuit_at(const wire_RelaysRequest *m, uint8_t * __re
 }
 
 /*@ requires wire_RelaysRequest_valid(m) && wire_RelaysRequest_sized(m);
+    requires _off + wire_RelaysRequest_transports_size(m) <= 0x7fffffffffffffff;
+    requires wire_RelaysRequest_transports_size(m) == 0 || \valid(_buf + (_off .. _off + wire_RelaysRequest_transports_size(m) - 1));
+    requires wire_RelaysRequest_bufsep(m, _buf, _off, _off + wire_RelaysRequest_transports_size(m) - 1);
+    assigns _buf[_off .. _off + wire_RelaysRequest_transports_size(m) - 1];
+    ensures \result == \old(_off + wire_RelaysRequest_transports_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_RelaysRequest_encode_transports_at(const wire_RelaysRequest *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_RelaysRequest_tsize_nonneg((wire_RelaysRequest *)m); */
+	/*@ ghost _A2: ; */
+	if (m->transports != 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 24u);
+		_off = gremlin_varint32_encode_at(_buf, _off, m->transports);
+	}
+	return _off;
+}
+
+/*@ requires wire_RelaysRequest_valid(m) && wire_RelaysRequest_sized(m);
     requires _off + m->_size <= 0x7fffffffffffffff;
     requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
     requires wire_RelaysRequest_bufsep(m, _buf, _off, _off + m->_size - 1);
@@ -6926,6 +6963,11 @@ wire_RelaysRequest_encode_at(const wire_RelaysRequest *m, uint8_t * __restrict__
 	/*@ assert _off + \at(wire_RelaysRequest_circuit_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
 	_off = wire_RelaysRequest_encode_circuit_at(m, _buf, _off);
 	/*@ assert _off == \at(_off, _A1) + \at(wire_RelaysRequest_circuit_size(m), Pre); */
+	/*@ ghost _A2: ; */
+	/*@ assert wire_RelaysRequest_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_RelaysRequest_transports_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_RelaysRequest_encode_transports_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A2) + \at(wire_RelaysRequest_transports_size(m), Pre); */
 	/*@ assert _off == \at(_off, Pre) + \at(wire_RelaysRequest_tsize(m), Pre); */
 	return _off;
 }
@@ -6951,9 +6993,11 @@ typedef struct wire_RelaysRequest_reader {
 	struct {
 		unsigned	nonce : 1;
 		unsigned	circuit : 1;
+		unsigned	transports : 1;
 	} _has;
 	struct gremlin_bytes	nonce;
 	struct gremlin_bytes	circuit;
+	uint32_t	transports;
 } wire_RelaysRequest_reader;
 
 /*@ predicate wire_RelaysRequest_reader_spans{L}(wire_RelaysRequest_reader *r, uint8_t *s, integer n) =
@@ -7015,6 +7059,15 @@ wire_RelaysRequest_reader_init(wire_RelaysRequest_reader *r, const uint8_t *src,
 			r->_has.circuit = 1;
 			continue;
 		}
+		if (t.value == 24u /* field 3, GREMLIN_WIRE_VARINT */) {
+			struct gremlin_varint32_decode_result d =
+				gremlin_varint32_decode(src + offset, len - offset);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->transports = d.value;
+			r->_has.transports = true;
+			continue;
+		}
 		unsigned _wt = (unsigned)(t.value % 8u);
 		if (_wt == 6u || _wt == 7u) return GREMLIN_ERROR_INVALID_WIRE_TYPE;
 		if (t.value / 8u == 0u) return GREMLIN_ERROR_INVALID_FIELD_NUM;
@@ -7051,6 +7104,18 @@ wire_RelaysRequest_reader_get_circuit(const wire_RelaysRequest_reader *r)
 	return r->circuit;
 }
 
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.transports ==> \result == r->transports;
+    ensures !(r != \null && r->_has.transports) ==> \result == 0;
+*/
+static inline uint32_t
+wire_RelaysRequest_reader_get_transports(const wire_RelaysRequest_reader *r)
+{
+	if (r == NULL || !r->_has.transports) return 0;
+	return r->transports;
+}
+
 typedef struct wire_RelaysReply {
 	struct gremlin_bytes	nonce;
 	struct gremlin_bytes	*udp;
@@ -7061,6 +7126,9 @@ typedef struct wire_RelaysReply {
 	size_t	webrtc_count;
 	struct gremlin_bytes	*wss;
 	size_t	wss_count;
+	struct gremlin_bytes	origin;
+	uint64_t	sequence;
+	struct gremlin_bytes	mac;
 	size_t	_size;
 } wire_RelaysReply;
 
@@ -7146,12 +7214,24 @@ wire_RelaysReply_cached_size(const wire_RelaysReply *m)
     logic integer wire_RelaysReply_wss_size{L}(wire_RelaysReply *m) =
       wire_RelaysReply_wss_sum(m, m->wss_count);
 
+    logic integer wire_RelaysReply_origin_size{L}(wire_RelaysReply *m) =
+      m->origin.len > 0 ? 1 + varint_size(m->origin.len) + m->origin.len : 0;
+
+    logic integer wire_RelaysReply_sequence_size{L}(wire_RelaysReply *m) =
+      m->sequence != 0 ? 1 + 8 : 0;
+
+    logic integer wire_RelaysReply_mac_size{L}(wire_RelaysReply *m) =
+      m->mac.len > 0 ? 1 + varint_size(m->mac.len) + m->mac.len : 0;
+
     logic integer wire_RelaysReply_tsize{L}(wire_RelaysReply *m) =
       wire_RelaysReply_nonce_size(m) +
       wire_RelaysReply_udp_size(m) +
       wire_RelaysReply_tcp_size(m) +
       wire_RelaysReply_webrtc_size(m) +
-      wire_RelaysReply_wss_size(m);
+      wire_RelaysReply_wss_size(m) +
+      wire_RelaysReply_origin_size(m) +
+      wire_RelaysReply_sequence_size(m) +
+      wire_RelaysReply_mac_size(m);
 
     predicate wire_RelaysReply_own{L1,L2}(wire_RelaysReply *m) =
       \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
@@ -7167,7 +7247,12 @@ wire_RelaysReply_cached_size(const wire_RelaysReply *m)
          \at(m->webrtc[k].len, L1) == \at(m->webrtc[k].len, L2) && \at(m->webrtc[k].data, L1) == \at(m->webrtc[k].data, L2)) &&
       \at(m->wss, L1) == \at(m->wss, L2) && \at(m->wss_count, L1) == \at(m->wss_count, L2) &&
       (\forall integer k; 0 <= k < \at(m->wss_count, L1) ==>
-         \at(m->wss[k].len, L1) == \at(m->wss[k].len, L2) && \at(m->wss[k].data, L1) == \at(m->wss[k].data, L2));
+         \at(m->wss[k].len, L1) == \at(m->wss[k].len, L2) && \at(m->wss[k].data, L1) == \at(m->wss[k].data, L2)) &&
+      \at(m->origin.len, L1) == \at(m->origin.len, L2) &&
+      \at(m->origin.data, L1) == \at(m->origin.data, L2) &&
+      \at(m->sequence, L1) == \at(m->sequence, L2) &&
+      \at(m->mac.len, L1) == \at(m->mac.len, L2) &&
+      \at(m->mac.data, L1) == \at(m->mac.data, L2);
 
     predicate wire_RelaysReply_nown{L1,L2}(wire_RelaysReply *m) =
       \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
@@ -7175,7 +7260,12 @@ wire_RelaysReply_cached_size(const wire_RelaysReply *m)
       \at(m->udp, L1) == \at(m->udp, L2) && \at(m->udp_count, L1) == \at(m->udp_count, L2) &&
       \at(m->tcp, L1) == \at(m->tcp, L2) && \at(m->tcp_count, L1) == \at(m->tcp_count, L2) &&
       \at(m->webrtc, L1) == \at(m->webrtc, L2) && \at(m->webrtc_count, L1) == \at(m->webrtc_count, L2) &&
-      \at(m->wss, L1) == \at(m->wss, L2) && \at(m->wss_count, L1) == \at(m->wss_count, L2);
+      \at(m->wss, L1) == \at(m->wss, L2) && \at(m->wss_count, L1) == \at(m->wss_count, L2) &&
+      \at(m->origin.len, L1) == \at(m->origin.len, L2) &&
+      \at(m->origin.data, L1) == \at(m->origin.data, L2) &&
+      \at(m->sequence, L1) == \at(m->sequence, L2) &&
+      \at(m->mac.len, L1) == \at(m->mac.len, L2) &&
+      \at(m->mac.data, L1) == \at(m->mac.data, L2);
 
     predicate wire_RelaysReply_dsame{L1,L2}(wire_RelaysReply *m) =
       wire_RelaysReply_own{L1,L2}(m);
@@ -7216,7 +7306,9 @@ wire_RelaysReply_cached_size(const wire_RelaysReply *m)
       (m->wss_count == 0 || \valid_read(m->wss + (0 .. m->wss_count - 1))) &&
       (\forall integer k; 0 <= k < m->wss_count ==>
          m->wss[k].len == 0 || \valid_read(m->wss[k].data + (0 .. m->wss[k].len - 1))) &&
-      (m->wss_count == 0 || \separated(m, m->wss + (0 .. m->wss_count - 1)));
+      (m->wss_count == 0 || \separated(m, m->wss + (0 .. m->wss_count - 1))) &&
+      (m->origin.len == 0 || \valid_read(m->origin.data + (0 .. m->origin.len - 1))) &&
+      (m->mac.len == 0 || \valid_read(m->mac.data + (0 .. m->mac.len - 1)));
 
     predicate wire_RelaysReply_bufsep{L}(wire_RelaysReply *m, uint8_t *b, integer lo, integer hi) =
       hi < lo || (\separated(b + (lo .. hi), m) &&
@@ -7232,7 +7324,9 @@ wire_RelaysReply_cached_size(const wire_RelaysReply *m)
          \separated(b + (lo .. hi), m->webrtc[i].data + (0 .. m->webrtc[i].len - 1))) &&
       (m->wss_count == 0 || \separated(b + (lo .. hi), m->wss + (0 .. m->wss_count - 1))) &&
       (\forall integer i; 0 <= i < m->wss_count ==> m->wss[i].len == 0 ||
-         \separated(b + (lo .. hi), m->wss[i].data + (0 .. m->wss[i].len - 1))));
+         \separated(b + (lo .. hi), m->wss[i].data + (0 .. m->wss[i].len - 1))) &&
+      (m->origin.len == 0 || \separated(b + (lo .. hi), m->origin.data + (0 .. m->origin.len - 1))) &&
+      (m->mac.len == 0 || \separated(b + (lo .. hi), m->mac.data + (0 .. m->mac.len - 1))));
 
     lemma wire_RelaysReply_nonce_size_frame{L1,L2}: \forall wire_RelaysReply *m;
       wire_RelaysReply_dsame{L1,L2}(m) ==> \at(wire_RelaysReply_nonce_size(m), L1) == \at(wire_RelaysReply_nonce_size(m), L2);
@@ -7248,6 +7342,15 @@ wire_RelaysReply_cached_size(const wire_RelaysReply *m)
 
     lemma wire_RelaysReply_wss_size_frame{L1,L2}: \forall wire_RelaysReply *m;
       wire_RelaysReply_dsame{L1,L2}(m) ==> \at(wire_RelaysReply_wss_size(m), L1) == \at(wire_RelaysReply_wss_size(m), L2);
+
+    lemma wire_RelaysReply_origin_size_frame{L1,L2}: \forall wire_RelaysReply *m;
+      wire_RelaysReply_dsame{L1,L2}(m) ==> \at(wire_RelaysReply_origin_size(m), L1) == \at(wire_RelaysReply_origin_size(m), L2);
+
+    lemma wire_RelaysReply_sequence_size_frame{L1,L2}: \forall wire_RelaysReply *m;
+      wire_RelaysReply_dsame{L1,L2}(m) ==> \at(wire_RelaysReply_sequence_size(m), L1) == \at(wire_RelaysReply_sequence_size(m), L2);
+
+    lemma wire_RelaysReply_mac_size_frame{L1,L2}: \forall wire_RelaysReply *m;
+      wire_RelaysReply_dsame{L1,L2}(m) ==> \at(wire_RelaysReply_mac_size(m), L1) == \at(wire_RelaysReply_mac_size(m), L2);
 
     lemma wire_RelaysReply_tsize_frame{L1,L2}: \forall wire_RelaysReply *m;
       wire_RelaysReply_dsame{L1,L2}(m) ==> \at(wire_RelaysReply_tsize(m), L1) == \at(wire_RelaysReply_tsize(m), L2);
@@ -7351,6 +7454,9 @@ wire_RelaysReply_cached_size(const wire_RelaysReply *m)
      ensures wire_RelaysReply_tcp_size(m) >= 0;
      ensures wire_RelaysReply_webrtc_size(m) >= 0;
      ensures wire_RelaysReply_wss_size(m) >= 0;
+     ensures wire_RelaysReply_origin_size(m) >= 0;
+     ensures wire_RelaysReply_sequence_size(m) >= 0;
+     ensures wire_RelaysReply_mac_size(m) >= 0;
      ensures \forall integer j; 0 <= j <= m->udp_count ==>
                0 <= wire_RelaysReply_udp_sum(m, j) <= wire_RelaysReply_udp_sum(m, m->udp_count);
      ensures \forall integer j; 0 <= j <= m->tcp_count ==>
@@ -7372,6 +7478,9 @@ wire_RelaysReply_cached_size(const wire_RelaysReply *m)
     /@ assert wire_RelaysReply_tcp_size(m) >= 0; @/
     /@ assert wire_RelaysReply_webrtc_size(m) >= 0; @/
     /@ assert wire_RelaysReply_wss_size(m) >= 0; @/
+    /@ assert wire_RelaysReply_origin_size(m) >= 0; @/
+    /@ assert wire_RelaysReply_sequence_size(m) >= 0; @/
+    /@ assert wire_RelaysReply_mac_size(m) >= 0; @/
   }
 */
 
@@ -7467,6 +7576,28 @@ wire_RelaysReply_size(const wire_RelaysReply *m)
 		   + m->wss[_i].len;
 	}
 	/*@ assert s == \at(s, _A4) + \at(wire_RelaysReply_wss_size(m), Pre); */
+	/*@ ghost _A5: ; */
+	/*@ assert s + \at(wire_RelaysReply_origin_size(m), Pre) <= \at(wire_RelaysReply_tsize(m), Pre); */
+	if (m->origin.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->origin.len)
+		   + m->origin.len;
+	}
+	/*@ assert s == \at(s, _A5) + \at(wire_RelaysReply_origin_size(m), Pre); */
+	/*@ ghost _A6: ; */
+	/*@ assert s + \at(wire_RelaysReply_sequence_size(m), Pre) <= \at(wire_RelaysReply_tsize(m), Pre); */
+	if (m->sequence != 0) {
+		s += 1 + 8;
+	}
+	/*@ assert s == \at(s, _A6) + \at(wire_RelaysReply_sequence_size(m), Pre); */
+	/*@ ghost _A7: ; */
+	/*@ assert s + \at(wire_RelaysReply_mac_size(m), Pre) <= \at(wire_RelaysReply_tsize(m), Pre); */
+	if (m->mac.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->mac.len)
+		   + m->mac.len;
+	}
+	/*@ assert s == \at(s, _A7) + \at(wire_RelaysReply_mac_size(m), Pre); */
 	/*@ assert s == \at(wire_RelaysReply_tsize(m), Pre); */
 	/*@ assert wire_RelaysReply_dsame{Pre,Here}(m); */
 	/*@ assert \forall integer q; 0 <= q < m->udp_count ==> &m->_size != &m->udp[q].len; */
@@ -7480,6 +7611,9 @@ wire_RelaysReply_size(const wire_RelaysReply *m)
 	/*@ assert \at(m->tcp_count, _Aw) == m->tcp_count; */
 	/*@ assert \at(m->webrtc_count, _Aw) == m->webrtc_count; */
 	/*@ assert \at(m->wss_count, _Aw) == m->wss_count; */
+	/*@ assert \at(m->origin.len, _Aw) == m->origin.len; */
+	/*@ assert \at(m->sequence, _Aw) == m->sequence; */
+	/*@ assert \at(m->mac.len, _Aw) == m->mac.len; */
 	/*@ assert wire_RelaysReply_nown{_Aw,Here}((wire_RelaysReply *)m); */
 	/*@ assert \forall integer q; 0 <= q < \at(m->udp_count, _Aw) ==>
 	      \at(m->udp[q].len, _Aw) == m->udp[q].len && \at(m->udp[q].data, _Aw) == m->udp[q].data; */
@@ -7637,6 +7771,65 @@ wire_RelaysReply_encode_wss_at(const wire_RelaysReply *m, uint8_t * __restrict__
 }
 
 /*@ requires wire_RelaysReply_valid(m) && wire_RelaysReply_sized(m);
+    requires _off + wire_RelaysReply_origin_size(m) <= 0x7fffffffffffffff;
+    requires wire_RelaysReply_origin_size(m) == 0 || \valid(_buf + (_off .. _off + wire_RelaysReply_origin_size(m) - 1));
+    requires wire_RelaysReply_bufsep(m, _buf, _off, _off + wire_RelaysReply_origin_size(m) - 1);
+    assigns _buf[_off .. _off + wire_RelaysReply_origin_size(m) - 1];
+    ensures \result == \old(_off + wire_RelaysReply_origin_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_RelaysReply_encode_origin_at(const wire_RelaysReply *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_RelaysReply_tsize_nonneg((wire_RelaysReply *)m); */
+	/*@ ghost _A5: ; */
+	if (m->origin.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 50u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->origin.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->origin.data, m->origin.len);
+	}
+	return _off;
+}
+
+/*@ requires wire_RelaysReply_valid(m) && wire_RelaysReply_sized(m);
+    requires _off + wire_RelaysReply_sequence_size(m) <= 0x7fffffffffffffff;
+    requires wire_RelaysReply_sequence_size(m) == 0 || \valid(_buf + (_off .. _off + wire_RelaysReply_sequence_size(m) - 1));
+    requires wire_RelaysReply_bufsep(m, _buf, _off, _off + wire_RelaysReply_sequence_size(m) - 1);
+    assigns _buf[_off .. _off + wire_RelaysReply_sequence_size(m) - 1];
+    ensures \result == \old(_off + wire_RelaysReply_sequence_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_RelaysReply_encode_sequence_at(const wire_RelaysReply *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_RelaysReply_tsize_nonneg((wire_RelaysReply *)m); */
+	/*@ ghost _A6: ; */
+	if (m->sequence != 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 57u);
+		_off = gremlin_fixed64_encode_at(_buf, _off, m->sequence);
+	}
+	return _off;
+}
+
+/*@ requires wire_RelaysReply_valid(m) && wire_RelaysReply_sized(m);
+    requires _off + wire_RelaysReply_mac_size(m) <= 0x7fffffffffffffff;
+    requires wire_RelaysReply_mac_size(m) == 0 || \valid(_buf + (_off .. _off + wire_RelaysReply_mac_size(m) - 1));
+    requires wire_RelaysReply_bufsep(m, _buf, _off, _off + wire_RelaysReply_mac_size(m) - 1);
+    assigns _buf[_off .. _off + wire_RelaysReply_mac_size(m) - 1];
+    ensures \result == \old(_off + wire_RelaysReply_mac_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_RelaysReply_encode_mac_at(const wire_RelaysReply *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_RelaysReply_tsize_nonneg((wire_RelaysReply *)m); */
+	/*@ ghost _A7: ; */
+	if (m->mac.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 66u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->mac.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->mac.data, m->mac.len);
+	}
+	return _off;
+}
+
+/*@ requires wire_RelaysReply_valid(m) && wire_RelaysReply_sized(m);
     requires _off + m->_size <= 0x7fffffffffffffff;
     requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
     requires wire_RelaysReply_bufsep(m, _buf, _off, _off + m->_size - 1);
@@ -7671,6 +7864,21 @@ wire_RelaysReply_encode_at(const wire_RelaysReply *m, uint8_t * __restrict__ _bu
 	/*@ assert _off + \at(wire_RelaysReply_wss_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
 	_off = wire_RelaysReply_encode_wss_at(m, _buf, _off);
 	/*@ assert _off == \at(_off, _A4) + \at(wire_RelaysReply_wss_size(m), Pre); */
+	/*@ ghost _A5: ; */
+	/*@ assert wire_RelaysReply_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_RelaysReply_origin_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_RelaysReply_encode_origin_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A5) + \at(wire_RelaysReply_origin_size(m), Pre); */
+	/*@ ghost _A6: ; */
+	/*@ assert wire_RelaysReply_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_RelaysReply_sequence_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_RelaysReply_encode_sequence_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A6) + \at(wire_RelaysReply_sequence_size(m), Pre); */
+	/*@ ghost _A7: ; */
+	/*@ assert wire_RelaysReply_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_RelaysReply_mac_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_RelaysReply_encode_mac_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A7) + \at(wire_RelaysReply_mac_size(m), Pre); */
 	/*@ assert _off == \at(_off, Pre) + \at(wire_RelaysReply_tsize(m), Pre); */
 	return _off;
 }
@@ -7699,6 +7907,9 @@ typedef struct wire_RelaysReply_reader {
 		unsigned	tcp : 1;
 		unsigned	webrtc : 1;
 		unsigned	wss : 1;
+		unsigned	origin : 1;
+		unsigned	sequence : 1;
+		unsigned	mac : 1;
 	} _has;
 	struct gremlin_bytes	nonce;
 	size_t	udp_count;
@@ -7709,10 +7920,15 @@ typedef struct wire_RelaysReply_reader {
 	size_t	webrtc_first_offset;
 	size_t	wss_count;
 	size_t	wss_first_offset;
+	struct gremlin_bytes	origin;
+	uint64_t	sequence;
+	struct gremlin_bytes	mac;
 } wire_RelaysReply_reader;
 
 /*@ predicate wire_RelaysReply_reader_spans{L}(wire_RelaysReply_reader *r, uint8_t *s, integer n) =
-      (r->_has.nonce ==> gremlin_span_at((uint8_t *)r->nonce.data, r->nonce.len, s, n));
+      (r->_has.nonce ==> gremlin_span_at((uint8_t *)r->nonce.data, r->nonce.len, s, n)) &&
+      (r->_has.origin ==> gremlin_span_at((uint8_t *)r->origin.data, r->origin.len, s, n)) &&
+      (r->_has.mac ==> gremlin_span_at((uint8_t *)r->mac.data, r->mac.len, s, n));
 */
 
 /*@ predicate wire_RelaysReply_reader_ok{L}(wire_RelaysReply_reader *r, integer n) =
@@ -7816,6 +8032,37 @@ wire_RelaysReply_reader_init(wire_RelaysReply_reader *r, const uint8_t *src, siz
 				gremlin_bytes_decode(src + offset, len - offset);
 			if (d.error != GREMLIN_OK) return d.error;
 			offset += d.consumed;
+			continue;
+		}
+		if (t.value == 50u /* field 6, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->origin.data = d.bytes.data;
+			r->origin.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->origin.data, r->origin.len, (uint8_t *)src, len); */
+			r->_has.origin = 1;
+			continue;
+		}
+		if (t.value == 57u /* field 7, GREMLIN_WIRE_FIXED64 */) {
+			struct gremlin_fixed64_decode_result d =
+				gremlin_fixed64_decode(src + offset, len - offset);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += 8;
+			r->sequence = d.value;
+			r->_has.sequence = true;
+			continue;
+		}
+		if (t.value == 66u /* field 8, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->mac.data = d.bytes.data;
+			r->mac.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->mac.data, r->mac.len, (uint8_t *)src, len); */
+			r->_has.mac = 1;
 			continue;
 		}
 		unsigned _wt = (unsigned)(t.value % 8u);
@@ -8224,6 +8471,42 @@ wire_RelaysReply_reader_wss_next(wire_RelaysReply_reader_wss_iter *it, struct gr
 		it->offset += sk.consumed;
 	}
 	return GREMLIN_OK;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.origin ==> \result == r->origin;
+    ensures !(r != \null && r->_has.origin) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_RelaysReply_reader_get_origin(const wire_RelaysReply_reader *r)
+{
+	if (r == NULL || !r->_has.origin) return (struct gremlin_bytes){ NULL, 0 };
+	return r->origin;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.sequence ==> \result == r->sequence;
+    ensures !(r != \null && r->_has.sequence) ==> \result == 0;
+*/
+static inline uint64_t
+wire_RelaysReply_reader_get_sequence(const wire_RelaysReply_reader *r)
+{
+	if (r == NULL || !r->_has.sequence) return 0;
+	return r->sequence;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.mac ==> \result == r->mac;
+    ensures !(r != \null && r->_has.mac) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_RelaysReply_reader_get_mac(const wire_RelaysReply_reader *r)
+{
+	if (r == NULL || !r->_has.mac) return (struct gremlin_bytes){ NULL, 0 };
+	return r->mac;
 }
 
 typedef struct wire_Part {

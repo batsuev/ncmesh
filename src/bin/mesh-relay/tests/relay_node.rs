@@ -2383,6 +2383,7 @@ async fn pure_mesh_global_catalog_sync_and_automatic_peer_probe_and_pick() {
     let bogus_req = pb::RelaysRequest {
         nonce: &[0x11; 16],
         circuit: &[0x22; 16],
+        transports: 0,
     }
     .encode();
     rogue.send_to(&bogus_req, core2_addr).await.unwrap();
@@ -2538,15 +2539,53 @@ async fn blackhole_volunteer_fails_live_canary_while_honest_webrtc_volunteer_gra
 
 #[tokio::test]
 async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_dead_wss() {
+    use mesh_relay::TlsConfig;
     use ncmesh::protobuf as pb;
     use std::sync::Arc;
 
-    // 1. Core relay with volunteer pool + live forwarding & WSS canary enabled.
+    // Generate a real self-signed TLS cert for 127.0.0.1 and pass it as Core's
+    // extra WSS canary trust root so we test REAL TLS 1.3 + SNI + RFC 6455 WS!
+    let der_to_pem = |label: &str, der: &[u8]| -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+        for chunk in der.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+            let t = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(TABLE[((t >> 18) & 0x3f) as usize] as char);
+            b64.push(TABLE[((t >> 12) & 0x3f) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                TABLE[((t >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                TABLE[(t & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for line in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(line).unwrap());
+            out.push('\n');
+        }
+        out.push_str(&format!("-----END {label}-----\n"));
+        out.into_bytes()
+    };
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+    let cert_pem = der_to_pem("CERTIFICATE", cert.cert.der());
+    let key_pem = der_to_pem("PRIVATE KEY", &cert.signing_key.serialize_der());
+
+    // 1. Core relay with volunteer pool + live real-TLS WSS canary enabled.
     let core = RelayServer::bind(RelayConfig {
         listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
         relay_connect_hook: Some(Arc::new(|_| false)),
         allow_volunteer_relays: true,
         allow_non_global_volunteers: true,
+        wss_canary_roots_pem: Some(cert_pem.clone()),
         stats_interval: Duration::ZERO,
         ..RelayConfig::default()
     })
@@ -2563,7 +2602,7 @@ async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_de
             .await;
     });
 
-    // 2. Volunteer A: working UDP + TCP listener, advertising its loopback TCP endpoint as WSS.
+    // 2. Volunteer A: working UDP + TCP listener WITH real TLS+WebSocket (`--tls-cert/--tls-key`).
     let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let vol_a_tcp = probe_listener.local_addr().unwrap();
     drop(probe_listener);
@@ -2571,6 +2610,7 @@ async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_de
     let vol_a = RelayServer::bind(RelayConfig {
         listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
         tcp_listen_addrs: vec![vol_a_tcp],
+        tls: Some(TlsConfig { cert_pem, key_pem }),
         advertise_wss: Some(vol_a_wss.clone()),
         peer_relays: vec![core_addr],
         enable_gossip: false,
@@ -2589,18 +2629,16 @@ async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_de
             .await;
     });
 
-    // 3. Volunteer B: working UDP listener, but advertising a WSS TCP endpoint that
-    //    immediately closes connections (simulating a dead/blackhole WSS listener).
-    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_wss = dead_listener.local_addr().unwrap().to_string();
-    let dead_task = tokio::spawn(async move {
-        while let Ok((stream, _)) = dead_listener.accept().await {
-            drop(stream);
-        }
-    });
+    // 3. Volunteer B: working UDP + plain cover-only TCP listener (NO `--tls-cert`),
+    //    claiming `--advertise-wss`. Real TLS+WS canary MUST reject its WSS while
+    //    still graduating its honest UDP endpoint!
+    let plain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vol_b_tcp = plain_listener.local_addr().unwrap();
+    drop(plain_listener);
     let vol_b = RelayServer::bind(RelayConfig {
         listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        advertise_wss: Some(dead_wss.clone()),
+        tcp_listen_addrs: vec![vol_b_tcp],
+        advertise_wss: Some(vol_b_tcp.to_string()),
         peer_relays: vec![core_addr],
         enable_gossip: false,
         stats_interval: Duration::ZERO,
@@ -2618,7 +2656,7 @@ async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_de
             .await;
     });
 
-    // 4. Both volunteers graduate on UDP, while ONLY Volunteer A's WSS passes verification.
+    // 4. Both volunteers graduate on UDP, while ONLY Volunteer A's real TLS+WSS passes.
     let verified = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let list = core_handle.verified_volunteers().await.unwrap();
@@ -2636,10 +2674,11 @@ async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_de
     assert_eq!(va.wss_addr.as_deref(), Some(vol_a_wss.as_str()));
     assert_eq!(
         vb.wss_addr, None,
-        "dead WSS listener must not be advertised even when UDP is honest"
+        "plain cover-TCP volunteer without real TLS+WSS must not be advertised as wss://"
     );
 
-    // 5. Bound client querying RelaysRequest receives Volunteer A's WSS and never dead_wss.
+    // 5. Bound client querying RelaysRequest with transports = WSS only receives
+    //    Volunteer A's WSS, empty UDP/TCP/WebRTC, and a valid MAC under self_token!
     let client = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
     let client_id = NodeId([0x5a; 48]);
     let mut nonce = [0u8; 16];
@@ -2660,12 +2699,14 @@ async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_de
         .unwrap()
         .unwrap();
     let peers = relay_peers_decode(&rx[..plen], &nonce).unwrap();
+    let self_token = peers.self_token.expect("Core must issue self_token");
 
     let mut req_nonce = [0u8; 16];
     random_bytes(&mut req_nonce).unwrap();
     let req = pb::RelaysRequest {
         nonce: &req_nonce,
         circuit: &peers.self_circuit.0,
+        transports: ncmesh::service::RELAYS_TRANSPORT_WSS,
     }
     .encode();
     client.send_to(&req, core_addr).await.unwrap();
@@ -2675,6 +2716,18 @@ async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_de
         .unwrap();
     let reply = pb::RelaysReply::read(&rx[..rlen]).expect("valid RelaysReply");
     assert_eq!(reply.nonce, req_nonce);
+    assert!(reply.udp.is_empty());
+    assert!(reply.tcp.is_empty());
+    assert!(reply.webrtc.is_empty());
+    let expected_mac = ncmesh::service::relays_reply_mac(
+        &self_token,
+        &req_nonce,
+        &reply.udp,
+        &reply.tcp,
+        &reply.webrtc,
+        &reply.wss,
+    );
+    assert_eq!(reply.mac, expected_mac);
     let wss_list: Vec<&str> = reply
         .wss
         .iter()
@@ -2682,7 +2735,6 @@ async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_de
         .collect();
     assert_eq!(wss_list, vec![vol_a_wss.as_str()]);
 
-    dead_task.abort();
     let _ = vb_tx.send(());
     let _ = va_tx.send(());
     let _ = core_tx.send(());

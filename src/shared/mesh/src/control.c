@@ -395,6 +395,7 @@ size_t mesh_pb_write_RelaysRequest(struct RawRelaysRequest *src,uint8_t *dst,siz
     wire_RelaysRequest m={0};
     m.nonce=src->nonce;
     m.circuit=src->circuit;
+    m.transports=src->transports;
     wire_Packet p={.relays_request=&m};
     size_t n=wire_Packet_size(&p);
     if(dst==NULL || n>cap) return n;
@@ -407,6 +408,7 @@ bool mesh_pb_read_RelaysRequest(struct RawRelaysRequest *dst,const uint8_t *src,
     if(!packet_read_RelaysRequest(&r,src,len)) return false;
     dst->nonce=r.nonce;
     dst->circuit=r.circuit;
+    dst->transports=r.transports;
     return true;
 }
 /*@ requires \valid_read(src);
@@ -422,6 +424,9 @@ size_t mesh_pb_write_RelaysReply(struct RawRelaysReply *src,uint8_t *dst,size_t 
     m.webrtc=src->webrtc.items; m.webrtc_count=src->webrtc.count;
     if (src->wss.count>24) return 0;
     m.wss=src->wss.items; m.wss_count=src->wss.count;
+    m.origin=src->origin;
+    m.sequence=src->sequence;
+    m.mac=src->mac;
     size_t left = PTRDIFF_MAX - 4096;
     if (m.nonce.len>left) return 0;
     left-=m.nonce.len;
@@ -441,6 +446,10 @@ size_t mesh_pb_write_RelaysReply(struct RawRelaysReply *src,uint8_t *dst,size_t 
         if (m.wss[i].len>left) return 0;
         left-=m.wss[i].len;
     }
+    if (m.origin.len>left) return 0;
+    left-=m.origin.len;
+    if (m.mac.len>left) return 0;
+    left-=m.mac.len;
     wire_Packet p={.relays_reply=&m};
     size_t n=wire_Packet_size(&p);
     if(dst==NULL || n>cap) return n;
@@ -472,6 +481,9 @@ bool mesh_pb_read_RelaysReply(struct RawRelaysReply *dst,const uint8_t *src,size
     wire_RelaysReply_reader_wss_iter wss=wire_RelaysReply_reader_wss_begin(&r);
     for(size_t i=0;i<r.wss_count;i++)
         if(wire_RelaysReply_reader_wss_next(&wss,&dst->wss.items[i])!=GREMLIN_OK) return false;
+    dst->origin=r.origin;
+    dst->sequence=r.sequence;
+    dst->mac=r.mac;
     return true;
 }
 /*@ requires \valid_read(src);

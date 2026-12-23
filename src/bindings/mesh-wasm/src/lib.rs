@@ -96,9 +96,11 @@ impl Peer {
         host: Host,
         relays: Vec<String>,
         name: Option<String>,
+        community_relays: Option<bool>,
     ) -> Result<Peer, JsError> {
         let mut config = MeshServiceConfig::browser(host);
         config.node_name = name;
+        config.enable_community_relays = community_relays.unwrap_or(false);
         let mut udp_specs = Vec::new();
         let mut tcp_specs = Vec::new();
         for entry in relays {
@@ -212,7 +214,11 @@ impl Peer {
 fn status(s: &PeerStatus) -> JsValue {
     let relay = match &s.transport {
         Some(TransportKind::Relayed { relay, .. }) => format!("webrtc://{relay}").into(),
-        Some(TransportKind::RelayedTcp { relay, .. }) => format!("wss://{relay}").into(),
+        Some(TransportKind::RelayedTcp { relay, .. }) => s
+            .relay_url
+            .as_deref()
+            .map_or_else(|| format!("wss://{relay}"), str::to_owned)
+            .into(),
         _ => JsValue::NULL,
     };
     let hops: Array = s

@@ -373,7 +373,7 @@ impl Drop for Endpoint {
 }
 
 #[pyfunction]
-#[pyo3(signature = (state_dir, listen, relays, tcp_relays, relay_only, allowed_peers, allow_peer=None))]
+#[pyo3(signature = (state_dir, listen, relays, tcp_relays, relay_only, allowed_peers, allow_peer=None, community_relays=false))]
 #[allow(clippy::too_many_arguments)]
 fn start<'py>(
     py: Python<'py>,
@@ -384,6 +384,7 @@ fn start<'py>(
     relay_only: bool,
     allowed_peers: Vec<String>,
     allow_peer: Option<Bound<'py, PyAny>>,
+    community_relays: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let listen = listen
         .parse()
@@ -391,6 +392,7 @@ fn start<'py>(
     let mut config = MeshServiceConfig::new(state_dir, listen);
     config.set_relays(&relays, &tcp_relays)?;
     config.relay_only = relay_only;
+    config.enable_community_relays = community_relays;
     let allowed = allowed_peers
         .iter()
         .map(|value| peer_id(value))

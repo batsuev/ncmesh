@@ -110,10 +110,18 @@ class MeshClient:
         relay_only: bool = False,
         allowed_peers: Sequence[str] = (),
         allow_peer: Callable[[str], bool] | None = None,
+        community_relays: bool = False,
     ) -> MeshClient:
         """Open an identity directory. By default no relays or inbound peers are configured."""
         return cls(await _native.start(
-            state_dir, listen, relays, tcp_relays, relay_only, allowed_peers, allow_peer,
+            state_dir,
+            listen,
+            relays,
+            tcp_relays,
+            relay_only,
+            allowed_peers,
+            allow_peer,
+            community_relays,
         ))
 
     async def private_address(self) -> str:

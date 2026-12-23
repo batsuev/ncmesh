@@ -205,6 +205,19 @@ impl Volunteer {
         128
     }
 
+    /// Global ceiling on cached `SignedPresence` records across ALL volunteers
+    /// combined (25% of `Federation::max_presence_records()`), preventing colluding
+    /// volunteers from starving Core relay presence records.
+    pub(crate) const fn max_total_volunteer_presence() -> usize {
+        Federation::max_presence_records() / 4
+    }
+
+    /// Maximum volunteer `SignedPresence` records retained per target client ID
+    /// (never allowed to evict a Core relay presence record).
+    pub(crate) const fn max_volunteer_presence_per_client() -> usize {
+        2
+    }
+
     /// Interval between Core-to-Core verified volunteer catalog sync frames.
     pub(crate) const fn catalog_sync_interval_ms() -> u64 {
         15_000
@@ -253,7 +266,7 @@ impl Volunteer {
 
     /// Maximum concurrent background canary tasks per Core relay.
     pub(crate) const fn max_concurrent_canaries() -> usize {
-        4
+        8
     }
 
     /// Maximum distinct `A`/`AAAA` records accepted when verifying a volunteer's

@@ -71,6 +71,9 @@ pub struct PeerStatus {
     pub is_initiator: bool,
     pub floor: u64,
     pub transport: Option<TransportKind>,
+    /// Human-readable display URL when `transport` uses a synthetic browser
+    /// address (e.g. a discovered community `wss://host:port` relay).
+    pub relay_url: Option<String>,
     /// Relay-reported inbound hops on this exact circuit, when available.
     pub relay_trace: Option<crate::RelayTrace>,
     /// Last completed challenge pair for the selected path. An unanswered
@@ -2127,6 +2130,38 @@ pub fn is_global_wan_ip(ip: IpAddr) -> bool {
     !ip.is_loopback() && !is_non_routable_special_ip(ip) && !is_private_or_cgnat_ip(ip)
 }
 
+/// Bitmask values for `RelaysRequest.transports` (`0` = all transports).
+pub const RELAYS_TRANSPORT_UDP: u32 = 1 << 0;
+pub const RELAYS_TRANSPORT_TCP: u32 = 1 << 1;
+pub const RELAYS_TRANSPORT_WEBRTC: u32 = 1 << 2;
+pub const RELAYS_TRANSPORT_WSS: u32 = 1 << 3;
+
+/// Computes the canonical 16-byte truncated HMAC-SHA384 authenticating a
+/// Core -> Client `RelaysReply` under the client's bound circuit `self_token`.
+pub fn relays_reply_mac(
+    token: &[u8; RELAY_TOKEN_SIZE],
+    nonce: &[u8; 16],
+    udp: &[&[u8]],
+    tcp: &[&[u8]],
+    webrtc: &[&[u8]],
+    wss: &[&[u8]],
+) -> [u8; 16] {
+    let mut data = Vec::with_capacity(64 + 16 * (udp.len() + tcp.len() + webrtc.len() + wss.len()));
+    data.extend_from_slice(b"mesh/relays-reply");
+    data.extend_from_slice(nonce);
+    for list in [udp, tcp, webrtc, wss] {
+        data.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        for item in list {
+            data.extend_from_slice(&(item.len() as u16).to_be_bytes());
+            data.extend_from_slice(item);
+        }
+    }
+    let full = crate::hmac_sha384(token, &data);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CommunitySubnetBucket {
     LoopbackPort(u16),
@@ -2240,6 +2275,7 @@ struct CommunityCandidate {
     #[cfg(not(target_family = "wasm"))]
     last_probed_ms: u64,
     last_seen_ms: u64,
+    last_failed_ms: u64,
     failures: u8,
 }
 
@@ -2262,7 +2298,8 @@ pub struct MeshService {
     community_catalog: HashMap<(SocketAddr, bool), CommunityCandidate>,
     #[cfg(target_family = "wasm")]
     community_wss_urls: HashMap<SocketAddr, String>,
-    community_dir_requests: HashMap<(RelayEndpointKey, [u8; 16]), u64>,
+    community_dir_requests: HashMap<(RelayEndpointKey, [u8; 16]), (u64, [u8; RELAY_TOKEN_SIZE])>,
+    community_dir_cursor: usize,
     community_probes: HashMap<(SocketAddr, [u8; 16]), u64>,
     last_community_dir_poll_ms: u64,
     last_community_explore_ms: u64,
@@ -2664,6 +2701,7 @@ impl MeshService {
             #[cfg(target_family = "wasm")]
             community_wss_urls: HashMap::new(),
             community_dir_requests: HashMap::new(),
+            community_dir_cursor: 0,
             community_probes: HashMap::new(),
             last_community_dir_poll_ms: 0,
             last_community_explore_ms: 0,
@@ -2874,20 +2912,31 @@ impl MeshService {
         {
             return;
         }
-        let Some((&relay_ep, &(circuit, _))) = self
+        let mut seeds: Vec<(RelayEndpointKey, CircuitId, [u8; RELAY_TOKEN_SIZE])> = self
             .relay_slots
             .iter()
-            .find(|(ep, _)| self.is_pinned_seed_relay(**ep))
-        else {
+            .filter(|(ep, _)| self.is_pinned_seed_relay(**ep))
+            .map(|(&ep, &(circuit, tok))| (ep, circuit, tok))
+            .collect();
+        if seeds.is_empty() {
             return;
-        };
+        }
+        seeds.sort_by_key(|(ep, _, _)| (ep.is_tcp, ep.addr));
+        let idx = self.community_dir_cursor % seeds.len();
+        self.community_dir_cursor = self.community_dir_cursor.wrapping_add(1);
+        let (relay_ep, circuit, tok) = seeds[idx];
         let mut nonce = [0u8; 16];
         if random_bytes(&mut nonce).is_err() {
             return;
         }
+        #[cfg(target_family = "wasm")]
+        let transports = RELAYS_TRANSPORT_WEBRTC | RELAYS_TRANSPORT_WSS;
+        #[cfg(not(target_family = "wasm"))]
+        let transports = RELAYS_TRANSPORT_UDP | RELAYS_TRANSPORT_TCP;
         let pkt = crate::protobuf::RelaysRequest {
             nonce: &nonce,
             circuit: circuit.as_bytes(),
+            transports,
         }
         .encode();
         if pkt.is_empty() || pkt.len() > UDP_CAP {
@@ -2895,9 +2944,10 @@ impl MeshService {
         }
         if self.community_dir_requests.len() >= 16 {
             self.community_dir_requests
-                .retain(|_, &mut t| now.saturating_sub(t) < settings::Discovery::query_ttl_ms());
+                .retain(|_, (t, _)| now.saturating_sub(*t) < settings::Discovery::query_ttl_ms());
         }
-        self.community_dir_requests.insert((relay_ep, nonce), now);
+        self.community_dir_requests
+            .insert((relay_ep, nonce), (now, tok));
         self.last_community_dir_poll_ms = now;
         self.raw_send_relay(&pkt, relay_ep).await;
     }
@@ -2916,11 +2966,24 @@ impl MeshService {
         let Ok(nonce) = <[u8; 16]>::try_from(reply.nonce) else {
             return;
         };
-        let Some(sent_at) = self.community_dir_requests.remove(&(relay_ep, nonce)) else {
+        let Some((sent_at, tok)) = self.community_dir_requests.remove(&(relay_ep, nonce)) else {
             return;
         };
         if now.saturating_sub(sent_at) >= settings::Discovery::query_ttl_ms() {
             return;
+        }
+        if tok != [0u8; RELAY_TOKEN_SIZE] {
+            let expected = relays_reply_mac(
+                &tok,
+                &nonce,
+                &reply.udp,
+                &reply.tcp,
+                &reply.webrtc,
+                &reply.wss,
+            );
+            if reply.mac.len() != 16 || !crate::constant_time_eq(reply.mac, &expected) {
+                return;
+            }
         }
 
         let mut ingest = |raw_ep: &[u8], ep_is_tcp: bool| {
@@ -2966,6 +3029,7 @@ impl MeshService {
                         #[cfg(not(target_family = "wasm"))]
                         last_probed_ms: 0,
                         last_seen_ms: now,
+                        last_failed_ms: 0,
                         failures: 0,
                     },
                 );
@@ -3029,6 +3093,7 @@ impl MeshService {
                             is_tcp: true,
                             rtt_ms: None,
                             last_seen_ms: now,
+                            last_failed_ms: 0,
                             failures: 0,
                         },
                     );
@@ -3109,7 +3174,7 @@ impl MeshService {
             return;
         }
         self.community_dir_requests
-            .retain(|_, &mut t| now.saturating_sub(t) < settings::Discovery::query_ttl_ms());
+            .retain(|_, (t, _)| now.saturating_sub(*t) < settings::Discovery::query_ttl_ms());
 
         let timeout = settings::Discovery::community_probe_timeout_ms();
         let mut timed_out_addrs = Vec::new();
@@ -3125,9 +3190,41 @@ impl MeshService {
         for addr in timed_out_addrs {
             if let Some(c) = self.community_catalog.get_mut(&(addr, false)) {
                 c.failures = c.failures.saturating_add(1);
+                c.last_failed_ms = now;
                 if c.rtt_ms.take().is_some() {
                     changed = true;
                 }
+            }
+        }
+        // Feed failing TCP (and browser WebRTC/WSS) connector states back into
+        // `community_catalog` so unreachable community relays rotate out cleanly.
+        for &addr in &self.community_tcp_relays {
+            if self
+                .tcp_connectors
+                .get(&addr)
+                .is_some_and(|conn| conn.failing.load(Ordering::Relaxed))
+                && let Some(c) = self.community_catalog.get_mut(&(addr, true))
+                && now.saturating_sub(c.last_failed_ms) >= timeout
+            {
+                c.failures = c.failures.saturating_add(1);
+                c.last_failed_ms = now;
+                c.rtt_ms = None;
+                changed = true;
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        for &addr in &self.community_udp_relays {
+            if self
+                .webrtc_connectors
+                .get(&addr)
+                .is_some_and(|conn| conn.failing.load(Ordering::Relaxed))
+                && let Some(c) = self.community_catalog.get_mut(&(addr, false))
+                && now.saturating_sub(c.last_failed_ms) >= timeout
+            {
+                c.failures = c.failures.saturating_add(1);
+                c.last_failed_ms = now;
+                c.rtt_ms = None;
+                changed = true;
             }
         }
 
@@ -3229,15 +3326,15 @@ impl MeshService {
         };
         #[cfg(target_family = "wasm")]
         let next_udp: Vec<SocketAddr> = {
-            let mut ranked_webrtc: Vec<(u8, SocketAddr)> = self
+            let mut ranked_webrtc: Vec<(u8, u32, SocketAddr)> = self
                 .community_catalog
                 .values()
                 .filter(|c| !c.is_tcp)
-                .map(|c| (c.failures, c.addr))
+                .map(|c| (c.failures, c.rtt_ms.unwrap_or(u32::MAX), c.addr))
                 .collect();
-            ranked_webrtc.sort_by_key(|&(f, addr)| (f, addr));
+            ranked_webrtc.sort_by_key(|&(f, rtt, addr)| (f, rtt, addr));
             let mut chosen = Vec::with_capacity(max_udp);
-            for (_, addr) in ranked_webrtc {
+            for (_, _, addr) in ranked_webrtc {
                 if chosen.len() >= max_udp {
                     break;
                 }
@@ -3252,20 +3349,21 @@ impl MeshService {
             chosen
         };
 
-        // 2. TCP selection: prefer TCP candidates sharing an IP with a fast probed UDP relay,
-        //    then fewest failures, bounded by max_community_tcp_relays() and /24+/48 diversity.
+        // 2. TCP / browser-WSS selection: prefer fewest failures, then own measured
+        //    CHALLENGE RTT (or co-located UDP RTT), bounded by /24+/48/hostname diversity.
         let mut ranked_tcp: Vec<(u8, u32, SocketAddr)> = self
             .community_catalog
             .values()
             .filter(|c| c.is_tcp)
             .map(|c| {
-                let ip_rtt = self
-                    .community_catalog
-                    .values()
-                    .filter(|u| !u.is_tcp && u.addr.ip() == c.addr.ip())
-                    .filter_map(|u| u.rtt_ms)
-                    .min()
-                    .unwrap_or(u32::MAX);
+                let ip_rtt = c.rtt_ms.unwrap_or_else(|| {
+                    self.community_catalog
+                        .values()
+                        .filter(|u| !u.is_tcp && u.addr.ip() == c.addr.ip())
+                        .filter_map(|u| u.rtt_ms)
+                        .min()
+                        .unwrap_or(u32::MAX)
+                });
                 (c.failures, ip_rtt, c.addr)
             })
             .collect();
@@ -3296,7 +3394,7 @@ impl MeshService {
             if count > 0 {
                 self.send_relay_hellos(now).await;
             }
-            if !self.config.relay_only {
+            if !self.config.relay_only || self.config.enable_community_relays {
                 for idx in 0..self.peers.len() {
                     if self.hub.link_is_connected(idx).unwrap_or(false) {
                         self.send_endpoint_hints(idx, now).await;
@@ -4113,12 +4211,24 @@ impl MeshService {
             .loss
             .iter()
             .find(|(r, _, _)| Some(*r) == path);
+        let transport = self.classify_transport(idx);
+        #[cfg(target_family = "wasm")]
+        let relay_url = match transport {
+            Some(TransportKind::RelayedTcp { relay, .. }) => self
+                .community_wss_urls
+                .get(&canonicalize_socket_addr(relay))
+                .cloned(),
+            _ => None,
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let relay_url = None;
         PeerStatus {
             peer_id: p.peer_id,
             connected,
             is_initiator: self.hub.link_is_a(idx).unwrap_or(false),
             floor: self.hub.link_floor(idx).unwrap_or(1),
-            transport: self.classify_transport(idx),
+            transport,
+            relay_url,
             relay_trace: p.trace.filter(|(r, _)| Some(*r) == path).map(|(_, t)| t),
             rtt_ms: quality.and_then(|(_, _, ms)| *ms),
             loss_bp: quality.map(|(_, loss, _)| loss.basis_points()),
@@ -5081,7 +5191,26 @@ impl MeshService {
         now: u64,
     ) -> bool {
         let frame = if self.config.relay_only {
-            encode_endpoint_hints_frame(&[], &[], &[], ping)
+            if self.config.enable_community_relays {
+                let hint_cap = settings::Discovery::max_hint_community_relays();
+                let mut udp_relays = Vec::new();
+                for &addr in self.community_udp_relays.iter().take(hint_cap) {
+                    push_capped_sock(&mut udp_relays, addr, 8);
+                }
+                #[cfg(not(target_family = "wasm"))]
+                let tcp_relays = {
+                    let mut v = Vec::new();
+                    for &addr in self.community_tcp_relays.iter().take(hint_cap) {
+                        push_capped_sock(&mut v, addr, 8);
+                    }
+                    v
+                };
+                #[cfg(target_family = "wasm")]
+                let tcp_relays: Vec<SocketAddr> = Vec::new();
+                encode_endpoint_hints_frame(&[], &udp_relays, &tcp_relays, ping)
+            } else {
+                encode_endpoint_hints_frame(&[], &[], &[], ping)
+            }
         } else {
             let direct = self.direct_hint_addrs();
             let hint_cap = settings::Discovery::max_hint_community_relays();
@@ -5824,6 +5953,17 @@ impl MeshService {
                         None => sample_rtt,
                     };
                     self.relay_rtt_ms.insert(relay_ep, ewma.max(1));
+                    if let Some(c) = self
+                        .community_catalog
+                        .get_mut(&(relay_ep.addr, relay_ep.is_tcp))
+                    {
+                        let rtt32 = u32::try_from(sample_rtt.min(10_000)).unwrap_or(10_000);
+                        c.rtt_ms = Some(match c.rtt_ms {
+                            Some(old) => (old * 3 + rtt32) / 4,
+                            None => rtt32,
+                        });
+                        c.failures = 0;
+                    }
 
                     self.raw_send_relay(bind, relay_ep).await;
                 }
@@ -6365,7 +6505,7 @@ impl MeshService {
                                     .send_endpoint_hints_on_path(idx, false, in_path, now)
                                     .await;
                             }
-                            if !self.config.relay_only {
+                            if !self.config.relay_only || self.config.enable_community_relays {
                                 let route_dec = self
                                     .hub
                                     .route(idx)
@@ -6383,48 +6523,51 @@ impl MeshService {
                                 let mut changed = false;
                                 let mut new_relay = false;
                                 let mut new_tcp_relay = false;
-                                let mut fresh_direct = Vec::new();
-                                for a in lan {
-                                    if is_valid_hint_addr(a, allow_loopback)
-                                        && !self
-                                            .peer_hosts
-                                            .get(&self.peers[idx].peer_id)
-                                            .is_some_and(|(_, ips)| ips.direct.contains(&a))
-                                    {
-                                        push_capped_sock(
-                                            &mut fresh_direct,
-                                            a,
+                                if !self.config.relay_only {
+                                    let mut fresh_direct = Vec::new();
+                                    for a in lan {
+                                        if is_valid_hint_addr(a, allow_loopback)
+                                            && !self
+                                                .peer_hosts
+                                                .get(&self.peers[idx].peer_id)
+                                                .is_some_and(|(_, ips)| ips.direct.contains(&a))
+                                        {
+                                            push_capped_sock(
+                                                &mut fresh_direct,
+                                                a,
+                                                settings::Hints::max_peer_lan_hints(),
+                                            );
+                                        }
+                                    }
+                                    if !fresh_direct.is_empty() {
+                                        let mut next = Vec::with_capacity(
                                             settings::Hints::max_peer_lan_hints(),
                                         );
-                                    }
-                                }
-                                if !fresh_direct.is_empty() {
-                                    let mut next =
-                                        Vec::with_capacity(settings::Hints::max_peer_lan_hints());
-                                    if let Some(sd) = self.peers[idx].static_direct {
-                                        push_capped_sock(
-                                            &mut next,
-                                            sd,
-                                            settings::Hints::max_peer_lan_hints(),
-                                        );
-                                    }
-                                    if let Some(cur) = active_direct {
-                                        push_capped_sock(
-                                            &mut next,
-                                            cur,
-                                            settings::Hints::max_peer_lan_hints(),
-                                        );
-                                    }
-                                    for a in fresh_direct {
-                                        push_capped_sock(
-                                            &mut next,
-                                            a,
-                                            settings::Hints::max_peer_lan_hints(),
-                                        );
-                                    }
-                                    if next != self.peers[idx].lan_candidates {
-                                        self.peers[idx].lan_candidates = next;
-                                        changed = true;
+                                        if let Some(sd) = self.peers[idx].static_direct {
+                                            push_capped_sock(
+                                                &mut next,
+                                                sd,
+                                                settings::Hints::max_peer_lan_hints(),
+                                            );
+                                        }
+                                        if let Some(cur) = active_direct {
+                                            push_capped_sock(
+                                                &mut next,
+                                                cur,
+                                                settings::Hints::max_peer_lan_hints(),
+                                            );
+                                        }
+                                        for a in fresh_direct {
+                                            push_capped_sock(
+                                                &mut next,
+                                                a,
+                                                settings::Hints::max_peer_lan_hints(),
+                                            );
+                                        }
+                                        if next != self.peers[idx].lan_candidates {
+                                            self.peers[idx].lan_candidates = next;
+                                            changed = true;
+                                        }
                                     }
                                 }
                                 let can_update_relays = self.peers[idx].last_hints_update_ms == 0
@@ -9391,6 +9534,7 @@ mod tests {
                     rtt_ms: Some(rtt),
                     last_probed_ms: 1_000,
                     last_seen_ms: 1_000,
+                    last_failed_ms: 0,
                     failures: 0,
                 },
             )
@@ -9490,5 +9634,90 @@ mod tests {
         assert_eq!(kept, settings::Discovery::max_community_tcp_relays());
         assert_eq!(svc.community_tcp_relays, vec![w1, w2]);
         assert!(svc.known_tcp_relays.contains(&seed_tcp));
+    }
+
+    #[tokio::test]
+    async fn relays_reply_mac_rejects_forged_and_failing_tcp_rotates_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_udp: SocketAddr = "127.0.0.1:47620".parse().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.relays = vec![seed_udp];
+        cfg.enable_community_relays = true;
+        let (_h, _e, mut svc) = MeshService::prepare(cfg).await.unwrap();
+
+        let seed_ep = RelayEndpointKey {
+            addr: seed_udp,
+            is_tcp: false,
+        };
+        let token = [0x42u8; RELAY_TOKEN_SIZE];
+        let nonce = [0x17u8; 16];
+        let tcp1: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let tcp2: SocketAddr = "198.51.101.1:443".parse().unwrap();
+        let tcp3: SocketAddr = "198.51.102.1:443".parse().unwrap();
+        let t1_enc = crate::protobuf::encode_endpoint(Some(tcp1));
+        let t2_enc = crate::protobuf::encode_endpoint(Some(tcp2));
+        let t3_enc = crate::protobuf::encode_endpoint(Some(tcp3));
+
+        // 1. Forged MAC is rejected and catalog stays empty.
+        svc.community_dir_requests
+            .insert((seed_ep, nonce), (1_000, token));
+        let forged = crate::protobuf::RelaysReply {
+            nonce: &nonce,
+            udp: vec![],
+            tcp: vec![t1_enc.as_slice()],
+            webrtc: vec![],
+            wss: vec![],
+            origin: &[],
+            sequence: 0,
+            mac: &[0xff; 16],
+        }
+        .try_encode()
+        .unwrap();
+        svc.handle_relays_reply(seed_udp, false, &forged, 1_100)
+            .await;
+        assert!(svc.community_catalog.is_empty());
+
+        // 2. Valid MAC admits all 3 TCP candidates and activates the first 2.
+        svc.community_dir_requests
+            .insert((seed_ep, nonce), (1_200, token));
+        let tcp_refs = [t1_enc.as_slice(), t2_enc.as_slice(), t3_enc.as_slice()];
+        let mac = relays_reply_mac(&token, &nonce, &[], &tcp_refs, &[], &[]);
+        let valid = crate::protobuf::RelaysReply {
+            nonce: &nonce,
+            udp: vec![],
+            tcp: tcp_refs.to_vec(),
+            webrtc: vec![],
+            wss: vec![],
+            origin: &[],
+            sequence: 0,
+            mac: &mac,
+        }
+        .try_encode()
+        .unwrap();
+        svc.handle_relays_reply(seed_udp, false, &valid, 1_250)
+            .await;
+        assert_eq!(svc.community_tcp_relays, vec![tcp1, tcp2]);
+
+        // 3. Marking tcp1's connector as failing (while tcp2 stays healthy)
+        //    rotates tcp1 out for tcp3 deterministically even without network.
+        let tick_now = 1_250 + settings::Discovery::community_probe_timeout_ms() + 10;
+        svc.tcp_connectors
+            .get(&tcp1)
+            .unwrap()
+            .failing
+            .store(true, Ordering::Relaxed);
+        svc.tcp_connectors
+            .get(&tcp2)
+            .unwrap()
+            .failing
+            .store(false, Ordering::Relaxed);
+        if let Some(c2) = svc.community_catalog.get_mut(&(tcp2, true)) {
+            c2.last_failed_ms = tick_now;
+            c2.failures = 0;
+        }
+        svc.tick_community_relays(tick_now).await;
+        assert!(!svc.community_tcp_relays.contains(&tcp1));
+        assert!(svc.community_tcp_relays.contains(&tcp2));
+        assert!(svc.community_tcp_relays.contains(&tcp3));
     }
 }

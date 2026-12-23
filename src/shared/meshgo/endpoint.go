@@ -91,7 +91,8 @@ type Endpoint struct {
 	communityUDP                  []netip.AddrPort
 	communityTCP                  []netip.AddrPort
 	communityCatalog              map[communityKey]*communityCandidate
-	communityDirReqs              map[communityDirKey]time.Time
+	communityDirReqs              map[communityDirKey]communityDirReq
+	communityDirCursor            int
 	communityProbes               map[communityProbeKey]time.Time
 	lastCommunityDirPoll          time.Time
 	lastCommunityExplore          time.Time
@@ -206,7 +207,7 @@ func Open(cfg Config) (*Endpoint, error) {
 		enableCommunityRelays:         cfg.EnableCommunityRelays,
 		allowNonGlobalCommunityRelays: cfg.AllowNonGlobalCommunityRelays,
 		communityCatalog:              make(map[communityKey]*communityCandidate),
-		communityDirReqs:              make(map[communityDirKey]time.Time),
+		communityDirReqs:              make(map[communityDirKey]communityDirReq),
 		communityProbes:               make(map[communityProbeKey]time.Time),
 		peers:                         make(map[ID]*peer), listeners: make(map[uint16]*listener),
 		relays: make(map[route]*relay), fragments: make(map[assemblyKey]*assembly),

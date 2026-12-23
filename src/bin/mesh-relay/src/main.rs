@@ -144,6 +144,13 @@ async fn main() -> Result<()> {
         allowed_relay_ids.insert(id);
     }
     let relay_connect_hook: Option<mesh_relay::PeerConnectHook> = if allowed_relay_ids.is_empty() {
+        if cli.allow_volunteer_relays
+            && (!cli.peer_relay.is_empty() || !cli.peer_tcp_relay.is_empty())
+        {
+            bail!(
+                "--allow-volunteer-relays with --peer-relay/--peer-tcp-relay requires --allow-relay-id to distinguish trusted Core relays from untrusted volunteers"
+            );
+        }
         None
     } else {
         Some(std::sync::Arc::new(move |id| {
@@ -186,6 +193,7 @@ async fn main() -> Result<()> {
         allow_volunteer_relays: cli.allow_volunteer_relays,
         allow_non_global_volunteers: false,
         tls,
+        wss_canary_roots_pem: None,
     };
 
     let server = RelayServer::bind(config).await?;

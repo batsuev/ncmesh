@@ -3,12 +3,48 @@ package ncmesh
 import (
 	"bytes"
 	"cmp"
+	"crypto/hmac"
+	"crypto/sha512"
+	"crypto/subtle"
+	"encoding/binary"
 	"net/netip"
 	"slices"
 	"time"
 
 	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
 )
+
+const (
+	relaysTransportUDP uint32 = 1 << 0
+	relaysTransportTCP uint32 = 1 << 1
+)
+
+type communityDirReq struct {
+	sent  time.Time
+	token [16]byte
+}
+
+func relaysReplyMAC(token [16]byte, nonce [16]byte, udp, tcp, webrtc, wss [][]byte) [16]byte {
+	h := hmac.New(sha512.New384, token[:])
+	h.Write([]byte("mesh/relays-reply"))
+	h.Write(nonce[:])
+	var len4 [4]byte
+	var len2 [2]byte
+	for _, list := range [][][]byte{udp, tcp, webrtc, wss} {
+		binary.BigEndian.PutUint32(len4[:], uint32(len(list)))
+		h.Write(len4[:])
+		for _, item := range list {
+			binary.BigEndian.PutUint16(len2[:], uint16(len(item)))
+			h.Write(len2[:])
+			h.Write(item)
+		}
+	}
+	var sum [sha512.Size384]byte
+	h.Sum(sum[:0])
+	var out [16]byte
+	copy(out[:], sum[:16])
+	return out
+}
 
 type communityKey struct {
 	addr netip.AddrPort
@@ -80,32 +116,46 @@ func (e *Endpoint) maybePollCommunityDirectory(now time.Time) {
 	if !e.lastCommunityDirPoll.IsZero() && now.Sub(e.lastCommunityDirPoll) < interval {
 		return
 	}
-	var chosen *relay
+	var seeds []*relay
 	for _, r := range e.relays {
 		if r.circuit != ([16]byte{}) && e.isPinnedSeedRoute(r.route) && (!r.tcp || r.out != nil) {
-			chosen = r
-			break
+			seeds = append(seeds, r)
 		}
 	}
-	if chosen == nil {
+	if len(seeds) == 0 {
 		return
 	}
+	slices.SortFunc(seeds, func(a, b *relay) int {
+		if a.tcp != b.tcp {
+			if !a.tcp {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.addr.String(), b.addr.String())
+	})
+	chosen := seeds[e.communityDirCursor%len(seeds)]
+	e.communityDirCursor++
 	nonce := [16]byte(random(16))
 	pkt := (&w.Packet{RelaysRequest: &w.RelaysRequest{
-		Nonce:   nonce[:],
-		Circuit: chosen.circuit[:],
+		Nonce:      nonce[:],
+		Circuit:    chosen.circuit[:],
+		Transports: relaysTransportUDP | relaysTransportTCP,
 	}}).Marshal()
 	if len(pkt) == 0 || len(pkt) > mtu {
 		return
 	}
 	if len(e.communityDirReqs) >= 16 {
-		for k, sent := range e.communityDirReqs {
-			if now.Sub(sent) >= e.timers.queryTTL() {
+		for k, req := range e.communityDirReqs {
+			if now.Sub(req.sent) >= e.timers.queryTTL() {
 				delete(e.communityDirReqs, k)
 			}
 		}
 	}
-	e.communityDirReqs[communityDirKey{relay: chosen.route, nonce: nonce}] = now
+	e.communityDirReqs[communityDirKey{relay: chosen.route, nonce: nonce}] = communityDirReq{
+		sent:  now,
+		token: chosen.token,
+	}
 	e.lastCommunityDirPoll = now
 	e.transmit(chosen.route, pkt)
 }
@@ -114,14 +164,21 @@ func (e *Endpoint) handleRelaysReply(from route, reply *w.RelaysReply, now time.
 	if !e.enableCommunityRelays || len(reply.Nonce) != 16 {
 		return
 	}
-	key := communityDirKey{relay: from, nonce: [16]byte(reply.Nonce)}
-	sent, ok := e.communityDirReqs[key]
+	nonce := [16]byte(reply.Nonce)
+	key := communityDirKey{relay: from, nonce: nonce}
+	req, ok := e.communityDirReqs[key]
 	if !ok {
 		return
 	}
 	delete(e.communityDirReqs, key)
-	if now.Sub(sent) >= e.timers.queryTTL() {
+	if now.Sub(req.sent) >= e.timers.queryTTL() {
 		return
+	}
+	if req.token != ([16]byte{}) {
+		expected := relaysReplyMAC(req.token, nonce, reply.Udp, reply.Tcp, reply.Webrtc, reply.Wss)
+		if len(reply.Mac) != 16 || subtle.ConstantTimeCompare(reply.Mac, expected[:]) != 1 {
+			return
+		}
 	}
 	local := e.LocalAddr()
 	ingest := func(raw []byte, tcp bool) {
@@ -278,8 +335,8 @@ func (e *Endpoint) tickCommunityRelays(now time.Time) {
 	if !e.enableCommunityRelays {
 		return
 	}
-	for k, sent := range e.communityDirReqs {
-		if now.Sub(sent) >= e.timers.queryTTL() {
+	for k, req := range e.communityDirReqs {
+		if now.Sub(req.sent) >= e.timers.queryTTL() {
 			delete(e.communityDirReqs, k)
 		}
 	}
@@ -397,9 +454,13 @@ func (e *Endpoint) reconcileCommunityRelays(now time.Time) {
 			continue
 		}
 		ipRTT := ^uint32(0)
-		for _, u := range e.communityCatalog {
-			if !u.tcp && u.hasRTT && u.addr.Addr() == c.addr.Addr() && u.rttMS < ipRTT {
-				ipRTT = u.rttMS
+		if c.hasRTT {
+			ipRTT = c.rttMS
+		} else {
+			for _, u := range e.communityCatalog {
+				if !u.tcp && u.hasRTT && u.addr.Addr() == c.addr.Addr() && u.rttMS < ipRTT {
+					ipRTT = u.rttMS
+				}
 			}
 		}
 		rankedTCP = append(rankedTCP, tcpChoice{failures: c.failures, ipRTT: ipRTT, addr: c.addr})
@@ -428,7 +489,7 @@ func (e *Endpoint) reconcileCommunityRelays(now time.Time) {
 		e.communityUDP = nextUDP
 		e.communityTCP = nextTCP
 		e.updateRoutes()
-		if !e.relayOnly {
+		if !e.relayOnly || e.enableCommunityRelays {
 			for _, p := range e.peers {
 				if p.current.valid() {
 					e.hints(p, false)

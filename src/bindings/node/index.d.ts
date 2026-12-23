@@ -42,6 +42,7 @@ export interface MeshClientConfig {
   relays?: string[];
   tcpRelays?: string[];
   useDefaultRelays?: boolean;
+  communityRelays?: boolean;
   maxPeers?: number;
   autoUpgradeDirect?: boolean;
   relayOnly?: boolean;

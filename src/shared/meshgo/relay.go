@@ -167,6 +167,16 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 		// Keep the nonce for Peers, but consume its single Bind allowance.
 		q.bound = true
 		r.pending[key] = q
+		if cand := e.communityCatalog[communityKey{addr: r.addr, tcp: r.tcp}]; cand != nil {
+			rtt := uint32(max(1, min(10_000, time.Since(q.start).Milliseconds())))
+			if cand.hasRTT {
+				cand.rttMS = (cand.rttMS*3 + rtt) / 4
+			} else {
+				cand.rttMS = rtt
+				cand.hasRTT = true
+			}
+			cand.failures = 0
+		}
 		bind := &w.Bind{Node: c.Node, Nonce: c.Nonce, Generation: c.Generation, Tag: c.Tag, Peer: q.id[:]}
 		// Generation is big-endian. Echo the authenticated bytes unchanged.
 		if c.Generation[0]&0x80 != 0 {
@@ -192,6 +202,12 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 		r.retryRegistration = time.Time{}
 	}
 	r.circuit = [16]byte(m.Circuit)
+	if len(m.Token) == 16 {
+		tok := [16]byte(m.Token)
+		if tok != ([16]byte{}) {
+			r.token = tok
+		}
+	}
 	if e.enableCommunityRelays && e.lastCommunityDirPoll.IsZero() && e.isPinnedSeedRoute(r.route) {
 		e.maybePollCommunityDirectory(time.Now())
 	}
@@ -203,12 +219,6 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 					e.hints(peer, false)
 				}
 			}
-		}
-	}
-	if len(m.Token) == 16 {
-		tok := [16]byte(m.Token)
-		if tok != ([16]byte{}) {
-			r.token = tok
 		}
 	}
 	p := e.peers[q.id]
@@ -267,6 +277,17 @@ func (e *Endpoint) trunk(ctx context.Context, r *relay) {
 		if err == nil {
 			conn.SetDeadline(time.Time{})
 			e.pump(ctx, r, conn)
+		} else {
+			e.mu.Lock()
+			if cand := e.communityCatalog[communityKey{addr: r.addr, tcp: true}]; cand != nil {
+				if cand.failures < 255 {
+					cand.failures++
+				}
+				cand.hasRTT = false
+				cand.rttMS = 0
+				e.reconcileCommunityRelays(time.Now())
+			}
+			e.mu.Unlock()
 		}
 		select {
 		case <-ctx.Done():

@@ -146,19 +146,23 @@ message Gossip {
 // Client -> Core relay: request a sample of verified community relays.
 // Must carry the client's active 16-byte bound circuit on this relay.
 message RelaysRequest {
-    bytes nonce   = 1; // 16 random bytes
-    bytes circuit = 2; // 16-byte active bound circuit
+    bytes  nonce      = 1; // 16 random bytes
+    bytes  circuit    = 2; // 16-byte active bound circuit
+    uint32 transports = 3; // optional bitmask: 0=all, 1=udp, 2=tcp, 4=webrtc, 8=wss
 }
 
 // Compact list of verified community relay endpoints (each entry is a serialized Endpoint).
 // Used for both Core-to-Core catalog sync (CONTROL_VOLUNTEERS, empty nonce)
 // and Client <- Core directory replies (echoing RelaysRequest.nonce).
 message RelaysReply {
-    bytes          nonce  = 1; // 16-byte request nonce, or empty for Core sync
-    repeated bytes udp    = 2; // up to 24 serialized Endpoint entries
-    repeated bytes tcp    = 3; // up to 24 serialized Endpoint entries
-    repeated bytes webrtc = 4; // up to 24 serialized Endpoint entries (browser WebRTC)
-    repeated bytes wss    = 5; // up to 24 UTF-8 "host:port" entries (browser WSS)
+    bytes          nonce    = 1; // 16-byte request nonce, or empty for Core sync
+    repeated bytes udp      = 2; // up to 24 serialized Endpoint entries
+    repeated bytes tcp      = 3; // up to 24 serialized Endpoint entries
+    repeated bytes webrtc   = 4; // up to 24 serialized Endpoint entries (browser WebRTC)
+    repeated bytes wss      = 5; // up to 24 UTF-8 "host:port" entries (browser WSS)
+    bytes          origin   = 6; // 8-byte originating Core short ID (Core sync only)
+    fixed64        sequence = 7; // monotonic catalog sequence per origin Core (Core sync only)
+    bytes          mac      = 8; // optional 16-byte HMAC-SHA384 authenticating client replies
 }
 
 // Reassemble by sender, kind and id. In v0 a relay key uses two 976-byte

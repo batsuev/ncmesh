@@ -8,6 +8,7 @@
 
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,16 +17,23 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
-use ncmesh::UDP_CAP;
-use rustls::ServerConfig;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use ncmesh::protobuf as pb;
+use ncmesh::{
+    NodeId, RELAY_BIND_SIZE, RELAY_HELLO_SIZE, RelayPeers, UDP_CAP, random_bytes,
+    relay_bind_encode, relay_challenge_check, relay_forward_unwrap, relay_forward_wrap,
+    relay_hello_encode, relay_peers_decode,
+};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
     ReadBuf, ReadHalf, WriteHalf,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use tokio_rustls::{
+    TlsAcceptor, TlsConnector, client::TlsStream as ClientTlsStream, server::TlsStream,
+};
 
 use crate::settings;
 
@@ -568,6 +576,270 @@ pub(crate) async fn write_ws_packets(
         }
     }
     Ok(())
+}
+
+/// Builds a rustls `ClientConfig` for active `wss://` volunteer canary probes
+/// using WebPKI roots (plus optional custom CA PEM roots for tests).
+pub(crate) fn build_wss_canary_client_config(
+    extra_roots_pem: Option<&[u8]>,
+) -> Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    if let Some(pem) = extra_roots_pem {
+        for cert in CertificateDer::pem_slice_iter(pem) {
+            let cert = cert.context("failed to parse wss_canary_roots_pem certificate")?;
+            roots
+                .add(cert)
+                .context("failed to add wss_canary_roots_pem certificate to trust store")?;
+        }
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("failed to configure WSS canary TLS client versions")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+async fn write_client_ws_binary<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> io::Result<()> {
+    if payload.len() > UDP_CAP {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WSS canary frame exceeds relay MTU",
+        ));
+    }
+    let mut mask = [0u8; 4];
+    random_bytes(&mut mask).map_err(|_| io::Error::other("random_bytes failed"))?;
+    let mut out = [0u8; 8 + UDP_CAP];
+    out[0] = 0x80 | OP_BINARY;
+    let hdr = if payload.len() <= 125 {
+        out[1] = 0x80 | (payload.len() as u8);
+        2
+    } else {
+        out[1] = 0x80 | 126;
+        let len = (payload.len() as u16).to_be_bytes();
+        out[2] = len[0];
+        out[3] = len[1];
+        4
+    };
+    out[hdr..hdr + 4].copy_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        out[hdr + 4 + i] = b ^ mask[i & 3];
+    }
+    writer.write_all(&out[..hdr + 4 + payload.len()]).await?;
+    writer.flush().await
+}
+
+async fn read_server_ws_binary<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8; UDP_CAP],
+) -> io::Result<Option<usize>> {
+    loop {
+        let mut head = [0u8; 2];
+        reader.read_exact(&mut head).await?;
+        let fin = (head[0] & 0x80) != 0;
+        let opcode = head[0] & 0x0f;
+        let masked = (head[1] & 0x80) != 0;
+        if masked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "server WS frame must not be masked",
+            ));
+        }
+        let len = match head[1] & 0x7f {
+            n @ 0..=125 => usize::from(n),
+            126 => {
+                let mut ext = [0u8; 2];
+                reader.read_exact(&mut ext).await?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "server WS frame exceeds relay MTU",
+                ));
+            }
+        };
+        if len > UDP_CAP {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "server WS frame exceeds relay MTU",
+            ));
+        }
+        reader.read_exact(&mut buf[..len]).await?;
+        match opcode {
+            OP_BINARY if fin && len >= MIN_RELAY_FRAME => return Ok(Some(len)),
+            OP_PING | OP_PONG if fin && len <= settings::WebSocket::max_control_payload() => {
+                continue;
+            }
+            OP_CLOSE => return Ok(None),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected server WS frame opcode",
+                ));
+            }
+        }
+    }
+}
+
+async fn open_wss_canary_conn(
+    target: SocketAddr,
+    sni: ServerName<'static>,
+    host_header: &str,
+    tls_client: Arc<ClientConfig>,
+) -> Option<BufReader<ClientTlsStream<TcpStream>>> {
+    let tcp = TcpStream::connect(target).await.ok()?;
+    let _ = tcp.set_nodelay(true);
+    let tls = TlsConnector::from(tls_client)
+        .connect(sni, tcp)
+        .await
+        .ok()?;
+    let mut reader = BufReader::new(tls);
+
+    let mut key_raw = [0u8; 16];
+    random_bytes(&mut key_raw).ok()?;
+    let ws_key = base64_encode(&key_raw);
+    let expected_accept = websocket_accept_key(&ws_key);
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        settings::WebSocket::path()
+    );
+    reader.get_mut().write_all(req.as_bytes()).await.ok()?;
+    reader.get_mut().flush().await.ok()?;
+
+    let mut total_bytes = 0usize;
+    let mut saw_101 = false;
+    let mut saw_accept = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > settings::WebSocket::max_http_header_bytes() {
+            return None;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if !saw_101 {
+            if !trimmed.starts_with("HTTP/1.1 101") {
+                return None;
+            }
+            saw_101 = true;
+            continue;
+        }
+        if let Some((name, val)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("sec-websocket-accept")
+            && val.trim() == expected_accept
+        {
+            saw_accept = true;
+        }
+    }
+    if !saw_101 || !saw_accept {
+        return None;
+    }
+    Some(reader)
+}
+
+/// Active end-to-end real TLS 1.3 + RFC 6455 WebSocket `HELLO -> CHALLENGE ->
+/// BIND -> FORWARD` canary probe pinning a specific resolved IP while verifying
+/// SNI/certificate validity and real WebSocket relay forwarding.
+pub(crate) async fn run_wss_forwarding_canary(
+    target: SocketAddr,
+    host_only: &str,
+    host_header: &str,
+    tls_client: Arc<ClientConfig>,
+) -> bool {
+    let Ok(sni_a) = ServerName::try_from(host_only.to_owned()) else {
+        return false;
+    };
+    let sni_b = sni_a.clone();
+    let mut raw_a = [0u8; 48];
+    let mut raw_b = [0u8; 48];
+    let mut magic = [0u8; 32];
+    if random_bytes(&mut raw_a).is_err()
+        || random_bytes(&mut raw_b).is_err()
+        || random_bytes(&mut magic).is_err()
+    {
+        return false;
+    }
+    let id_a = NodeId(raw_a);
+    let id_b = NodeId(raw_b);
+    if id_a == NodeId::ZERO || id_b == NodeId::ZERO || id_a == id_b {
+        return false;
+    }
+    let canary_inner = pb::Probe {
+        nonce: &magic,
+        commitment: &raw_a,
+        padding: &[0u8; 71],
+    }
+    .encode();
+    if canary_inner.is_empty() {
+        return false;
+    }
+
+    let (Some(mut ws_a), Some(mut ws_b)) = (
+        open_wss_canary_conn(target, sni_a, host_header, Arc::clone(&tls_client)).await,
+        open_wss_canary_conn(target, sni_b, host_header, tls_client).await,
+    ) else {
+        return false;
+    };
+
+    let ws_bind = async |ws: &mut BufReader<ClientTlsStream<TcpStream>>,
+                         self_id: &NodeId,
+                         target_id: &NodeId|
+           -> Option<RelayPeers> {
+        let mut nonce = [0u8; 16];
+        random_bytes(&mut nonce).ok()?;
+        let mut hello = [0u8; RELAY_HELLO_SIZE];
+        relay_hello_encode(self_id, &nonce, &mut hello);
+        write_client_ws_binary(ws.get_mut(), &hello).await.ok()?;
+
+        let mut rx = [0u8; UDP_CAP];
+        let clen = read_server_ws_binary(ws, &mut rx).await.ok()??;
+        relay_challenge_check(&rx[..clen], self_id, &nonce).ok()?;
+
+        let mut bind = [0u8; RELAY_BIND_SIZE];
+        relay_bind_encode(&rx[..clen], self_id, &nonce, target_id, &mut bind).ok()?;
+        write_client_ws_binary(ws.get_mut(), &bind).await.ok()?;
+
+        let plen = read_server_ws_binary(ws, &mut rx).await.ok()??;
+        relay_peers_decode(&rx[..plen], &nonce).ok()
+    };
+
+    if ws_bind(&mut ws_a, &id_a, &NodeId::ZERO).await.is_none() {
+        return false;
+    }
+    let Some(peers_b) = ws_bind(&mut ws_b, &id_b, &id_a).await else {
+        return false;
+    };
+    let Some(cand) = peers_b.candidates.first() else {
+        return false;
+    };
+    let mut fwd = [0u8; UDP_CAP];
+    let Ok(flen) = relay_forward_wrap(&cand.circuit_id, &canary_inner, &mut fwd) else {
+        return false;
+    };
+    if write_client_ws_binary(ws_b.get_mut(), &fwd[..flen])
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut rx = [0u8; UDP_CAP];
+    let Ok(Some(len)) = read_server_ws_binary(&mut ws_a, &mut rx).await else {
+        return false;
+    };
+    relay_forward_unwrap(&rx[..len]).is_ok_and(|(_, inner)| inner == canary_inner)
 }
 
 #[cfg(test)]

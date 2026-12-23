@@ -2149,3 +2149,143 @@ async fn an_oversized_datagram_does_not_delay_the_relays_answer() {
 async fn an_oversized_datagram_does_not_delay_the_multi_listener_relays_answer() {
     assert_oversized_datagram_does_not_delay_answer(vec!["127.0.0.1:0".parse().unwrap()]).await;
 }
+
+#[tokio::test]
+async fn volunteer_relay_graduates_and_serves_peers_via_community_admission() {
+    use std::sync::Arc;
+
+    use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig};
+
+    // 1. Start a Core relay with an empty allowlist hook + open volunteer edge pool enabled.
+    let core = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        relay_connect_hook: Some(Arc::new(|_| false)),
+        allow_volunteer_relays: true,
+        allow_non_global_volunteers: true,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let core_addr = core.local_addrs()[0];
+    let core_handle = core.handle();
+    let core_stats = core.stats();
+    let (core_tx, core_rx) = tokio::sync::oneshot::channel::<()>();
+    let core_task = tokio::spawn(async move {
+        let _ = core
+            .run(async {
+                let _ = core_rx.await;
+            })
+            .await;
+    });
+
+    // 2. Start a Volunteer edge relay dialing the Core relay.
+    let vol = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![core_addr],
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let vol_id = vol.local_relay_id();
+    let vol_addr = vol.local_addrs()[0];
+    let (vol_tx, vol_rx) = tokio::sync::oneshot::channel::<()>();
+    let vol_task = tokio::spawn(async move {
+        let _ = vol
+            .run(async {
+                let _ = vol_rx.await;
+            })
+            .await;
+    });
+
+    // 3. Wait for the Volunteer to complete 3 authenticated ping/pong rounds and graduate.
+    let verified = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = core_handle.verified_volunteers().await.unwrap();
+            if !list.is_empty() {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("volunteer did not graduate from probation in time");
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].relay_id, vol_id);
+    assert_eq!(verified[0].udp_addr, Some(vol_addr));
+    let snap = core_stats.snapshot();
+    assert_eq!(snap.active_volunteers, 1);
+    assert_eq!(snap.verified_volunteers, 1);
+
+    // 4. Peer A is relay-only on Core; Peer B admits ONLY the verified Volunteer via
+    //    add_community_relays() and exchanges an end-to-end message across the 1-hop
+    //    Volunteer <-> Core trunk.
+    let mut suffix = [0u8; 8];
+    random_bytes(&mut suffix).unwrap();
+    let tag: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let dir_a = std::env::temp_dir().join(format!("ncmesh-vol-test-{tag}-a"));
+    let dir_b = std::env::temp_dir().join(format!("ncmesh-vol-test-{tag}-b"));
+    let mut cfg_a = MeshServiceConfig::new(&dir_a, "127.0.0.1:0".parse().unwrap());
+    cfg_a.relays = vec![core_addr];
+    cfg_a.relay_only = true;
+    let mut cfg_b = MeshServiceConfig::new(&dir_b, "127.0.0.1:0".parse().unwrap());
+    cfg_b.relay_only = true;
+    cfg_b.allow_non_global_community_relays = true;
+
+    let (handle_a, mut ev_a, task_a) = MeshService::start(cfg_a).await.unwrap();
+    let (handle_b, mut ev_b, task_b) = MeshService::start(cfg_b).await.unwrap();
+
+    let admitted = handle_b
+        .add_community_relays(vec![(vol_addr, false)])
+        .await
+        .unwrap();
+    assert_eq!(admitted, 1);
+
+    let addr_a = handle_a.private_address(false).await.unwrap();
+    handle_b.connect_address(addr_a).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(MeshEvent::PeerConnected { peer_id, .. }) = ev_b.recv().await
+                && peer_id == handle_a.local_node_id()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("peer B failed to connect to peer A across volunteer -> core trunk");
+
+    let msg = b"hello-via-verified-volunteer".to_vec();
+    handle_b
+        .send_message(handle_a.local_node_id(), msg.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(MeshEvent::MessageReceived {
+                peer_id, payload, ..
+            }) = ev_a.recv().await
+                && peer_id == handle_b.local_node_id()
+            {
+                assert_eq!(payload, msg);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("peer A did not receive message forwarded via volunteer -> core trunk");
+
+    handle_a.shutdown().await;
+    handle_b.shutdown().await;
+    task_a.await.unwrap();
+    task_b.await.unwrap();
+    let _ = vol_tx.send(());
+    let _ = core_tx.send(());
+    let _ = vol_task.await;
+    let _ = core_task.await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}

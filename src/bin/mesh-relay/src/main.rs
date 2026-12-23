@@ -60,6 +60,10 @@ struct Cli {
     #[arg(long)]
     no_relay_gossip: bool,
 
+    /// Accept un-allowlisted community/volunteer edge relays into an isolated Tier-1 leaf pool.
+    #[arg(long)]
+    allow_volunteer_relays: bool,
+
     /// Maximum concurrent relay circuit slots (1..=65536).
     #[arg(long, default_value_t = 4096)]
     slots: u32,
@@ -169,6 +173,8 @@ async fn main() -> Result<()> {
         client_connect_hook: None,
         relay_connect_hook,
         enable_gossip: !cli.no_relay_gossip,
+        allow_volunteer_relays: cli.allow_volunteer_relays,
+        allow_non_global_volunteers: false,
         tls,
     };
 

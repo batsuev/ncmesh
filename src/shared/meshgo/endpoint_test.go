@@ -414,3 +414,119 @@ func TestUnspecifiedIPv6ListenerServesBothFamilies(t *testing.T) {
 		roundTrip(t, c, a, 2, netip.AddrPortFrom(c.LocalAddr().Addr(), a.LocalAddr().Port()).String())
 	}
 }
+
+func TestAddCommunityRelaysGuardsAndPreservesSeeds(t *testing.T) {
+	seedUDP := "127.0.0.1:47620"
+	seedTCP := "127.0.0.1:443"
+	e := testPeer(t, Config{
+		Listen:    "127.0.0.1:0",
+		Relays:    []string{seedUDP},
+		TCPRelays: []string{seedTCP},
+	})
+
+	// 1. Rejects non-global / special / port-0 addresses by default.
+	rejected, err := e.AddCommunityRelays([]CommunityRelay{
+		{Addr: netip.MustParseAddrPort("127.0.0.1:47621"), TCP: false},
+		{Addr: netip.MustParseAddrPort("10.0.0.5:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("192.168.1.5:443"), TCP: true},
+		{Addr: netip.MustParseAddrPort("100.64.1.2:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("169.254.1.2:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("198.51.100.1:0"), TCP: false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rejected != 0 {
+		t.Fatalf("expected 0 non-global relays admitted, got %d", rejected)
+	}
+
+	// 2. Enforces /24 diversity and maxCommunityUDPRelays() == 4.
+	udpAdded, err := e.AddCommunityRelays([]CommunityRelay{
+		{Addr: netip.MustParseAddrPort("198.51.100.1:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("198.51.100.2:47620"), TCP: false}, // same /24
+		{Addr: netip.MustParseAddrPort("198.51.101.1:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("198.51.102.1:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("198.51.103.1:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("198.51.104.1:47620"), TCP: false}, // over cap
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if udpAdded != e.timers.maxCommunityUDPRelays() {
+		t.Fatalf("expected %d UDP community relays, got %d", e.timers.maxCommunityUDPRelays(), udpAdded)
+	}
+
+	// 3. Enforces /24 + /48 diversity and maxCommunityTCPRelays() == 2.
+	tcpAdded, err := e.AddCommunityRelays([]CommunityRelay{
+		{Addr: netip.MustParseAddrPort("[2001:db8:1::1]:443"), TCP: true},
+		{Addr: netip.MustParseAddrPort("[2001:db8:1::2]:443"), TCP: true}, // same /48
+		{Addr: netip.MustParseAddrPort("[2001:db8:2::1]:443"), TCP: true},
+		{Addr: netip.MustParseAddrPort("[2001:db8:3::1]:443"), TCP: true}, // over cap
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tcpAdded != e.timers.maxCommunityTCPRelays() {
+		t.Fatalf("expected %d TCP community relays, got %d", e.timers.maxCommunityTCPRelays(), tcpAdded)
+	}
+
+	// 4. Pinned seeds remain intact alongside community relays.
+	e.mu.Lock()
+	if e.relays[route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}] == nil {
+		e.mu.Unlock()
+		t.Fatal("pinned UDP seed was displaced")
+	}
+	if e.relays[route{addr: netip.MustParseAddrPort(seedTCP), tcp: true}] == nil {
+		e.mu.Unlock()
+		t.Fatal("pinned TCP seed was displaced")
+	}
+	if e.relays[route{addr: netip.MustParseAddrPort("198.51.100.1:47620"), tcp: false}] == nil {
+		e.mu.Unlock()
+		t.Fatal("admitted community UDP relay missing")
+	}
+	if e.relays[route{addr: netip.MustParseAddrPort("198.51.100.2:47620"), tcp: false}] != nil {
+		e.mu.Unlock()
+		t.Fatal("same-/24 duplicate community UDP relay should not be present")
+	}
+	e.mu.Unlock()
+
+	// 5. SetCommunityRelays rotates out offline relays for fresh online ones
+	//    without touching pinned seeds.
+	freshUDP := netip.MustParseAddrPort("198.51.110.1:47620")
+	freshTCP := netip.MustParseAddrPort("[2001:db8:10::1]:443")
+	kept, err := e.SetCommunityRelays([]CommunityRelay{
+		{Addr: freshUDP, TCP: false},
+		{Addr: freshTCP, TCP: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept != 2 {
+		t.Fatalf("expected 2 community relays after rotation, got %d", kept)
+	}
+	e.mu.Lock()
+	if e.relays[route{addr: netip.MustParseAddrPort("198.51.100.1:47620"), tcp: false}] != nil {
+		e.mu.Unlock()
+		t.Fatal("retired community UDP relay should have been removed")
+	}
+	if e.relays[route{addr: freshUDP, tcp: false}] == nil || e.relays[route{addr: freshTCP, tcp: true}] == nil {
+		e.mu.Unlock()
+		t.Fatal("fresh community relays missing after rotation")
+	}
+	if e.relays[route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}] == nil || e.relays[route{addr: netip.MustParseAddrPort(seedTCP), tcp: true}] == nil {
+		e.mu.Unlock()
+		t.Fatal("pinned seeds were displaced during rotation")
+	}
+	e.mu.Unlock()
+
+	// 6. Clearing community relays still preserves pinned seeds.
+	cleared, err := e.SetCommunityRelays(nil)
+	if err != nil || cleared != 0 {
+		t.Fatalf("expected 0 after clear, got %d (%v)", cleared, err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.relays[route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}] == nil || e.relays[route{addr: netip.MustParseAddrPort(seedTCP), tcp: true}] == nil {
+		t.Fatal("pinned seeds were displaced on clear")
+	}
+}

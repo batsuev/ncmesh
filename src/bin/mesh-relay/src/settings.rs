@@ -166,6 +166,46 @@ impl Federation {
     }
 }
 
+/// Open volunteer edge-relay admission, probation, and directory policies.
+pub(crate) struct Volunteer;
+
+impl Volunteer {
+    /// Maximum concurrent authenticated volunteer edge relays per Core relay.
+    /// Isolated from `Federation::max_graph_relays()` so volunteers never evict
+    /// Core relays or bloat the global LSA graph.
+    pub(crate) const fn max_volunteers() -> usize {
+        512
+    }
+
+    /// Valid authenticated ping/pong rounds required before a volunteer
+    /// graduates from `Probation` to `Verified`.
+    pub(crate) const fn probation_pongs() -> u32 {
+        3
+    }
+
+    /// Maximum smoothed probe loss (in basis points, `0..=10_000`) for a
+    /// volunteer to be considered `Verified` (`500` = 5.0%).
+    pub(crate) const fn max_loss_bp() -> u32 {
+        500
+    }
+
+    /// Maximum smoothed RTT in milliseconds for a volunteer to be `Verified`.
+    pub(crate) const fn max_rtt_ms() -> u32 {
+        1_500
+    }
+
+    /// Maximum verified volunteers returned in a single directory query.
+    pub(crate) const fn max_directory_results() -> usize {
+        32
+    }
+
+    /// Maximum cached `SignedPresence` records attributable to one volunteer,
+    /// preventing a single untrusted volunteer from filling the global table.
+    pub(crate) const fn max_presence_per_volunteer() -> usize {
+        128
+    }
+}
+
 /// TCP listener and outbound federation trunk socket settings.
 pub(crate) struct TcpServer;
 

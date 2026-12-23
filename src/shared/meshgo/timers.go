@@ -59,6 +59,8 @@ func (t Timers) unansweredTimeout() time.Duration {
 func (Timers) udpRetryDelay() time.Duration          { return 100 * time.Millisecond }
 func (Timers) queryTTL() time.Duration               { return 5 * time.Second }
 func (Timers) pendingQueries() int                   { return 512 }
+func (Timers) maxCommunityUDPRelays() int            { return 4 }
+func (Timers) maxCommunityTCPRelays() int            { return 2 }
 func (Timers) streamStallTimeout() time.Duration     { return 30 * time.Second }
 func (Timers) windowProbeInterval() time.Duration    { return 200 * time.Millisecond }
 func (Timers) maxWindowProbeInterval() time.Duration { return 2 * time.Second }

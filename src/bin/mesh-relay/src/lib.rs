@@ -34,6 +34,7 @@ use crate::federation::{
     BridgeTable, FederationEngine, OutboundTrunkPacket, PendingBindLookup, TrunkEndpoint,
     is_federation_packet,
 };
+pub use crate::federation::{RelayTier, VerifiedVolunteer, VolunteerPolicy};
 pub use crate::webrtc::WEBRTC_CERT_SHA256;
 use crate::webrtc::{BoundWebRtcListener, Outbound as WebRtcOutbound};
 pub use crate::ws::TlsConfig;
@@ -76,6 +77,13 @@ pub struct RelayConfig {
     pub relay_connect_hook: Option<PeerConnectHook>,
     /// Enable automatic transitive relay discovery and peering via gossip.
     pub enable_gossip: bool,
+    /// Accept un-allowlisted community/volunteer edge relays into an isolated Tier-1
+    /// leaf pool (return-routable, `/24`+`/48` subnet-diverse, health-gated, excluded
+    /// from Core LSAs/gossip/HRW and unable to evict Core relays).
+    pub allow_volunteer_relays: bool,
+    /// Allow loopback/private/CGNAT volunteer addresses when `allow_volunteer_relays`
+    /// is enabled (for local integration tests only; keep `false` on public WAN relays).
+    pub allow_non_global_volunteers: bool,
     /// Optional real TLS 1.3 + WebSocket (`wss://`) configuration multiplexed on `--tcp-listen`.
     pub tls: Option<TlsConfig>,
 }
@@ -101,6 +109,11 @@ impl fmt::Debug for RelayConfig {
             .field("client_connect_hook", &self.client_connect_hook.is_some())
             .field("relay_connect_hook", &self.relay_connect_hook.is_some())
             .field("enable_gossip", &self.enable_gossip)
+            .field("allow_volunteer_relays", &self.allow_volunteer_relays)
+            .field(
+                "allow_non_global_volunteers",
+                &self.allow_non_global_volunteers,
+            )
             .field("tls", &self.tls)
             .finish()
     }
@@ -128,6 +141,8 @@ impl Default for RelayConfig {
             client_connect_hook: None,
             relay_connect_hook: None,
             enable_gossip: true,
+            allow_volunteer_relays: false,
+            allow_non_global_volunteers: false,
             tls: None,
         }
     }
@@ -177,6 +192,8 @@ pub struct AtomicRelayStats {
     pub active_tcp_conns: AtomicU64,
     pub active_webrtc_conns: AtomicU64,
     pub active_peer_relays: AtomicU64,
+    pub active_volunteers: AtomicU64,
+    pub verified_volunteers: AtomicU64,
     /// Sampled during maintenance, periodic reporting and shutdown.
     pub active_bridges: AtomicU64,
 }
@@ -194,6 +211,8 @@ pub struct RelayStatsSnapshot {
     pub active_tcp_conns: u64,
     pub active_webrtc_conns: u64,
     pub active_peer_relays: u64,
+    pub active_volunteers: u64,
+    pub verified_volunteers: u64,
     pub active_bridges: u64,
 }
 
@@ -211,6 +230,8 @@ impl AtomicRelayStats {
             active_tcp_conns: self.active_tcp_conns.load(Ordering::Relaxed),
             active_webrtc_conns: self.active_webrtc_conns.load(Ordering::Relaxed),
             active_peer_relays: self.active_peer_relays.load(Ordering::Relaxed),
+            active_volunteers: self.active_volunteers.load(Ordering::Relaxed),
+            verified_volunteers: self.verified_volunteers.load(Ordering::Relaxed),
             active_bridges: self.active_bridges.load(Ordering::Relaxed),
         }
     }
@@ -430,6 +451,9 @@ enum RelayCommand {
         peer_id: NodeId,
         done: oneshot::Sender<()>,
     },
+    VerifiedVolunteers {
+        done: oneshot::Sender<Vec<VerifiedVolunteer>>,
+    },
 }
 
 /// Runtime control handle for a running [`RelayServer`].
@@ -468,6 +492,18 @@ impl RelayHandle {
         let (done, rx) = oneshot::channel();
         self.cmd_tx
             .send(RelayCommand::DisconnectPeer { peer_id, done })
+            .await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))
+    }
+
+    /// Returns the bounded list of health-verified Tier-1 volunteer edge relays
+    /// currently connected to this relay, ordered by link quality and uptime.
+    pub async fn verified_volunteers(&self) -> Result<Vec<VerifiedVolunteer>> {
+        let (done, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RelayCommand::VerifiedVolunteers { done })
             .await
             .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
         rx.await
@@ -915,7 +951,7 @@ impl RelayServer {
                 .find(|a| !a.ip().is_unspecified())
         });
 
-        let federation = FederationEngine::new(
+        let mut federation = FederationEngine::new(
             relay_seed,
             adv_udp,
             adv_tcp,
@@ -925,6 +961,10 @@ impl RelayServer {
             config.enable_gossip,
         )
         .context("failed to initialize relay federation engine")?;
+        federation.set_volunteer_policy(VolunteerPolicy {
+            enabled: config.allow_volunteer_relays,
+            allow_non_global: config.allow_non_global_volunteers,
+        });
 
         let (out_tcp_in_tx, out_tcp_in_rx) = mpsc::channel(512);
         let (cmd_tx, cmd_rx) = mpsc::channel(settings::command_queue());
@@ -1245,6 +1285,10 @@ impl RelayServer {
                 self.disconnect_peer_now(peer_id).await;
                 let _ = done.send(());
             }
+            RelayCommand::VerifiedVolunteers { done } => {
+                let now = self.now_ms();
+                let _ = done.send(self.federation.verified_volunteers(now));
+            }
         }
     }
 
@@ -1350,6 +1394,14 @@ impl RelayServer {
         }
         self.stats.active_peer_relays.store(
             self.federation.active_neighbor_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.stats.active_volunteers.store(
+            self.federation.active_volunteer_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.stats.verified_volunteers.store(
+            self.federation.verified_volunteer_count(now_ms) as u64,
             Ordering::Relaxed,
         );
     }
@@ -1460,8 +1512,17 @@ impl RelayServer {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let src_is_volunteer = self.federation.is_volunteer_neighbor(&neighbor);
+        if src_is_volunteer && hdr.src_relay != neighbor.short_relay_id() {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let dst_short = hdr.dst_relay;
         if dst_short != self.federation.local_short_id() {
+            if src_is_volunteer {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             // Zero-per-flow-state intermediate transit relay step (`hop_ttl >= 2` proved in C11).
             let Ok((wlen, hdr)) = relay_trunk_step(datagram, tx_buf) else {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -1838,6 +1899,14 @@ impl RelayServer {
             .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
         self.stats.active_peer_relays.store(
             self.federation.active_neighbor_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.stats.active_volunteers.store(
+            self.federation.active_volunteer_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.stats.verified_volunteers.store(
+            self.federation.verified_volunteer_count(now) as u64,
             Ordering::Relaxed,
         );
         self.stats

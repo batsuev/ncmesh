@@ -168,6 +168,18 @@ impl Discovery {
         2
     }
 
+    /// Maximum untrusted community/volunteer UDP relays admitted alongside
+    /// pinned seed relays via `MeshHandle::add_community_relays`.
+    pub(crate) const fn max_community_udp_relays() -> usize {
+        4
+    }
+
+    /// Maximum untrusted community/volunteer TCP relays admitted alongside
+    /// pinned seed relays via `MeshHandle::add_community_relays`.
+    pub(crate) const fn max_community_tcp_relays() -> usize {
+        2
+    }
+
     pub(crate) const fn max_dynamic_tcp_connectors() -> usize {
         16
     }

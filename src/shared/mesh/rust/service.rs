@@ -237,6 +237,9 @@ pub struct MeshServiceConfig {
     /// Returning `false` forbids inbound enrollments/handshakes and outbound connections for
     /// that peer. `None` allows all peers (default).
     pub connect_hook: Option<PeerConnectHook>,
+    /// Allow loopback/private/CGNAT addresses in [`MeshHandle::add_community_relays`].
+    /// Keep `false` (default) on public meshes to block LAN SSRF and reflection.
+    pub allow_non_global_community_relays: bool,
 }
 
 impl std::fmt::Debug for MeshServiceConfig {
@@ -319,6 +322,7 @@ impl MeshServiceConfig {
             peer_timeout: Liveness::peer_timeout(),
             upgrade_retry_interval: Duration::from_secs(30),
             connect_hook: None,
+            allow_non_global_community_relays: false,
         }
     }
 }
@@ -367,6 +371,14 @@ enum Command {
         addr: SocketAddr,
         is_tcp: bool,
         resp: oneshot::Sender<()>,
+    },
+    AddCommunityRelays {
+        candidates: Vec<(SocketAddr, bool)>,
+        resp: oneshot::Sender<usize>,
+    },
+    SetCommunityRelays {
+        candidates: Vec<(SocketAddr, bool)>,
+        resp: oneshot::Sender<usize>,
     },
     PeerStatus {
         peer_id: NodeId,
@@ -456,6 +468,45 @@ impl MeshHandle {
             .send(Command::AddRelay {
                 addr,
                 is_tcp,
+                resp: tx,
+            })
+            .await
+            .map_err(|_| MeshError::Rejected)?;
+        rx.await.map_err(|_| MeshError::Rejected)
+    }
+
+    /// Safely admits bounded, subnet-diverse community/volunteer relays alongside
+    /// pinned seed relays without displacing configured seeds. Rejects non-global
+    /// IPs (unless `allow_non_global_community_relays` is set for tests), enforces
+    /// `/24` IPv4 and `/48` IPv6 diversity, and respects centralized community caps.
+    /// Returns the number of newly admitted relays.
+    pub async fn add_community_relays(
+        &self,
+        candidates: Vec<(SocketAddr, bool)>,
+    ) -> Result<usize, MeshError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::AddCommunityRelays {
+                candidates,
+                resp: tx,
+            })
+            .await
+            .map_err(|_| MeshError::Rejected)?;
+        rx.await.map_err(|_| MeshError::Rejected)
+    }
+
+    /// Replaces the current community/volunteer relay set with a fresh bounded,
+    /// subnet-diverse list (e.g. when community relays go offline or come online)
+    /// without ever displacing configured seed relays. Retires removed community
+    /// relays cleanly and returns the number of active community relays admitted.
+    pub async fn set_community_relays(
+        &self,
+        candidates: Vec<(SocketAddr, bool)>,
+    ) -> Result<usize, MeshError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::SetCommunityRelays {
+                candidates,
                 resp: tx,
             })
             .await
@@ -2048,8 +2099,36 @@ fn is_private_or_cgnat_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_global_wan_ip(ip: IpAddr) -> bool {
+/// Returns `true` if `ip` is a globally routable unicast WAN address
+/// (not loopback, unspecified, multicast, link-local, RFC1918, CGNAT, or ULA).
+pub fn is_global_wan_ip(ip: IpAddr) -> bool {
     !ip.is_loopback() && !is_non_routable_special_ip(ip) && !is_private_or_cgnat_ip(ip)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CommunitySubnetBucket {
+    LoopbackPort(u16),
+    Ipv4Slash24([u8; 3]),
+    Ipv6Slash48([u8; 6]),
+}
+
+impl CommunitySubnetBucket {
+    fn from_addr(addr: SocketAddr) -> Self {
+        let canon = canonicalize_socket_addr(addr);
+        if canon.ip().is_loopback() {
+            return Self::LoopbackPort(canon.port());
+        }
+        match canon.ip() {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Self::Ipv4Slash24([o[0], o[1], o[2]])
+            }
+            IpAddr::V6(v6) => {
+                let o = v6.octets();
+                Self::Ipv6Slash48([o[0], o[1], o[2], o[3], o[4], o[5]])
+            }
+        }
+    }
 }
 
 fn is_valid_hint_addr(addr: SocketAddr, allow_loopback: bool) -> bool {
@@ -2113,6 +2192,8 @@ pub struct MeshService {
     tcp_socket_id: [u8; 16],
     known_relays: Vec<SocketAddr>,
     known_tcp_relays: Vec<SocketAddr>,
+    community_udp_relays: Vec<SocketAddr>,
+    community_tcp_relays: Vec<SocketAddr>,
     relay_rtt_ms: HashMap<RelayEndpointKey, u64>,
     relay_slots: HashMap<RelayEndpointKey, (CircuitId, [u8; RELAY_TOKEN_SIZE])>,
     /// Own reflexive UDP address as observed by each UDP relay (`PEERS.self_addr`).
@@ -2502,6 +2583,8 @@ impl MeshService {
             tcp_socket_id,
             known_relays,
             known_tcp_relays,
+            community_udp_relays: Vec::new(),
+            community_tcp_relays: Vec::new(),
             relay_rtt_ms: HashMap::new(),
             relay_slots: HashMap::new(),
             observed_udp_addrs: HashMap::new(),
@@ -2576,6 +2659,111 @@ impl MeshService {
         push_unique_sock(&mut self.known_relays, addr)
     }
 
+    fn admit_community_relays(&mut self, candidates: &[(SocketAddr, bool)]) -> usize {
+        let mut added = 0;
+        for &(raw_addr, is_tcp) in candidates {
+            let addr = canonicalize_socket_addr(raw_addr);
+            if addr.port() == 0 || is_non_routable_special_ip(addr.ip()) {
+                continue;
+            }
+            if !self.config.allow_non_global_community_relays && !is_global_wan_ip(addr.ip()) {
+                continue;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if !is_tcp && !crate::socket_reaches(self.local_addr, addr) {
+                continue;
+            }
+            let bucket = CommunitySubnetBucket::from_addr(addr);
+            if is_tcp {
+                if self.community_tcp_relays.len()
+                    >= settings::Discovery::max_community_tcp_relays()
+                    || self.known_tcp_relays.contains(&addr)
+                    || self
+                        .community_tcp_relays
+                        .iter()
+                        .any(|a| CommunitySubnetBucket::from_addr(*a) == bucket)
+                {
+                    continue;
+                }
+                self.community_tcp_relays.push(addr);
+                push_unique_sock(&mut self.known_tcp_relays, addr);
+                self.ensure_configured_tcp(addr);
+            } else {
+                if self.community_udp_relays.len()
+                    >= settings::Discovery::max_community_udp_relays()
+                    || self.known_relays.contains(&addr)
+                    || self
+                        .community_udp_relays
+                        .iter()
+                        .any(|a| CommunitySubnetBucket::from_addr(*a) == bucket)
+                {
+                    continue;
+                }
+                self.community_udp_relays.push(addr);
+                self.ensure_udp_relay(addr);
+                #[cfg(target_family = "wasm")]
+                self.ensure_configured_webrtc(addr);
+            }
+            added += 1;
+        }
+        added
+    }
+
+    fn replace_community_relays(&mut self, candidates: &[(SocketAddr, bool)]) -> usize {
+        #[cfg(not(target_family = "wasm"))]
+        let family = Some(self.local_addr);
+        #[cfg(target_family = "wasm")]
+        let family = None;
+        let dns_global = self.dns.endpoints(&self.config.relay_hosts, family);
+
+        let mut next_udp: Vec<SocketAddr> = Vec::new();
+        let mut next_tcp: Vec<SocketAddr> = Vec::new();
+        for &(raw_addr, is_tcp) in candidates {
+            let addr = canonicalize_socket_addr(raw_addr);
+            if addr.port() == 0 || is_non_routable_special_ip(addr.ip()) {
+                continue;
+            }
+            if !self.config.allow_non_global_community_relays && !is_global_wan_ip(addr.ip()) {
+                continue;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if !is_tcp && !crate::socket_reaches(self.local_addr, addr) {
+                continue;
+            }
+            let bucket = CommunitySubnetBucket::from_addr(addr);
+            if is_tcp {
+                if next_tcp.len() >= settings::Discovery::max_community_tcp_relays()
+                    || self.config.tcp_relays.contains(&addr)
+                    || dns_global.tcp.contains(&addr)
+                    || next_tcp.contains(&addr)
+                    || next_tcp
+                        .iter()
+                        .any(|a| CommunitySubnetBucket::from_addr(*a) == bucket)
+                {
+                    continue;
+                }
+                next_tcp.push(addr);
+            } else {
+                if next_udp.len() >= settings::Discovery::max_community_udp_relays()
+                    || self.config.relays.contains(&addr)
+                    || dns_global.udp.contains(&addr)
+                    || next_udp.contains(&addr)
+                    || next_udp
+                        .iter()
+                        .any(|a| CommunitySubnetBucket::from_addr(*a) == bucket)
+                {
+                    continue;
+                }
+                next_udp.push(addr);
+            }
+        }
+        let count = next_udp.len() + next_tcp.len();
+        self.community_udp_relays = next_udp;
+        self.community_tcp_relays = next_tcp;
+        self.apply_dns();
+        count
+    }
+
     fn ensure_configured_tcp(&mut self, addr: SocketAddr) {
         let canon = canonicalize_socket_addr(addr);
         match self.tcp_connectors.entry(canon) {
@@ -2624,6 +2812,12 @@ impl MeshService {
         let global = self.dns.endpoints(&self.config.relay_hosts, family);
         self.known_relays.clone_from(&self.config.relays);
         self.known_tcp_relays.clone_from(&self.config.tcp_relays);
+        for &addr in &self.community_udp_relays {
+            push_unique_sock(&mut self.known_relays, addr);
+        }
+        for &addr in &self.community_tcp_relays {
+            push_unique_sock(&mut self.known_tcp_relays, addr);
+        }
         for addr in global.udp {
             self.ensure_udp_relay(addr);
         }
@@ -5877,6 +6071,22 @@ impl MeshService {
                 let _ = resp.send(());
                 false
             }
+            Command::AddCommunityRelays { candidates, resp } => {
+                let added = self.admit_community_relays(&candidates);
+                if added > 0 {
+                    self.send_relay_hellos(now).await;
+                }
+                let _ = resp.send(added);
+                false
+            }
+            Command::SetCommunityRelays { candidates, resp } => {
+                let count = self.replace_community_relays(&candidates);
+                if count > 0 {
+                    self.send_relay_hellos(now).await;
+                }
+                let _ = resp.send(count);
+                false
+            }
             Command::PeerStatus { peer_id, resp } => {
                 self.reap_expired_provisional_peers(now);
                 self.poll_all_peers(now).await;
@@ -8451,5 +8661,98 @@ mod tests {
         h2.shutdown().await;
         t1.await.unwrap();
         t2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_community_relays_enforces_wan_scope_diversity_caps_and_preserves_seeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_udp: SocketAddr = "127.0.0.1:47620".parse().unwrap();
+        let seed_tcp: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.relays = vec![seed_udp];
+        cfg.tcp_relays = vec![seed_tcp];
+        let (_handle, _events, mut svc) = MeshService::prepare(cfg).await.unwrap();
+
+        // 1. Non-global / special / port-0 addresses are rejected by default.
+        let rejected = svc.admit_community_relays(&[
+            ("127.0.0.1:47621".parse().unwrap(), false),
+            ("10.0.0.1:47620".parse().unwrap(), false),
+            ("192.168.1.10:47620".parse().unwrap(), true),
+            ("100.64.1.2:47620".parse().unwrap(), false),
+            ("169.254.1.2:47620".parse().unwrap(), false),
+            ("198.51.100.1:0".parse().unwrap(), false),
+        ]);
+        assert_eq!(rejected, 0);
+        assert!(svc.community_udp_relays.is_empty());
+        assert!(svc.community_tcp_relays.is_empty());
+
+        // 2. Global WAN UDP relays enforce /24 diversity and max_community_udp_relays() == 4.
+        let udp_added = svc.admit_community_relays(&[
+            ("198.51.100.1:47620".parse().unwrap(), false),
+            ("198.51.100.2:47620".parse().unwrap(), false), // same /24 -> rejected
+            ("198.51.101.1:47620".parse().unwrap(), false),
+            ("198.51.102.1:47620".parse().unwrap(), false),
+            ("198.51.103.1:47620".parse().unwrap(), false),
+            ("198.51.104.1:47620".parse().unwrap(), false), // over cap (4) -> rejected
+        ]);
+        assert_eq!(udp_added, settings::Discovery::max_community_udp_relays());
+        assert_eq!(
+            svc.community_udp_relays.len(),
+            settings::Discovery::max_community_udp_relays()
+        );
+        assert!(
+            !svc.community_udp_relays
+                .contains(&"198.51.100.2:47620".parse().unwrap())
+        );
+
+        // 3. Global WAN TCP relays enforce /24 diversity and max_community_tcp_relays() == 2.
+        let tcp_added = svc.admit_community_relays(&[
+            ("203.0.113.1:443".parse().unwrap(), true),
+            ("203.0.113.2:443".parse().unwrap(), true), // same /24 -> rejected
+            ("203.0.114.1:443".parse().unwrap(), true),
+            ("203.0.115.1:443".parse().unwrap(), true), // over cap (2) -> rejected
+        ]);
+        assert_eq!(tcp_added, settings::Discovery::max_community_tcp_relays());
+        assert_eq!(
+            svc.community_tcp_relays.len(),
+            settings::Discovery::max_community_tcp_relays()
+        );
+
+        // 4. Pinned seeds are never modified or evicted, and apply_dns retains both seeds & community relays.
+        assert_eq!(svc.config.relays, vec![seed_udp]);
+        assert_eq!(svc.config.tcp_relays, vec![seed_tcp]);
+        svc.apply_dns();
+        assert!(svc.known_relays.contains(&seed_udp));
+        assert!(svc.known_tcp_relays.contains(&seed_tcp));
+        for addr in &svc.community_udp_relays {
+            assert!(svc.known_relays.contains(addr));
+        }
+        for addr in &svc.community_tcp_relays {
+            assert!(svc.known_tcp_relays.contains(addr));
+        }
+
+        // 5. Rotating community relays when old ones go offline cleanly replaces
+        //    retired relays with fresh ones without ever touching pinned seeds.
+        let fresh_udp: SocketAddr = "198.51.110.1:47620".parse().unwrap();
+        let fresh_tcp: SocketAddr = "203.0.120.1:443".parse().unwrap();
+        let kept = svc.replace_community_relays(&[(fresh_udp, false), (fresh_tcp, true)]);
+        assert_eq!(kept, 2);
+        assert_eq!(svc.community_udp_relays, vec![fresh_udp]);
+        assert_eq!(svc.community_tcp_relays, vec![fresh_tcp]);
+        assert!(
+            !svc.known_relays
+                .contains(&"198.51.100.1:47620".parse().unwrap())
+        );
+        assert!(svc.known_relays.contains(&fresh_udp));
+        assert!(svc.known_relays.contains(&seed_udp));
+        assert!(svc.known_tcp_relays.contains(&fresh_tcp));
+        assert!(svc.known_tcp_relays.contains(&seed_tcp));
+
+        // 6. Clearing community relays to empty still preserves pinned seeds.
+        assert_eq!(svc.replace_community_relays(&[]), 0);
+        assert!(svc.community_udp_relays.is_empty());
+        assert!(svc.community_tcp_relays.is_empty());
+        assert!(svc.known_relays.contains(&seed_udp));
+        assert!(svc.known_tcp_relays.contains(&seed_tcp));
     }
 }

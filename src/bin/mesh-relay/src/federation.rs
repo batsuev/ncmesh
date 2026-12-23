@@ -12,7 +12,7 @@ use ncmesh::protobuf::{self as pb, decode_endpoint, encode_endpoint};
 use ncmesh::quality::ProbeLoss;
 use ncmesh::service::PeerConnectHook;
 
-use crate::settings::Federation as Limits;
+use crate::settings::{Federation as Limits, Volunteer as VolunteerLimits};
 
 const COOKIE: &[u8] = b"mesh/auth/cookie";
 const TRUNK_KEYS: &[u8] = b"mesh/auth/trunk-keys";
@@ -256,16 +256,17 @@ impl TrunkQuality {
         }
     }
 
-    fn pong(&mut self, sent_ms: u64, now_ms: u64) {
+    fn pong(&mut self, sent_ms: u64, now_ms: u64) -> bool {
         let Some(elapsed) = now_ms.checked_sub(sent_ms) else {
-            return;
+            return false;
         };
         if self.pending != Some(sent_ms) || elapsed >= Limits::ping_interval_ms() {
-            return;
+            return false;
         }
         self.pending = None;
         self.loss.observe(true);
         self.rtt_ms = ((self.rtt_ms * 7 + elapsed.max(1) as u32) / 8).max(1);
+        true
     }
 
     fn cost_ms(&self) -> u32 {
@@ -314,10 +315,41 @@ impl<const N: usize> Drop for Secret<N> {
     }
 }
 
+/// Trust tier of an authenticated federated neighbor relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayTier {
+    /// Curated backbone relay participating in full LSA flooding, gossip, and HRW Rendezvous.
+    Core,
+    /// Open community/volunteer edge relay admitted into an isolated, health-gated leaf pool.
+    Volunteer,
+}
+
+/// Admission policy for untrusted Tier-1 volunteer edge relays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VolunteerPolicy {
+    /// Accept un-allowlisted edge relays into the isolated Tier-1 volunteer pool.
+    pub enabled: bool,
+    /// Allow loopback/private/CGNAT volunteer addresses (for local loopback tests only).
+    /// Keep `false` in production WAN deployments to prevent LAN SSRF and reflection.
+    pub allow_non_global: bool,
+}
+
+/// Health-verified Tier-1 volunteer relay eligible for peer directory distribution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedVolunteer {
+    pub relay_id: NodeId,
+    pub udp_addr: Option<SocketAddr>,
+    pub tcp_addr: Option<SocketAddr>,
+    pub rtt_ms: u32,
+    pub loss_bp: u32,
+    pub connected_since_ms: u64,
+}
+
 /// A verified `AuthInit` whose sender has not yet used the new key. It owns no
 /// route and cannot affect a live neighbor.
 struct PendingNeighbor {
     relay_id: NodeId,
+    tier: RelayTier,
     pk: PublicKey,
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
@@ -392,6 +424,8 @@ impl PendingNeighbor {
 struct AuthenticatedNeighbor {
     relay_id: NodeId,
     short_id: [u8; RELAY_SHORT_ID_SIZE],
+    tier: RelayTier,
+    pk: PublicKey,
     ep: TrunkEndpoint,
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
@@ -404,6 +438,8 @@ struct AuthenticatedNeighbor {
     awaiting_frame: bool,
     tx_seq: u64,
     quality: TrunkQuality,
+    connected_ms: u64,
+    verified_pongs: u32,
     last_rx_ms: u64,
     last_ping_ms: u64,
     pongs: WorkWindow,
@@ -424,6 +460,46 @@ impl AuthenticatedNeighbor {
     fn expired(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.last_rx_ms) > Limits::neighbor_timeout_ms(self.ep.is_tcp)
     }
+
+    fn effective_udp_addr(&self) -> Option<SocketAddr> {
+        self.adv_udp
+            .or_else(|| (!self.ep.is_tcp).then_some(self.ep.addr))
+    }
+
+    fn is_verified_volunteer(&self, now_ms: u64) -> bool {
+        self.tier == RelayTier::Volunteer
+            && !self.expired(now_ms)
+            && self.verified_pongs >= VolunteerLimits::probation_pongs()
+            && self.quality.loss.basis_points() <= VolunteerLimits::max_loss_bp()
+            && self.quality.rtt_ms <= VolunteerLimits::max_rtt_ms()
+            && (self.effective_udp_addr().is_some() || self.adv_tcp.is_some())
+    }
+}
+
+fn validate_volunteer_endpoints(
+    ep: TrunkEndpoint,
+    adv_udp: Option<SocketAddr>,
+    adv_tcp: Option<SocketAddr>,
+    allow_non_global: bool,
+) -> bool {
+    let ep_canon = canonicalize_socket_addr(ep.addr);
+    let ep_ip = ep_canon.ip();
+    if ep_canon.port() == 0 {
+        return false;
+    }
+    if !allow_non_global && !ncmesh::service::is_global_wan_ip(ep_ip) {
+        return false;
+    }
+    for adv in [adv_udp, adv_tcp].into_iter().flatten() {
+        let canon = canonicalize_socket_addr(adv);
+        if canon.port() == 0 || canon.ip() != ep_ip {
+            return false;
+        }
+        if !allow_non_global && !ncmesh::service::is_global_wan_ip(canon.ip()) {
+            return false;
+        }
+    }
+    true
 }
 
 impl ReceiveKey {
@@ -810,6 +886,7 @@ pub struct FederationEngine {
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
     relay_connect_hook: Option<PeerConnectHook>,
+    volunteer_policy: VolunteerPolicy,
     enable_gossip: bool,
 
     targets: HashMap<SocketAddr, DiscoveredRelayTarget>,
@@ -821,6 +898,8 @@ pub struct FederationEngine {
     cooldown: HashMap<SubnetBucket, u64>,
     neighbors: HashMap<NodeId, AuthenticatedNeighbor>,
     neighbor_by_ep: HashMap<TrunkEndpoint, NodeId>,
+    volunteer_short_to_full: HashMap<[u8; RELAY_SHORT_ID_SIZE], NodeId>,
+    volunteer_subnets: HashMap<SubnetBucket, NodeId>,
     pending_neighbors: PendingNeighbors,
 
     // Matching the self-certifying ID does not prove possession.
@@ -878,6 +957,7 @@ impl FederationEngine {
             adv_udp: adv_udp.map(canonicalize_socket_addr),
             adv_tcp: adv_tcp.map(canonicalize_socket_addr),
             relay_connect_hook,
+            volunteer_policy: VolunteerPolicy::default(),
             enable_gossip,
             targets: HashMap::new(),
             outbound_hs: HashMap::new(),
@@ -888,6 +968,8 @@ impl FederationEngine {
             consumed: HashMap::new(),
             neighbors: HashMap::new(),
             neighbor_by_ep: HashMap::new(),
+            volunteer_short_to_full: HashMap::new(),
+            volunteer_subnets: HashMap::new(),
             pending_neighbors: PendingNeighbors::default(),
             pending_pks: HashMap::new(),
             relay_pks,
@@ -985,8 +1067,10 @@ impl FederationEngine {
             if ep.is_tcp && !self.targets.values().any(|t| t.tcp_addr == Some(ep.addr)) {
                 close.push(ep.addr);
             }
-            if let Some(id) = self.neighbor_by_ep.remove(&ep) {
-                self.neighbors.remove(&id);
+            if let Some(id) = self.neighbor_by_ep.get(&ep).copied()
+                && let Some(removed) = self.remove_neighbor(&id)
+                && removed.tier == RelayTier::Core
+            {
                 changed = true;
             }
         }
@@ -1007,12 +1091,62 @@ impl FederationEngine {
         self.local_short
     }
 
+    pub fn set_volunteer_policy(&mut self, policy: VolunteerPolicy) {
+        self.volunteer_policy = policy;
+    }
+
     pub fn active_neighbor_count(&self) -> usize {
         self.neighbors.len()
     }
 
+    pub fn active_volunteer_count(&self) -> usize {
+        self.volunteer_short_to_full.len()
+    }
+
+    pub fn verified_volunteer_count(&self, now_ms: u64) -> usize {
+        self.neighbors
+            .values()
+            .filter(|n| n.is_verified_volunteer(now_ms))
+            .count()
+    }
+
+    pub fn verified_volunteers(&self, now_ms: u64) -> Vec<VerifiedVolunteer> {
+        let mut out: Vec<(u32, u64, VerifiedVolunteer)> = self
+            .neighbors
+            .values()
+            .filter(|n| n.is_verified_volunteer(now_ms))
+            .map(|n| {
+                (
+                    n.quality.cost_ms(),
+                    n.connected_ms,
+                    VerifiedVolunteer {
+                        relay_id: n.relay_id,
+                        udp_addr: n.effective_udp_addr(),
+                        tcp_addr: n.adv_tcp,
+                        rtt_ms: n.quality.rtt_ms,
+                        loss_bp: n.quality.loss.basis_points(),
+                        connected_since_ms: n.connected_ms,
+                    },
+                )
+            })
+            .collect();
+        out.sort_by_key(|(cost, since, v)| (*cost, *since, v.relay_id));
+        out.truncate(VolunteerLimits::max_directory_results());
+        out.into_iter().map(|(_, _, v)| v).collect()
+    }
+
+    pub fn is_volunteer_neighbor(&self, relay_id: &NodeId) -> bool {
+        self.neighbors
+            .get(relay_id)
+            .is_some_and(|n| n.tier == RelayTier::Volunteer)
+    }
+
     pub fn known_graph_relays(&self) -> usize {
-        self.directory.len() + 1
+        self.directory
+            .keys()
+            .filter(|short| self.short_to_full.contains_key(*short))
+            .count()
+            + 1
     }
 
     pub fn is_authenticated_neighbor(&self, ep: TrunkEndpoint) -> bool {
@@ -1120,14 +1254,15 @@ impl FederationEngine {
             return Vec::new();
         }
         let mut endpoints = Vec::new();
-        let mut topology_changed = false;
+        let mut core_topology_changed = false;
+        let mut route_changed = false;
 
-        if let Some(removed) = self.neighbors.remove(&relay_id) {
-            if self.neighbor_by_ep.get(&removed.ep) == Some(&relay_id) {
-                self.neighbor_by_ep.remove(&removed.ep);
-            }
+        if let Some(removed) = self.remove_neighbor(&relay_id) {
             endpoints.push(removed.ep);
-            topology_changed = true;
+            route_changed = true;
+            if removed.tier == RelayTier::Core {
+                core_topology_changed = true;
+            }
         }
         for ep in self.pending_neighbors.remove_by_relay(relay_id) {
             if !endpoints.contains(&ep) {
@@ -1149,7 +1284,8 @@ impl FederationEngine {
         }
 
         if self.lsas.remove(&relay_id).is_some() {
-            topology_changed = true;
+            core_topology_changed = true;
+            route_changed = true;
         }
         self.pending_pks
             .retain(|id, (_, _, via)| *id != relay_id && *via != relay_id);
@@ -1162,40 +1298,112 @@ impl FederationEngine {
         self.relay_pks.remove(&relay_id);
         self.short_to_full.retain(|_, id| *id != relay_id);
 
-        if topology_changed {
+        if route_changed {
             self.recompute_routes(now_ms);
+        }
+        if core_topology_changed {
             self.originate_and_flood_local_lsa(now_ms);
         }
         endpoints
     }
 
-    fn relay_allowed(&self, relay_id: &NodeId) -> bool {
-        if *relay_id == self.local_id || relay_id.short_relay_id() == self.local_short {
-            return false;
+    fn remove_neighbor(&mut self, id: &NodeId) -> Option<AuthenticatedNeighbor> {
+        let removed = self.neighbors.remove(id)?;
+        if self.neighbor_by_ep.get(&removed.ep) == Some(id) {
+            self.neighbor_by_ep.remove(&removed.ep);
         }
-        self.relay_connect_hook
-            .as_ref()
-            .is_none_or(|hook| hook(*relay_id))
+        if removed.tier == RelayTier::Volunteer {
+            if self.volunteer_short_to_full.get(&removed.short_id) == Some(id) {
+                self.volunteer_short_to_full.remove(&removed.short_id);
+            }
+            let bucket = SubnetBucket::from_addr(removed.ep.addr);
+            if self.volunteer_subnets.get(&bucket) == Some(id) {
+                self.volunteer_subnets.remove(&bucket);
+            }
+        }
+        Some(removed)
     }
 
-    fn can_accept_dynamic_subnet(&self, ep: TrunkEndpoint, relay_id: NodeId) -> bool {
-        if let Some(hook) = &self.relay_connect_hook {
-            return hook(relay_id);
-        }
-        if self.targets.get(&ep.addr).is_some_and(|t| t.is_static) {
-            return true;
-        }
-        let bucket = SubnetBucket::from_addr(ep.addr);
-        !self.neighbors.values().any(|n| {
-            n.ep != ep && n.relay_id != relay_id && SubnetBucket::from_addr(n.ep.addr) == bucket
+    fn has_core_neighbors(&self) -> bool {
+        self.neighbors.len() > self.volunteer_short_to_full.len()
+    }
+
+    fn is_static_target(&self, ep: TrunkEndpoint) -> bool {
+        self.targets.values().any(|t| {
+            t.is_static
+                && if ep.is_tcp {
+                    t.tcp_addr == Some(ep.addr)
+                } else {
+                    t.udp_addr == Some(ep.addr)
+                }
         })
     }
 
-    /// Configured seeds and current neighbors. The cookie proves the address
-    /// first, so strangers cannot spend the capacity reserved for these.
+    fn core_relay_allowed(&self, relay_id: &NodeId, ep: Option<TrunkEndpoint>) -> bool {
+        if *relay_id == self.local_id || relay_id.short_relay_id() == self.local_short {
+            return false;
+        }
+        if let Some(hook) = &self.relay_connect_hook {
+            return hook(*relay_id);
+        }
+        if !self.volunteer_policy.enabled {
+            return true;
+        }
+        ep.is_some_and(|e| self.is_static_target(e))
+            || self
+                .neighbors
+                .get(relay_id)
+                .is_some_and(|n| n.tier == RelayTier::Core)
+            || self.lsas.contains_key(relay_id)
+    }
+
+    fn classify_inbound_tier(&self, relay_id: &NodeId, ep: TrunkEndpoint) -> Option<RelayTier> {
+        if *relay_id == self.local_id || relay_id.short_relay_id() == self.local_short {
+            return None;
+        }
+        if self.core_relay_allowed(relay_id, Some(ep)) {
+            return Some(RelayTier::Core);
+        }
+        if self.volunteer_policy.enabled {
+            return Some(RelayTier::Volunteer);
+        }
+        None
+    }
+
+    fn can_accept_dynamic_subnet(
+        &self,
+        ep: TrunkEndpoint,
+        relay_id: NodeId,
+        tier: RelayTier,
+    ) -> bool {
+        let bucket = SubnetBucket::from_addr(ep.addr);
+        if tier == RelayTier::Volunteer {
+            return self
+                .volunteer_subnets
+                .get(&bucket)
+                .is_none_or(|&owner| owner == relay_id);
+        }
+        if let Some(hook) = &self.relay_connect_hook {
+            return hook(relay_id);
+        }
+        if self.is_static_target(ep) {
+            return true;
+        }
+        !self.neighbors.values().any(|n| {
+            n.tier == RelayTier::Core
+                && n.ep != ep
+                && n.relay_id != relay_id
+                && SubnetBucket::from_addr(n.ep.addr) == bucket
+        })
+    }
+
+    /// Configured Core seeds and current Core neighbors. The cookie proves the address
+    /// first, so strangers and untrusted volunteers cannot spend the capacity reserved for Core.
     /// Gossip targets do not count because any neighbor can advertise one.
     fn is_known_address(&self, ip: IpAddr) -> bool {
-        self.neighbors.values().any(|n| n.ep.addr.ip() == ip)
+        self.neighbors
+            .values()
+            .any(|n| n.tier == RelayTier::Core && n.ep.addr.ip() == ip)
             || self
                 .targets
                 .values()
@@ -1320,7 +1528,8 @@ impl FederationEngine {
         }
 
         // Expire dead neighbors and old LSAs.
-        let mut topology_changed = false;
+        let mut core_topology_changed = false;
+        let mut route_changed = false;
         let dead_ids: Vec<NodeId> = self
             .neighbors
             .iter()
@@ -1328,14 +1537,19 @@ impl FederationEngine {
             .map(|(id, _)| *id)
             .collect();
         for id in dead_ids {
-            if let Some(removed) = self.neighbors.remove(&id) {
+            if let Some(removed) = self.remove_neighbor(&id) {
                 if removed.ep.is_tcp {
                     retired.push(removed.ep.addr);
                 }
-                if self.neighbor_by_ep.get(&removed.ep) == Some(&id) {
-                    self.neighbor_by_ep.remove(&removed.ep);
+                route_changed = true;
+                if removed.tier == RelayTier::Core {
+                    core_topology_changed = true;
+                } else {
+                    for list in self.presence_by_client.values_mut() {
+                        list.retain(|p| p.home_relay_id != id);
+                    }
+                    self.presence_by_client.retain(|_, list| !list.is_empty());
                 }
-                topology_changed = true;
             }
         }
         self.pending_pks.retain(|_, (_, since, _)| {
@@ -1345,12 +1559,18 @@ impl FederationEngine {
         self.lsas
             .retain(|_, lsa| now_ms.saturating_sub(lsa.received_ms) <= Limits::lsa_ttl_ms());
         self.relay_pks.retain(|id, _| {
-            *id == self.local_id || self.neighbors.contains_key(id) || self.lsas.contains_key(id)
+            *id == self.local_id
+                || self
+                    .neighbors
+                    .get(id)
+                    .is_some_and(|n| n.tier == RelayTier::Core)
+                || self.lsas.contains_key(id)
         });
         self.short_to_full
             .retain(|_, id| self.relay_pks.contains_key(id));
         if self.lsas.len() != before_lsas {
-            topology_changed = true;
+            core_topology_changed = true;
+            route_changed = true;
         }
 
         // Dial configured & gossip-learned targets that are not currently connected.
@@ -1439,17 +1659,18 @@ impl FederationEngine {
             }
         }
 
-        if topology_changed
-            || (!self.neighbors.is_empty()
-                && (self.last_lsa_ms == 0
-                    || now_ms.saturating_sub(self.last_lsa_ms)
-                        >= Limits::lsa_refresh_interval_ms()))
-        {
+        let has_core = self.has_core_neighbors();
+        let lsa_due = has_core
+            && (self.last_lsa_ms == 0
+                || now_ms.saturating_sub(self.last_lsa_ms) >= Limits::lsa_refresh_interval_ms());
+        if route_changed || lsa_due {
             self.recompute_routes(now_ms);
+        }
+        if core_topology_changed || lsa_due {
             self.originate_and_flood_local_lsa(now_ms);
         }
 
-        if !self.neighbors.is_empty()
+        if has_core
             && (self.last_gossip_ms == 0
                 || now_ms.saturating_sub(self.last_gossip_ms) >= Limits::gossip_interval_ms())
         {
@@ -1606,7 +1827,7 @@ impl FederationEngine {
         let Some(sender_id) = node(hello.node) else {
             return;
         };
-        if !self.relay_allowed(&sender_id) {
+        if self.classify_inbound_tier(&sender_id, ep).is_none() {
             return;
         }
         let Ok(nonce) = <[u8; 16]>::try_from(hello.nonce) else {
@@ -1652,7 +1873,9 @@ impl FederationEngine {
         let Some(listener) = node(cookie.node) else {
             return;
         };
-        if !self.relay_allowed(&listener) || !self.can_accept_dynamic_subnet(ep, listener) {
+        if !self.core_relay_allowed(&listener, Some(ep))
+            || !self.can_accept_dynamic_subnet(ep, listener, RelayTier::Core)
+        {
             return;
         }
         let Some(hs) = self.outbound_hs.get_mut(&ep) else {
@@ -1725,7 +1948,10 @@ impl FederationEngine {
         let Ok(init_nonce) = <[u8; 16]>::try_from(frame.nonce) else {
             return;
         };
-        if !self.relay_allowed(&sender_id) || !self.can_accept_dynamic_subnet(ep, sender_id) {
+        let Some(tier) = self.classify_inbound_tier(&sender_id, ep) else {
+            return;
+        };
+        if !self.can_accept_dynamic_subnet(ep, sender_id, tier) {
             return;
         }
         let bucket = frame.bucket;
@@ -1823,7 +2049,17 @@ impl FederationEngine {
             (None, sender_id, init_nonce),
             now_ms.saturating_add(2 * Limits::cookie_bucket_ms()),
         );
-        if !self.can_install(sender_id, ep)
+        if tier == RelayTier::Volunteer
+            && !validate_volunteer_endpoints(
+                ep,
+                peer_adv_udp,
+                peer_adv_tcp,
+                self.volunteer_policy.allow_non_global,
+            )
+        {
+            return;
+        }
+        if !self.can_install_for_tier(sender_id, ep, tier)
             || !self.may_take_path(sender_id, ep, now_ms)
             || self.outbox.len() + AUTH_CHUNKS > Limits::outbox_capacity()
         {
@@ -1881,6 +2117,7 @@ impl FederationEngine {
             ep,
             PendingNeighbor {
                 relay_id: sender_id,
+                tier,
                 pk: peer_pk,
                 adv_udp: peer_adv_udp,
                 adv_tcp: peer_adv_tcp,
@@ -1915,7 +2152,9 @@ impl FederationEngine {
         let Ok(init_nonce) = <[u8; 16]>::try_from(frame.nonce) else {
             return;
         };
-        if !self.relay_allowed(&sender_id) || !self.can_accept_dynamic_subnet(ep, sender_id) {
+        if !self.core_relay_allowed(&sender_id, Some(ep))
+            || !self.can_accept_dynamic_subnet(ep, sender_id, RelayTier::Core)
+        {
             return;
         }
         let Ok(resp_nonce) = <[u8; 16]>::try_from(frame.responder_nonce) else {
@@ -1975,6 +2214,7 @@ impl FederationEngine {
             .unwrap_or(10);
         self.install_neighbor(
             sender_id,
+            RelayTier::Core,
             peer_pk,
             ep,
             peer_adv_udp,
@@ -2025,13 +2265,14 @@ impl FederationEngine {
             || p.expired(now_ms)
             || !self.may_take_path(p.relay_id, ep, now_ms)
             || !p.rx.authenticates(data, raw, tag)
-            || !self.can_install(p.relay_id, ep)
+            || !self.can_install_for_tier(p.relay_id, ep, p.tier)
         {
             return;
         }
         let p = self.pending_neighbors.remove(&ep).unwrap();
         self.install_neighbor(
             p.relay_id,
+            p.tier,
             p.pk,
             ep,
             p.adv_udp,
@@ -2044,14 +2285,47 @@ impl FederationEngine {
         );
     }
 
-    fn can_install(&self, id: NodeId, ep: TrunkEndpoint) -> bool {
-        !self
+    fn can_install_for_tier(&self, id: NodeId, ep: TrunkEndpoint, tier: RelayTier) -> bool {
+        let short = id.short_relay_id();
+        if self
             .short_to_full
-            .get(&id.short_relay_id())
+            .get(&short)
             .is_some_and(|known| *known != id)
-            && (self.relay_pks.contains_key(&id)
-                || self.relay_pks.len() < Limits::max_graph_relays()
-                || self.replaceable_key(ep).is_some())
+        {
+            return false;
+        }
+        match tier {
+            RelayTier::Core => {
+                self.relay_pks.contains_key(&id)
+                    || self.relay_pks.len() < Limits::max_graph_relays()
+                    || self.replaceable_key(ep).is_some()
+            }
+            RelayTier::Volunteer => {
+                if self
+                    .volunteer_short_to_full
+                    .get(&short)
+                    .is_some_and(|known| *known != id)
+                {
+                    return false;
+                }
+                if !self.can_accept_dynamic_subnet(ep, id, RelayTier::Volunteer) {
+                    return false;
+                }
+                // Never evict a Core neighbor occupying this endpoint.
+                if self
+                    .neighbor_by_ep
+                    .get(&ep)
+                    .and_then(|existing| self.neighbors.get(existing))
+                    .is_some_and(|n| n.tier == RelayTier::Core && n.relay_id != id)
+                {
+                    return false;
+                }
+                self.neighbors
+                    .get(&id)
+                    .is_some_and(|n| n.tier == RelayTier::Volunteer)
+                    || self.volunteer_short_to_full.len() < VolunteerLimits::max_volunteers()
+            }
+        }
     }
 
     fn replaceable_key(&self, ep: TrunkEndpoint) -> Option<NodeId> {
@@ -2103,6 +2377,7 @@ impl FederationEngine {
     fn install_neighbor(
         &mut self,
         relay_id: NodeId,
+        tier: RelayTier,
         pk: PublicKey,
         ep: TrunkEndpoint,
         adv_udp: Option<SocketAddr>,
@@ -2114,18 +2389,26 @@ impl FederationEngine {
         now_ms: u64,
     ) {
         let short_id = relay_id.short_relay_id();
-        if !self.can_install(relay_id, ep) {
+        if !self.can_install_for_tier(relay_id, ep, tier) {
             return;
         }
-        // An authenticated direct neighbor takes priority over indirect graph state.
-        if !self.relay_pks.contains_key(&relay_id)
-            && self.relay_pks.len() >= Limits::max_graph_relays()
-            && let Some(victim) = self.replaceable_key(ep)
-        {
-            self.remove_relay(victim);
-        }
-        if !self.register_relay_pk(relay_id, pk) {
-            return;
+        if tier == RelayTier::Core {
+            // If a volunteer happened to collide on the 64-bit short ID, Core takes precedence.
+            if let Some(&vol_id) = self.volunteer_short_to_full.get(&short_id)
+                && vol_id != relay_id
+            {
+                self.remove_neighbor(&vol_id);
+            }
+            // An authenticated direct Core neighbor takes priority over indirect graph state.
+            if !self.relay_pks.contains_key(&relay_id)
+                && self.relay_pks.len() >= Limits::max_graph_relays()
+                && let Some(victim) = self.replaceable_key(ep)
+            {
+                self.remove_relay(victim);
+            }
+            if !self.register_relay_pk(relay_id, pk) {
+                return;
+            }
         }
         if let Some(t) = self.targets.get_mut(&ep.addr)
             && !ep.is_tcp
@@ -2133,25 +2416,36 @@ impl FederationEngine {
             t.udp_failures = 0;
         }
 
-        let prev_rx = if let Some(old) = self.neighbors.remove(&relay_id) {
-            if self.neighbor_by_ep.get(&old.ep) == Some(&relay_id) {
-                self.neighbor_by_ep.remove(&old.ep);
+        let mut connected_ms = now_ms;
+        let mut verified_pongs = 0;
+        let prev_rx = if let Some(old) = self.remove_neighbor(&relay_id) {
+            if old.tier == tier && old.ep == ep {
+                connected_ms = old.connected_ms;
+                verified_pongs = old.verified_pongs;
             }
             Some((old.rx, now_ms.saturating_add(10_000)))
         } else {
             None
         };
 
-        if let Some(displaced) = self.neighbor_by_ep.insert(ep, relay_id)
+        if let Some(&displaced) = self.neighbor_by_ep.get(&ep)
             && displaced != relay_id
         {
-            self.neighbors.remove(&displaced);
+            self.remove_neighbor(&displaced);
+        }
+        self.neighbor_by_ep.insert(ep, relay_id);
+        if tier == RelayTier::Volunteer {
+            self.volunteer_short_to_full.insert(short_id, relay_id);
+            self.volunteer_subnets
+                .insert(SubnetBucket::from_addr(ep.addr), relay_id);
         }
         self.neighbors.insert(
             relay_id,
             AuthenticatedNeighbor {
                 relay_id,
                 short_id,
+                tier,
+                pk,
                 ep,
                 adv_udp,
                 adv_tcp,
@@ -2163,6 +2457,8 @@ impl FederationEngine {
                 awaiting_frame: false,
                 tx_seq: 1,
                 quality: TrunkQuality::new(init_rtt_ms),
+                connected_ms,
+                verified_pongs,
                 last_rx_ms: now_ms,
                 last_ping_ms: now_ms,
                 pongs: WorkWindow::default(),
@@ -2171,7 +2467,14 @@ impl FederationEngine {
             },
         );
 
-        // Exchange known relay public keys, cached LSAs, and originate a fresh LSA immediately!
+        if tier == RelayTier::Volunteer {
+            // Keep volunteers strictly isolated as 1-hop stub leaves:
+            // update direct 1-hop routing without flooding Core LSAs or gossip.
+            self.recompute_routes(now_ms);
+            return;
+        }
+
+        // Exchange known Core relay public keys, cached Core LSAs, and originate a fresh LSA immediately!
         let known_pks: Vec<(NodeId, PublicKey)> =
             self.relay_pks.iter().map(|(&id, &k)| (id, k)).collect();
         for (kid, kpk) in known_pks {
@@ -2371,19 +2674,26 @@ impl FederationEngine {
             }
             INNER_PONG => {
                 let pb::Ping { sent_ms } = pb::Ping::read(body)?;
-                if let Some(n) = self.neighbors.get_mut(&neighbor_id) {
-                    n.quality.pong(sent_ms, now_ms);
+                if let Some(n) = self.neighbors.get_mut(&neighbor_id)
+                    && n.quality.pong(sent_ms, now_ms)
+                {
+                    n.verified_pongs = n.verified_pongs.saturating_add(1);
                 }
             }
-            INNER_GOSSIP_RELAYS => self.on_gossip_relays(ep, body),
-            INNER_PK_CHUNK => self.on_pk_chunk(neighbor_id, body, now_ms),
-            INNER_LSA_CHUNK => self.on_signed_blob_chunk(
-                neighbor_id,
-                INNER_LSA_CHUNK,
-                body,
-                live_local_clients,
-                now_ms,
-            ),
+            INNER_GOSSIP_RELAYS if !self.is_volunteer_neighbor(&neighbor_id) => {
+                self.on_gossip_relays(ep, body)
+            }
+            INNER_PK_CHUNK if !self.is_volunteer_neighbor(&neighbor_id) => {
+                self.on_pk_chunk(neighbor_id, body, now_ms)
+            }
+            INNER_LSA_CHUNK if !self.is_volunteer_neighbor(&neighbor_id) => self
+                .on_signed_blob_chunk(
+                    neighbor_id,
+                    INNER_LSA_CHUNK,
+                    body,
+                    live_local_clients,
+                    now_ms,
+                ),
             INNER_PRESENCE_CHUNK => self.on_signed_blob_chunk(
                 neighbor_id,
                 INNER_PRESENCE_CHUNK,
@@ -2411,7 +2721,11 @@ impl FederationEngine {
         if self.adv_udp.is_some() || self.adv_tcp.is_some() {
             entries.push((self.local_id, self.adv_udp, self.adv_tcp));
         }
-        for n in self.neighbors.values() {
+        for n in self
+            .neighbors
+            .values()
+            .filter(|n| n.tier == RelayTier::Core)
+        {
             if entries.len() >= 12 {
                 break;
             }
@@ -2454,7 +2768,12 @@ impl FederationEngine {
             }
             gossip.entries.pop();
         };
-        let nids: Vec<NodeId> = self.neighbors.keys().copied().collect();
+        let nids: Vec<NodeId> = self
+            .neighbors
+            .values()
+            .filter(|n| n.tier == RelayTier::Core)
+            .map(|n| n.relay_id)
+            .collect();
         for nid in nids {
             self.send_mac_frame_to_neighbor(nid, INNER_GOSSIP_RELAYS, &body);
         }
@@ -2478,7 +2797,7 @@ impl FederationEngine {
                 continue;
             };
             let Some(rid) = node(ad.relay) else { continue };
-            if !self.relay_allowed(&rid) || self.neighbors.contains_key(&rid) {
+            if !self.core_relay_allowed(&rid, None) || self.neighbors.contains_key(&rid) {
                 continue;
             }
             let (Some(u_opt), Some(t_opt)) = (decode_endpoint(ad.udp), decode_endpoint(ad.tcp))
@@ -2566,7 +2885,7 @@ impl FederationEngine {
         let Some(owner_id) = node(part.owner) else {
             return;
         };
-        if !self.relay_allowed(&owner_id) || self.relay_pks.contains_key(&owner_id) {
+        if !self.core_relay_allowed(&owner_id, None) || self.relay_pks.contains_key(&owner_id) {
             return;
         }
         let rkey = (from_neighbor.short_relay_id(), INNER_PK_CHUNK, msg_id);
@@ -2673,6 +2992,7 @@ impl FederationEngine {
         let mut neigh_list: Vec<([u8; RELAY_SHORT_ID_SIZE], u16)> = self
             .neighbors
             .values()
+            .filter(|n| n.tier == RelayTier::Core)
             .take(24)
             .map(|n| {
                 (
@@ -2707,7 +3027,12 @@ impl FederationEngine {
         };
         let local_id = self.local_id;
         let local_pk = self.local_pk;
-        let nids: Vec<NodeId> = self.neighbors.keys().copied().collect();
+        let nids: Vec<NodeId> = self
+            .neighbors
+            .values()
+            .filter(|n| n.tier == RelayTier::Core)
+            .map(|n| n.relay_id)
+            .collect();
         for nid in nids {
             self.send_pk_to_neighbor(nid, local_id, &local_pk);
             self.send_signed_blob_to_neighbor(nid, INNER_LSA_CHUNK, [0u8; 8], 1, &blob);
@@ -2774,10 +3099,12 @@ impl FederationEngine {
         }
 
         if inner_kind == INNER_LSA_CHUNK {
-            self.handle_complete_lsa(from_neighbor, blob, live_local_clients, now_ms);
+            if !self.is_volunteer_neighbor(&from_neighbor) {
+                self.handle_complete_lsa(from_neighbor, blob, live_local_clients, now_ms);
+            }
         } else if inner_kind == INNER_PRESENCE_CHUNK {
             if dst_short != [0u8; 8] && dst_short != self.local_short {
-                if ctl_ttl >= 2 {
+                if !self.is_volunteer_neighbor(&from_neighbor) && ctl_ttl >= 2 {
                     self.send_routed_signed_blob(
                         INNER_PRESENCE_CHUNK,
                         dst_short,
@@ -2787,7 +3114,7 @@ impl FederationEngine {
                 }
                 return;
             }
-            self.handle_complete_presence(blob, now_ms);
+            self.handle_complete_presence(from_neighbor, blob, now_ms);
         }
     }
 
@@ -2811,7 +3138,7 @@ impl FederationEngine {
             return;
         };
         let seq = lsa.sequence;
-        if !self.relay_allowed(&origin_id)
+        if !self.core_relay_allowed(&origin_id, None)
             || self.lsas.get(&origin_id).is_some_and(|old| seq <= old.seq)
         {
             return;
@@ -2876,12 +3203,14 @@ impl FederationEngine {
             },
         );
 
-        // Flood verified LSA to all other authenticated neighbors.
+        // Flood verified LSA to all other authenticated Core neighbors.
         let others: Vec<NodeId> = self
             .neighbors
-            .keys()
-            .copied()
-            .filter(|&id| id != from_neighbor && id != origin_id)
+            .values()
+            .filter(|n| {
+                n.tier == RelayTier::Core && n.relay_id != from_neighbor && n.relay_id != origin_id
+            })
+            .map(|n| n.relay_id)
             .collect();
         for nid in others {
             self.send_pk_to_neighbor(nid, origin_id, &origin_pk);
@@ -2895,7 +3224,7 @@ impl FederationEngine {
         }
     }
 
-    fn handle_complete_presence(&mut self, blob: Vec<u8>, now_ms: u64) {
+    fn handle_complete_presence(&mut self, from_neighbor: NodeId, blob: Vec<u8>, now_ms: u64) {
         let Some(s) = pb::Signed::read(&blob) else {
             return;
         };
@@ -2905,25 +3234,63 @@ impl FederationEngine {
         let (Some(client_id), Some(home_relay_id)) = (node(p.client), node(p.home)) else {
             return;
         };
-        if p.domain != PRESENCE || client_id == NodeId::ZERO || !self.relay_allowed(&home_relay_id)
-        {
+        if p.domain != PRESENCE || client_id == NodeId::ZERO {
             return;
         }
-        let Some(home_pk) = self.relay_pks.get(&home_relay_id) else {
-            return;
+        let from_is_volunteer = self.is_volunteer_neighbor(&from_neighbor);
+        let home_pk = if from_is_volunteer {
+            // A volunteer may only publish presence for clients directly attached to itself.
+            if home_relay_id != from_neighbor {
+                return;
+            }
+            let Some(n) = self.neighbors.get(&from_neighbor) else {
+                return;
+            };
+            n.pk
+        } else {
+            if !self.core_relay_allowed(&home_relay_id, None) {
+                return;
+            }
+            let Some(&pk) = self.relay_pks.get(&home_relay_id) else {
+                return;
+            };
+            pk
         };
-        if !verified(home_pk, &s) {
+        if !verified(&home_pk, &s) {
             return;
         }
         let Ok(slot_idx) = u16::try_from(p.slot) else {
             return;
         };
         let seq = p.sequence;
-        let total_records: usize = self.presence_by_client.values().map(Vec::len).sum();
-        if total_records >= Limits::max_presence_records()
-            && !self.presence_by_client.contains_key(&client_id)
-        {
-            return;
+        let already_exists = self.presence_by_client.get(&client_id).is_some_and(|list| {
+            list.iter()
+                .any(|r| r.home_relay_id == home_relay_id && r.slot_idx == slot_idx)
+        });
+        if !already_exists {
+            let (total_records, volunteer_records) =
+                self.presence_by_client
+                    .values()
+                    .fold((0usize, 0usize), |(tot, vol), list| {
+                        let v = if from_is_volunteer {
+                            list.iter()
+                                .filter(|r| r.home_relay_id == home_relay_id)
+                                .count()
+                        } else {
+                            0
+                        };
+                        (tot + list.len(), vol + v)
+                    });
+            if total_records >= Limits::max_presence_records()
+                && !self.presence_by_client.contains_key(&client_id)
+            {
+                return;
+            }
+            if from_is_volunteer
+                && volunteer_records >= VolunteerLimits::max_presence_per_volunteer()
+            {
+                return;
+            }
         }
 
         let rec = SignedPresence {
@@ -2976,8 +3343,10 @@ impl FederationEngine {
         let Some(target_client_id) = node(query.target) else {
             return;
         };
+        let from_is_volunteer = self.is_volunteer_neighbor(&from_neighbor);
         if dst_short != self.local_short {
-            if ctl_ttl >= 2
+            if !from_is_volunteer
+                && ctl_ttl >= 2
                 && let Some(hop) = self.directory.get(&dst_short).filter(|r| r.hops < ctl_ttl)
                 && let Some(&nid) = self.neighbor_by_ep.get(&hop.neighbor_ep)
             {
@@ -2985,6 +3354,9 @@ impl FederationEngine {
                 let fwd = query.encode();
                 self.send_mac_frame_to_neighbor(nid, INNER_ROUTE_QUERY, &fwd);
             }
+            return;
+        }
+        if from_is_volunteer && requester_short != from_neighbor.short_relay_id() {
             return;
         }
 
@@ -3016,6 +3388,12 @@ impl FederationEngine {
             }
         }
 
+        if from_is_volunteer {
+            // Volunteers are 1-hop stub leaves; only directly attached clients on
+            // this Core relay are 1-hop routable back to them.
+            return;
+        }
+
         let cached_blobs: Vec<Vec<u8>> = self
             .presence_by_client
             .get(&target_client_id)
@@ -3042,7 +3420,11 @@ impl FederationEngine {
     /// Hop-constrained minimum-cost routing over two-way links in verified `ML-DSA-65`-signed LSAs.
     fn recompute_routes(&mut self, now_ms: u64) {
         let mut declared: HashMap<([u8; 8], [u8; 8]), u32> = HashMap::new();
-        for n in self.neighbors.values() {
+        for n in self
+            .neighbors
+            .values()
+            .filter(|n| n.tier == RelayTier::Core)
+        {
             declared.insert((self.local_short, n.short_id), n.quality.cost_ms());
         }
         for lsa in self.lsas.values() {
@@ -3679,6 +4061,7 @@ mod routing_tests {
         };
         let pending = |now| PendingNeighbor {
             relay_id: pk.node_id(),
+            tier: RelayTier::Core,
             pk,
             adv_udp: None,
             adv_tcp: None,
@@ -3914,6 +4297,7 @@ mod routing_tests {
         let install = |a: &mut FederationEngine, b: &FederationEngine, key, now| {
             a.install_neighbor(
                 b.local_id,
+                RelayTier::Core,
                 b.local_pk,
                 ep,
                 None,
@@ -3987,6 +4371,7 @@ mod routing_tests {
         };
         a.install_neighbor(
             b.local_id,
+            RelayTier::Core,
             b.local_pk,
             ep,
             None,
@@ -3999,6 +4384,7 @@ mod routing_tests {
         );
         b.install_neighbor(
             a.local_id,
+            RelayTier::Core,
             a.local_pk,
             ep,
             None,
@@ -4680,6 +5066,7 @@ mod routing_tests {
             };
             engine.install_neighbor(
                 id,
+                RelayTier::Core,
                 pk,
                 ep,
                 None,
@@ -4813,5 +5200,502 @@ mod routing_tests {
             });
         }
         assert_eq!(engine.drain_outbox().len(), Limits::outbox_capacity());
+    }
+
+    fn drive_handshake_step(
+        a: &mut FederationEngine,
+        ep_of_a_seen_by_b: TrunkEndpoint,
+        b: &mut FederationEngine,
+        ep_of_b_seen_by_a: TrunkEndpoint,
+        now_ms: u64,
+    ) {
+        for _ in 0..8 {
+            let from_a = a.drain_outbox();
+            let from_b = b.drain_outbox();
+            if from_a.is_empty() && from_b.is_empty() {
+                break;
+            }
+            for pkt in from_a {
+                if pkt.dst == ep_of_b_seen_by_a {
+                    b.on_packet(ep_of_a_seen_by_b, &pkt.payload, &[], now_ms);
+                }
+            }
+            for pkt in from_b {
+                if pkt.dst == ep_of_a_seen_by_b {
+                    a.on_packet(ep_of_b_seen_by_a, &pkt.payload, &[], now_ms);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn volunteer_endpoint_validation_enforces_wan_scope_and_return_routability() {
+        let core_addr: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let core_ep = TrunkEndpoint {
+            addr: core_addr,
+            is_tcp: false,
+        };
+        let mut core = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(core_addr),
+            None,
+            &[],
+            &[],
+            Some(std::sync::Arc::new(|_| false)),
+            true,
+        )
+        .unwrap();
+        core.set_volunteer_policy(VolunteerPolicy {
+            enabled: true,
+            allow_non_global: false,
+        });
+
+        // 1. Non-global (RFC1918, CGNAT, loopback, link-local) volunteers are rejected.
+        for bad_ip in [
+            "10.0.0.5:47620",
+            "100.64.1.5:47620",
+            "127.0.0.1:47621",
+            "169.254.1.5:47620",
+        ] {
+            let addr: SocketAddr = bad_ip.parse().unwrap();
+            let ep = TrunkEndpoint {
+                addr,
+                is_tcp: false,
+            };
+            let mut vol = FederationEngine::new(
+                SigningSeed::generate().unwrap(),
+                Some(addr),
+                None,
+                &[core_addr],
+                &[],
+                None,
+                false,
+            )
+            .unwrap();
+            vol.on_tick(&[], 1_000);
+            drive_handshake_step(&mut vol, ep, &mut core, core_ep, 1_000);
+            assert_eq!(core.active_volunteer_count(), 0, "must reject {bad_ip}");
+        }
+
+        // 2. Spoofed advertised IP (different from return-routable source IP) is rejected.
+        let real_addr: SocketAddr = "198.51.100.10:47620".parse().unwrap();
+        let spoofed_adv: SocketAddr = "203.0.113.99:47620".parse().unwrap();
+        let mut spoofer = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(spoofed_adv),
+            None,
+            &[core_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        spoofer.on_tick(&[], 2_000);
+        drive_handshake_step(
+            &mut spoofer,
+            TrunkEndpoint {
+                addr: real_addr,
+                is_tcp: false,
+            },
+            &mut core,
+            core_ep,
+            2_000,
+        );
+        assert_eq!(core.active_volunteer_count(), 0);
+
+        // 3. Valid global WAN volunteer advertising its own IP connects as Volunteer.
+        let vol1_addr: SocketAddr = "198.51.100.10:47620".parse().unwrap();
+        let vol1_ep = TrunkEndpoint {
+            addr: vol1_addr,
+            is_tcp: false,
+        };
+        let mut vol1 = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(vol1_addr),
+            None,
+            &[core_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        vol1.on_tick(&[], 3_000);
+        drive_handshake_step(&mut vol1, vol1_ep, &mut core, core_ep, 3_000);
+        // Send one authenticated frame (ping) to confirm PendingNeighbor on Core.
+        vol1.on_tick(&[], 5_100);
+        drive_handshake_step(&mut vol1, vol1_ep, &mut core, core_ep, 5_100);
+        assert_eq!(core.active_volunteer_count(), 1);
+        assert!(core.is_volunteer_neighbor(&vol1.local_id));
+
+        // 4. Second volunteer from the same /24 is rejected.
+        let same24_addr: SocketAddr = "198.51.100.42:47620".parse().unwrap();
+        let same24_ep = TrunkEndpoint {
+            addr: same24_addr,
+            is_tcp: false,
+        };
+        let mut vol_dup24 = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(same24_addr),
+            None,
+            &[core_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        vol_dup24.on_tick(&[], 6_000);
+        drive_handshake_step(&mut vol_dup24, same24_ep, &mut core, core_ep, 6_000);
+        vol_dup24.on_tick(&[], 8_100);
+        drive_handshake_step(&mut vol_dup24, same24_ep, &mut core, core_ep, 8_100);
+        assert_eq!(core.active_volunteer_count(), 1);
+
+        // 5. Volunteer from a distinct /24 is admitted.
+        let vol2_addr: SocketAddr = "203.0.113.10:47620".parse().unwrap();
+        let vol2_ep = TrunkEndpoint {
+            addr: vol2_addr,
+            is_tcp: false,
+        };
+        let mut vol2 = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(vol2_addr),
+            None,
+            &[core_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        vol2.on_tick(&[], 9_000);
+        drive_handshake_step(&mut vol2, vol2_ep, &mut core, core_ep, 9_000);
+        vol2.on_tick(&[], 11_100);
+        drive_handshake_step(&mut vol2, vol2_ep, &mut core, core_ep, 11_100);
+        assert_eq!(core.active_volunteer_count(), 2);
+    }
+
+    #[test]
+    fn volunteer_probation_graduation_and_loss_demotion() {
+        let core_addr: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let core_ep = TrunkEndpoint {
+            addr: core_addr,
+            is_tcp: false,
+        };
+        let vol_addr: SocketAddr = "203.0.113.20:47620".parse().unwrap();
+        let vol_ep = TrunkEndpoint {
+            addr: vol_addr,
+            is_tcp: false,
+        };
+
+        let mut core = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(core_addr),
+            None,
+            &[],
+            &[],
+            Some(std::sync::Arc::new(|_| false)),
+            true,
+        )
+        .unwrap();
+        core.set_volunteer_policy(VolunteerPolicy {
+            enabled: true,
+            allow_non_global: false,
+        });
+        let mut vol = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(vol_addr),
+            None,
+            &[core_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+
+        let mut now = 1_000;
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core, core_ep, now);
+        now += Limits::ping_interval_ms() + 100;
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core, core_ep, now);
+        assert_eq!(core.active_volunteer_count(), 1);
+        assert!(core.verified_volunteers(now).is_empty());
+
+        // Complete probation_pongs() - 1 rounds: still in probation.
+        for _ in 0..(VolunteerLimits::probation_pongs() - 1) {
+            now += Limits::ping_interval_ms();
+            core.on_tick(&[], now);
+            drive_handshake_step(&mut core, core_ep, &mut vol, vol_ep, now + 15);
+            assert!(core.verified_volunteers(now + 15).is_empty());
+        }
+
+        // Final probation pong graduates the volunteer to Verified.
+        now += Limits::ping_interval_ms();
+        core.on_tick(&[], now);
+        drive_handshake_step(&mut core, core_ep, &mut vol, vol_ep, now + 15);
+        let verified = core.verified_volunteers(now + 15);
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].relay_id, vol.local_id);
+        assert_eq!(verified[0].udp_addr, Some(vol_addr));
+        assert_eq!(verified[0].loss_bp, 0);
+
+        // Drop a ping (no reply from volunteer): loss spikes above max_loss_bp -> demoted.
+        now += Limits::ping_interval_ms();
+        core.on_tick(&[], now);
+        let _dropped = core.drain_outbox();
+        now += Limits::ping_interval_ms();
+        core.on_tick(&[], now);
+        assert!(core.verified_volunteers(now).is_empty());
+        assert_eq!(core.active_volunteer_count(), 1);
+    }
+
+    #[test]
+    fn volunteers_are_isolated_from_core_lsa_gossip_hrw_and_eviction() {
+        let core1_seed = SigningSeed::generate().unwrap();
+        let core2_seed = SigningSeed::generate().unwrap();
+        let core1_id = core1_seed.public_key().unwrap().node_id();
+        let core2_id = core2_seed.public_key().unwrap().node_id();
+
+        let core1_addr: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let core2_addr: SocketAddr = "198.51.100.2:47620".parse().unwrap();
+        let vol_addr: SocketAddr = "203.0.113.50:47620".parse().unwrap();
+        let core1_ep = TrunkEndpoint {
+            addr: core1_addr,
+            is_tcp: false,
+        };
+        let core2_ep = TrunkEndpoint {
+            addr: core2_addr,
+            is_tcp: false,
+        };
+        let vol_ep = TrunkEndpoint {
+            addr: vol_addr,
+            is_tcp: false,
+        };
+
+        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == core1_id || id == core2_id);
+        let mut core1 = FederationEngine::new(
+            core1_seed,
+            Some(core1_addr),
+            None,
+            &[core2_addr],
+            &[],
+            Some(hook.clone()),
+            true,
+        )
+        .unwrap();
+        core1.set_volunteer_policy(VolunteerPolicy {
+            enabled: true,
+            allow_non_global: false,
+        });
+        let mut core2 = FederationEngine::new(
+            core2_seed,
+            Some(core2_addr),
+            None,
+            &[core1_addr],
+            &[],
+            Some(hook),
+            true,
+        )
+        .unwrap();
+
+        // Connect core1 <-> core2.
+        let now = 1_000;
+        core1.on_tick(&[], now);
+        drive_handshake_step(&mut core1, core1_ep, &mut core2, core2_ep, now);
+        core1.on_tick(&[], now + Limits::ping_interval_ms());
+        drive_handshake_step(
+            &mut core1,
+            core1_ep,
+            &mut core2,
+            core2_ep,
+            now + Limits::ping_interval_ms(),
+        );
+        assert_eq!(core1.known_graph_relays(), 2);
+
+        // Connect volunteer to core1.
+        let mut vol = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(vol_addr),
+            None,
+            &[core1_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let t = now + 4_000;
+        vol.on_tick(&[], t);
+        drive_handshake_step(&mut vol, vol_ep, &mut core1, core1_ep, t);
+        vol.on_tick(&[], t + Limits::ping_interval_ms());
+        drive_handshake_step(
+            &mut vol,
+            vol_ep,
+            &mut core1,
+            core1_ep,
+            t + Limits::ping_interval_ms(),
+        );
+        assert_eq!(core1.active_volunteer_count(), 1);
+
+        // Core graph count & HRW hash ring NEVER include the volunteer.
+        assert_eq!(core1.known_graph_relays(), 2);
+        assert!(!core1.relay_pks.contains_key(&vol.local_id));
+        for b in 1..=8u8 {
+            let hrw = core1.select_hrw_relays(&NodeId([b; 48]), 10);
+            assert!(!hrw.contains(&vol.local_id));
+        }
+        // Core1 still has a direct 1-hop route to the volunteer.
+        assert_eq!(core1.next_hop(&vol.local_short).map(|r| r.hops), Some(1));
+
+        // Volunteer can publish signed Presence for its own client, but NOT spoof core2 as home.
+        let client_id = NodeId([0x55; 48]);
+        let legit_blob = vol.sign_presence(client_id, 7, 1).unwrap();
+        core1.handle_complete_presence(vol.local_id, legit_blob, t + 2_500);
+        let cached = core1.cached_presence(&client_id, t + 2_500);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].home_relay_id, vol.local_id);
+
+        let spoof_client = NodeId([0x66; 48]);
+        let spoof_blob = core2.sign_presence(spoof_client, 9, 1).unwrap();
+        core1.handle_complete_presence(vol.local_id, spoof_blob, t + 2_500);
+        assert!(core1.cached_presence(&spoof_client, t + 2_500).is_empty());
+
+        // Core1's LSA does NOT include the volunteer and does NOT get sent to the volunteer.
+        core1.drain_outbox();
+        core1.originate_and_flood_local_lsa(t + 3_000);
+        let out = core1.drain_outbox();
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|p| p.dst == core2_ep));
+        assert!(
+            core2
+                .lsas
+                .get(&core1.local_id)
+                .is_none_or(|lsa| { !lsa.neighbors.iter().any(|(s, _)| *s == vol.local_short) })
+        );
+
+        // Core1's Core relay_pks table is full at max_graph_relays(); adding another volunteer
+        // succeeds in the separate volunteer pool and NEVER evicts any Core relay!
+        while core1.relay_pks.len() < Limits::max_graph_relays() {
+            let extra = SigningSeed::generate().unwrap().public_key().unwrap();
+            assert!(core1.register_relay_pk(extra.node_id(), extra));
+        }
+        let core_pks_before = core1.relay_pks.len();
+        let vol2_addr: SocketAddr = "198.51.101.50:47620".parse().unwrap();
+        let vol2_ep = TrunkEndpoint {
+            addr: vol2_addr,
+            is_tcp: false,
+        };
+        let mut vol2 = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(vol2_addr),
+            None,
+            &[core1_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        vol2.on_tick(&[], t + 4_000);
+        drive_handshake_step(&mut vol2, vol2_ep, &mut core1, core1_ep, t + 4_000);
+        vol2.on_tick(&[], t + 6_100);
+        drive_handshake_step(&mut vol2, vol2_ep, &mut core1, core1_ep, t + 6_100);
+        assert_eq!(core1.active_volunteer_count(), 2);
+        assert_eq!(core1.relay_pks.len(), core_pks_before);
+        assert!(core1.neighbors.contains_key(&core2.local_id));
+    }
+
+    #[test]
+    fn volunteer_offline_expiry_and_reconnect_reenters_probation_cleanly() {
+        let core_addr: SocketAddr = "198.51.100.1:47620".parse().unwrap();
+        let core_ep = TrunkEndpoint {
+            addr: core_addr,
+            is_tcp: false,
+        };
+        let vol_addr: SocketAddr = "203.0.113.77:47620".parse().unwrap();
+        let vol_ep = TrunkEndpoint {
+            addr: vol_addr,
+            is_tcp: false,
+        };
+
+        let mut core = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(core_addr),
+            None,
+            &[],
+            &[],
+            Some(std::sync::Arc::new(|_| false)),
+            true,
+        )
+        .unwrap();
+        core.set_volunteer_policy(VolunteerPolicy {
+            enabled: true,
+            allow_non_global: false,
+        });
+        let vol_root = [0x42u8; 32];
+        let mut vol = FederationEngine::new(
+            SigningSeed::derive_from_root(&vol_root),
+            Some(vol_addr),
+            None,
+            &[core_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+
+        // 1. Connect and graduate to Verified.
+        let mut now = 1_000;
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core, core_ep, now);
+        now += Limits::ping_interval_ms() + 100;
+        vol.on_tick(&[], now);
+        drive_handshake_step(&mut vol, vol_ep, &mut core, core_ep, now);
+        for _ in 0..VolunteerLimits::probation_pongs() {
+            now += Limits::ping_interval_ms();
+            core.on_tick(&[], now);
+            drive_handshake_step(&mut core, core_ep, &mut vol, vol_ep, now + 10);
+        }
+        assert_eq!(core.verified_volunteers(now + 10).len(), 1);
+
+        // Publish a client presence record through the volunteer.
+        let client_id = NodeId([0x77; 48]);
+        let blob = vol.sign_presence(client_id, 3, 1).unwrap();
+        core.handle_complete_presence(vol.local_id, blob, now + 10);
+        assert_eq!(core.cached_presence(&client_id, now + 10).len(), 1);
+
+        // 2. Volunteer goes offline past neighbor_timeout_ms: expired, presence & subnet slot freed.
+        now += Limits::neighbor_timeout_ms(false) + 500;
+        core.on_tick(&[], now);
+        assert_eq!(core.active_volunteer_count(), 0);
+        assert!(core.verified_volunteers(now).is_empty());
+        assert!(core.cached_presence(&client_id, now).is_empty());
+        assert!(core.volunteer_subnets.is_empty());
+
+        // 3. Volunteer comes back online (restarted instance with same identity & IP):
+        //    re-enters Probation cleanly and re-graduates after probation_pongs().
+        let mut vol_restarted = FederationEngine::new(
+            SigningSeed::derive_from_root(&vol_root),
+            Some(vol_addr),
+            None,
+            &[core_addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        now += 1_000;
+        vol_restarted.on_tick(&[], now);
+        drive_handshake_step(&mut vol_restarted, vol_ep, &mut core, core_ep, now);
+        now += Limits::ping_interval_ms() + 100;
+        vol_restarted.on_tick(&[], now);
+        drive_handshake_step(&mut vol_restarted, vol_ep, &mut core, core_ep, now);
+        assert_eq!(core.active_volunteer_count(), 1);
+        assert!(core.verified_volunteers(now).is_empty());
+
+        for _ in 0..VolunteerLimits::probation_pongs() {
+            now += Limits::ping_interval_ms();
+            core.on_tick(&[], now);
+            drive_handshake_step(&mut core, core_ep, &mut vol_restarted, vol_ep, now + 10);
+        }
+        let verified = core.verified_volunteers(now + 10);
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].relay_id, vol_restarted.local_id);
     }
 }

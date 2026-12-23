@@ -1,12 +1,13 @@
 //! Asyncio bindings for ncmesh multiplexed streams.
 use ncmesh::dns::Hosts;
-use ncmesh::service::{MeshService, MeshServiceConfig, TransportKind};
+use ncmesh::service::{MeshService, MeshServiceConfig, PeerConnectHook, TransportKind};
 use ncmesh::stream::{MeshStream, MeshStreamListener, MeshStreamMux, PORT_NORMFS, PORT_WEB};
 use ncmesh::{MeshAddress, MeshError, NodeId};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyConnectionError, PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -213,11 +214,144 @@ fn parse_address(uri: &str) -> PyResult<String> {
     Ok(address_id(uri)?.to_b64url())
 }
 
+struct PyCallback(Option<Py<PyAny>>);
+
+impl PyCallback {
+    fn from_opt(cb: Option<Bound<'_, PyAny>>) -> PyResult<Option<Self>> {
+        match cb {
+            None => Ok(None),
+            Some(obj) if obj.is_none() => Ok(None),
+            Some(obj) => {
+                if !obj.is_callable() {
+                    return Err(PyValueError::new_err("allow_peer must be callable or None"));
+                }
+                Ok(Some(Self(Some(obj.unbind()))))
+            }
+        }
+    }
+
+    fn clone_ref(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.0.as_ref().map(|obj| obj.clone_ref(py))
+    }
+
+    fn take(&mut self) -> Option<Py<PyAny>> {
+        self.0.take()
+    }
+}
+
+impl Drop for PyCallback {
+    fn drop(&mut self) {
+        if let Some(obj) = self.0.take() {
+            Python::attach(|_py| drop(obj));
+        }
+    }
+}
+
+struct PeerPolicyState {
+    allowed: Vec<NodeId>,
+    dialed: HashSet<NodeId>,
+    callback: Option<PyCallback>,
+}
+
+struct PeerPolicy {
+    state: StdMutex<PeerPolicyState>,
+}
+
+impl PeerPolicy {
+    fn new(allowed: Vec<NodeId>, callback: Option<PyCallback>) -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(PeerPolicyState {
+                allowed,
+                dialed: HashSet::new(),
+                callback,
+            }),
+        })
+    }
+
+    fn mark_dialed(&self, id: NodeId) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dialed.insert(id);
+    }
+
+    fn unmark_dialed(&self, id: NodeId) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dialed.remove(&id);
+    }
+
+    fn set_callback(&self, py: Python<'_>, next: Option<PyCallback>) {
+        let prev = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut guard.callback, next)
+        };
+        if let Some(mut old) = prev {
+            let _ = py;
+            drop(old.take());
+        }
+    }
+
+    fn clear_callback(&self, py: Python<'_>) {
+        self.set_callback(py, None);
+    }
+
+    fn is_allowed_connect(&self, id: NodeId) -> bool {
+        let (has_cb, static_ok) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let has_cb = guard.callback.is_some();
+            let static_ok = guard.allowed.contains(&id) || guard.dialed.contains(&id);
+            (has_cb, static_ok)
+        };
+        if !has_cb {
+            return static_ok;
+        }
+        self.eval_callback(id)
+    }
+
+    fn is_allowed_accept(&self, id: NodeId) -> bool {
+        let (has_cb, allowed_empty, in_allowed) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.callback.is_some(),
+                guard.allowed.is_empty(),
+                guard.allowed.contains(&id),
+            )
+        };
+        if !has_cb {
+            return in_allowed;
+        }
+        if !allowed_empty && !in_allowed {
+            return false;
+        }
+        self.eval_callback(id)
+    }
+
+    fn eval_callback(&self, id: NodeId) -> bool {
+        let id_str = id.to_b64url();
+        Python::attach(|py| {
+            let cb = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.callback.as_ref().and_then(|c| c.clone_ref(py))
+            };
+            let Some(cb) = cb else {
+                return false;
+            };
+            match cb.call1(py, (id_str,)) {
+                Ok(res) => res.bind(py).is_truthy().unwrap_or(false),
+                Err(_) => false,
+            }
+        })
+    }
+
+    fn connect_hook(self: &Arc<Self>) -> PeerConnectHook {
+        let policy = Arc::clone(self);
+        Arc::new(move |id| policy.is_allowed_connect(id))
+    }
+}
+
 #[pyclass]
 struct Endpoint {
     mux: MeshStreamMux,
     worker: Option<JoinHandle<()>>,
-    allowed: Arc<Vec<NodeId>>,
+    policy: Arc<PeerPolicy>,
 }
 
 impl Endpoint {
@@ -239,6 +373,8 @@ impl Drop for Endpoint {
 }
 
 #[pyfunction]
+#[pyo3(signature = (state_dir, listen, relays, tcp_relays, relay_only, allowed_peers, allow_peer=None))]
+#[allow(clippy::too_many_arguments)]
 fn start<'py>(
     py: Python<'py>,
     state_dir: PathBuf,
@@ -247,6 +383,7 @@ fn start<'py>(
     tcp_relays: Vec<String>,
     relay_only: bool,
     allowed_peers: Vec<String>,
+    allow_peer: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let listen = listen
         .parse()
@@ -254,19 +391,20 @@ fn start<'py>(
     let mut config = MeshServiceConfig::new(state_dir, listen);
     config.set_relays(&relays, &tcp_relays)?;
     config.relay_only = relay_only;
-    let allowed = Arc::new(
-        allowed_peers
-            .iter()
-            .map(|value| peer_id(value))
-            .collect::<PyResult<Vec<_>>>()?,
-    );
+    let allowed = allowed_peers
+        .iter()
+        .map(|value| peer_id(value))
+        .collect::<PyResult<Vec<_>>>()?;
+    let callback = PyCallback::from_opt(allow_peer)?;
+    let policy = PeerPolicy::new(allowed, callback);
+    config.connect_hook = Some(policy.connect_hook());
     future_into_py(py, async move {
         let (handle, events, worker) = MeshService::start(config).await?;
         let (mux, _) = MeshStreamMux::new(handle, events);
         Ok(Endpoint {
             mux,
             worker: Some(worker),
-            allowed,
+            policy,
         })
     })
 }
@@ -354,8 +492,10 @@ impl Endpoint {
         let mut address = parsed.with_direct_addrs(ips.direct);
         address.hosts = hosts;
         let mux = self.mux.clone();
+        let policy = Arc::clone(&self.policy);
         let limit = Duration::from_secs_f64(timeout);
         future_into_py(py, async move {
+            policy.mark_dialed(id);
             tokio::time::timeout(limit, async {
                 mux.handle().connect_address(address).await?;
                 mux.wait_peer_connected(id, limit).await?;
@@ -368,19 +508,46 @@ impl Endpoint {
         })
     }
 
+    fn set_allow_peer<'py>(
+        &self,
+        py: Python<'py>,
+        allow_peer: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<()> {
+        let callback = PyCallback::from_opt(allow_peer)?;
+        self.policy.set_callback(py, callback);
+        Ok(())
+    }
+
+    #[pyo3(signature = (mesh_id, reason=0))]
+    fn disconnect_peer<'py>(
+        &self,
+        py: Python<'py>,
+        mesh_id: &str,
+        reason: u8,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let id = peer_id(mesh_id)?;
+        let mux = self.mux.clone();
+        let policy = Arc::clone(&self.policy);
+        future_into_py(py, async move {
+            policy.unmark_dialed(id);
+            mux.disconnect_peer(id, reason).await.map_err(mesh_error)
+        })
+    }
+
     fn listen<'py>(&self, py: Python<'py>, port: u16) -> PyResult<Bound<'py, PyAny>> {
         let mux = self.mux.clone();
-        let allowed = self.allowed.clone();
+        let policy = Arc::clone(&self.policy);
         future_into_py(py, async move {
             let listener = mux.listen(port).await.map_err(mesh_error)?;
             Ok(Listener {
                 listener: Arc::new(Mutex::new(listener)),
-                allowed,
+                policy,
             })
         })
     }
 
     fn shutdown<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.policy.clear_callback(py);
         let shutdown = self.begin_shutdown();
         future_into_py(py, async move {
             if let Some(task) = shutdown {
@@ -395,19 +562,19 @@ impl Endpoint {
 #[pyclass]
 struct Listener {
     listener: Arc<Mutex<MeshStreamListener>>,
-    allowed: Arc<Vec<NodeId>>,
+    policy: Arc<PeerPolicy>,
 }
 
 #[pymethods]
 impl Listener {
     fn accept<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let listener = self.listener.clone();
-        let allowed = self.allowed.clone();
+        let policy = Arc::clone(&self.policy);
         future_into_py(py, async move {
             let mut listener = listener.lock().await;
             while let Some((id, stream)) = listener.accept().await {
-                // A previously authenticated peer can outlive an allow-list change.
-                if allowed.contains(&id) {
+                // Re-check policy at accept time in case a peer outlived a policy change.
+                if policy.is_allowed_accept(id) {
                     return Ok(Stream::new(stream));
                 }
             }

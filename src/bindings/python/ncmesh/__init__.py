@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -109,10 +109,11 @@ class MeshClient:
         tcp_relays: Sequence[str] = (),
         relay_only: bool = False,
         allowed_peers: Sequence[str] = (),
+        allow_peer: Callable[[str], bool] | None = None,
     ) -> MeshClient:
         """Open an identity directory. By default no relays or inbound peers are configured."""
         return cls(await _native.start(
-            state_dir, listen, relays, tcp_relays, relay_only, allowed_peers,
+            state_dir, listen, relays, tcp_relays, relay_only, allowed_peers, allow_peer,
         ))
 
     async def private_address(self) -> str:
@@ -143,6 +144,20 @@ class MeshClient:
         if self._shutdown is not None:
             raise ConnectionError("Mesh client closed")
         return MeshStream(await self._endpoint.connect(address, port, direct_addrs, timeout))
+
+    def set_allow_peer(self, allow_peer: Callable[[str], bool] | None) -> None:
+        """Install, replace, or clear (None) the synchronous peer connect hook."""
+        if self._shutdown is not None:
+            raise ConnectionError("Mesh client closed")
+        self._endpoint.set_allow_peer(allow_peer)
+
+    async def disconnect_peer(self, mesh_id: str, reason: int = 0) -> None:
+        """Break all sessions, pending handshakes, enrollments, and streams with mesh_id."""
+        if self._shutdown is not None:
+            raise ConnectionError("Mesh client closed")
+        if not isinstance(reason, int) or isinstance(reason, bool) or not (0 <= reason <= 255):
+            raise ValueError("reason must be an integer in 0..=255")
+        await self._endpoint.disconnect_peer(mesh_id, reason)
 
     async def listen(self, port: int) -> MeshListener:
         """Bind a virtual port until the endpoint shuts down."""

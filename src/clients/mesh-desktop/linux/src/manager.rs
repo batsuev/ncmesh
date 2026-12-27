@@ -26,6 +26,10 @@ use tokio::task::JoinHandle;
 use crate::dns::{apply_split_dns, revert_split_dns};
 use crate::ephemeral::EphemeralStateDir;
 use crate::exit_nat::{ExitNatHandle, ExitNatSpec};
+use crate::hwkey::{
+    HardwareKeyDriver, HardwareKeyPresenceState, LinuxHardwareKeyDriver, hwkey_envelope_path,
+    unlock_to_ram_seed_dir,
+};
 use crate::ipc::{
     IpcRequest, JsonValue, TunnelSummary, encode_dns_bindings_list, encode_error, encode_object,
     encode_ok, encode_tunnel_list,
@@ -59,6 +63,10 @@ pub struct TunnelSpec {
     /// Generate a fresh RAM-only identity under `state_dir` (must reside on tmpfs/ramfs)
     /// and securely wipe + remove it on shutdown.
     pub ephemeral: bool,
+    /// Require a hardware-key-sealed `.crypto_seed.hwkey` unlocked only in RAM (`tmpfs`/`ramfs`),
+    /// with continuous physical presence monitoring (tears down tunnel & wipes RAM on unplug).
+    /// Also enabled automatically when `<seed_dir>/.crypto_seed.hwkey` exists.
+    pub hwkey: bool,
     /// Optional explicit WAN egress interface for `--exit-server` NAT (auto-detected if None).
     pub exit_wan_interface: Option<String>,
     pub exit_node_id: Option<String>,
@@ -83,6 +91,7 @@ impl TunnelSpec {
             paired_only: false,
             exit_server: false,
             ephemeral: false,
+            hwkey: false,
             exit_wan_interface: None,
             exit_node_id: None,
             dns_domain: None,
@@ -113,6 +122,9 @@ struct ManagedTunnel {
     reader_task: Mutex<Option<JoinHandle<()>>>,
     exit_nat: Mutex<Option<ExitNatHandle>>,
     ephemeral_dir: Mutex<Option<EphemeralStateDir>>,
+    hwkey_ram_seed_dir: Mutex<Option<EphemeralStateDir>>,
+    hwkey_presence: Mutex<Option<HardwareKeyPresenceState>>,
+    hwkey_slot_label: Option<String>,
 }
 
 /// Multi-interface Linux VPN daemon manager.
@@ -121,7 +133,9 @@ pub struct DaemonManager {
     own_ifindexes: HashSet<u32>,
     netlink: Arc<NetlinkClient>,
     settings: LinuxVpnSettings,
+    hwkey_driver: Arc<dyn HardwareKeyDriver>,
     shutdown_tx: watch::Sender<bool>,
+    hwkey_detached_tx: watch::Sender<bool>,
     supervisor_task: Mutex<Option<JoinHandle<()>>>,
     is_shutdown: AtomicBool,
 }
@@ -133,6 +147,16 @@ impl DaemonManager {
     pub async fn start_all(
         specs: Vec<TunnelSpec>,
         settings: LinuxVpnSettings,
+    ) -> Result<Arc<Self>, String> {
+        Self::start_all_with_hwkey_driver(specs, settings, Arc::new(LinuxHardwareKeyDriver)).await
+    }
+
+    /// Starts all configured tunnels using an explicit [`HardwareKeyDriver`] implementation
+    /// (enables deterministic unit/integration testing without physical USB hardware).
+    pub async fn start_all_with_hwkey_driver(
+        specs: Vec<TunnelSpec>,
+        settings: LinuxVpnSettings,
+        hwkey_driver: Arc<dyn HardwareKeyDriver>,
     ) -> Result<Arc<Self>, String> {
         if specs.is_empty() {
             return Err("at least one tunnel interface must be configured".to_string());
@@ -162,6 +186,12 @@ impl DaemonManager {
             if spec.ephemeral && spec.seed_dir.is_some() {
                 return Err(format!(
                     "tunnel '{}': --ephemeral cannot be combined with --seed-dir",
+                    spec.interface
+                ));
+            }
+            if spec.ephemeral && spec.hwkey {
+                return Err(format!(
+                    "tunnel '{}': --ephemeral cannot be combined with --hwkey",
                     spec.interface
                 ));
             }
@@ -203,7 +233,9 @@ impl DaemonManager {
         let mut own_ifindexes: HashSet<u32> = HashSet::with_capacity(specs.len());
 
         for spec in specs {
-            match start_single_tunnel(spec, &netlink, &own_ifindexes, &settings).await {
+            match start_single_tunnel(spec, &netlink, &own_ifindexes, &settings, &hwkey_driver)
+                .await
+            {
                 Ok(tunnel) => {
                     own_ifindexes.insert(tunnel.ifindex);
                     started.push(tunnel);
@@ -222,12 +254,15 @@ impl DaemonManager {
         }
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (hwkey_detached_tx, _hwkey_detached_rx) = watch::channel(false);
         let mgr = Arc::new(Self {
             tunnels: started,
             own_ifindexes,
             netlink,
             settings,
+            hwkey_driver,
             shutdown_tx,
+            hwkey_detached_tx,
             supervisor_task: Mutex::new(None),
             is_shutdown: AtomicBool::new(false),
         });
@@ -239,6 +274,12 @@ impl DaemonManager {
         *mgr.supervisor_task.lock().await = Some(sup_handle);
 
         Ok(mgr)
+    }
+
+    /// Subscribes to hardware-key-detach shutdown notifications (becomes `true` if all active
+    /// tunnels were locked/stopped due to an enrolled hardware key being unplugged).
+    pub fn subscribe_hwkey_detach(&self) -> watch::Receiver<bool> {
+        self.hwkey_detached_tx.subscribe()
     }
 
     /// Returns a list of summaries for all managed interfaces.
@@ -274,6 +315,8 @@ impl DaemonManager {
                     split_dns_domain: t.dns_domain.clone(),
                     exit_server: t.spec.exit_server,
                     ephemeral: t.spec.ephemeral,
+                    hwkey: t.hwkey_slot_label.is_some(),
+                    hwkey_slot: t.hwkey_slot_label.clone(),
                     exit_node_id: snap.as_ref().and_then(|s| s.exit_node_id.clone()),
                     probe_source: snap
                         .map(|s| s.probe_source_summary)
@@ -330,7 +373,11 @@ impl DaemonManager {
                     ),
                     ("exit_server", JsonValue::Bool(tunnel.spec.exit_server)),
                     ("ephemeral", JsonValue::Bool(tunnel.spec.ephemeral)),
+                    ("hwkey", JsonValue::Bool(tunnel.hwkey_slot_label.is_some())),
                 ];
+                if let Some(ref slot_label) = tunnel.hwkey_slot_label {
+                    fields.push(("hwkey_slot", JsonValue::String(slot_label.clone())));
+                }
                 if let Some(wan) = active_wan {
                     fields.push(("exit_wan_interface", JsonValue::String(wan)));
                 }
@@ -690,6 +737,7 @@ async fn start_single_tunnel(
     netlink: &Arc<NetlinkClient>,
     existing_ifindexes: &HashSet<u32>,
     settings: &LinuxVpnSettings,
+    hwkey_driver: &Arc<dyn HardwareKeyDriver>,
 ) -> Result<Arc<ManagedTunnel>, String> {
     let (active_state_dir, mut ephemeral_dir) = if spec.ephemeral {
         let eph = EphemeralStateDir::create(&spec.state_dir, &spec.interface, settings)?;
@@ -700,17 +748,58 @@ async fn start_single_tunnel(
         (spec.state_dir.clone(), None)
     };
 
+    let use_hwkey = !spec.ephemeral
+        && (spec.hwkey
+            || hwkey_envelope_path(&active_state_dir, spec.seed_dir.as_deref(), settings).exists());
+
+    let (mut hwkey_ram_seed_dir, hwkey_presence, hwkey_slot_label, effective_seed_dir) =
+        if use_hwkey {
+            let hk_state_dir = active_state_dir.clone();
+            let hk_seed_dir = spec.seed_dir.clone();
+            let hk_iface = spec.interface.clone();
+            let hk_driver = Arc::clone(hwkey_driver);
+            let hk_settings = settings.clone();
+            let session = tokio::task::spawn_blocking(move || {
+                unlock_to_ram_seed_dir(
+                    &hk_state_dir,
+                    hk_seed_dir.as_deref(),
+                    &hk_iface,
+                    hk_driver.as_ref(),
+                    &hk_settings,
+                )
+            })
+            .await
+            .map_err(|err| format!("hardware key unlock task failed: {err}"))??;
+
+            let presence = HardwareKeyPresenceState::from_session(&session);
+            let slot_label = format!("{} ({})", session.label, session.mode);
+            let ram_seed_path = session.seed_dir_path().to_path_buf();
+            info!(
+                "Hardware key unlocked identity {} for '{}' via slot '{}' ({}) into RAM-only seed dir",
+                session.node_id, spec.interface, session.slot_id, session.label
+            );
+            (
+                Some(session.ram_seed_dir),
+                Some(presence),
+                Some(slot_label),
+                Some(ram_seed_path),
+            )
+        } else {
+            let sdir = if spec.ephemeral {
+                None
+            } else {
+                spec.seed_dir.clone()
+            };
+            (None, None, None, sdir)
+        };
+
     let dns_domain = match &spec.dns_domain {
         Some(raw) => sanitize_dns_domain(raw)?,
         None => settings.tunnel().default_split_dns_domain().to_string(),
     };
 
     let mut cfg = VpnConfig::new(&active_state_dir, spec.listen_addr);
-    cfg.seed_dir = if spec.ephemeral {
-        None
-    } else {
-        spec.seed_dir.clone()
-    };
+    cfg.seed_dir = effective_seed_dir;
     cfg.node_name = spec.node_name.clone();
     cfg.use_default_relays = spec.use_default_relays;
     cfg.relay_only = spec.relay_only;
@@ -719,12 +808,20 @@ async fn start_single_tunnel(
     cfg.settings = VpnSettings::default();
     cfg.address_space_override = spec.address_space_override.clone();
 
+    let cleanup_dirs = |eph_opt: &mut Option<EphemeralStateDir>,
+                        hk_opt: &mut Option<EphemeralStateDir>| {
+        if let Some(mut eph) = eph_opt.take() {
+            eph.cleanup();
+        }
+        if let Some(mut hk) = hk_opt.take() {
+            hk.cleanup();
+        }
+    };
+
     let engine = match VpnEngine::new(cfg) {
         Ok(e) => Arc::new(e),
         Err(err) => {
-            if let Some(mut eph) = ephemeral_dir.take() {
-                eph.cleanup();
-            }
+            cleanup_dirs(&mut ephemeral_dir, &mut hwkey_ram_seed_dir);
             return Err(format!(
                 "failed to create VpnEngine for '{}': {err}",
                 spec.interface
@@ -736,9 +833,7 @@ async fn start_single_tunnel(
     if spec.paired_only
         && let Err(err) = engine.set_inbound_pairing_allowed(false)
     {
-        if let Some(mut eph) = ephemeral_dir.take() {
-            eph.cleanup();
-        }
+        cleanup_dirs(&mut ephemeral_dir, &mut hwkey_ram_seed_dir);
         return Err(format!(
             "failed to apply --paired-only on '{}': {err}",
             spec.interface
@@ -748,9 +843,7 @@ async fn start_single_tunnel(
         && let Some(ref exit_id) = spec.exit_node_id
         && let Err(err) = engine.set_exit_node(Some(exit_id))
     {
-        if let Some(mut eph) = ephemeral_dir.take() {
-            eph.cleanup();
-        }
+        cleanup_dirs(&mut ephemeral_dir, &mut hwkey_ram_seed_dir);
         return Err(format!(
             "failed to activate --exit-node '{exit_id}' on '{}': {err}",
             spec.interface
@@ -760,9 +853,7 @@ async fn start_single_tunnel(
     let tun_dev = match TunDevice::open(&spec.interface) {
         Ok(d) => d,
         Err(err) => {
-            if let Some(mut eph) = ephemeral_dir.take() {
-                eph.cleanup();
-            }
+            cleanup_dirs(&mut ephemeral_dir, &mut hwkey_ram_seed_dir);
             return Err(format!(
                 "failed to open /dev/net/tun '{}': {err}",
                 spec.interface
@@ -774,9 +865,7 @@ async fn start_single_tunnel(
     let (reader, writer, stopping) = match tun_dev.into_parts() {
         Ok(parts) => parts,
         Err(err) => {
-            if let Some(mut eph) = ephemeral_dir.take() {
-                eph.cleanup();
-            }
+            cleanup_dirs(&mut ephemeral_dir, &mut hwkey_ram_seed_dir);
             return Err(format!(
                 "failed to initialize async TUN '{actual_iface}': {err}"
             ));
@@ -790,9 +879,7 @@ async fn start_single_tunnel(
 
     if let Err(err) = engine.start_async().await {
         engine.set_inbound_callback(None);
-        if let Some(mut eph) = ephemeral_dir.take() {
-            eph.cleanup();
-        }
+        cleanup_dirs(&mut ephemeral_dir, &mut hwkey_ram_seed_dir);
         return Err(format!(
             "failed to start VpnEngine on '{actual_iface}': {err}"
         ));
@@ -803,9 +890,7 @@ async fn start_single_tunnel(
         Err(err) => {
             engine.set_inbound_callback(None);
             let _ = engine.stop_async().await;
-            if let Some(mut eph) = ephemeral_dir.take() {
-                eph.cleanup();
-            }
+            cleanup_dirs(&mut ephemeral_dir, &mut hwkey_ram_seed_dir);
             return Err(format!(
                 "failed to read RouteSnapshot on '{actual_iface}': {err}"
             ));
@@ -828,6 +913,9 @@ async fn start_single_tunnel(
         reader_task: Mutex::new(None),
         exit_nat: Mutex::new(None),
         ephemeral_dir: Mutex::new(ephemeral_dir),
+        hwkey_ram_seed_dir: Mutex::new(hwkey_ram_seed_dir),
+        hwkey_presence: Mutex::new(hwkey_presence),
+        hwkey_slot_label,
     });
 
     if let Err(err) = netlink.set_link_up_and_mtu(ifindex, initial_plan.mtu_bytes) {
@@ -1223,6 +1311,9 @@ async fn teardown_single_tunnel(
     if let Some(mut eph) = tunnel.ephemeral_dir.lock().await.take() {
         eph.cleanup();
     }
+    if let Some(mut hk_ram) = tunnel.hwkey_ram_seed_dir.lock().await.take() {
+        hk_ram.cleanup();
+    }
     info!("ncmesh Linux TUN stopped: iface={}", tunnel.interface);
 }
 
@@ -1230,6 +1321,9 @@ async fn run_supervisor(mgr: Arc<DaemonManager>, mut shutdown_rx: watch::Receive
     let sync_interval = mgr.settings.timers().route_sync_interval();
     let debounce = mgr.settings.timers().path_change_debounce();
     let backoff = mgr.settings.timers().netlink_monitor_backoff();
+    let has_hwkey = mgr.tunnels.iter().any(|t| t.hwkey_slot_label.is_some());
+    let hk_poll_interval = mgr.settings.hwkey().presence_poll_interval();
+    let hk_miss_threshold = mgr.settings.hwkey().presence_miss_threshold();
 
     let mut monitor = match NetlinkPathMonitor::open(&mgr.settings) {
         Ok(m) => Some(m),
@@ -1240,6 +1334,10 @@ async fn run_supervisor(mgr: Arc<DaemonManager>, mut shutdown_rx: watch::Receive
     };
     let mut sync_tick = tokio::time::interval(sync_interval);
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut hk_tick = tokio::time::interval(hk_poll_interval);
+    hk_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume immediate tick so the first presence check happens after one interval.
+    hk_tick.tick().await;
 
     loop {
         tokio::select! {
@@ -1248,8 +1346,56 @@ async fn run_supervisor(mgr: Arc<DaemonManager>, mut shutdown_rx: watch::Receive
                     break;
                 }
             }
+            _ = async {
+                if has_hwkey {
+                    hk_tick.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let driver = Arc::clone(&mgr.hwkey_driver);
+                let settings_clone = mgr.settings.clone();
+                let attached = tokio::task::spawn_blocking(move || {
+                    driver.detect_attached(&settings_clone)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+
+                let mut any_newly_locked = false;
+                let mut active_remaining = 0usize;
+                for tunnel in &mgr.tunnels {
+                    let mut guard_opt = tunnel.hwkey_presence.lock().await;
+                    if let Some(guard) = guard_opt.as_mut() {
+                        let newly_locked = guard.record_poll(&attached, hk_miss_threshold);
+                        let is_locked = guard.locked;
+                        drop(guard_opt);
+                        if newly_locked {
+                            any_newly_locked = true;
+                            warn!(
+                                "Hardware key removed for interface '{}' — stopping tunnel and wiping RAM seed immediately",
+                                tunnel.interface
+                            );
+                            teardown_single_tunnel(tunnel, &mgr.netlink, &mgr.settings).await;
+                        }
+                        if !is_locked {
+                            active_remaining += 1;
+                        }
+                    } else if !tunnel.stopping.load(Ordering::Acquire) {
+                        active_remaining += 1;
+                    }
+                }
+                if any_newly_locked && active_remaining == 0 {
+                    let _ = mgr.hwkey_detached_tx.send(true);
+                    break;
+                }
+            }
             _ = sync_tick.tick() => {
                 for tunnel in &mgr.tunnels {
+                    if tunnel.stopping.load(Ordering::Acquire) {
+                        continue;
+                    }
                     if let Err(err) = mgr.sync_tunnel_routes(tunnel, false).await {
                         debug!("periodic route sync on {} failed: {err}", tunnel.interface);
                     }

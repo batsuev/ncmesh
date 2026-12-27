@@ -6,6 +6,7 @@
 pub mod dns;
 pub mod ephemeral;
 pub mod exit_nat;
+pub mod hwkey;
 pub mod ipc;
 pub mod manager;
 pub mod netlink;
@@ -16,6 +17,11 @@ pub mod tun;
 
 pub use ephemeral::{EphemeralStateDir, RamFsStatus, check_ramfs};
 pub use exit_nat::{ExitNatHandle, ExitNatSpec};
+pub use hwkey::{
+    AttachedHardwareKey, EnrollSlotOptions, HardwareKeyDriver, HardwareKeyEnvelope,
+    HardwareKeyMode, HardwareKeyPresenceState, HardwareKeySlot, LinuxHardwareKeyDriver,
+    UnlockedHardwareKeySession,
+};
 pub use manager::{DaemonManager, TunnelSpec};
 pub use route_plan::{
     LinuxDnsSpec, LinuxRoutePlan, RouteDelta, build_route_plan, partition_canonical_underlay_ips,

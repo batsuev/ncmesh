@@ -299,6 +299,107 @@ impl<'a> ExitServerSettings<'a> {
     }
 }
 
+/// Scoped view over Linux hardware security key seed custody and presence-enforcement settings.
+#[derive(Debug, Clone, Copy)]
+pub struct HardwareKeySettings<'a>(&'a LinuxVpnSettings);
+
+impl<'a> HardwareKeySettings<'a> {
+    /// Filename of the encrypted multi-slot hardware key seed envelope stored alongside state.
+    pub const fn envelope_filename(&self) -> &'static str {
+        ".crypto_seed.hwkey"
+    }
+
+    /// Supported schema version of `.crypto_seed.hwkey`.
+    pub const fn envelope_version(&self) -> u32 {
+        1
+    }
+
+    /// Owner-only POSIX file mode (`0600`) for `.crypto_seed.hwkey`.
+    pub const fn envelope_file_mode(&self) -> u32 {
+        0o600
+    }
+
+    /// Hard upper bound on `.crypto_seed.hwkey` file size in bytes.
+    pub const fn max_envelope_bytes(&self) -> usize {
+        self.0.hwkey_max_envelope_bytes
+    }
+
+    /// Maximum enrolled hardware key slots per identity (primary + backups).
+    pub const fn max_slots(&self) -> usize {
+        self.0.hwkey_max_slots
+    }
+
+    /// Maximum length of a user-supplied hardware key slot label.
+    pub const fn max_label_len(&self) -> usize {
+        self.0.hwkey_max_label_len
+    }
+
+    /// Default WebAuthn/FIDO2 relying party ID for `hmac-secret` credentials.
+    pub fn default_fido2_rp_id(&self) -> &'a str {
+        &self.0.hwkey_fido2_rp_id
+    }
+
+    /// Default OTP challenge-response slot (Slot 2).
+    pub const fn default_chalresp_slot(&self) -> u8 {
+        2
+    }
+
+    /// Yubico USB Vendor ID (`0x1050`) used as a fallback hint for `ykchalresp` OTP tokens.
+    pub const fn yubico_usb_vid(&self) -> &'static str {
+        "1050"
+    }
+
+    /// Linux sysfs USB devices directory scanned for attached hardware keys.
+    pub fn sysfs_usb_devices_dir(&self) -> &'a str {
+        &self.0.hwkey_sysfs_usb_dir
+    }
+
+    /// Linux sysfs hidraw class directory used to map `/dev/hidrawN` to its parent USB device.
+    pub fn sysfs_hidraw_dir(&self) -> &'a str {
+        &self.0.hwkey_sysfs_hidraw_dir
+    }
+
+    /// Interval between continuous presence polls while a hardware-key-protected tunnel runs.
+    pub const fn presence_poll_interval(&self) -> Duration {
+        self.0.hwkey_presence_poll_interval
+    }
+
+    /// Consecutive missed presence polls before tearing down the tunnel and wiping RAM seed.
+    pub const fn presence_miss_threshold(&self) -> u8 {
+        self.0.hwkey_presence_miss_threshold
+    }
+
+    /// Maximum wall-clock wait for interactive hardware key touch/PIN operations.
+    pub const fn hardware_op_timeout(&self) -> Duration {
+        self.0.hwkey_hardware_op_timeout
+    }
+
+    /// `ykchalresp` executable name/path.
+    pub fn ykchalresp_bin(&self) -> &'a str {
+        &self.0.hwkey_ykchalresp_bin
+    }
+
+    /// `ykinfo` executable name/path.
+    pub fn ykinfo_bin(&self) -> &'a str {
+        &self.0.hwkey_ykinfo_bin
+    }
+
+    /// `fido2-token` executable name/path.
+    pub fn fido2_token_bin(&self) -> &'a str {
+        &self.0.hwkey_fido2_token_bin
+    }
+
+    /// `fido2-cred` executable name/path.
+    pub fn fido2_cred_bin(&self) -> &'a str {
+        &self.0.hwkey_fido2_cred_bin
+    }
+
+    /// `fido2-assert` executable name/path.
+    pub fn fido2_assert_bin(&self) -> &'a str {
+        &self.0.hwkey_fido2_assert_bin
+    }
+}
+
 /// Top-level centralized settings struct for `ncmesh-vpn-linux`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxVpnSettings {
@@ -350,6 +451,21 @@ pub struct LinuxVpnSettings {
     exit_freebsd_ipv4_forward_sysctl: String,
     exit_freebsd_ipv6_forward_sysctl: String,
     exit_command_timeout: Duration,
+
+    hwkey_max_envelope_bytes: usize,
+    hwkey_max_slots: usize,
+    hwkey_max_label_len: usize,
+    hwkey_fido2_rp_id: String,
+    hwkey_sysfs_usb_dir: String,
+    hwkey_sysfs_hidraw_dir: String,
+    hwkey_presence_poll_interval: Duration,
+    hwkey_presence_miss_threshold: u8,
+    hwkey_hardware_op_timeout: Duration,
+    hwkey_ykchalresp_bin: String,
+    hwkey_ykinfo_bin: String,
+    hwkey_fido2_token_bin: String,
+    hwkey_fido2_cred_bin: String,
+    hwkey_fido2_assert_bin: String,
 }
 
 impl Default for LinuxVpnSettings {
@@ -416,6 +532,21 @@ impl Default for LinuxVpnSettings {
             exit_freebsd_ipv4_forward_sysctl: "net.inet.ip.forwarding".to_string(),
             exit_freebsd_ipv6_forward_sysctl: "net.inet6.ip6.forwarding".to_string(),
             exit_command_timeout: Duration::from_secs(5),
+
+            hwkey_max_envelope_bytes: 64 * 1024,
+            hwkey_max_slots: 8,
+            hwkey_max_label_len: 48,
+            hwkey_fido2_rp_id: "ncmesh.local".to_string(),
+            hwkey_sysfs_usb_dir: "/sys/bus/usb/devices".to_string(),
+            hwkey_sysfs_hidraw_dir: "/sys/class/hidraw".to_string(),
+            hwkey_presence_poll_interval: Duration::from_secs(1),
+            hwkey_presence_miss_threshold: 2,
+            hwkey_hardware_op_timeout: Duration::from_secs(30),
+            hwkey_ykchalresp_bin: "ykchalresp".to_string(),
+            hwkey_ykinfo_bin: "ykinfo".to_string(),
+            hwkey_fido2_token_bin: "fido2-token".to_string(),
+            hwkey_fido2_cred_bin: "fido2-cred".to_string(),
+            hwkey_fido2_assert_bin: "fido2-assert".to_string(),
         }
     }
 }
@@ -445,6 +576,10 @@ impl LinuxVpnSettings {
         ExitServerSettings(self)
     }
 
+    pub fn hwkey(&self) -> HardwareKeySettings<'_> {
+        HardwareKeySettings(self)
+    }
+
     /// Grants `0660` group access on the IPC socket to `group` (name or numeric GID).
     pub fn with_socket_group(mut self, group: Option<String>) -> Self {
         self.socket_group = group
@@ -463,6 +598,24 @@ impl LinuxVpnSettings {
     /// Overrides the default ephemeral RAM base directory (useful in tests).
     pub fn with_ephemeral_base_dir(mut self, dir: impl Into<String>) -> Self {
         self.ephemeral_base_dir = dir.into();
+        self
+    }
+
+    /// Overrides the hardware key presence poll interval (useful in tests).
+    pub fn with_hwkey_presence_poll(mut self, interval: Duration) -> Self {
+        self.hwkey_presence_poll_interval = interval.max(Duration::from_millis(10));
+        self
+    }
+
+    /// Overrides the consecutive missed-poll threshold before hardware key detach lock (useful in tests).
+    pub fn with_hwkey_miss_threshold(mut self, misses: u8) -> Self {
+        self.hwkey_presence_miss_threshold = misses.max(1);
+        self
+    }
+
+    /// Overrides the sysfs USB devices root scanned for attached hardware keys (useful in tests).
+    pub fn with_hwkey_sysfs_dir(mut self, dir: impl Into<String>) -> Self {
+        self.hwkey_sysfs_usb_dir = dir.into();
         self
     }
 }

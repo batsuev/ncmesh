@@ -22,6 +22,7 @@ path = "src/bin/ncmesh_vpnctl.rs"
 clap.workspace = true
 env_logger.workspace = true
 log.workspace = true
+ncmesh.workspace = true
 ncmesh-vpn-core = { path = "../../shared/vpn-core" }
 serde_json = "1.0.157"
 tokio.workspace = true

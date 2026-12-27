@@ -13,8 +13,13 @@ use ncmesh_vpn_core::identity_backup::{
     export_identity_backup, export_raw_seed, import_identity_backup,
 };
 use ncmesh_vpn_linux::LinuxVpnSettings;
+use ncmesh_vpn_linux::hwkey::{
+    EnrollSlotOptions, HardwareKeyDriver, HardwareKeyMode, LinuxHardwareKeyDriver,
+    add_hardware_key_slot, enroll_hardware_key, list_hardware_key_slots, remove_hardware_key_slot,
+    unseal_hardware_key_seed, verify_hardware_key_unlock,
+};
 use ncmesh_vpn_linux::ipc::{JsonValue, encode_object};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -175,6 +180,111 @@ enum Cmd {
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
     },
+    /// Manage hardware security keys (FIDO2 hmac-secret for YubiKey/Nitrokey/SoloKey/Titan/etc. or OTP ChalResp).
+    #[command(name = "hwkey", alias = "yubikey")]
+    HwKey {
+        #[command(subcommand)]
+        command: HwKeyCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HwKeyCmd {
+    /// Seal .crypto_seed into .crypto_seed.hwkey using a hardware security key and wipe plaintext seed.
+    Enroll {
+        /// Hardware key mode: 'fido2' (standard FIDO2 hmac-secret, default) or 'chalresp' (OTP HMAC-SHA1).
+        #[arg(long, default_value = "fido2")]
+        mode: String,
+        /// OTP challenge-response slot (1 or 2; only used with --mode chalresp).
+        #[arg(long, default_value_t = 2)]
+        slot: u8,
+        /// Friendly label for this key slot (default: "primary").
+        #[arg(long)]
+        label: Option<String>,
+        /// Require FIDO2 PIN/UV when unlocking (--mode fido2).
+        #[arg(long)]
+        pin: bool,
+        /// Optional explicit FIDO2 HID device node (e.g. /dev/hidraw3).
+        #[arg(long)]
+        device: Option<String>,
+        /// Optional hardware key serial number when multiple keys are attached.
+        #[arg(long)]
+        serial: Option<String>,
+        /// Mint a fresh 32-byte identity seed if .crypto_seed does not exist yet.
+        #[arg(long)]
+        generate: bool,
+        /// Durable state directory (defaults to <default_state_dir>/<interface>).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Optional external seed directory (defaults to --state-dir).
+        #[arg(long)]
+        seed_dir: Option<PathBuf>,
+    },
+    /// Enroll an additional (backup) hardware security key into an existing .crypto_seed.hwkey.
+    Add {
+        /// Hardware key mode: 'fido2' (standard FIDO2 hmac-secret, default) or 'chalresp' (OTP HMAC-SHA1).
+        #[arg(long, default_value = "fido2")]
+        mode: String,
+        /// OTP challenge-response slot (1 or 2; only used with --mode chalresp).
+        #[arg(long, default_value_t = 2)]
+        slot: u8,
+        /// Friendly label for this backup key slot (e.g. "backup-nitrokey").
+        #[arg(long)]
+        label: Option<String>,
+        /// Require FIDO2 PIN/UV when unlocking (--mode fido2).
+        #[arg(long)]
+        pin: bool,
+        /// Optional explicit FIDO2 HID device node (e.g. /dev/hidraw3).
+        #[arg(long)]
+        device: Option<String>,
+        /// Optional hardware key serial number for the new key being enrolled.
+        #[arg(long)]
+        serial: Option<String>,
+        /// Durable state directory (defaults to <default_state_dir>/<interface>).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Optional external seed directory (defaults to --state-dir).
+        #[arg(long)]
+        seed_dir: Option<PathBuf>,
+    },
+    /// List enrolled hardware security key slots and attachment status.
+    List {
+        /// Durable state directory (defaults to <default_state_dir>/<interface>).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Optional external seed directory (defaults to --state-dir).
+        #[arg(long)]
+        seed_dir: Option<PathBuf>,
+    },
+    /// Remove an enrolled hardware security key slot by id or label (refuses removing the last slot).
+    Remove {
+        /// Slot id (e.g. "key-2") or label (e.g. "backup-1").
+        slot: String,
+        /// Durable state directory (defaults to <default_state_dir>/<interface>).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Optional external seed directory (defaults to --state-dir).
+        #[arg(long)]
+        seed_dir: Option<PathBuf>,
+    },
+    /// Verify that an attached hardware security key cleanly unlocks .crypto_seed.hwkey.
+    Verify {
+        /// Durable state directory (defaults to <default_state_dir>/<interface>).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Optional external seed directory (defaults to --state-dir).
+        #[arg(long)]
+        seed_dir: Option<PathBuf>,
+    },
+    /// Decrypt .crypto_seed.hwkey back into a 0600 plaintext .crypto_seed on disk and remove the envelope.
+    Unseal {
+        /// Durable state directory (defaults to <default_state_dir>/<interface>).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Optional external seed directory (defaults to --state-dir).
+        #[arg(long)]
+        seed_dir: Option<PathBuf>,
+    },
 }
 
 fn build_request_json(cli: &Cli) -> Result<String, String> {
@@ -298,8 +408,8 @@ fn build_request_json(cli: &Cli) -> Result<String, String> {
             fields.push(("peer_id", JsonValue::String(peer.clone())));
         }
         Cmd::Wake => fields.push(("action", JsonValue::String("notify_wake".into()))),
-        Cmd::ExportIdentity { .. } | Cmd::ImportIdentity { .. } => {
-            return Err("identity backup commands run locally without daemon IPC".to_string());
+        Cmd::ExportIdentity { .. } | Cmd::ImportIdentity { .. } | Cmd::HwKey { .. } => {
+            return Err("local identity/hwkey commands run locally without daemon IPC".to_string());
         }
     }
 
@@ -366,11 +476,21 @@ fn format_response(cmd: &Cmd, raw: &str, json_mode: bool) -> (String, bool) {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let is_ephemeral = t.get("ephemeral").and_then(Value::as_bool).unwrap_or(false);
-                let mode = match (is_exit_server, is_ephemeral) {
-                    (true, true) => "exit-server,ephemeral",
-                    (true, false) => "exit-server",
-                    (false, true) => "ephemeral",
-                    (false, false) => "client",
+                let is_hwkey = t.get("hwkey").and_then(Value::as_bool).unwrap_or(false);
+                let mut mode_parts = Vec::new();
+                if is_exit_server {
+                    mode_parts.push("exit-server");
+                }
+                if is_ephemeral {
+                    mode_parts.push("ephemeral");
+                }
+                if is_hwkey {
+                    mode_parts.push("hwkey");
+                }
+                let mode = if mode_parts.is_empty() {
+                    "client".to_string()
+                } else {
+                    mode_parts.join(",")
                 };
                 let v6 = t
                     .get("local_overlay_ipv6")
@@ -434,14 +554,18 @@ fn format_response(cmd: &Cmd, raw: &str, json_mode: bool) -> (String, bool) {
                 }
             }
             if let Some(eph) = val.get("ephemeral").and_then(Value::as_bool) {
-                lines.push(format!(
-                    "Identity:    {}",
-                    if eph {
-                        "ephemeral (RAM-only)"
-                    } else {
-                        "persistent"
-                    }
-                ));
+                let is_hwkey = val.get("hwkey").and_then(Value::as_bool).unwrap_or(false);
+                let identity_desc = if eph {
+                    "ephemeral (RAM-only)".to_string()
+                } else if is_hwkey {
+                    let slot = s("hwkey_slot")
+                        .map(|sl| format!(" · slot: {sl}"))
+                        .unwrap_or_default();
+                    format!("hardware-key (RAM-only, lock on detach{slot})")
+                } else {
+                    "persistent".to_string()
+                };
+                lines.push(format!("Identity:    {identity_desc}"));
             }
             if let Some(exit) = s("exit_node_id") {
                 lines.push(format!("Exit Node:   {exit}"));
@@ -955,6 +1079,277 @@ fn run_import_identity(
     ))
 }
 
+fn run_hwkey_command(
+    cmd: &HwKeyCmd,
+    interface: Option<&str>,
+    json_mode: bool,
+    driver: &dyn HardwareKeyDriver,
+    settings: &LinuxVpnSettings,
+) -> Result<String, String> {
+    match cmd {
+        HwKeyCmd::Enroll {
+            mode,
+            slot,
+            label,
+            pin,
+            device,
+            serial,
+            generate,
+            state_dir,
+            seed_dir,
+        } => {
+            let effective_state =
+                resolve_identity_state_dir(state_dir.as_deref(), interface, settings)?;
+            let parsed_mode = HardwareKeyMode::parse(mode)?;
+            let mut opts = EnrollSlotOptions::new(parsed_mode, settings);
+            opts.chalresp_slot = *slot;
+            opts.label = label.clone();
+            opts.pin_required = *pin;
+            opts.target_device = device.clone();
+            opts.target_serial = serial.clone();
+            opts.generate_if_missing = *generate;
+
+            let (env, enrolled) = enroll_hardware_key(
+                &effective_state,
+                seed_dir.as_deref(),
+                &opts,
+                driver,
+                settings,
+            )?;
+            if json_mode {
+                return Ok(json!({
+                    "ok": true,
+                    "node_id": env.node_id.to_string(),
+                    "slot_id": enrolled.id,
+                    "label": enrolled.label,
+                    "mode": enrolled.mode.as_str(),
+                    "vendor_id": enrolled.vendor_id,
+                    "product_id": enrolled.product_id,
+                    "serial": enrolled.serial,
+                    "product": enrolled.product,
+                    "slots_total": env.slots.len(),
+                })
+                .to_string());
+            }
+            Ok(format!(
+                "Enrolled hardware key slot '{}' ({})\nNode ID: {}\nMode:    {}\nDevice:  {} (serial: {})\nPlaintext .crypto_seed wiped from disk; start daemon with `ncmesh-vpnd --hwkey`.",
+                enrolled.id,
+                enrolled.label,
+                env.node_id,
+                enrolled.mode,
+                enrolled.product.as_deref().unwrap_or("USB Security Key"),
+                enrolled.serial.as_deref().unwrap_or("n/a"),
+            ))
+        }
+        HwKeyCmd::Add {
+            mode,
+            slot,
+            label,
+            pin,
+            device,
+            serial,
+            state_dir,
+            seed_dir,
+        } => {
+            let effective_state =
+                resolve_identity_state_dir(state_dir.as_deref(), interface, settings)?;
+            let parsed_mode = HardwareKeyMode::parse(mode)?;
+            let mut opts = EnrollSlotOptions::new(parsed_mode, settings);
+            opts.chalresp_slot = *slot;
+            opts.label = label.clone();
+            opts.pin_required = *pin;
+            opts.target_device = device.clone();
+            opts.target_serial = serial.clone();
+
+            let (env, added) = add_hardware_key_slot(
+                &effective_state,
+                seed_dir.as_deref(),
+                &opts,
+                driver,
+                settings,
+            )?;
+            if json_mode {
+                return Ok(json!({
+                    "ok": true,
+                    "node_id": env.node_id.to_string(),
+                    "slot_id": added.id,
+                    "label": added.label,
+                    "mode": added.mode.as_str(),
+                    "vendor_id": added.vendor_id,
+                    "product_id": added.product_id,
+                    "serial": added.serial,
+                    "product": added.product,
+                    "slots_total": env.slots.len(),
+                })
+                .to_string());
+            }
+            Ok(format!(
+                "Added backup hardware key slot '{}' ({})\nNode ID:     {}\nMode:        {}\nSlots total: {}",
+                added.id,
+                added.label,
+                env.node_id,
+                added.mode,
+                env.slots.len(),
+            ))
+        }
+        HwKeyCmd::List {
+            state_dir,
+            seed_dir,
+        } => {
+            let effective_state =
+                resolve_identity_state_dir(state_dir.as_deref(), interface, settings)?;
+            let st =
+                list_hardware_key_slots(&effective_state, seed_dir.as_deref(), driver, settings)?;
+            if json_mode {
+                let slots_json: Vec<Value> = st
+                    .slots
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "id": s.id,
+                            "label": s.label,
+                            "mode": s.mode.as_str(),
+                            "vendor_id": s.vendor_id,
+                            "product_id": s.product_id,
+                            "serial": s.serial,
+                            "product": s.product,
+                            "chalresp_slot": s.chalresp_slot,
+                            "pin_required": s.pin_required,
+                            "attached": s.attached,
+                        })
+                    })
+                    .collect();
+                return Ok(json!({
+                    "ok": true,
+                    "envelope": st.envelope_path.display().to_string(),
+                    "node_id": st.node_id.to_string(),
+                    "plaintext_seed_present": st.plaintext_seed_present,
+                    "slots": slots_json,
+                })
+                .to_string());
+            }
+            let mut lines = vec![
+                format!("Envelope:  {}", st.envelope_path.display()),
+                format!("Node ID:   {}", st.node_id),
+                format!(
+                    "Plaintext: {}",
+                    if st.plaintext_seed_present {
+                        "WARNING: .crypto_seed still present on disk!"
+                    } else {
+                        "absent (sealed)"
+                    }
+                ),
+                String::new(),
+                format!(
+                    "{:<8} {:<18} {:<20} {:<12} {:<10} {}",
+                    "SLOT", "LABEL", "MODE", "SERIAL", "ATTACHED", "DEVICE"
+                ),
+            ];
+            for s in &st.slots {
+                let vid_pid = match (&s.vendor_id, &s.product_id) {
+                    (Some(v), Some(p)) => format!("{v}:{p}"),
+                    _ => String::new(),
+                };
+                let dev = match (&s.product, vid_pid.is_empty()) {
+                    (Some(prod), false) => format!("{prod} ({vid_pid})"),
+                    (Some(prod), true) => prod.clone(),
+                    (None, false) => vid_pid,
+                    (None, true) => "-".to_string(),
+                };
+                lines.push(format!(
+                    "{:<8} {:<18} {:<20} {:<12} {:<10} {}",
+                    s.id,
+                    s.label,
+                    s.mode.as_str(),
+                    s.serial.as_deref().unwrap_or("-"),
+                    if s.attached { "yes" } else { "no" },
+                    dev,
+                ));
+            }
+            Ok(lines.join("\n"))
+        }
+        HwKeyCmd::Remove {
+            slot,
+            state_dir,
+            seed_dir,
+        } => {
+            let effective_state =
+                resolve_identity_state_dir(state_dir.as_deref(), interface, settings)?;
+            let (env, removed) =
+                remove_hardware_key_slot(&effective_state, seed_dir.as_deref(), slot, settings)?;
+            if json_mode {
+                return Ok(json!({
+                    "ok": true,
+                    "removed_slot_id": removed.id,
+                    "removed_label": removed.label,
+                    "slots_remaining": env.slots.len(),
+                })
+                .to_string());
+            }
+            Ok(format!(
+                "Removed hardware key slot '{}' ({}); {} slot(s) remaining.",
+                removed.id,
+                removed.label,
+                env.slots.len(),
+            ))
+        }
+        HwKeyCmd::Verify {
+            state_dir,
+            seed_dir,
+        } => {
+            let effective_state =
+                resolve_identity_state_dir(state_dir.as_deref(), interface, settings)?;
+            let (node_id, slot, dev) = verify_hardware_key_unlock(
+                &effective_state,
+                seed_dir.as_deref(),
+                driver,
+                settings,
+            )?;
+            if json_mode {
+                return Ok(json!({
+                    "ok": true,
+                    "node_id": node_id.to_string(),
+                    "slot_id": slot.id,
+                    "label": slot.label,
+                    "mode": slot.mode.as_str(),
+                    "serial": dev.serial,
+                })
+                .to_string());
+            }
+            Ok(format!(
+                "Verified hardware key unlock\nNode ID: {}\nSlot:    {} ({}, {})\nSerial:  {}",
+                node_id,
+                slot.id,
+                slot.label,
+                slot.mode,
+                dev.serial.as_deref().unwrap_or("n/a"),
+            ))
+        }
+        HwKeyCmd::Unseal {
+            state_dir,
+            seed_dir,
+        } => {
+            let effective_state =
+                resolve_identity_state_dir(state_dir.as_deref(), interface, settings)?;
+            let (node_id, restored_path) =
+                unseal_hardware_key_seed(&effective_state, seed_dir.as_deref(), driver, settings)?;
+            if json_mode {
+                return Ok(json!({
+                    "ok": true,
+                    "node_id": node_id.to_string(),
+                    "restored_seed_path": restored_path.display().to_string(),
+                })
+                .to_string());
+            }
+            Ok(format!(
+                "Unsealed identity back to {}\nNode ID: {}\nRemoved .crypto_seed.hwkey.",
+                restored_path.display(),
+                node_id,
+            ))
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -1019,6 +1414,25 @@ async fn main() -> ExitCode {
                 },
                 &settings,
                 &vpn_settings,
+            ) {
+                Ok(out_text) => {
+                    println!("{out_text}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Cmd::HwKey { command } => {
+            let driver = LinuxHardwareKeyDriver;
+            return match run_hwkey_command(
+                command,
+                cli.interface.as_deref(),
+                cli.json,
+                &driver,
+                &settings,
             ) {
                 Ok(out_text) => {
                     println!("{out_text}");
@@ -1327,5 +1741,65 @@ mod tests {
         );
         assert!(is_err);
         assert_eq!(err_out, "error: peer not found");
+    }
+
+    #[test]
+    fn hwkey_cli_and_yubikey_alias_parse_and_format_info_cleanly() {
+        let hw_enroll = Cli::parse_from([
+            "ncmesh-vpnctl",
+            "hwkey",
+            "enroll",
+            "--mode",
+            "fido2",
+            "--label",
+            "nitrokey-1",
+            "--pin",
+            "--generate",
+        ]);
+        assert!(matches!(
+            hw_enroll.command,
+            Cmd::HwKey {
+                command: HwKeyCmd::Enroll {
+                    pin: true,
+                    generate: true,
+                    ..
+                }
+            }
+        ));
+
+        let yk_alias = Cli::parse_from([
+            "ncmesh-vpnctl",
+            "yubikey",
+            "add",
+            "--mode",
+            "chalresp",
+            "--slot",
+            "2",
+            "--label",
+            "yk-backup",
+        ]);
+        assert!(matches!(
+            yk_alias.command,
+            Cmd::HwKey {
+                command: HwKeyCmd::Add { slot: 2, .. }
+            }
+        ));
+
+        let info_json = r#"{"ok":true,"interface_name":"ncmesh0","ephemeral":false,"hwkey":true,"hwkey_slot":"primary (fido2_hmac_secret)"}"#;
+        let (info_text, is_err) = format_response(&Cmd::Info, info_json, false);
+        assert!(!is_err);
+        assert!(
+            info_text.contains("hardware-key (RAM-only, lock on detach"),
+            "{info_text}"
+        );
+        assert!(
+            info_text.contains("primary (fido2_hmac_secret)"),
+            "{info_text}"
+        );
+
+        let list_json = r#"{"ok":true,"tunnels":[{"interface":"ncmesh0","running":true,"exit_server":false,"ephemeral":false,"hwkey":true,"local_overlay_ipv6":"fd00::1","overlay_ipv6_prefix":"fd00::/16"}]}"#;
+        let (list_text, list_err) = format_response(&Cmd::List, list_json, false);
+        assert!(!list_err);
+        assert!(list_text.contains("hwkey"), "{list_text}");
     }
 }

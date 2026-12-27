@@ -99,10 +99,17 @@ struct Args {
     #[arg(long)]
     exit_server: bool,
 
-    /// Generate a fresh RAM-only ephemeral identity (tmpfs/ramfs) and securely wipe +
+    /// Generate a fresh RAM-only identity (tmpfs/ramfs) and securely wipe +
     /// remove `.crypto_seed` and all state on shutdown (never writes to persistent disk).
     #[arg(long)]
     ephemeral: bool,
+
+    /// Require a hardware-key-sealed `.crypto_seed.hwkey` unlocked only in RAM (`tmpfs`/`ramfs`)
+    /// with continuous physical presence monitoring (stops tunnel and wipes RAM if unplugged).
+    /// Supports any FIDO2 `hmac-secret` security key (YubiKey, Nitrokey, SoloKey, Titan, etc.)
+    /// or HMAC-SHA1 Challenge-Response token. Enabled automatically when `.crypto_seed.hwkey` exists.
+    #[arg(long, alias = "yubikey")]
+    hwkey: bool,
 
     /// Optional WAN egress interface name for `--exit-server` NAT/masquerade
     /// (auto-detected from the host default gateway if omitted).
@@ -139,6 +146,7 @@ fn parse_tunnel_spec_arg(raw: &str, args: &Args) -> Result<TunnelSpec, String> {
     spec.manage_dns = !args.no_manage_dns;
     spec.exit_server = args.exit_server;
     spec.ephemeral = args.ephemeral;
+    spec.hwkey = args.hwkey;
     spec.exit_wan_interface = args.exit_wan_iface.clone();
     spec.exit_node_id = args.exit_node.clone();
     if parts.len() == 3 && !parts[2].trim().is_empty() {
@@ -156,6 +164,12 @@ fn validate_spec_flags(spec: &TunnelSpec) -> Result<(), String> {
     if spec.ephemeral && spec.seed_dir.is_some() {
         return Err(
             "--ephemeral cannot be combined with --seed-dir (ephemeral identities must be generated fresh in RAM)"
+                .to_string(),
+        );
+    }
+    if spec.ephemeral && spec.hwkey {
+        return Err(
+            "--ephemeral cannot be combined with --hwkey (hardware key custody protects a persistent identity in RAM)"
                 .to_string(),
         );
     }
@@ -207,6 +221,7 @@ fn build_tunnel_specs(args: &Args, settings: &LinuxVpnSettings) -> Result<Vec<Tu
     spec.manage_dns = !args.no_manage_dns;
     spec.exit_server = args.exit_server;
     spec.ephemeral = args.ephemeral;
+    spec.hwkey = args.hwkey;
     spec.exit_wan_interface = args.exit_wan_iface.clone();
     spec.dns_domain = args.dns_domain.clone();
     spec.exit_node_id = args.exit_node.clone();
@@ -273,8 +288,24 @@ async fn main() -> ExitCode {
         }
     });
 
-    wait_for_shutdown_signal().await;
-    info!("Shutdown signal received — tearing down Linux tunnels cleanly");
+    let mut hk_detached_rx = manager.subscribe_hwkey_detach();
+    tokio::select! {
+        _ = wait_for_shutdown_signal() => {
+            info!("Shutdown signal received — tearing down Linux tunnels cleanly");
+        }
+        _ = async {
+            loop {
+                if *hk_detached_rx.borrow() {
+                    break;
+                }
+                if hk_detached_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => {
+            info!("Enrolled hardware security key detached — all guarded tunnels locked and RAM seeds wiped; exiting");
+        }
+    }
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(settings.timers().shutdown_timeout(), ipc_task).await;
     manager.shutdown().await;
@@ -368,5 +399,18 @@ mod tests {
             "/var/lib/ncmesh/seed",
         ]);
         assert!(build_tunnel_specs(&conflict_seed, &settings).is_err());
+
+        let conflict_hwkey = Args::parse_from(["ncmesh-vpnd", "--ephemeral", "--hwkey"]);
+        assert!(build_tunnel_specs(&conflict_hwkey, &settings).is_err());
+
+        let hwkey_spec =
+            build_tunnel_specs(&Args::parse_from(["ncmesh-vpnd", "--hwkey"]), &settings)
+                .expect("valid --hwkey spec");
+        assert!(hwkey_spec[0].hwkey);
+
+        let yk_alias_spec =
+            build_tunnel_specs(&Args::parse_from(["ncmesh-vpnd", "--yubikey"]), &settings)
+                .expect("valid --yubikey alias spec");
+        assert!(yk_alias_spec[0].hwkey);
     }
 }

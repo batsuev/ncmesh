@@ -118,6 +118,8 @@ pub struct TunnelSummary {
     pub split_dns_domain: String,
     pub exit_server: bool,
     pub ephemeral: bool,
+    pub hwkey: bool,
+    pub hwkey_slot: Option<String>,
     pub exit_node_id: Option<String>,
     pub probe_source: String,
 }
@@ -164,6 +166,14 @@ pub fn encode_tunnel_list(tunnels: &[TunnelSummary]) -> String {
             ),
             ("exit_server", JsonValue::Bool(t.exit_server)),
             ("ephemeral", JsonValue::Bool(t.ephemeral)),
+            ("hwkey", JsonValue::Bool(t.hwkey)),
+            (
+                "hwkey_slot",
+                match &t.hwkey_slot {
+                    Some(s) => JsonValue::String(s.clone()),
+                    None => JsonValue::Null,
+                },
+            ),
             (
                 "exit_node_id",
                 match &t.exit_node_id {
@@ -671,6 +681,8 @@ mod tests {
             split_dns_domain: "mesh".to_string(),
             exit_server: true,
             ephemeral: true,
+            hwkey: false,
+            hwkey_slot: None,
             exit_node_id: None,
             probe_source: "getifaddrs + netlink(RTM_GETROUTE)".to_string(),
         }]);

@@ -89,6 +89,47 @@ sudo target/release/ncmesh-vpnd \
   sudo target/release/ncmesh-vpnctl allow-exit <peer> true
   ```
 
+## Hardware Security Key Custody (`--hwkey` / `--yubikey`)
+
+Protect an identity's 32-byte post-quantum `.crypto_seed` with any standard USB hardware
+security key so that:
+- Plaintext `.crypto_seed` is **never stored on persistent disk** (sealed in `0600` `.crypto_seed.hwkey` with AWS-LC `HMAC-SHA-384` Encrypt-then-MAC).
+- At daemon start, `.crypto_seed` is unwrapped **only into a `0700` `tmpfs`/`ramfs` RAM directory** (`/run/ncmesh-ephemeral/...`) and immediately wiped from process memory.
+- **Work only while attached**: `ncmesh-vpnd` continuously monitors physical USB presence of the unlocking key and immediately tears down the tunnel, routes, DNS, and RAM `.crypto_seed` if the key is unplugged.
+- **Multiple enrolled keys per identity**: mix any combination of primary + backup keys across vendors and modes.
+
+### Supported Standards & Linux Packages
+- **FIDO2 CTAP2 `hmac-secret` (default, vendor-agnostic)**: works with YubiKey 5 / Security Key, Nitrokey 3 / FIDO2, SoloKey / Solo 2, Google Titan, Feitian, Token2, OnlyKey, etc. Uses `libfido2.so.1` directly at runtime via `dlopen` (preinstalled on most systemd Linux distros; falls back automatically to `fido2-tools` CLI if `libfido2.so.1` is absent).
+- **HMAC-SHA1 Challenge-Response (OTP Slot 1 or 2)**: works with YubiKey and compatible OTP tokens. Requires `yubikey-personalization` (`apt install yubikey-personalization`).
+
+### Enrolling Primary & Backup Keys
+```sh
+# 1. Seal an existing identity (or add --generate for a new identity) with a FIDO2 key:
+sudo target/release/ncmesh-vpnctl hwkey enroll \
+  --mode fido2 --label primary-nitrokey --pin --generate
+
+# Or using YubiKey OTP Challenge-Response (Slot 2):
+sudo target/release/ncmesh-vpnctl hwkey enroll \
+  --mode chalresp --slot 2 --label primary-yubikey
+
+# 2. Add a backup key (can be a different vendor or mode):
+sudo target/release/ncmesh-vpnctl hwkey add \
+  --mode fido2 --label backup-yubikey
+
+# 3. Inspect enrolled slots & test unlock without starting the tunnel:
+sudo target/release/ncmesh-vpnctl hwkey list
+sudo target/release/ncmesh-vpnctl hwkey verify
+
+# 4. Run ncmesh-vpnd (auto-detects .crypto_seed.hwkey, or require explicitly via --hwkey / --yubikey):
+sudo target/release/ncmesh-vpnd --interface ncmesh0 --hwkey
+# Unplugging the active key immediately stops the tunnel and wipes the RAM seed.
+
+# 5. Remove a lost backup key (refuses removing the last remaining slot) or unseal back to disk:
+sudo target/release/ncmesh-vpnctl hwkey remove backup-yubikey
+sudo target/release/ncmesh-vpnctl hwkey unseal
+```
+(`ncmesh-vpnctl yubikey ...` is supported as an alias for `ncmesh-vpnctl hwkey ...`.)
+
 ## Systemd Units
 
 - Single/multi-interface daemon: `systemd/ncmesh-vpnd.service`

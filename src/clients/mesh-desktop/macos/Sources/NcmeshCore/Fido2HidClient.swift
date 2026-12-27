@@ -21,6 +21,22 @@ public enum CtapCborValue: Equatable, Sendable {
     case bool(Bool)
     case null
 
+    public static func == (lhs: CtapCborValue, rhs: CtapCborValue) -> Bool {
+        switch (lhs, rhs) {
+        case let (.unsigned(a), .unsigned(b)): return a == b
+        case let (.negative(a), .negative(b)): return a == b
+        case let (.bytes(a), .bytes(b)): return a == b
+        case let (.text(a), .text(b)): return a == b
+        case let (.array(a), .array(b)): return a == b
+        case let (.map(a), .map(b)):
+            guard a.count == b.count else { return false }
+            return zip(a, b).allSatisfy { $0.0 == $1.0 && $0.1 == $1.1 }
+        case let (.bool(a), .bool(b)): return a == b
+        case (.null, .null): return true
+        default: return false
+        }
+    }
+
     public var mapEntries: [(CtapCborValue, CtapCborValue)]? {
         if case let .map(entries) = self { return entries }
         return nil

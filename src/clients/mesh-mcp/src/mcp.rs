@@ -87,6 +87,7 @@ pub fn tool_definitions() -> Value {
                     "ephemeral": { "type": "boolean", "default": false, "description": "If true, identity lives in a private temp dir securely wiped on stop/delete." },
                     "auto_start": { "type": "boolean", "default": true, "description": "Start MeshService + MeshStreamMux immediately." },
                     "relay_only": { "type": "boolean", "default": false },
+                    "community_relays": { "type": "boolean", "default": false, "description": "Opt in to pure-mesh community/volunteer edge relay discovery." },
                     "use_default_relays": { "type": "boolean", "description": "Override whether default public relays are enabled." }
                 },
                 "required": ["name"],
@@ -268,6 +269,19 @@ pub fn tool_definitions() -> Value {
                     "relay_only": { "type": "boolean" }
                 },
                 "required": ["identity", "relay_only"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "mesh_set_community_relays_enabled",
+            "description": "Toggle opt-in pure-mesh community/volunteer edge relay discovery for an identity (or 'vpnd').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "identity": { "type": "string" },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["identity", "enabled"],
                 "additionalProperties": false
             }
         },

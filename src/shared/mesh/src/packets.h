@@ -269,6 +269,50 @@ static inline uint32_t packet_write_Trunk(wire_Trunk *m, uint8_t *out, size_t ca
     off = gremlin_varint32_encode_at(out, off, (uint32_t)len);
     return (uint32_t)wire_Trunk_encode_at(m, out, off);
 }
+#define PACKET_RELAYS_REQUEST 17u
+/*@ requires \valid(r);
+    requires n == 0 || \valid_read(d + (0 .. n - 1));
+    requires \separated(r, d + (0 .. n - 1));
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_RelaysRequest_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
+static inline bool packet_read_RelaysRequest(wire_RelaysRequest_reader *r, const uint8_t *d, size_t n)
+{
+    wire_Packet_reader p;
+    return n <= MESH_UDP_CAP && wire_Packet_reader_init(&p,d,n) == GREMLIN_OK &&
+        p._has.relays_request && packet_single(&p, p.relays_request, PACKET_RELAYS_REQUEST) &&
+        wire_Packet_reader_get_relays_request(&p,r) == GREMLIN_OK;
+}
+static inline uint32_t packet_write_RelaysRequest(wire_RelaysRequest *m, uint8_t *out, size_t cap)
+{
+    wire_Packet p = {.relays_request = m};
+    size_t n = wire_Packet_size(&p);
+    return n <= cap && n <= MESH_UDP_CAP ? (uint32_t)wire_Packet_encode_at(&p,out,0) : 0;
+}
+#define PACKET_RELAYS_REPLY 18u
+/*@ requires \valid(r);
+    requires n == 0 || \valid_read(d + (0 .. n - 1));
+    requires \separated(r, d + (0 .. n - 1));
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_RelaysReply_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
+static inline bool packet_read_RelaysReply(wire_RelaysReply_reader *r, const uint8_t *d, size_t n)
+{
+    wire_Packet_reader p;
+    return n <= MESH_UDP_CAP && wire_Packet_reader_init(&p,d,n) == GREMLIN_OK &&
+        p._has.relays_reply && packet_single(&p, p.relays_reply, PACKET_RELAYS_REPLY) &&
+        wire_Packet_reader_get_relays_reply(&p,r) == GREMLIN_OK;
+}
+static inline uint32_t packet_write_RelaysReply(wire_RelaysReply *m, uint8_t *out, size_t cap)
+{
+    wire_Packet p = {.relays_reply = m};
+    size_t n = wire_Packet_size(&p);
+    return n <= cap && n <= MESH_UDP_CAP ? (uint32_t)wire_Packet_encode_at(&p,out,0) : 0;
+}
 #define PACKET_ENROLL_PROBE 21u
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));

@@ -165,6 +165,16 @@ func (e *Endpoint) completeFlight(r route, f *w.Fragment, body []byte) {
 		if err != nil {
 			return
 		}
+		if p.current.valid() && p.primary != r {
+			if !p.lastAlive.IsZero() && time.Since(p.lastAlive) < e.timers.DuplicateGuard {
+				e.hintsOn(p, p.primary, true)
+				e.emitDuplicate(p, r.addr)
+				return
+			}
+			p.replacedRoute = p.primary
+		} else {
+			p.replacedRoute = route{}
+		}
 		next, err := e.store.advance(p.id, i.Sequence)
 		if err != nil {
 			if err != errInvalid {

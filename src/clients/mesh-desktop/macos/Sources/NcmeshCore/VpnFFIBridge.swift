@@ -9,6 +9,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
     public let running: Bool
     public let status: String
     public let relayOnly: Bool
+    public let communityRelaysEnabled: Bool
     public let splitDnsEnabled: Bool
     public let cgnatIpv4Enabled: Bool
     public let inboundPairingAllowed: Bool
@@ -37,7 +38,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
     public let activeLocalIpv4Addrs: [String]
 
     private enum CodingKeys: String, CodingKey {
-        case version, running, status, relayOnly, splitDnsEnabled, cgnatIpv4Enabled
+        case version, running, status, relayOnly, communityRelaysEnabled, splitDnsEnabled, cgnatIpv4Enabled
         case inboundPairingAllowed, revokedPeersCount
         case exitNodeId, uptimeSec, mtu, overlayIpv6Prefix, cgnatIpv4Prefix
         case overlayIpv6Dns, cgnatIpv4Dns, overlayIpv6Shifted, overlayIpv6ShiftReason
@@ -53,6 +54,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         running = try c.decode(Bool.self, forKey: .running)
         status = try c.decode(String.self, forKey: .status)
         relayOnly = try c.decode(Bool.self, forKey: .relayOnly)
+        communityRelaysEnabled = try c.decodeIfPresent(Bool.self, forKey: .communityRelaysEnabled) ?? false
         splitDnsEnabled = try c.decode(Bool.self, forKey: .splitDnsEnabled)
         cgnatIpv4Enabled = try c.decode(Bool.self, forKey: .cgnatIpv4Enabled)
         inboundPairingAllowed = try c.decodeIfPresent(Bool.self, forKey: .inboundPairingAllowed) ?? true
@@ -102,6 +104,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         public let txQueueDropsTotal: UInt64
         public let rxQueueDropsTotal: UInt64
         public let dnsQueriesAnswered: UInt64
+        public let duplicatePeerDetections: UInt64
         public let peersOnline: UInt64
         public let peersTotal: UInt64
         public let directPeers: UInt64
@@ -125,7 +128,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         private enum CodingKeys: String, CodingKey {
             case rxBytesTotal, txBytesTotal, rxPacketsTotal, txPacketsTotal
             case rxMbps, txMbps, spoofDropsTotal, txQueueDropsTotal, rxQueueDropsTotal
-            case dnsQueriesAnswered, peersOnline, peersTotal, directPeers, relayedPeers
+            case dnsQueriesAnswered, duplicatePeerDetections, peersOnline, peersTotal, directPeers, relayedPeers
             case tcpRelayedPeers, dynamicTcpTrunks, maxDynamicTcpTrunks
             case inFlightQueries, maxInFlightQueries
             case perPeerUdpRelayCap, perPeerTcpRelayCap
@@ -146,6 +149,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
             txQueueDropsTotal = try c.decodeIfPresent(UInt64.self, forKey: .txQueueDropsTotal) ?? 0
             rxQueueDropsTotal = try c.decodeIfPresent(UInt64.self, forKey: .rxQueueDropsTotal) ?? 0
             dnsQueriesAnswered = try c.decodeIfPresent(UInt64.self, forKey: .dnsQueriesAnswered) ?? 0
+            duplicatePeerDetections = try c.decodeIfPresent(UInt64.self, forKey: .duplicatePeerDetections) ?? 0
             peersOnline = try c.decodeIfPresent(UInt64.self, forKey: .peersOnline) ?? 0
             peersTotal = try c.decodeIfPresent(UInt64.self, forKey: .peersTotal) ?? 0
             directPeers = try c.decodeIfPresent(UInt64.self, forKey: .directPeers) ?? 0
@@ -695,6 +699,15 @@ public final class VpnFFIBridge: VpnEngineBackend, @unchecked Sendable {
         }
     }
 
+    public func setCommunityRelaysEnabled(_ enabled: Bool) throws {
+        try withHandle { h in
+            try checkStatus(
+                ncmesh_vpn_set_community_relays_enabled(h, enabled),
+                operation: "ncmesh_vpn_set_community_relays_enabled"
+            )
+        }
+    }
+
     public func setExitNode(_ peerNodeIdHex: String?) throws {
         try withHandle { h in
             let code: Int32 = Self.withOptionalCString(peerNodeIdHex) { ptr in
@@ -1007,6 +1020,15 @@ public final class VpnFFIBridge: VpnEngineBackend, @unchecked Sendable {
                 ncmesh_vpn_identity_set_relay_only(h, idPtr, enabled)
             }
             try checkStatus(code, operation: "ncmesh_vpn_identity_set_relay_only")
+        }
+    }
+
+    public func setCommunityRelaysEnabled(identityId: String, enabled: Bool) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                ncmesh_vpn_identity_set_community_relays_enabled(h, idPtr, enabled)
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_set_community_relays_enabled")
         }
     }
 

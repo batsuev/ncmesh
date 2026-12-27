@@ -56,6 +56,12 @@ type PeerStatus struct {
 	ProbeLossMeasured bool
 }
 
+const (
+	// CloseReasonSessionReplaced is sent on the superseded path when a silent
+	// session is replaced by a fresh handshake from a different endpoint/circuit.
+	CloseReasonSessionReplaced byte = 0xFE
+)
+
 type EventKind uint8
 
 const (
@@ -63,13 +69,15 @@ const (
 	PeerMigrated
 	MessageReceived
 	PeerClosed
+	PeerDuplicateDetected
 )
 
 type Event struct {
-	Kind    EventKind
-	Peer    PeerStatus
-	Payload []byte
-	Reason  byte
+	Kind              EventKind
+	Peer              PeerStatus
+	Payload           []byte
+	Reason            byte
+	DuplicateEndpoint netip.AddrPort
 }
 
 // Events delivers lifecycle changes and best-effort datagrams. A full buffer
@@ -81,10 +89,10 @@ func (e *Endpoint) emit(p *peer, kind EventKind, data []byte, reason byte) {
 	if e.closed {
 		return
 	}
-	event := Event{kind, e.status(p), data, reason}
+	event := Event{Kind: kind, Peer: e.status(p), Payload: data, Reason: reason}
 	e.flushEvents()
 	// Nothing may overtake a waiting session boundary.
-	if len(e.unsent) == 0 && e.offer(event) || kind == MessageReceived {
+	if len(e.unsent) == 0 && e.offer(event) || kind == MessageReceived || kind == PeerDuplicateDetected {
 		return
 	}
 	i := slices.IndexFunc(e.unsent, func(w unsentEvents) bool { return w.id == p.id })
@@ -119,6 +127,20 @@ func (w *unsentEvents) add(event Event) {
 		w.then = &event
 	default:
 		w.then = &event
+	}
+}
+
+func (e *Endpoint) emitDuplicate(p *peer, conflicting netip.AddrPort) {
+	if e.closed {
+		return
+	}
+	e.flushEvents()
+	if len(e.unsent) == 0 {
+		e.offer(Event{
+			Kind:              PeerDuplicateDetected,
+			Peer:              e.status(p),
+			DuplicateEndpoint: conflicting,
+		})
 	}
 }
 
@@ -266,6 +288,7 @@ func (e *Endpoint) DisconnectPeer(id ID, reason byte) error {
 		p.current, p.pending, p.old, p.hs = nil, nil, nil, nil
 		p.lastTry = time.Time{}
 		p.primary = route{}
+		p.replacedRoute = route{}
 		p.trace = nil
 		p.rekey = false
 		p.auto = false
@@ -286,6 +309,7 @@ func (e *Endpoint) disconnect(p *peer, reason byte) {
 	// A responder may send its key just once, then wait for our M1.
 	p.lastTry = time.Time{}
 	p.primary = route{}
+	p.replacedRoute = route{}
 	p.trace = nil
 	p.rekey = false
 	p.auto = false

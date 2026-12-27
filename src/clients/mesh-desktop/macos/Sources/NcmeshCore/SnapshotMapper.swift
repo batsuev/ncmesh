@@ -4,6 +4,7 @@ import Foundation
 public struct MappedLiveSnapshot: Sendable {
     public let running: Bool
     public let relayOnly: Bool
+    public let communityRelaysEnabled: Bool
     public let splitDnsEnabled: Bool
     public let cgnatIpv4Enabled: Bool
     public let inboundPairingAllowed: Bool
@@ -16,6 +17,7 @@ public struct MappedLiveSnapshot: Sendable {
     public let upMbps: Double
     public let spoofDrops: UInt64
     public let dnsQueriesAnswered: UInt64
+    public let duplicatePeerDetections: UInt64
     public let nonIpDropsTotal: UInt64
     public let configuredUdpRelays: Int
     public let configuredTcpRelays: Int
@@ -143,6 +145,7 @@ public enum SnapshotMapper {
         return MappedLiveSnapshot(
             running: snap.running,
             relayOnly: snap.relayOnly,
+            communityRelaysEnabled: snap.communityRelaysEnabled,
             splitDnsEnabled: snap.splitDnsEnabled,
             cgnatIpv4Enabled: snap.cgnatIpv4Enabled,
             inboundPairingAllowed: snap.inboundPairingAllowed,
@@ -155,6 +158,7 @@ public enum SnapshotMapper {
             upMbps: snap.metrics.txMbps,
             spoofDrops: snap.metrics.spoofDropsTotal,
             dnsQueriesAnswered: snap.metrics.dnsQueriesAnswered,
+            duplicatePeerDetections: snap.metrics.duplicatePeerDetections,
             nonIpDropsTotal: nonIpDropsTotal,
             configuredUdpRelays: configuredUdp,
             configuredTcpRelays: configuredTcp,

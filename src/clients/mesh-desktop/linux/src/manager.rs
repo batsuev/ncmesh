@@ -48,6 +48,8 @@ pub struct TunnelSpec {
     pub listen_addr: SocketAddr,
     pub use_default_relays: bool,
     pub relay_only: bool,
+    /// Opt in to pure-mesh community/volunteer edge relay discovery (default: false).
+    pub community_relays_enabled: bool,
     pub split_dns: bool,
     pub cgnat_ipv4: bool,
     /// Reject unknown inbound peer enrollments (`inbound_pairing_allowed = false` on startup).
@@ -75,6 +77,7 @@ impl TunnelSpec {
             listen_addr: "[::]:0".parse().expect("valid dual-stack bind addr"),
             use_default_relays: true,
             relay_only: false,
+            community_relays_enabled: false,
             split_dns: true,
             cgnat_ipv4: true,
             paired_only: false,
@@ -357,6 +360,16 @@ impl DaemonManager {
             "set_relay_only" => {
                 let enabled = req.get_bool("enabled").unwrap_or(false);
                 match engine.set_relay_only_async(enabled).await {
+                    Ok(()) => {
+                        let _ = self.sync_tunnel_routes(&tunnel, false).await;
+                        encode_ok()
+                    }
+                    Err(err) => encode_error(&err.to_string()),
+                }
+            }
+            "set_community_relays_enabled" => {
+                let enabled = req.get_bool("enabled").unwrap_or(false);
+                match engine.set_community_relays_enabled_async(enabled).await {
                     Ok(()) => {
                         let _ = self.sync_tunnel_routes(&tunnel, false).await;
                         encode_ok()
@@ -701,6 +714,7 @@ async fn start_single_tunnel(
     cfg.node_name = spec.node_name.clone();
     cfg.use_default_relays = spec.use_default_relays;
     cfg.relay_only = spec.relay_only;
+    cfg.community_relays_enabled = spec.community_relays_enabled;
     cfg.exit_server = spec.exit_server;
     cfg.settings = VpnSettings::default();
     cfg.address_space_override = spec.address_space_override.clone();

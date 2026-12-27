@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use log::debug;
-use ncmesh::service::{MeshEvent, MeshHandle, PeerEvent, TransportKind};
+use ncmesh::service::{
+    CLOSE_REASON_SESSION_REPLACED, MeshEvent, MeshHandle, PeerEvent, TransportKind,
+};
 use ncmesh::{CircuitId, NodeId, RelayTrace, RelayTransport};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -43,6 +45,7 @@ pub(crate) struct HotCounters {
     pub(crate) dns_queries_answered: AtomicU64,
     pub(crate) in_flight_dns_queries: AtomicU64,
     pub(crate) diag_pong_drops_total: AtomicU64,
+    pub(crate) duplicate_peer_detections: AtomicU64,
 }
 
 pub(crate) struct ActiveQueues {
@@ -646,14 +649,57 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                         entry.connected_since = None;
                         if was_connected && reason != 0 {
                             let fqdn = entry.fqdn(&settings);
-                            st.push_event(
-                                "route",
-                                "warn",
-                                format!("{fqdn} offline"),
-                                format!("Stream namespace closed (code={reason})."),
-                                &settings,
-                            );
+                            if reason == CLOSE_REASON_SESSION_REPLACED {
+                                st.push_event(
+                                    "security",
+                                    "warn",
+                                    format!("{fqdn} session replaced"),
+                                    format!(
+                                        "Remote peer replaced this session from another endpoint (code={reason})."
+                                    ),
+                                    &settings,
+                                );
+                            } else {
+                                st.push_event(
+                                    "route",
+                                    "warn",
+                                    format!("{fqdn} offline"),
+                                    format!("Stream namespace closed (code={reason})."),
+                                    &settings,
+                                );
+                            }
                         }
+                    }
+                }
+                MeshEvent::DuplicatePeerDetected {
+                    peer_id,
+                    active_endpoint,
+                    conflicting_endpoint,
+                } => {
+                    counters
+                        .duplicate_peer_detections
+                        .fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut st) = state.write() {
+                        let fqdn = st
+                            .router
+                            .peer(&peer_id)
+                            .map(|p| p.fqdn(&settings))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{}.{}",
+                                    crate::router::short_node_id(&peer_id, &settings),
+                                    settings.dns().suffix()
+                                )
+                            });
+                        st.push_event(
+                            "security",
+                            "warn",
+                            format!("Duplicate identity rejected ({fqdn})"),
+                            format!(
+                                "Rejected conflicting M1 from {conflicting_endpoint}; live session remains active on {active_endpoint}."
+                            ),
+                            &settings,
+                        );
                     }
                 }
             }
@@ -773,19 +819,32 @@ pub(crate) fn spawn_peer_event_task(
                         entry.reconnecting = false;
                         entry.connected_since = None;
                         let fqdn = entry.fqdn(&settings);
-                        let (title, detail) = match peer_code {
+                        let (kind, title, detail) = match peer_code {
+                            Some(code) if code == CLOSE_REASON_SESSION_REPLACED => (
+                                "security",
+                                format!("Session replaced ({fqdn})"),
+                                format!(
+                                    "Peer sent authenticated RECORD_CLOSE (code={code}, SESSION_REPLACED)."
+                                ),
+                            ),
                             Some(code) => (
+                                "route",
                                 format!("Authenticated CLOSE ({fqdn})"),
                                 format!("Peer sent authenticated RECORD_CLOSE (code={code})."),
                             ),
                             None => (
+                                "route",
                                 format!("Session closed ({fqdn})"),
                                 "Peer stopped answering, hit hard session expiry, or closed locally."
                                     .to_string(),
                             ),
                         };
-                        st.push_event("route", "warn", title, detail, &settings);
+                        st.push_event(kind, "warn", title, detail, &settings);
                     }
+                }
+                PeerEvent::DuplicateDetected { .. } => {
+                    // Already recorded with endpoint details and hot counter via
+                    // MeshEvent::DuplicatePeerDetected in spawn_mesh_event_task.
                 }
             }
         }

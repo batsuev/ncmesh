@@ -1,6 +1,8 @@
 //! Asyncio bindings for ncmesh multiplexed streams.
 use ncmesh::dns::Hosts;
-use ncmesh::service::{MeshService, MeshServiceConfig, PeerConnectHook, TransportKind};
+use ncmesh::service::{
+    CLOSE_REASON_SESSION_REPLACED, MeshService, MeshServiceConfig, PeerConnectHook, TransportKind,
+};
 use ncmesh::stream::{MeshStream, MeshStreamListener, MeshStreamMux, PORT_NORMFS, PORT_WEB};
 use ncmesh::{MeshAddress, MeshError, NodeId};
 use pyo3::IntoPyObjectExt;
@@ -373,7 +375,7 @@ impl Drop for Endpoint {
 }
 
 #[pyfunction]
-#[pyo3(signature = (state_dir, listen, relays, tcp_relays, relay_only, allowed_peers, allow_peer=None))]
+#[pyo3(signature = (state_dir, listen, relays, tcp_relays, relay_only, allowed_peers, allow_peer=None, community_relays=false))]
 #[allow(clippy::too_many_arguments)]
 fn start<'py>(
     py: Python<'py>,
@@ -384,6 +386,7 @@ fn start<'py>(
     relay_only: bool,
     allowed_peers: Vec<String>,
     allow_peer: Option<Bound<'py, PyAny>>,
+    community_relays: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let listen = listen
         .parse()
@@ -391,6 +394,7 @@ fn start<'py>(
     let mut config = MeshServiceConfig::new(state_dir, listen);
     config.set_relays(&relays, &tcp_relays)?;
     config.relay_only = relay_only;
+    config.enable_community_relays = community_relays;
     let allowed = allowed_peers
         .iter()
         .map(|value| peer_id(value))
@@ -639,6 +643,10 @@ impl Stream {
 fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("PORT_NORMFS", PORT_NORMFS)?;
     module.add("PORT_WEB", PORT_WEB)?;
+    module.add(
+        "CLOSE_REASON_SESSION_REPLACED",
+        CLOSE_REASON_SESSION_REPLACED,
+    )?;
     module.add_function(wrap_pyfunction!(start, module)?)?;
     module.add_function(wrap_pyfunction!(parse_address, module)?)?;
     let shutdown_fn = wrap_pyfunction!(_shutdown_runtime, module)?;

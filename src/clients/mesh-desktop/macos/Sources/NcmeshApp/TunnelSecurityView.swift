@@ -250,6 +250,35 @@ struct TunnelSecurityView: View {
                     value: "\(store.revokedPeersCount)",
                     isMonospaced: true
                 )
+                HairlineDivider(subtle: true)
+
+                specRow(
+                    label: "Duplicate ID Rejects",
+                    value: "\(store.duplicatePeerDetections)",
+                    isMonospaced: true
+                )
+                HairlineDivider(subtle: true)
+
+                HStack(spacing: DS.space12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Community Edge Relays")
+                            .font(DS.Typography.uiBody)
+                            .foregroundStyle(DS.Colors.primaryText)
+                        Text(
+                            store.communityRelaysEnabled
+                                ? "Discovering and probing verified volunteer edge relays"
+                                : "Using only configured operator and custom relays"
+                        )
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                    }
+                    Spacer(minLength: DS.space8)
+                    Toggle("Community Edge Relays", isOn: communityRelaysBinding)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
+                .padding(.vertical, DS.space12)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -805,6 +834,13 @@ struct TunnelSecurityView: View {
         Binding(
             get: { !store.inboundPairingAllowed },
             set: { locked in store.setInboundPairingAllowed(!locked) }
+        )
+    }
+
+    private var communityRelaysBinding: Binding<Bool> {
+        Binding(
+            get: { store.communityRelaysEnabled },
+            set: { store.setCommunityRelaysEnabled($0) }
         )
     }
 }

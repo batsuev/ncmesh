@@ -110,6 +110,7 @@ public final class VpnStore {
 
     public var vpnEnabled: Bool = true
     public var relayOnly: Bool = false
+    public var communityRelaysEnabled: Bool = false
     public var exitNodeId: String? = nil
     public var splitDnsEnabled: Bool = true
     public var ipv4CgnatEnabled: Bool = true
@@ -135,6 +136,7 @@ public final class VpnStore {
     public var upMbps: Double = 0.0
     public var spoofDrops: UInt64 = 0
     public var dnsQueriesAnswered: UInt64 = 0
+    public var duplicatePeerDetections: UInt64 = 0
     public var nonIpDropsTotal: UInt64 = 0
     public var configuredUdpRelays: Int = 0
     public var configuredTcpRelays: Int = 0
@@ -1191,6 +1193,42 @@ public final class VpnStore {
                 rollback: { [weak self] in self?.relayOnly = previous }
             ) { controller in
                 try await controller.setRelayOnly(enabled, identityId: targetIdentity)
+            }
+        }
+    }
+
+    public func setCommunityRelaysEnabled(_ enabled: Bool) {
+        let previous = communityRelaysEnabled
+        communityRelaysEnabled = enabled
+        switch engineMode {
+        case .preview:
+            logEvent(
+                kind: .route,
+                title: enabled ? "Community relays enabled" : "Community relays disabled",
+                detail: enabled
+                    ? "Discovering and probing verified volunteer edge relays."
+                    : "Restricted to configured operator/custom relays.",
+                tone: enabled ? .ok : .primary
+            )
+
+        case .liveLocal:
+            let targetIdentity = focusedIdentityId
+            enqueueLiveMutation(
+                op: "setCommunityRelaysEnabled",
+                refreshShareUri: false,
+                rollback: { [weak self] in self?.communityRelaysEnabled = previous }
+            ) { engine in
+                try await engine.setCommunityRelaysEnabled(enabled, identityId: targetIdentity)
+            }
+
+        case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
+            enqueueExtensionMutation(
+                op: "setCommunityRelaysEnabled",
+                refreshShareUri: false,
+                rollback: { [weak self] in self?.communityRelaysEnabled = previous }
+            ) { controller in
+                try await controller.setCommunityRelaysEnabled(enabled, identityId: targetIdentity)
             }
         }
     }
@@ -3104,6 +3142,7 @@ public final class VpnStore {
             vpnEnabled = hubRunning
         }
         relayOnly = mapped.relayOnly
+        communityRelaysEnabled = mapped.communityRelaysEnabled
         splitDnsEnabled = mapped.splitDnsEnabled
         ipv4CgnatEnabled = mapped.cgnatIpv4Enabled
         inboundPairingAllowed = mapped.inboundPairingAllowed
@@ -3116,6 +3155,7 @@ public final class VpnStore {
         upMbps = mapped.upMbps
         spoofDrops = mapped.spoofDrops
         dnsQueriesAnswered = mapped.dnsQueriesAnswered
+        duplicatePeerDetections = mapped.duplicatePeerDetections
         nonIpDropsTotal = mapped.nonIpDropsTotal
         configuredUdpRelays = mapped.configuredUdpRelays
         configuredTcpRelays = mapped.configuredTcpRelays
@@ -3254,6 +3294,7 @@ public final class VpnStore {
         case "removeRelay": return "Could not remove relay"
         case "restoreDefaultRelays": return "Could not restore default relays"
         case "setRelayOnly": return "Could not update relay-only mode"
+        case "setCommunityRelaysEnabled": return "Could not update community relays"
         case "setExitNode": return "Could not update exit node"
         case "setPeerExitAllowed": return "Could not update exit permission"
         case "setSplitDns": return "Could not update split DNS"
@@ -3480,6 +3521,7 @@ public final class VpnStore {
                 "ephemeral": item.ephemeral,
                 "running": item.running,
                 "relay_only": item.relayOnly,
+                "community_relays_enabled": item.communityRelaysEnabled,
                 "split_dns_enabled": item.splitDnsEnabled,
                 "inbound_pairing_allowed": item.inboundPairingAllowed,
                 "exit_node_id": item.exitNodeId.map { $0 as Any } ?? NSNull(),
@@ -3777,6 +3819,22 @@ public final class VpnStore {
                     return LocalMcpToolResult(text: "Cannot change relay-only in Demo Scenarios mode.", isError: true)
                 }
                 return LocalMcpToolResult.json(["ok": true, "identity": targetId, "relay_only": enabled])
+
+            case "mesh_set_community_relays_enabled":
+                guard let enabled = args["enabled"] as? Bool else {
+                    return LocalMcpToolResult(text: "Missing required boolean 'enabled' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.setCommunityRelaysEnabled(enabled, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.setCommunityRelaysEnabled(enabled, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot change community relays in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "community_relays_enabled": enabled])
 
             case "mesh_set_exit_node":
                 let rawPeer = (args["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)

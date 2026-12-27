@@ -85,6 +85,8 @@ pub struct VpnConfig {
     pub listen_addr: SocketAddr,
     pub use_default_relays: bool,
     pub relay_only: bool,
+    /// Opt in to pure-mesh community/volunteer edge relay discovery (default: false).
+    pub community_relays_enabled: bool,
     /// Enable server-side Exit Node packet forwarding for explicitly authorized peers.
     pub exit_server: bool,
     pub settings: VpnSettings,
@@ -105,6 +107,7 @@ impl VpnConfig {
             listen_addr,
             use_default_relays: false,
             relay_only: false,
+            community_relays_enabled: false,
             exit_server,
             settings,
             address_space_override: None,
@@ -179,6 +182,7 @@ pub(crate) struct EngineState {
     pub(crate) running: bool,
     pub(crate) reconnecting: bool,
     pub(crate) relay_only: bool,
+    pub(crate) community_relays_enabled: bool,
     pub(crate) split_dns_enabled: bool,
     pub(crate) cgnat_ipv4_enabled: bool,
     pub(crate) inbound_pairing_allowed: bool,
@@ -261,6 +265,10 @@ impl EngineState {
             .as_ref()
             .and_then(|p| p.relay_only)
             .unwrap_or(config.relay_only);
+        let community_relays_enabled = persisted
+            .as_ref()
+            .and_then(|p| p.community_relays_enabled)
+            .unwrap_or(config.community_relays_enabled);
         let split_dns_enabled = persisted
             .as_ref()
             .and_then(|p| p.split_dns_enabled)
@@ -393,6 +401,7 @@ impl EngineState {
             running: false,
             reconnecting: false,
             relay_only,
+            community_relays_enabled,
             split_dns_enabled,
             cgnat_ipv4_enabled,
             inbound_pairing_allowed,
@@ -461,6 +470,7 @@ impl EngineState {
             .collect();
         PersistedDesktopState {
             relay_only: Some(self.relay_only),
+            community_relays_enabled: Some(self.community_relays_enabled),
             split_dns_enabled: Some(self.split_dns_enabled),
             cgnat_ipv4_enabled: Some(self.cgnat_ipv4_enabled),
             inbound_pairing_allowed: Some(self.inbound_pairing_allowed),
@@ -566,6 +576,7 @@ struct RunningSession {
 pub(crate) struct HubIdentityMetrics {
     pub(crate) running: bool,
     pub(crate) relay_only: bool,
+    pub(crate) community_relays_enabled: bool,
     pub(crate) cgnat_ipv4_enabled: bool,
     pub(crate) split_dns_enabled: bool,
     pub(crate) inbound_pairing_allowed: bool,
@@ -1017,7 +1028,7 @@ impl VpnEngine {
     }
 
     fn build_mesh_config(&self) -> Result<MeshServiceConfig, VpnError> {
-        let (relay_only, udp_specs, tcp_specs) = {
+        let (relay_only, community_relays_enabled, udp_specs, tcp_specs) = {
             let st = self
                 .state
                 .read()
@@ -1031,7 +1042,7 @@ impl VpnEngine {
                     udp.push(r.addr.clone());
                 }
             }
-            (st.relay_only, udp, tcp)
+            (st.relay_only, st.community_relays_enabled, udp, tcp)
         };
 
         let mut cfg = MeshServiceConfig::new(&self.config.state_dir, self.config.listen_addr);
@@ -1040,6 +1051,7 @@ impl VpnEngine {
         cfg.max_peers = self.config.settings.limits().max_peers();
         cfg.relay_only = relay_only;
         cfg.auto_upgrade_direct = !relay_only;
+        cfg.enable_community_relays = community_relays_enabled;
         cfg.use_default_relays = false; // Explicitly controlled via `state.relays` so user can remove defaults.
         let policy = Arc::clone(&self.access_policy);
         cfg.connect_hook = Some(Arc::new(move |pid| {
@@ -1297,6 +1309,55 @@ impl VpnEngine {
         if changed {
             self.persist_desktop_state_async().await;
             self.restart_service_if_running_locked("relay-only mode change")
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub fn set_community_relays_enabled_blocking(&self, enabled: bool) -> Result<(), VpnError> {
+        self.runtime_handle
+            .block_on(self.set_community_relays_enabled_async(enabled))
+    }
+
+    pub async fn set_community_relays_enabled_async(&self, enabled: bool) -> Result<(), VpnError> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let is_running = self.session.lock().map(|g| g.is_some()).unwrap_or(false);
+        let changed = {
+            let mut st = self
+                .state
+                .write()
+                .map_err(|_| VpnError::Internal("state lock poisoned"))?;
+            let prev = st.community_relays_enabled;
+            st.community_relays_enabled = enabled;
+            if prev != enabled {
+                let (title, detail, tone) = if enabled {
+                    (
+                        "Community relays enabled",
+                        if is_running {
+                            "Restarted mesh service to discover and probe verified volunteer edge relays."
+                        } else {
+                            "Will discover and probe verified volunteer edge relays when started."
+                        },
+                        "ok",
+                    )
+                } else {
+                    (
+                        "Community relays disabled",
+                        if is_running {
+                            "Restarted mesh service to use only configured operator/custom relays."
+                        } else {
+                            "Restricted to configured operator/custom relays."
+                        },
+                        "primary",
+                    )
+                };
+                st.push_event("route", tone, title, detail, &self.config.settings);
+            }
+            prev != enabled
+        };
+        if changed {
+            self.persist_desktop_state_async().await;
+            self.restart_service_if_running_locked("community relays toggle")
                 .await?;
         }
         Ok(())
@@ -2463,6 +2524,7 @@ impl VpnEngine {
         Some(HubIdentityMetrics {
             running: st.running,
             relay_only: st.relay_only,
+            community_relays_enabled: st.community_relays_enabled,
             cgnat_ipv4_enabled: st.cgnat_ipv4_enabled,
             split_dns_enabled: st.split_dns_enabled,
             inbound_pairing_allowed: st.inbound_pairing_allowed,
@@ -3020,6 +3082,84 @@ mod tests {
             eng.counters.spoof_drops_total.load(Ordering::Relaxed),
             7,
             "all 7 malicious/unauthorized packets must increment spoof_drops_total"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_peer_event_and_community_relays_toggle_persist_and_surface() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let eng = VpnEngine::new(cfg).unwrap();
+
+        assert!(
+            eng.snapshot_json()
+                .contains("\"community_relays_enabled\":false")
+        );
+        eng.set_community_relays_enabled_async(true).await.unwrap();
+        assert!(
+            eng.snapshot_json()
+                .contains("\"community_relays_enabled\":true")
+        );
+
+        // Reload from disk and verify community_relays_enabled persisted atomically.
+        let reloaded =
+            VpnEngine::new(VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap())).unwrap();
+        assert!(
+            reloaded
+                .snapshot_json()
+                .contains("\"community_relays_enabled\":true")
+        );
+
+        // Inject DuplicatePeerDetected and SESSION_REPLACED close into the mesh event worker.
+        let peer_id = NodeId([0x66; 48]);
+        let (ev_tx, ev_rx) = mpsc::channel::<MeshEvent>(8);
+        let (rx_tx, _rx_rx) = mpsc::channel::<(Vec<u8>, u8)>(8);
+        let task = spawn_mesh_event_task(
+            Arc::clone(&eng.state),
+            Arc::clone(&eng.access_policy),
+            Arc::clone(&eng.counters),
+            eng.config.settings.clone(),
+            None,
+            ev_rx,
+            rx_tx,
+        );
+        ev_tx
+            .send(MeshEvent::PeerConnected {
+                peer_id,
+                transport: TransportKind::Direct("198.51.100.10:47620".parse().unwrap()),
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(MeshEvent::DuplicatePeerDetected {
+                peer_id,
+                active_endpoint: "198.51.100.10:47620".parse().unwrap(),
+                conflicting_endpoint: "203.0.113.20:47620".parse().unwrap(),
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(MeshEvent::PeerClosed {
+                peer_id,
+                reason: ncmesh::service::CLOSE_REASON_SESSION_REPLACED,
+            })
+            .await
+            .unwrap();
+        drop(ev_tx);
+        task.await.unwrap();
+
+        let snap = eng.snapshot_json();
+        assert!(
+            snap.contains("\"duplicate_peer_detections\":1"),
+            "snapshot must count duplicate peer detections: {snap}"
+        );
+        assert!(
+            snap.contains("Duplicate identity rejected"),
+            "snapshot must record duplicate rejection live event: {snap}"
+        );
+        assert!(
+            snap.contains("session replaced"),
+            "snapshot must record SESSION_REPLACED close event: {snap}"
         );
     }
 }

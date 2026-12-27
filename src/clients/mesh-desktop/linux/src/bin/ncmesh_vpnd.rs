@@ -66,6 +66,10 @@ struct Args {
     #[arg(long)]
     relay_only: bool,
 
+    /// Opt in to pure-mesh community/volunteer edge relay discovery.
+    #[arg(long)]
+    community_relays: bool,
+
     /// Reject unknown inbound peer enrollments (strict paired-only mode).
     #[arg(long)]
     paired_only: bool,
@@ -128,6 +132,7 @@ fn parse_tunnel_spec_arg(raw: &str, args: &Args) -> Result<TunnelSpec, String> {
     spec.listen_addr = args.listen;
     spec.use_default_relays = !args.no_default_relays;
     spec.relay_only = args.relay_only;
+    spec.community_relays_enabled = args.community_relays;
     spec.paired_only = args.paired_only;
     spec.split_dns = !args.no_split_dns;
     spec.cgnat_ipv4 = !args.no_cgnat_ipv4;
@@ -195,6 +200,7 @@ fn build_tunnel_specs(args: &Args, settings: &LinuxVpnSettings) -> Result<Vec<Tu
     spec.listen_addr = args.listen;
     spec.use_default_relays = !args.no_default_relays;
     spec.relay_only = args.relay_only;
+    spec.community_relays_enabled = args.community_relays;
     spec.paired_only = args.paired_only;
     spec.split_dns = !args.no_split_dns;
     spec.cgnat_ipv4 = !args.no_cgnat_ipv4;

@@ -19,6 +19,7 @@ const (
 	ControlKind_CONTROL_TRUNK       ControlKind = 8
 	ControlKind_CONTROL_TRUNK_HEAD  ControlKind = 9
 	ControlKind_CONTROL_TRUNK_TAIL  ControlKind = 10
+	ControlKind_CONTROL_VOLUNTEERS  ControlKind = 11
 )
 
 func (e ControlKind) String() string {
@@ -45,6 +46,8 @@ func (e ControlKind) String() string {
 		return "CONTROL_TRUNK_HEAD"
 	case ControlKind_CONTROL_TRUNK_TAIL:
 		return "CONTROL_TRUNK_TAIL"
+	case ControlKind_CONTROL_VOLUNTEERS:
+		return "CONTROL_VOLUNTEERS"
 	default:
 		return ""
 	}
@@ -1873,6 +1876,8 @@ const (
 	wireAuth_Kem            gremlin.ProtoWireNumber = 6
 	wireAuth_Udp            gremlin.ProtoWireNumber = 7
 	wireAuth_Tcp            gremlin.ProtoWireNumber = 8
+	wireAuth_Webrtc         gremlin.ProtoWireNumber = 9
+	wireAuth_Wss            gremlin.ProtoWireNumber = 10
 )
 
 type AuthReader struct {
@@ -1886,6 +1891,8 @@ type AuthReader struct {
 	dataKem            []byte
 	dataUdp            []byte
 	dataTcp            []byte
+	dataWebrtc         []byte
+	dataWss            []byte
 
 	offsetDomain         int
 	offsetSigner         int
@@ -1895,6 +1902,8 @@ type AuthReader struct {
 	offsetKem            int
 	offsetUdp            int
 	offsetTcp            int
+	offsetWebrtc         int
+	offsetWss            int
 
 	parsedDomain         bool
 	parsedSigner         bool
@@ -1904,6 +1913,8 @@ type AuthReader struct {
 	parsedKem            bool
 	parsedUdp            bool
 	parsedTcp            bool
+	parsedWebrtc         bool
+	parsedWss            bool
 }
 
 func NewAuthReader() *AuthReader {
@@ -2094,6 +2105,52 @@ func (m *AuthReader) readTcp() []byte {
 	return entry
 }
 
+func (m *AuthReader) GetWebrtc() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readWebrtc()
+}
+
+func (m *AuthReader) readWebrtc() []byte {
+	if m.parsedWebrtc {
+		return m.dataWebrtc
+	}
+	wOffset := m.offsetWebrtc
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataWebrtc = entry
+	m.parsedWebrtc = true
+	return entry
+}
+
+func (m *AuthReader) GetWss() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readWss()
+}
+
+func (m *AuthReader) readWss() []byte {
+	if m.parsedWss {
+		return m.dataWss
+	}
+	wOffset := m.offsetWss
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataWss = entry
+	m.parsedWss = true
+	return entry
+}
+
 func (m *AuthReader) Unmarshal(data []byte) error {
 	m.buf = gremlin.NewReader(data)
 	offset := 0
@@ -2121,6 +2178,10 @@ func (m *AuthReader) Unmarshal(data []byte) error {
 			m.offsetUdp = offset
 		case wireAuth_Tcp:
 			m.offsetTcp = offset
+		case wireAuth_Webrtc:
+			m.offsetWebrtc = offset
+		case wireAuth_Wss:
+			m.offsetWss = offset
 		}
 
 		offset, err = m.buf.SkipData(offset, wire)
@@ -2144,6 +2205,8 @@ func (m *AuthReader) ToStruct() *Auth {
 	res.Kem = m.GetKem()
 	res.Udp = m.GetUdp()
 	res.Tcp = m.GetTcp()
+	res.Webrtc = m.GetWebrtc()
+	res.Wss = m.GetWss()
 
 	return res
 }
@@ -2164,6 +2227,8 @@ type Auth struct {
 	Kem            []byte `json:"kem,omitempty"`
 	Udp            []byte `json:"udp,omitempty"`
 	Tcp            []byte `json:"tcp,omitempty"`
+	Webrtc         []byte `json:"webrtc,omitempty"`
+	Wss            []byte `json:"wss,omitempty"`
 }
 
 func (s *Auth) Marshal() []byte {
@@ -2208,6 +2273,12 @@ func (s *Auth) MarshalTo(res *gremlin.Writer) {
 	if len(s.Tcp) != 0 {
 		res.AppendBytes(wireAuth_Tcp, s.Tcp)
 	}
+	if len(s.Webrtc) != 0 {
+		res.AppendBytes(wireAuth_Webrtc, s.Webrtc)
+	}
+	if len(s.Wss) != 0 {
+		res.AppendBytes(wireAuth_Wss, s.Wss)
+	}
 }
 
 func (s *Auth) Copy() *Auth {
@@ -2223,6 +2294,8 @@ func (s *Auth) Copy() *Auth {
 	res.Kem = s.Kem
 	res.Udp = s.Udp
 	res.Tcp = s.Tcp
+	res.Webrtc = s.Webrtc
+	res.Wss = s.Wss
 
 	return res
 }
@@ -2286,6 +2359,20 @@ func (s *Auth) XXX_PbContentSize() int {
 		var entrySize = 0
 		entrySize = gremlin.SizeBytes(s.Tcp)
 		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireAuth_Tcp)
+		size += entrySize
+	}
+
+	if len(s.Webrtc) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Webrtc)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireAuth_Webrtc)
+		size += entrySize
+	}
+
+	if len(s.Wss) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Wss)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireAuth_Wss)
 		size += entrySize
 	}
 
@@ -3438,6 +3525,706 @@ func (s *Gossip) XXX_PbContentSize() int {
 			listEntrySize += gremlin.SizeUint64(uint64(listEntrySize)) + gremlin.SizeTag(wireGossip_Entries)
 			entrySize += listEntrySize
 		}
+		size += entrySize
+	}
+
+	return size
+}
+
+const (
+	wireRelaysRequest_Nonce      gremlin.ProtoWireNumber = 1
+	wireRelaysRequest_Circuit    gremlin.ProtoWireNumber = 2
+	wireRelaysRequest_Transports gremlin.ProtoWireNumber = 3
+)
+
+type RelaysRequestReader struct {
+	buf *gremlin.Reader
+
+	dataNonce      []byte
+	dataCircuit    []byte
+	dataTransports uint32
+
+	offsetNonce      int
+	offsetCircuit    int
+	offsetTransports int
+
+	parsedNonce      bool
+	parsedCircuit    bool
+	parsedTransports bool
+}
+
+func NewRelaysRequestReader() *RelaysRequestReader {
+	return &RelaysRequestReader{}
+}
+
+func (m *RelaysRequestReader) GetNonce() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readNonce()
+}
+
+func (m *RelaysRequestReader) readNonce() []byte {
+	if m.parsedNonce {
+		return m.dataNonce
+	}
+	wOffset := m.offsetNonce
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataNonce = entry
+	m.parsedNonce = true
+	return entry
+}
+
+func (m *RelaysRequestReader) GetCircuit() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readCircuit()
+}
+
+func (m *RelaysRequestReader) readCircuit() []byte {
+	if m.parsedCircuit {
+		return m.dataCircuit
+	}
+	wOffset := m.offsetCircuit
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataCircuit = entry
+	m.parsedCircuit = true
+	return entry
+}
+
+func (m *RelaysRequestReader) GetTransports() uint32 {
+	if m == nil {
+		return 0
+	}
+	return m.readTransports()
+}
+
+func (m *RelaysRequestReader) readTransports() uint32 {
+	if m.parsedTransports {
+		return m.dataTransports
+	}
+	wOffset := m.offsetTransports
+
+	var entry uint32
+	if wOffset > 0 {
+		entry = m.buf.ReadUint32(wOffset)
+	}
+
+	m.dataTransports = entry
+	m.parsedTransports = true
+	return entry
+}
+
+func (m *RelaysRequestReader) Unmarshal(data []byte) error {
+	m.buf = gremlin.NewReader(data)
+	offset := 0
+	for m.buf.HasNext(offset, 0) {
+		tag, wire, tagSize, err := m.buf.ReadTagAt(offset)
+		if err != nil {
+			return err
+		}
+
+		offset += tagSize
+		switch tag {
+		case wireRelaysRequest_Nonce:
+			m.offsetNonce = offset
+		case wireRelaysRequest_Circuit:
+			m.offsetCircuit = offset
+		case wireRelaysRequest_Transports:
+			m.offsetTransports = offset
+		}
+
+		offset, err = m.buf.SkipData(offset, wire)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *RelaysRequestReader) ToStruct() *RelaysRequest {
+	if m == nil {
+		return nil
+	}
+	res := &RelaysRequest{}
+	res.Nonce = m.GetNonce()
+	res.Circuit = m.GetCircuit()
+	res.Transports = m.GetTransports()
+
+	return res
+}
+
+func (s *RelaysRequestReader) SourceBytes() []byte {
+	if s == nil {
+		return nil
+	}
+	return s.buf.Bytes()
+}
+
+type RelaysRequest struct {
+	Nonce      []byte `json:"nonce,omitempty"`
+	Circuit    []byte `json:"circuit,omitempty"`
+	Transports uint32 `json:"transports,omitempty"`
+}
+
+func (s *RelaysRequest) Marshal() []byte {
+	if s == nil {
+		return nil
+	}
+	size := s.XXX_PbContentSize()
+	if size == 0 {
+		return nil
+	}
+	res := gremlin.NewWriter(size)
+	s.MarshalTo(res)
+	return res.Bytes()
+}
+
+func (s *RelaysRequest) MarshalTo(res *gremlin.Writer) {
+	if s == nil {
+		return
+	}
+
+	if len(s.Nonce) != 0 {
+		res.AppendBytes(wireRelaysRequest_Nonce, s.Nonce)
+	}
+	if len(s.Circuit) != 0 {
+		res.AppendBytes(wireRelaysRequest_Circuit, s.Circuit)
+	}
+	if s.Transports != 0 {
+		res.AppendUint32(wireRelaysRequest_Transports, s.Transports)
+	}
+}
+
+func (s *RelaysRequest) Copy() *RelaysRequest {
+	if s == nil {
+		return nil
+	}
+	res := &RelaysRequest{}
+	res.Nonce = s.Nonce
+	res.Circuit = s.Circuit
+	res.Transports = s.Transports
+
+	return res
+}
+
+func (s *RelaysRequest) XXX_PbContentSize() int {
+	if s == nil {
+		return 0
+	}
+	var size = 0
+
+	if len(s.Nonce) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Nonce)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireRelaysRequest_Nonce)
+		size += entrySize
+	}
+
+	if len(s.Circuit) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Circuit)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireRelaysRequest_Circuit)
+		size += entrySize
+	}
+
+	if s.Transports != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeTag(wireRelaysRequest_Transports) + gremlin.SizeUint32(s.Transports)
+		size += entrySize
+	}
+
+	return size
+}
+
+const (
+	wireRelaysReply_Nonce    gremlin.ProtoWireNumber = 1
+	wireRelaysReply_Udp      gremlin.ProtoWireNumber = 2
+	wireRelaysReply_Tcp      gremlin.ProtoWireNumber = 3
+	wireRelaysReply_Webrtc   gremlin.ProtoWireNumber = 4
+	wireRelaysReply_Wss      gremlin.ProtoWireNumber = 5
+	wireRelaysReply_Origin   gremlin.ProtoWireNumber = 6
+	wireRelaysReply_Sequence gremlin.ProtoWireNumber = 7
+	wireRelaysReply_Mac      gremlin.ProtoWireNumber = 8
+)
+
+type RelaysReplyReader struct {
+	buf *gremlin.Reader
+
+	dataNonce    []byte
+	dataUdp      [][]byte
+	dataTcp      [][]byte
+	dataWebrtc   [][]byte
+	dataWss      [][]byte
+	dataOrigin   []byte
+	dataSequence uint64
+	dataMac      []byte
+
+	offsetNonce    int
+	offsetUdp      []int
+	offsetTcp      []int
+	offsetWebrtc   []int
+	offsetWss      []int
+	offsetOrigin   int
+	offsetSequence int
+	offsetMac      int
+
+	parsedNonce    bool
+	parsedUdp      bool
+	parsedTcp      bool
+	parsedWebrtc   bool
+	parsedWss      bool
+	parsedOrigin   bool
+	parsedSequence bool
+	parsedMac      bool
+}
+
+func NewRelaysReplyReader() *RelaysReplyReader {
+	return &RelaysReplyReader{}
+}
+
+func (m *RelaysReplyReader) GetNonce() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readNonce()
+}
+
+func (m *RelaysReplyReader) readNonce() []byte {
+	if m.parsedNonce {
+		return m.dataNonce
+	}
+	wOffset := m.offsetNonce
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataNonce = entry
+	m.parsedNonce = true
+	return entry
+}
+
+func (m *RelaysReplyReader) GetUdp() [][]byte {
+	if m == nil {
+		return nil
+	}
+	return m.readUdp()
+}
+
+func (m *RelaysReplyReader) readUdp() [][]byte {
+	if m.parsedUdp {
+		return m.dataUdp
+	}
+	wOffset := m.offsetUdp
+
+	var entry [][]byte
+	for i := 0; i < len(wOffset); i++ {
+		wOffset := wOffset[i]
+
+		var listEntry []byte
+		if wOffset > 0 {
+			listEntry = m.buf.ReadBytes(wOffset)
+		}
+
+		entry = append(entry, listEntry)
+	}
+
+	m.dataUdp = entry
+	m.parsedUdp = true
+	return entry
+}
+
+func (m *RelaysReplyReader) GetTcp() [][]byte {
+	if m == nil {
+		return nil
+	}
+	return m.readTcp()
+}
+
+func (m *RelaysReplyReader) readTcp() [][]byte {
+	if m.parsedTcp {
+		return m.dataTcp
+	}
+	wOffset := m.offsetTcp
+
+	var entry [][]byte
+	for i := 0; i < len(wOffset); i++ {
+		wOffset := wOffset[i]
+
+		var listEntry []byte
+		if wOffset > 0 {
+			listEntry = m.buf.ReadBytes(wOffset)
+		}
+
+		entry = append(entry, listEntry)
+	}
+
+	m.dataTcp = entry
+	m.parsedTcp = true
+	return entry
+}
+
+func (m *RelaysReplyReader) GetWebrtc() [][]byte {
+	if m == nil {
+		return nil
+	}
+	return m.readWebrtc()
+}
+
+func (m *RelaysReplyReader) readWebrtc() [][]byte {
+	if m.parsedWebrtc {
+		return m.dataWebrtc
+	}
+	wOffset := m.offsetWebrtc
+
+	var entry [][]byte
+	for i := 0; i < len(wOffset); i++ {
+		wOffset := wOffset[i]
+
+		var listEntry []byte
+		if wOffset > 0 {
+			listEntry = m.buf.ReadBytes(wOffset)
+		}
+
+		entry = append(entry, listEntry)
+	}
+
+	m.dataWebrtc = entry
+	m.parsedWebrtc = true
+	return entry
+}
+
+func (m *RelaysReplyReader) GetWss() [][]byte {
+	if m == nil {
+		return nil
+	}
+	return m.readWss()
+}
+
+func (m *RelaysReplyReader) readWss() [][]byte {
+	if m.parsedWss {
+		return m.dataWss
+	}
+	wOffset := m.offsetWss
+
+	var entry [][]byte
+	for i := 0; i < len(wOffset); i++ {
+		wOffset := wOffset[i]
+
+		var listEntry []byte
+		if wOffset > 0 {
+			listEntry = m.buf.ReadBytes(wOffset)
+		}
+
+		entry = append(entry, listEntry)
+	}
+
+	m.dataWss = entry
+	m.parsedWss = true
+	return entry
+}
+
+func (m *RelaysReplyReader) GetOrigin() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readOrigin()
+}
+
+func (m *RelaysReplyReader) readOrigin() []byte {
+	if m.parsedOrigin {
+		return m.dataOrigin
+	}
+	wOffset := m.offsetOrigin
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataOrigin = entry
+	m.parsedOrigin = true
+	return entry
+}
+
+func (m *RelaysReplyReader) GetSequence() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.readSequence()
+}
+
+func (m *RelaysReplyReader) readSequence() uint64 {
+	if m.parsedSequence {
+		return m.dataSequence
+	}
+	wOffset := m.offsetSequence
+
+	var entry uint64
+	if wOffset > 0 {
+		entry = m.buf.ReadFixed64(wOffset)
+	}
+
+	m.dataSequence = entry
+	m.parsedSequence = true
+	return entry
+}
+
+func (m *RelaysReplyReader) GetMac() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readMac()
+}
+
+func (m *RelaysReplyReader) readMac() []byte {
+	if m.parsedMac {
+		return m.dataMac
+	}
+	wOffset := m.offsetMac
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataMac = entry
+	m.parsedMac = true
+	return entry
+}
+
+func (m *RelaysReplyReader) Unmarshal(data []byte) error {
+	m.buf = gremlin.NewReader(data)
+	offset := 0
+	for m.buf.HasNext(offset, 0) {
+		tag, wire, tagSize, err := m.buf.ReadTagAt(offset)
+		if err != nil {
+			return err
+		}
+
+		offset += tagSize
+		switch tag {
+		case wireRelaysReply_Nonce:
+			m.offsetNonce = offset
+		case wireRelaysReply_Udp:
+			m.offsetUdp = append(m.offsetUdp, offset)
+		case wireRelaysReply_Tcp:
+			m.offsetTcp = append(m.offsetTcp, offset)
+		case wireRelaysReply_Webrtc:
+			m.offsetWebrtc = append(m.offsetWebrtc, offset)
+		case wireRelaysReply_Wss:
+			m.offsetWss = append(m.offsetWss, offset)
+		case wireRelaysReply_Origin:
+			m.offsetOrigin = offset
+		case wireRelaysReply_Sequence:
+			m.offsetSequence = offset
+		case wireRelaysReply_Mac:
+			m.offsetMac = offset
+		}
+
+		offset, err = m.buf.SkipData(offset, wire)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *RelaysReplyReader) ToStruct() *RelaysReply {
+	if m == nil {
+		return nil
+	}
+	res := &RelaysReply{}
+	res.Nonce = m.GetNonce()
+	res.Udp = m.GetUdp()
+	res.Tcp = m.GetTcp()
+	res.Webrtc = m.GetWebrtc()
+	res.Wss = m.GetWss()
+	res.Origin = m.GetOrigin()
+	res.Sequence = m.GetSequence()
+	res.Mac = m.GetMac()
+
+	return res
+}
+
+func (s *RelaysReplyReader) SourceBytes() []byte {
+	if s == nil {
+		return nil
+	}
+	return s.buf.Bytes()
+}
+
+type RelaysReply struct {
+	Nonce    []byte   `json:"nonce,omitempty"`
+	Udp      [][]byte `json:"udp,omitempty"`
+	Tcp      [][]byte `json:"tcp,omitempty"`
+	Webrtc   [][]byte `json:"webrtc,omitempty"`
+	Wss      [][]byte `json:"wss,omitempty"`
+	Origin   []byte   `json:"origin,omitempty"`
+	Sequence uint64   `json:"sequence,omitempty"`
+	Mac      []byte   `json:"mac,omitempty"`
+}
+
+func (s *RelaysReply) Marshal() []byte {
+	if s == nil {
+		return nil
+	}
+	size := s.XXX_PbContentSize()
+	if size == 0 {
+		return nil
+	}
+	res := gremlin.NewWriter(size)
+	s.MarshalTo(res)
+	return res.Bytes()
+}
+
+func (s *RelaysReply) MarshalTo(res *gremlin.Writer) {
+	if s == nil {
+		return
+	}
+
+	if len(s.Nonce) != 0 {
+		res.AppendBytes(wireRelaysReply_Nonce, s.Nonce)
+	}
+	if len(s.Udp) > 0 {
+		for _, entry := range s.Udp {
+			res.AppendBytes(wireRelaysReply_Udp, entry)
+		}
+	}
+	if len(s.Tcp) > 0 {
+		for _, entry := range s.Tcp {
+			res.AppendBytes(wireRelaysReply_Tcp, entry)
+		}
+	}
+	if len(s.Webrtc) > 0 {
+		for _, entry := range s.Webrtc {
+			res.AppendBytes(wireRelaysReply_Webrtc, entry)
+		}
+	}
+	if len(s.Wss) > 0 {
+		for _, entry := range s.Wss {
+			res.AppendBytes(wireRelaysReply_Wss, entry)
+		}
+	}
+	if len(s.Origin) != 0 {
+		res.AppendBytes(wireRelaysReply_Origin, s.Origin)
+	}
+	if s.Sequence != 0 {
+		res.AppendFixed64(wireRelaysReply_Sequence, s.Sequence)
+	}
+	if len(s.Mac) != 0 {
+		res.AppendBytes(wireRelaysReply_Mac, s.Mac)
+	}
+}
+
+func (s *RelaysReply) Copy() *RelaysReply {
+	if s == nil {
+		return nil
+	}
+	res := &RelaysReply{}
+	res.Nonce = s.Nonce
+	res.Udp = s.Udp
+	res.Tcp = s.Tcp
+	res.Webrtc = s.Webrtc
+	res.Wss = s.Wss
+	res.Origin = s.Origin
+	res.Sequence = s.Sequence
+	res.Mac = s.Mac
+
+	return res
+}
+
+func (s *RelaysReply) XXX_PbContentSize() int {
+	if s == nil {
+		return 0
+	}
+	var size = 0
+
+	if len(s.Nonce) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Nonce)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireRelaysReply_Nonce)
+		size += entrySize
+	}
+
+	if len(s.Udp) > 0 {
+		var entrySize = 0
+		entrySize = 0
+		for _, val := range s.Udp {
+			var listEntrySize int
+			listEntrySize = gremlin.SizeBytes(val)
+			listEntrySize += gremlin.SizeUint64(uint64(listEntrySize)) + gremlin.SizeTag(wireRelaysReply_Udp)
+			entrySize += listEntrySize
+		}
+		size += entrySize
+	}
+
+	if len(s.Tcp) > 0 {
+		var entrySize = 0
+		entrySize = 0
+		for _, val := range s.Tcp {
+			var listEntrySize int
+			listEntrySize = gremlin.SizeBytes(val)
+			listEntrySize += gremlin.SizeUint64(uint64(listEntrySize)) + gremlin.SizeTag(wireRelaysReply_Tcp)
+			entrySize += listEntrySize
+		}
+		size += entrySize
+	}
+
+	if len(s.Webrtc) > 0 {
+		var entrySize = 0
+		entrySize = 0
+		for _, val := range s.Webrtc {
+			var listEntrySize int
+			listEntrySize = gremlin.SizeBytes(val)
+			listEntrySize += gremlin.SizeUint64(uint64(listEntrySize)) + gremlin.SizeTag(wireRelaysReply_Webrtc)
+			entrySize += listEntrySize
+		}
+		size += entrySize
+	}
+
+	if len(s.Wss) > 0 {
+		var entrySize = 0
+		entrySize = 0
+		for _, val := range s.Wss {
+			var listEntrySize int
+			listEntrySize = gremlin.SizeBytes(val)
+			listEntrySize += gremlin.SizeUint64(uint64(listEntrySize)) + gremlin.SizeTag(wireRelaysReply_Wss)
+			entrySize += listEntrySize
+		}
+		size += entrySize
+	}
+
+	if len(s.Origin) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Origin)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireRelaysReply_Origin)
+		size += entrySize
+	}
+
+	if s.Sequence != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeTag(wireRelaysReply_Sequence) + gremlin.SizeFixed64(s.Sequence)
+		size += entrySize
+	}
+
+	if len(s.Mac) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Mac)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireRelaysReply_Mac)
 		size += entrySize
 	}
 

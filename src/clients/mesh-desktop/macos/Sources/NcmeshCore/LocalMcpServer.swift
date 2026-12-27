@@ -854,6 +854,19 @@ public final class LocalMcpServer: @unchecked Sendable {
                 ]
             ],
             [
+                "name": "mesh_set_community_relays_enabled",
+                "description": "Enable or disable opt-in pure-mesh community/volunteer edge relay discovery on an identity.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "identity": ["type": "string"],
+                        "enabled": ["type": "boolean"]
+                    ],
+                    "required": ["enabled"],
+                    "additionalProperties": false
+                ]
+            ],
+            [
                 "name": "mesh_set_exit_node",
                 "description": "Set or clear (omit peer / pass empty string) the active Exit Node for an identity.",
                 "inputSchema": [

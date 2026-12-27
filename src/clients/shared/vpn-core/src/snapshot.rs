@@ -148,6 +148,11 @@ pub(crate) fn snapshot_json_with_hub_extras(
     w.field_bool("running", st.running, false);
     w.field_str("status", status_str, false);
     w.field_bool("relay_only", st.relay_only, false);
+    w.field_bool(
+        "community_relays_enabled",
+        st.community_relays_enabled,
+        false,
+    );
     w.field_bool("split_dns_enabled", st.split_dns_enabled, false);
     w.field_bool("cgnat_ipv4_enabled", st.cgnat_ipv4_enabled, false);
     w.field_bool("inbound_pairing_allowed", st.inbound_pairing_allowed, false);
@@ -300,6 +305,11 @@ pub(crate) fn snapshot_json_with_hub_extras(
     w.field_u64(
         "dns_queries_answered",
         counters.dns_queries_answered.load(Ordering::Relaxed),
+        false,
+    );
+    w.field_u64(
+        "duplicate_peer_detections",
+        counters.duplicate_peer_detections.load(Ordering::Relaxed),
         false,
     );
     w.field_u64("peers_online", peers_online, false);
@@ -468,15 +478,17 @@ pub(crate) fn diagnostics_text(
     let mut out = String::with_capacity(diag.text_initial_capacity());
     let _ = writeln!(
         out,
-        "ncmesh-vpn-core {} · status={} · MTU {} · overlay={} · cgnat={} · relay_only={} · inbound_pairing_allowed={} · revoked_peers={} · exit_server={}",
+        "ncmesh-vpn-core {} · status={} · MTU {} · overlay={} · cgnat={} · relay_only={} · community_relays={} · inbound_pairing_allowed={} · revoked_peers={} · duplicate_peer_detections={} · exit_server={}",
         env!("CARGO_PKG_VERSION"),
         if st.running { "online" } else { "offline" },
         tun.mtu(),
         plan.ipv6_prefix,
         cgnat_summary,
         st.relay_only,
+        st.community_relays_enabled,
         st.inbound_pairing_allowed,
         st.revoked_peers.len(),
+        counters.duplicate_peer_detections.load(Ordering::Relaxed),
         st.router.exit_server(),
     );
     let probe_source_str = if plan.probe_source_summary.is_empty() {
@@ -1154,6 +1166,7 @@ mod tests {
             is_initiator: true,
             floor: 1,
             transport: Some(TransportKind::Direct("127.0.0.1:40000".parse().unwrap())),
+            relay_url: None,
             relay_trace: None,
             rtt_ms: None,
             loss_bp: Some(250),

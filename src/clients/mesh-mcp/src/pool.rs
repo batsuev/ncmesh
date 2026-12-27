@@ -20,7 +20,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use log::warn;
 use ncmesh::dns::Hosts;
-use ncmesh::service::{MeshEvent, MeshHandle, MeshService, MeshServiceConfig, PeerEvent};
+use ncmesh::service::{
+    CLOSE_REASON_SESSION_REPLACED, MeshEvent, MeshHandle, MeshService, MeshServiceConfig, PeerEvent,
+};
 use ncmesh::store::DurableStore;
 use ncmesh::stream::MeshStreamMux;
 use ncmesh::{MeshAddress, NodeId, random_bytes, sys};
@@ -171,6 +173,7 @@ struct RunningMesh {
 struct IdentitySlot {
     record: IdentityRecord,
     relay_only: bool,
+    community_relays_enabled: bool,
     use_default_relays: bool,
     udp_relays: Vec<String>,
     tcp_relays: Vec<String>,
@@ -410,6 +413,7 @@ impl IdentitySlot {
             "cgnat_ipv4": local.as_ref().map(|l| l.cgnat_ipv4.to_string()).unwrap_or_default(),
             "listen_addr": self.running.as_ref().map(|r| r.handle.local_addr().to_string()),
             "relay_only": self.relay_only,
+            "community_relays_enabled": self.community_relays_enabled,
             "peer_count": peer_count,
             "tunnel_count": tunnel_count,
             "dns_binding_count": dns_count,
@@ -436,6 +440,7 @@ impl IdentitySlot {
         cfg.node_name = Some(self.record.id.clone());
         cfg.use_default_relays = self.use_default_relays;
         cfg.relay_only = self.relay_only;
+        cfg.enable_community_relays = self.community_relays_enabled;
         cfg.max_peers = settings.pool().max_peers_per_identity();
         if !self.udp_relays.is_empty() || !self.tcp_relays.is_empty() {
             cfg.set_relays(&self.udp_relays, &self.tcp_relays)
@@ -613,7 +618,7 @@ impl IdentitySlot {
                             });
                         }
                     }
-                    PeerEvent::Closed { peer_id, .. } => {
+                    PeerEvent::Closed { peer_id, peer_code } => {
                         if let Ok(mut router) = router_peer.write()
                             && let Some(entry) = router.peer_mut(&peer_id)
                         {
@@ -621,6 +626,20 @@ impl IdentitySlot {
                             entry.transport = None;
                         }
                         let seq = event_seq_peer.fetch_add(1, Ordering::Relaxed);
+                        let detail = match peer_code {
+                            Some(code) if code == CLOSE_REASON_SESSION_REPLACED => format!(
+                                "peer {} session replaced by another endpoint (code={code})",
+                                short_node_id(&peer_id, &vpn_settings_peer)
+                            ),
+                            Some(code) => format!(
+                                "peer {} session closed (code={code})",
+                                short_node_id(&peer_id, &vpn_settings_peer)
+                            ),
+                            None => format!(
+                                "peer {} session closed",
+                                short_node_id(&peer_id, &vpn_settings_peer)
+                            ),
+                        };
                         if let Ok(mut log) = events_peer.lock() {
                             while log.len() >= event_cap {
                                 log.pop_front();
@@ -629,8 +648,26 @@ impl IdentitySlot {
                                 seq,
                                 timestamp_ms: unix_now_ms(),
                                 kind: "peer_closed",
+                                detail,
+                            });
+                        }
+                    }
+                    PeerEvent::DuplicateDetected {
+                        peer_id,
+                        active_endpoint,
+                        conflicting_endpoint,
+                    } => {
+                        let seq = event_seq_peer.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut log) = events_peer.lock() {
+                            while log.len() >= event_cap {
+                                log.pop_front();
+                            }
+                            log.push_back(IdentityEvent {
+                                seq,
+                                timestamp_ms: unix_now_ms(),
+                                kind: "duplicate_peer_detected",
                                 detail: format!(
-                                    "peer {} session closed",
+                                    "peer {} rejected duplicate M1 from {conflicting_endpoint} (live session on {active_endpoint})",
                                     short_node_id(&peer_id, &vpn_settings_peer)
                                 ),
                             });
@@ -786,6 +823,7 @@ impl IdentitySlot {
             "cgnat_ipv4": local.as_ref().map(|l| l.cgnat_ipv4.to_string()).unwrap_or_default(),
             "listen_addr": self.running.as_ref().map(|r| r.handle.local_addr().to_string()),
             "relay_only": self.relay_only,
+            "community_relays_enabled": self.community_relays_enabled,
             "inbound_pairing_allowed": inbound_pairing_allowed,
             "revoked_peer_count": revoked_peer_count,
             "use_default_relays": self.use_default_relays,
@@ -822,6 +860,11 @@ impl IdentitySlot {
             let _ = writeln!(out, "cgnat_ipv4: {}", l.cgnat_ipv4);
         }
         let _ = writeln!(out, "relay_only: {}", self.relay_only);
+        let _ = writeln!(
+            out,
+            "community_relays_enabled: {}",
+            self.community_relays_enabled
+        );
         if let Ok(policy) = self.access_policy.read() {
             let _ = writeln!(
                 out,
@@ -1673,6 +1716,43 @@ impl IdentityPool {
         }))
     }
 
+    pub async fn mesh_set_community_relays_enabled(
+        &self,
+        identity: &str,
+        enabled: bool,
+    ) -> Result<Value, String> {
+        if self.vpnd.is_vpnd_target(identity) {
+            return self.vpnd.set_community_relays_enabled(enabled).await;
+        }
+        let slot = self.get_slot(identity).await?;
+        let mut guard = slot.lock().await;
+        let was_running = guard.running.is_some();
+        let changed = guard.community_relays_enabled != enabled;
+        guard.community_relays_enabled = enabled;
+        if was_running && changed {
+            guard.stop(&self.settings).await;
+            let hydrated = {
+                let mut reg = self.registry.lock().await;
+                reg.hydrate_seed(identity)
+                    .map_err(|err| format!("failed to hydrate seed for '{identity}': {err}"))?
+            };
+            guard
+                .start(hydrated, &self.settings, &self.vpn_settings)
+                .await?;
+        }
+        guard.push_event(
+            "community_relays",
+            format!("community_relays_enabled set to {enabled}"),
+            &self.settings,
+        );
+        Ok(json!({
+            "ok": true,
+            "identity": identity,
+            "community_relays_enabled": guard.community_relays_enabled,
+            "restarted": was_running && changed,
+        }))
+    }
+
     pub async fn tunnel_forward_tcp(
         &self,
         identity: &str,
@@ -2117,16 +2197,28 @@ impl McpBackend for IdentityPool {
                     let ephemeral = opt_bool(&arguments, "ephemeral", false);
                     let auto_start = opt_bool(&arguments, "auto_start", true);
                     let relay_only = opt_bool(&arguments, "relay_only", false);
+                    let community_relays = opt_bool(&arguments, "community_relays", false);
                     let use_default_relays =
                         arguments.get("use_default_relays").and_then(Value::as_bool);
-                    self.identity_create(
-                        id_name,
-                        ephemeral,
-                        auto_start,
-                        relay_only,
-                        use_default_relays,
-                    )
-                    .await
+                    let mut created = self
+                        .identity_create(
+                            id_name,
+                            ephemeral,
+                            auto_start,
+                            relay_only,
+                            use_default_relays,
+                        )
+                        .await?;
+                    if community_relays {
+                        self.mesh_set_community_relays_enabled(id_name, true)
+                            .await?;
+                        if let Some(obj) =
+                            created.get_mut("identity").and_then(Value::as_object_mut)
+                        {
+                            obj.insert("community_relays_enabled".to_string(), json!(true));
+                        }
+                    }
+                    Ok(created)
                 }
                 "identity_list" => self.identity_list().await,
                 "identity_status" => {
@@ -2197,6 +2289,12 @@ impl McpBackend for IdentityPool {
                     let identity = req_str(&arguments, "identity")?;
                     let relay_only = req_bool(&arguments, "relay_only")?;
                     self.mesh_set_relay_only(identity, relay_only).await
+                }
+                "mesh_set_community_relays_enabled" => {
+                    let identity = req_str(&arguments, "identity")?;
+                    let enabled = req_bool(&arguments, "enabled")?;
+                    self.mesh_set_community_relays_enabled(identity, enabled)
+                        .await
                 }
                 "tunnel_forward_tcp" => {
                     let identity = req_str(&arguments, "identity")?;
@@ -2388,6 +2486,7 @@ fn build_slot(
     let slot = IdentitySlot {
         record,
         relay_only,
+        community_relays_enabled: false,
         use_default_relays,
         udp_relays: Vec::new(),
         tcp_relays: Vec::new(),

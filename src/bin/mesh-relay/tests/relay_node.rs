@@ -2087,6 +2087,285 @@ async fn relay_handle_disconnect_peer_breaks_federated_trunk_and_blocks_reauth()
     let _ = r2.shutdown().await;
 }
 
+fn copy_state_dir_without_lock(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == ".store.lock" {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst.join(&name);
+        if sp.is_dir() {
+            copy_state_dir_without_lock(&sp, &dp);
+        } else {
+            std::fs::copy(&sp, &dp).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_peer_across_two_federated_relays_protects_live_session() {
+    use ncmesh::MeshAddress;
+    use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig};
+
+    let r1 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            slots: 64,
+            per_ip: 16,
+            ..RelayConfig::default()
+        },
+        None,
+    )
+    .await;
+    let r1_udp = r1.udp_addr.unwrap();
+
+    let r2 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![r1_udp],
+            slots: 64,
+            per_ip: 16,
+            ..RelayConfig::default()
+        },
+        None,
+    )
+    .await;
+    let r2_udp = r2.udp_addr.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r1.stats.snapshot().active_peer_relays < 1 || r2.stats.snapshot().active_peer_relays < 1 {
+        assert!(Instant::now() < deadline, "R1<->R2 trunk timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Create ordered (S1 < C) so S1/S2 is Initiator and C is Responder.
+    let d1 = TestTempDir::new("mrel-dup-1");
+    let d2 = TestTempDir::new("mrel-dup-2");
+    let id1 = ncmesh::store::DurableStore::open(d1.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1
+        .node_id();
+    let id2 = ncmesh::store::DurableStore::open(d2.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1
+        .node_id();
+    let (dir_s1, dir_c) = if id1.as_bytes() < id2.as_bytes() {
+        (d1, d2)
+    } else {
+        (d2, d1)
+    };
+
+    // Client C and Service S1 both use Relay R1 only (relay_only = true).
+    let mut cfg_c = MeshServiceConfig::new(dir_c.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_c.relays = vec![r1_udp];
+    cfg_c.relay_only = true;
+    cfg_c.auto_upgrade_direct = false;
+
+    let mut cfg_s1 = MeshServiceConfig::new(dir_s1.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_s1.relays = vec![r1_udp];
+    cfg_s1.relay_only = true;
+    cfg_s1.auto_upgrade_direct = false;
+
+    let (hc, mut evc, tc) = MeshService::start(cfg_c).await.unwrap();
+    let (hs1, mut evs1, ts1) = MeshService::start(cfg_s1).await.unwrap();
+    let id_s = hs1.local_node_id();
+    let id_c = hc.local_node_id();
+
+    let addr_c = hc.private_address(false).await.unwrap();
+    hs1.connect_address(addr_c).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(ev) = evc.recv().await {
+            if matches!(ev, MeshEvent::PeerConnected { peer_id, .. } if peer_id == id_s) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(ev) = evs1.recv().await {
+            if matches!(ev, MeshEvent::PeerConnected { peer_id, .. } if peer_id == id_c) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    hs1.send_message(id_c, b"via-r1-before".to_vec())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = evc.recv().await {
+            if matches!(ev, MeshEvent::MessageReceived { peer_id, ref payload, .. } if peer_id == id_s && payload == b"via-r1-before")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let floor_before = hc.peer_status(id_s).await.unwrap().floor;
+
+    // Cloned Service S2 binds ONLY to the second relay R2 and dials C across R2 -> R1 federation!
+    let dir_s2 = TestTempDir::new("mrel-dup-s2");
+    copy_state_dir_without_lock(dir_s1.path(), dir_s2.path());
+    let mut cfg_s2 = MeshServiceConfig::new(dir_s2.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_s2.relays = vec![r2_udp];
+    cfg_s2.relay_only = true;
+    cfg_s2.auto_upgrade_direct = false;
+
+    let (hs2, _evs2, ts2) = MeshService::start(cfg_s2).await.unwrap();
+    assert_eq!(hs2.local_node_id(), id_s);
+    hs2.connect_address(MeshAddress::new(id_c)).await.unwrap();
+
+    // Even across two separate relays (S1 on R1, S2 on R2), C deterministically rejects S2,
+    // emits DuplicatePeerDetected, preserves floor, and keeps S1's live session working!
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(MeshEvent::DuplicatePeerDetected { peer_id, .. }) = evc.recv().await
+                && peer_id == id_s
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let status_after = hc.peer_status(id_s).await.unwrap();
+    assert!(status_after.connected);
+    assert_eq!(status_after.floor, floor_before);
+
+    hs1.send_message(id_c, b"via-r1-after".to_vec())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = evc.recv().await {
+            if matches!(ev, MeshEvent::MessageReceived { peer_id, ref payload, .. } if peer_id == id_s && payload == b"via-r1-after")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    hs2.shutdown().await;
+    hs1.shutdown().await;
+    hc.shutdown().await;
+    ts2.await.unwrap();
+    ts1.await.unwrap();
+    tc.await.unwrap();
+    let _ = r1.shutdown().await;
+    let _ = r2.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_relay_id_across_live_relays_reports_conflict() {
+    use mesh_relay::DuplicateEvent;
+    use std::sync::{Arc, Mutex};
+
+    let dir_r1 = TestTempDir::new("dup-rel-1");
+    let dup_id = ncmesh::store::DurableStore::open(dir_r1.path())
+        .unwrap()
+        .load_or_generate_identity()
+        .unwrap()
+        .1
+        .node_id();
+
+    let events = Arc::new(Mutex::new(Vec::<DuplicateEvent>::new()));
+    let events_cb = Arc::clone(&events);
+    let host = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            relay_connect_hook: Some(Arc::new(move |id| id == dup_id)),
+            duplicate_observer: Some(Arc::new(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            })),
+            enable_gossip: false,
+            slots: 32,
+            per_ip: 16,
+            ..RelayConfig::default()
+        },
+        None,
+    )
+    .await;
+    let host_udp = host.udp_addr.unwrap();
+
+    let r1 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![host_udp],
+            enable_gossip: false,
+            slots: 32,
+            per_ip: 16,
+            ..RelayConfig::default()
+        },
+        Some(dir_r1),
+    )
+    .await;
+    let r1_udp = r1.udp_addr.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.stats.snapshot().active_peer_relays < 1 || r1.stats.snapshot().active_peer_relays < 1
+    {
+        assert!(Instant::now() < deadline, "host<->r1 trunk timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Clone R1's .crypto_seed to R2 on a different port and dial host -> host keeps R1 and
+    // deterministically reports RelayEndpointConflict.
+    let dir_r2 = TestTempDir::new("dup-rel-2");
+    copy_state_dir_without_lock(r1._dir.as_ref().unwrap().path(), dir_r2.path());
+    let r2 = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_relays: vec![host_udp],
+            enable_gossip: false,
+            slots: 32,
+            per_ip: 16,
+            ..RelayConfig::default()
+        },
+        Some(dir_r2),
+    )
+    .await;
+    let r2_udp = r2.udp_addr.unwrap();
+    assert_eq!(r2.id, r1.id);
+    assert_ne!(r2_udp, r1_udp);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.stats.snapshot().duplicate_relays == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "expected duplicate_relays conflict on host"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(host.stats.snapshot().active_peer_relays, 1);
+    assert_eq!(r2.stats.snapshot().active_peer_relays, 0);
+    let recorded = events.lock().unwrap().clone();
+    assert!(recorded.iter().any(|ev| {
+        *ev == DuplicateEvent::RelayEndpointConflict {
+            relay_id: r1.id,
+            active_endpoint: r1_udp,
+            conflicting_endpoint: r2_udp,
+        }
+    }));
+
+    let _ = r2.shutdown().await;
+    let _ = r1.shutdown().await;
+    let _ = host.shutdown().await;
+}
+
 #[cfg(windows)]
 async fn assert_oversized_datagram_does_not_delay_answer(tcp_listen_addrs: Vec<SocketAddr>) {
     /// Half of the relay's 100 ms socket retry pause.
@@ -2148,4 +2427,597 @@ async fn an_oversized_datagram_does_not_delay_the_relays_answer() {
 #[tokio::test]
 async fn an_oversized_datagram_does_not_delay_the_multi_listener_relays_answer() {
     assert_oversized_datagram_does_not_delay_answer(vec!["127.0.0.1:0".parse().unwrap()]).await;
+}
+
+#[tokio::test]
+async fn volunteer_relay_graduates_and_serves_peers_via_community_admission() {
+    use std::sync::Arc;
+
+    use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig};
+
+    // 1. Start a Core relay with an empty allowlist hook + open volunteer edge pool enabled.
+    let core = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        relay_connect_hook: Some(Arc::new(|_| false)),
+        allow_volunteer_relays: true,
+        allow_non_global_volunteers: true,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let core_addr = core.local_addrs()[0];
+    let core_handle = core.handle();
+    let core_stats = core.stats();
+    let (core_tx, core_rx) = tokio::sync::oneshot::channel::<()>();
+    let core_task = tokio::spawn(async move {
+        let _ = core
+            .run(async {
+                let _ = core_rx.await;
+            })
+            .await;
+    });
+
+    // 2. Start a Volunteer edge relay dialing the Core relay.
+    let vol = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![core_addr],
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let vol_id = vol.local_relay_id();
+    let vol_addr = vol.local_addrs()[0];
+    let (vol_tx, vol_rx) = tokio::sync::oneshot::channel::<()>();
+    let vol_task = tokio::spawn(async move {
+        let _ = vol
+            .run(async {
+                let _ = vol_rx.await;
+            })
+            .await;
+    });
+
+    // 3. Wait for the Volunteer to complete 3 authenticated ping/pong rounds and graduate.
+    let verified = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = core_handle.verified_volunteers().await.unwrap();
+            if !list.is_empty() {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("volunteer did not graduate from probation in time");
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].relay_id, vol_id);
+    assert_eq!(verified[0].udp_addr, Some(vol_addr));
+    let snap = core_stats.snapshot();
+    assert_eq!(snap.active_volunteers, 1);
+    assert_eq!(snap.verified_volunteers, 1);
+
+    // 4. Peer A is relay-only on Core; Peer B admits ONLY the verified Volunteer via
+    //    add_community_relays() and exchanges an end-to-end message across the 1-hop
+    //    Volunteer <-> Core trunk.
+    let mut suffix = [0u8; 8];
+    random_bytes(&mut suffix).unwrap();
+    let tag: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let dir_a = std::env::temp_dir().join(format!("ncmesh-vol-test-{tag}-a"));
+    let dir_b = std::env::temp_dir().join(format!("ncmesh-vol-test-{tag}-b"));
+    let mut cfg_a = MeshServiceConfig::new(&dir_a, "127.0.0.1:0".parse().unwrap());
+    cfg_a.relays = vec![core_addr];
+    cfg_a.relay_only = true;
+    let mut cfg_b = MeshServiceConfig::new(&dir_b, "127.0.0.1:0".parse().unwrap());
+    cfg_b.relay_only = true;
+    cfg_b.allow_non_global_community_relays = true;
+
+    let (handle_a, mut ev_a, task_a) = MeshService::start(cfg_a).await.unwrap();
+    let (handle_b, mut ev_b, task_b) = MeshService::start(cfg_b).await.unwrap();
+
+    let admitted = handle_b
+        .add_community_relays(vec![(vol_addr, false)])
+        .await
+        .unwrap();
+    assert_eq!(admitted, 1);
+
+    let addr_a = handle_a.private_address(false).await.unwrap();
+    handle_b.connect_address(addr_a).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(MeshEvent::PeerConnected { peer_id, .. }) = ev_b.recv().await
+                && peer_id == handle_a.local_node_id()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("peer B failed to connect to peer A across volunteer -> core trunk");
+
+    let msg = b"hello-via-verified-volunteer".to_vec();
+    handle_b
+        .send_message(handle_a.local_node_id(), msg.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(MeshEvent::MessageReceived {
+                peer_id, payload, ..
+            }) = ev_a.recv().await
+                && peer_id == handle_b.local_node_id()
+            {
+                assert_eq!(payload, msg);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("peer A did not receive message forwarded via volunteer -> core trunk");
+
+    handle_a.shutdown().await;
+    handle_b.shutdown().await;
+    task_a.await.unwrap();
+    task_b.await.unwrap();
+    let _ = vol_tx.send(());
+    let _ = core_tx.send(());
+    let _ = vol_task.await;
+    let _ = core_task.await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[tokio::test]
+async fn pure_mesh_global_catalog_sync_and_automatic_peer_probe_and_pick() {
+    use std::sync::Arc;
+
+    use ncmesh::protobuf as pb;
+    use ncmesh::service::{MeshService, MeshServiceConfig};
+
+    // 1. Start Core 1 and Core 2 forming a federated Core backbone.
+    let core1 = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        allow_volunteer_relays: true,
+        allow_non_global_volunteers: true,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let core1_id = core1.local_relay_id();
+    let core1_addr = core1.local_addrs()[0];
+
+    let core2 = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![core1_addr],
+        relay_connect_hook: Some(Arc::new(move |id| id == core1_id)),
+        allow_volunteer_relays: true,
+        allow_non_global_volunteers: true,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let core2_id = core2.local_relay_id();
+    let core2_addr = core2.local_addrs()[0];
+    let core1_handle = core1.handle();
+    let (c1_tx, c1_rx) = tokio::sync::oneshot::channel::<()>();
+    let c1_task = tokio::spawn(async move {
+        let _ = core1
+            .run(async {
+                let _ = c1_rx.await;
+            })
+            .await;
+    });
+    let (c2_tx, c2_rx) = tokio::sync::oneshot::channel::<()>();
+    let c2_task = tokio::spawn(async move {
+        let _ = core2
+            .run(async {
+                let _ = c2_rx.await;
+            })
+            .await;
+    });
+    core1_handle
+        .set_relay_connect_hook(Some(Arc::new(move |id| id == core2_id)))
+        .await
+        .unwrap();
+
+    // 2. Start Volunteer V dialing ONLY Core 1 (NOT Core 2).
+    let vol = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![core1_addr],
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let vol_addr = vol.local_addrs()[0];
+    let (v_tx, v_rx) = tokio::sync::oneshot::channel::<()>();
+    let v_task = tokio::spawn(async move {
+        let _ = vol
+            .run(async {
+                let _ = v_rx.await;
+            })
+            .await;
+    });
+
+    // Wait for Volunteer V to graduate on Core 1.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if !core1_handle.verified_volunteers().await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("volunteer did not graduate on Core 1");
+
+    // 3. Anti-amplification check: an unbound client sending RelaysRequest with a bogus
+    //    circuit to Core 2 must receive NO reply.
+    let rogue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bogus_req = pb::RelaysRequest {
+        nonce: &[0x11; 16],
+        circuit: &[0x22; 16],
+        transports: 0,
+    }
+    .encode();
+    rogue.send_to(&bogus_req, core2_addr).await.unwrap();
+    let mut rx = [0u8; UDP_CAP];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), rogue.recv_from(&mut rx))
+            .await
+            .is_err(),
+        "unbound RelaysRequest must not elicit a reply"
+    );
+
+    // 4. Peer knows ONLY Core 2 (zero knowledge of Core 1 or Volunteer V).
+    //    With enable_community_relays = true, Peer automatically pulls the global
+    //    catalog from Core 2 over pure mesh, probes Volunteer V via stateless
+    //    HELLO -> CHALLENGE, and admits Volunteer V!
+    let mut suffix = [0u8; 8];
+    random_bytes(&mut suffix).unwrap();
+    let tag: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("ncmesh-auto-vol-test-{tag}"));
+    let mut cfg = MeshServiceConfig::new(&dir, "127.0.0.1:0".parse().unwrap());
+    cfg.relays = vec![core2_addr];
+    cfg.relay_only = true;
+    cfg.enable_community_relays = true;
+    cfg.allow_non_global_community_relays = true;
+    let (peer, _ev, peer_task) = MeshService::start(cfg).await.unwrap();
+
+    let discovered = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = peer.community_relays().await.unwrap();
+            if list.contains(&(vol_addr, false)) {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("peer did not automatically discover and probe Volunteer V via Core 2");
+    assert_eq!(discovered, vec![(vol_addr, false)]);
+
+    peer.shutdown().await;
+    peer_task.await.unwrap();
+    let _ = v_tx.send(());
+    let _ = c2_tx.send(());
+    let _ = c1_tx.send(());
+    let _ = v_task.await;
+    let _ = c2_task.await;
+    let _ = c1_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn blackhole_volunteer_fails_live_canary_while_honest_webrtc_volunteer_graduates() {
+    use std::sync::Arc;
+
+    // 1. Core relay with volunteer pool + live forwarding canary enabled automatically.
+    let core = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        relay_connect_hook: Some(Arc::new(|_| false)),
+        allow_volunteer_relays: true,
+        allow_non_global_volunteers: true,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let core_addr = core.local_addrs()[0];
+    let core_handle = core.handle();
+    let core_stats = core.stats();
+    let (core_tx, core_rx) = tokio::sync::oneshot::channel::<()>();
+    let core_task = tokio::spawn(async move {
+        let _ = core
+            .run(async {
+                let _ = core_rx.await;
+            })
+            .await;
+    });
+
+    // 2. Blackhole volunteer: answers Core federation trunks & pings normally,
+    //    but drops all client HELLO/BIND/FORWARD traffic via client_connect_hook.
+    let blackhole = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![core_addr],
+        client_connect_hook: Some(Arc::new(|_| false)),
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let blackhole_id = blackhole.local_relay_id();
+    let (bh_tx, bh_rx) = tokio::sync::oneshot::channel::<()>();
+    let bh_task = tokio::spawn(async move {
+        let _ = blackhole
+            .run(async {
+                let _ = bh_rx.await;
+            })
+            .await;
+    });
+
+    // 3. Honest volunteer with both UDP and WebRTC listeners.
+    let honest = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        webrtc_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![core_addr],
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let honest_id = honest.local_relay_id();
+    let honest_udp = honest.local_addrs()[0];
+    let honest_webrtc = honest.webrtc_local_addrs()[0];
+    let (h_tx, h_rx) = tokio::sync::oneshot::channel::<()>();
+    let h_task = tokio::spawn(async move {
+        let _ = honest
+            .run(async {
+                let _ = h_rx.await;
+            })
+            .await;
+    });
+
+    // 4. Wait until both volunteers are active and the honest one graduates via live canary.
+    let verified = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let snap = core_stats.snapshot();
+            let list = core_handle.verified_volunteers().await.unwrap();
+            if snap.active_volunteers == 2 && !list.is_empty() {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("honest volunteer did not graduate via live canary in time");
+
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].relay_id, honest_id);
+    assert_eq!(verified[0].udp_addr, Some(honest_udp));
+    assert_eq!(verified[0].webrtc_addr, Some(honest_webrtc));
+    assert!(
+        verified.iter().all(|v| v.relay_id != blackhole_id),
+        "blackhole volunteer must never graduate to verified"
+    );
+
+    let _ = h_tx.send(());
+    let _ = bh_tx.send(());
+    let _ = core_tx.send(());
+    let _ = h_task.await;
+    let _ = bh_task.await;
+    let _ = core_task.await;
+}
+
+#[tokio::test]
+async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_dead_wss() {
+    use mesh_relay::TlsConfig;
+    use ncmesh::protobuf as pb;
+    use std::sync::Arc;
+
+    // Generate a real self-signed TLS cert for 127.0.0.1 and pass it as Core's
+    // extra WSS canary trust root so we test REAL TLS 1.3 + SNI + RFC 6455 WS!
+    let der_to_pem = |label: &str, der: &[u8]| -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+        for chunk in der.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+            let t = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(TABLE[((t >> 18) & 0x3f) as usize] as char);
+            b64.push(TABLE[((t >> 12) & 0x3f) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                TABLE[((t >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                TABLE[(t & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for line in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(line).unwrap());
+            out.push('\n');
+        }
+        out.push_str(&format!("-----END {label}-----\n"));
+        out.into_bytes()
+    };
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+    let cert_pem = der_to_pem("CERTIFICATE", cert.cert.der());
+    let key_pem = der_to_pem("PRIVATE KEY", &cert.signing_key.serialize_der());
+
+    // 1. Core relay with volunteer pool + live real-TLS WSS canary enabled.
+    let core = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        relay_connect_hook: Some(Arc::new(|_| false)),
+        allow_volunteer_relays: true,
+        allow_non_global_volunteers: true,
+        wss_canary_roots_pem: Some(cert_pem.clone()),
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let core_addr = core.local_addrs()[0];
+    let core_handle = core.handle();
+    let (core_tx, core_rx) = tokio::sync::oneshot::channel::<()>();
+    let core_task = tokio::spawn(async move {
+        let _ = core
+            .run(async {
+                let _ = core_rx.await;
+            })
+            .await;
+    });
+
+    // 2. Volunteer A: working UDP + TCP listener WITH real TLS+WebSocket (`--tls-cert/--tls-key`).
+    let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vol_a_tcp = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+    let vol_a_wss = vol_a_tcp.to_string();
+    let vol_a = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        tcp_listen_addrs: vec![vol_a_tcp],
+        tls: Some(TlsConfig { cert_pem, key_pem }),
+        advertise_wss: Some(vol_a_wss.clone()),
+        peer_relays: vec![core_addr],
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let vol_a_id = vol_a.local_relay_id();
+    let (va_tx, va_rx) = tokio::sync::oneshot::channel::<()>();
+    let va_task = tokio::spawn(async move {
+        let _ = vol_a
+            .run(async {
+                let _ = va_rx.await;
+            })
+            .await;
+    });
+
+    // 3. Volunteer B: working UDP + plain cover-only TCP listener (NO `--tls-cert`),
+    //    claiming `--advertise-wss`. Real TLS+WS canary MUST reject its WSS while
+    //    still graduating its honest UDP endpoint!
+    let plain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vol_b_tcp = plain_listener.local_addr().unwrap();
+    drop(plain_listener);
+    let vol_b = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        tcp_listen_addrs: vec![vol_b_tcp],
+        advertise_wss: Some(vol_b_tcp.to_string()),
+        peer_relays: vec![core_addr],
+        enable_gossip: false,
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let vol_b_id = vol_b.local_relay_id();
+    let (vb_tx, vb_rx) = tokio::sync::oneshot::channel::<()>();
+    let vb_task = tokio::spawn(async move {
+        let _ = vol_b
+            .run(async {
+                let _ = vb_rx.await;
+            })
+            .await;
+    });
+
+    // 4. Both volunteers graduate on UDP, while ONLY Volunteer A's real TLS+WSS passes.
+    let verified = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = core_handle.verified_volunteers().await.unwrap();
+            if list.len() == 2 {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("both volunteers did not graduate in time");
+
+    let va = verified.iter().find(|v| v.relay_id == vol_a_id).unwrap();
+    let vb = verified.iter().find(|v| v.relay_id == vol_b_id).unwrap();
+    assert_eq!(va.wss_addr.as_deref(), Some(vol_a_wss.as_str()));
+    assert_eq!(
+        vb.wss_addr, None,
+        "plain cover-TCP volunteer without real TLS+WSS must not be advertised as wss://"
+    );
+
+    // 5. Bound client querying RelaysRequest with transports = WSS only receives
+    //    Volunteer A's WSS, empty UDP/TCP/WebRTC, and a valid MAC under self_token!
+    let client = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
+    let client_id = NodeId([0x5a; 48]);
+    let mut nonce = [0u8; 16];
+    random_bytes(&mut nonce).unwrap();
+    let mut hello = [0u8; RELAY_HELLO_SIZE];
+    relay_hello_encode(&client_id, &nonce, &mut hello);
+    client.send_to(&hello, core_addr).await.unwrap();
+    let mut rx = [0u8; UDP_CAP];
+    let (clen, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rx))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut bind = [0u8; RELAY_BIND_SIZE];
+    relay_bind_encode(&rx[..clen], &client_id, &nonce, &NodeId::ZERO, &mut bind).unwrap();
+    client.send_to(&bind, core_addr).await.unwrap();
+    let (plen, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rx))
+        .await
+        .unwrap()
+        .unwrap();
+    let peers = relay_peers_decode(&rx[..plen], &nonce).unwrap();
+    let self_token = peers.self_token.expect("Core must issue self_token");
+
+    let mut req_nonce = [0u8; 16];
+    random_bytes(&mut req_nonce).unwrap();
+    let req = pb::RelaysRequest {
+        nonce: &req_nonce,
+        circuit: &peers.self_circuit.0,
+        transports: ncmesh::service::RELAYS_TRANSPORT_WSS,
+    }
+    .encode();
+    client.send_to(&req, core_addr).await.unwrap();
+    let (rlen, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rx))
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = pb::RelaysReply::read(&rx[..rlen]).expect("valid RelaysReply");
+    assert_eq!(reply.nonce, req_nonce);
+    assert!(reply.udp.is_empty());
+    assert!(reply.tcp.is_empty());
+    assert!(reply.webrtc.is_empty());
+    let expected_mac = ncmesh::service::relays_reply_mac(
+        &self_token,
+        &req_nonce,
+        &reply.udp,
+        &reply.tcp,
+        &reply.webrtc,
+        &reply.wss,
+    );
+    assert_eq!(reply.mac, expected_mac);
+    let wss_list: Vec<&str> = reply
+        .wss
+        .iter()
+        .map(|b| std::str::from_utf8(b).unwrap())
+        .collect();
+    assert_eq!(wss_list, vec![vol_a_wss.as_str()]);
+
+    let _ = vb_tx.send(());
+    let _ = va_tx.send(());
+    let _ = core_tx.send(());
+    let _ = vb_task.await;
+    let _ = va_task.await;
+    let _ = core_task.await;
 }

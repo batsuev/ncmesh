@@ -1106,6 +1106,25 @@ async fn bridge_stdio_to_http_server_end_to_end_round_trip() {
             .any(|t| t["name"] == "mesh_set_inbound_pairing_allowed"),
         "tools/list must include mesh_set_inbound_pairing_allowed"
     );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "mesh_set_community_relays_enabled"),
+        "tools/list must include mesh_set_community_relays_enabled"
+    );
+
+    let toggled = pool
+        .call_tool(
+            "mesh_set_community_relays_enabled",
+            json!({ "identity": "bridged-agent", "enabled": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toggled["community_relays_enabled"], true);
+    assert_eq!(
+        pool.identity_status("bridged-agent").await.unwrap()["community_relays_enabled"],
+        true
+    );
 
     assert_eq!(responses[2]["id"], 3);
     assert_eq!(responses[2]["result"]["isError"], false);

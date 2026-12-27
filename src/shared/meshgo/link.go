@@ -213,6 +213,12 @@ func (e *Endpoint) activate(p *peer, r route, report *w.Forward) {
 	p.pending = nil
 	p.hs = nil
 	p.primary = r
+	if oldRoute := p.replacedRoute; oldRoute != (route{}) {
+		p.replacedRoute = route{}
+		if oldRoute != r && p.old.valid() {
+			e.transmit(oldRoute, p.old.seal(w.RecordType_RECORD_CLOSE, []byte{CloseReasonSessionReplaced}))
+		}
+	}
 	p.trace = reportedHops(report)
 	p.lastHeard = time.Now()
 	p.alive()
@@ -392,19 +398,48 @@ func (e *Endpoint) hintsOn(p *peer, target route, request bool) {
 			}
 			*dst = append(*dst, ap)
 		}
+		// Emit pinned seed relays first, then up to maxHintCommunityRelays() fastest
+		// active community relays per transport so paired peers can converge on them.
+		seenUDP := make(map[netip.AddrPort]bool)
+		seenTCP := make(map[netip.AddrPort]bool)
+		addRelayHint := func(ap netip.AddrPort, tcp bool) {
+			if tcp {
+				if seenTCP[ap] || len(v.Tcp) >= 8 {
+					return
+				}
+				seenTCP[ap] = true
+				v.Tcp = append(v.Tcp, (&w.Endpoint{Ip: ap.Addr().AsSlice(), Port: uint32(ap.Port())}).Marshal())
+			} else {
+				if seenUDP[ap] || len(v.Udp) >= 8 {
+					return
+				}
+				seenUDP[ap] = true
+				v.Udp = append(v.Udp, (&w.Endpoint{Ip: ap.Addr().AsSlice(), Port: uint32(ap.Port())}).Marshal())
+			}
+		}
 		for _, r := range e.relays {
 			if !r.scope[ID{}] {
 				continue
 			}
-			ep := (&w.Endpoint{Ip: r.addr.Addr().AsSlice(), Port: uint32(r.addr.Port())}).Marshal()
 			if !r.tcp {
 				addUnique(&wan, r.observed, 4)
-				if len(v.Udp) < 8 {
-					v.Udp = append(v.Udp, ep)
-				}
-			} else if len(v.Tcp) < 8 {
-				v.Tcp = append(v.Tcp, ep)
 			}
+			if e.isPinnedSeedRoute(r.route) {
+				addRelayHint(r.addr, r.tcp)
+			}
+		}
+		hintCap := e.timers.maxHintCommunityRelays()
+		for i, ap := range e.communityUDP {
+			if i >= hintCap {
+				break
+			}
+			addRelayHint(ap, false)
+		}
+		for i, ap := range e.communityTCP {
+			if i >= hintCap {
+				break
+			}
+			addRelayHint(ap, true)
 		}
 		lanBudget := 8 - len(wan)
 		for _, ap := range e.localHints() {
@@ -416,6 +451,20 @@ func (e *Endpoint) hintsOn(p *peer, target route, request bool) {
 		for _, ap := range seenDirect {
 			ep := &w.Endpoint{Ip: ap.Addr().AsSlice(), Port: uint32(ap.Port())}
 			v.Direct = append(v.Direct, ep.Marshal())
+		}
+	} else if e.enableCommunityRelays {
+		hintCap := e.timers.maxHintCommunityRelays()
+		for i, ap := range e.communityUDP {
+			if i >= hintCap {
+				break
+			}
+			v.Udp = append(v.Udp, (&w.Endpoint{Ip: ap.Addr().AsSlice(), Port: uint32(ap.Port())}).Marshal())
+		}
+		for i, ap := range e.communityTCP {
+			if i >= hintCap {
+				break
+			}
+			v.Tcp = append(v.Tcp, (&w.Endpoint{Ip: ap.Addr().AsSlice(), Port: uint32(ap.Port())}).Marshal())
 		}
 	}
 	p.lastHint = time.Now()
@@ -455,7 +504,7 @@ func (e *Endpoint) receiveData(p *peer, s *session, r route, n uint64, data []by
 				}
 			}
 		}
-		if !e.relayOnly && time.Since(p.lastUpdate) > 5*time.Second {
+		if (!e.relayOnly || e.enableCommunityRelays) && time.Since(p.lastUpdate) > 5*time.Second {
 			p.lastUpdate = time.Now()
 			next := targets{}
 			for kind, list := range map[string][][]byte{"relay": v.Udp, "tcp": v.Tcp} {

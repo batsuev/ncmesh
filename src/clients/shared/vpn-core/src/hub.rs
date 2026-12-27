@@ -369,6 +369,7 @@ pub struct LocalIdentitySnapshot {
     pub ephemeral: bool,
     pub running: bool,
     pub relay_only: bool,
+    pub community_relays_enabled: bool,
     pub split_dns_enabled: bool,
     pub inbound_pairing_allowed: bool,
     pub exit_node_id: Option<String>,
@@ -410,6 +411,11 @@ impl HubIdentitiesSnapshot {
             w.field_bool("ephemeral", item.ephemeral, false);
             w.field_bool("running", item.running, false);
             w.field_bool("relay_only", item.relay_only, false);
+            w.field_bool(
+                "community_relays_enabled",
+                item.community_relays_enabled,
+                false,
+            );
             w.field_bool("split_dns_enabled", item.split_dns_enabled, false);
             w.field_bool(
                 "inbound_pairing_allowed",
@@ -1437,6 +1443,7 @@ impl MultiIdentityHub {
                     ephemeral: rec.ephemeral,
                     running: m.running,
                     relay_only: m.relay_only,
+                    community_relays_enabled: m.community_relays_enabled,
                     split_dns_enabled: m.split_dns_enabled,
                     inbound_pairing_allowed: m.inbound_pairing_allowed,
                     exit_node_id: m.exit_node_id,
@@ -1466,6 +1473,7 @@ impl MultiIdentityHub {
                     ephemeral: rec.ephemeral,
                     running: false,
                     relay_only: false,
+                    community_relays_enabled: false,
                     split_dns_enabled: true,
                     inbound_pairing_allowed: true,
                     exit_node_id: None,
@@ -1652,6 +1660,25 @@ impl MultiIdentityHub {
         relay_only: bool,
     ) -> Result<(), VpnError> {
         self.slot_engine(id)?.set_relay_only_async(relay_only).await
+    }
+
+    pub fn set_community_relays_enabled_for_blocking(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<(), VpnError> {
+        self.slot_engine(id)?
+            .set_community_relays_enabled_blocking(enabled)
+    }
+
+    pub async fn set_community_relays_enabled_for_async(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<(), VpnError> {
+        self.slot_engine(id)?
+            .set_community_relays_enabled_async(enabled)
+            .await
     }
 
     pub fn set_exit_node_for(&self, id: &str, ident: Option<&str>) -> Result<(), VpnError> {
@@ -1871,6 +1898,7 @@ fn build_slot_engine(
     cfg.node_name = node_name;
     cfg.use_default_relays = base_config.use_default_relays;
     cfg.relay_only = base_config.relay_only;
+    cfg.community_relays_enabled = base_config.community_relays_enabled;
     cfg.exit_server = if is_default {
         base_config.exit_server
     } else {

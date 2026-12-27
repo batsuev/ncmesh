@@ -149,6 +149,8 @@ pub struct VpnSnapshot {
     #[serde(default)]
     pub relay_only: bool,
     #[serde(default)]
+    pub community_relays_enabled: bool,
+    #[serde(default)]
     pub split_dns_enabled: bool,
     #[serde(default)]
     pub cgnat_ipv4_enabled: bool,
@@ -234,6 +236,8 @@ pub struct MetricsSnapshot {
     pub rx_queue_drops_total: u64,
     #[serde(default)]
     pub dns_queries_answered: u64,
+    #[serde(default)]
+    pub duplicate_peer_detections: u64,
     #[serde(default)]
     pub peers_online: u64,
     #[serde(default)]

@@ -735,6 +735,7 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
     public let ephemeral: Bool
     public let running: Bool
     public let relayOnly: Bool
+    public let communityRelaysEnabled: Bool
     public let splitDnsEnabled: Bool
     public let inboundPairingAllowed: Bool
     public let exitNodeId: String?
@@ -756,6 +757,7 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
         ephemeral: Bool = false,
         running: Bool = false,
         relayOnly: Bool = false,
+        communityRelaysEnabled: Bool = false,
         splitDnsEnabled: Bool = true,
         inboundPairingAllowed: Bool = true,
         exitNodeId: String? = nil,
@@ -776,6 +778,7 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
         self.ephemeral = ephemeral
         self.running = running
         self.relayOnly = relayOnly
+        self.communityRelaysEnabled = communityRelaysEnabled
         self.splitDnsEnabled = splitDnsEnabled
         self.inboundPairingAllowed = inboundPairingAllowed
         self.exitNodeId = exitNodeId
@@ -792,7 +795,7 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, generation, ephemeral, running, relayOnly
+        case id, kind, generation, ephemeral, running, relayOnly, communityRelaysEnabled
         case splitDnsEnabled, inboundPairingAllowed
         case exitNodeId, exitNodeName
         case nodeId, shortId, overlayIpv6, cgnatIpv4
@@ -807,6 +810,7 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
         ephemeral = try c.decodeIfPresent(Bool.self, forKey: .ephemeral) ?? false
         running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
         relayOnly = try c.decodeIfPresent(Bool.self, forKey: .relayOnly) ?? false
+        communityRelaysEnabled = try c.decodeIfPresent(Bool.self, forKey: .communityRelaysEnabled) ?? false
         splitDnsEnabled = try c.decodeIfPresent(Bool.self, forKey: .splitDnsEnabled) ?? true
         inboundPairingAllowed = try c.decodeIfPresent(Bool.self, forKey: .inboundPairingAllowed) ?? true
         let rawExitId = try c.decodeIfPresent(String.self, forKey: .exitNodeId)
@@ -1157,6 +1161,7 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
              ("ncmesh_vpn_identity_diagnostics_text", -5),
              ("ncmesh_vpn_identity_share_uri", -5),
              ("ncmesh_vpn_identity_set_relay_only", -5),
+             ("ncmesh_vpn_identity_set_community_relays_enabled", -5),
              ("ncmesh_vpn_identity_set_split_dns", -5),
              ("ncmesh_vpn_identity_set_cgnat_ipv4", -5),
              ("ncmesh_vpn_identity_set_inbound_pairing_allowed", -5),
@@ -1196,6 +1201,7 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
         case "ncmesh_vpn_start": return "starting the VPN engine"
         case "ncmesh_vpn_stop": return "stopping the VPN engine"
         case "ncmesh_vpn_set_relay_only": return "updating relay-only mode"
+        case "ncmesh_vpn_set_community_relays_enabled": return "updating community relays"
         case "ncmesh_vpn_set_exit_node": return "updating the exit node"
         case "ncmesh_vpn_set_peer_exit_allowed": return "updating exit node permission"
         case "ncmesh_vpn_set_split_dns": return "updating split DNS"
@@ -1235,6 +1241,7 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
         case "ncmesh_vpn_identity_remove_relay": return "removing a relay"
         case "ncmesh_vpn_identity_restore_default_relays": return "restoring default relays"
         case "ncmesh_vpn_identity_set_relay_only": return "updating relay-only mode"
+        case "ncmesh_vpn_identity_set_community_relays_enabled": return "updating community relays"
         case "ncmesh_vpn_identity_set_exit_node": return "updating the exit node"
         case "ncmesh_vpn_identity_set_peer_exit_allowed": return "updating exit node permission"
         case "ncmesh_vpn_identity_set_split_dns": return "updating split DNS"
@@ -1260,6 +1267,7 @@ public protocol VpnEngineBackend: AnyObject, Sendable {
     func start() throws
     func stop() throws
     func setRelayOnly(_ enabled: Bool) throws
+    func setCommunityRelaysEnabled(_ enabled: Bool) throws
     func setExitNode(_ peerNodeIdHex: String?) throws
     func setPeerExitAllowed(peerNodeIdHex: String, allowed: Bool) throws
     func setSplitDns(_ enabled: Bool) throws
@@ -1297,6 +1305,7 @@ public protocol VpnEngineBackend: AnyObject, Sendable {
     func removeRelay(identityId: String, address: String, proto: RelayProtocol) throws
     func restoreDefaultRelays(identityId: String) throws
     func setRelayOnly(identityId: String, enabled: Bool) throws
+    func setCommunityRelaysEnabled(identityId: String, enabled: Bool) throws
     func setExitNode(identityId: String, peerNodeIdHex: String?) throws
     func setPeerExitAllowed(identityId: String, peerNodeIdHex: String, allowed: Bool) throws
     func setSplitDns(identityId: String, enabled: Bool) throws
@@ -1378,6 +1387,12 @@ public extension VpnEngineBackend {
 
     func setRelayOnly(identityId: String, enabled: Bool) throws {
         try setRelayOnly(enabled)
+    }
+
+    func setCommunityRelaysEnabled(_ enabled: Bool) throws {}
+
+    func setCommunityRelaysEnabled(identityId: String, enabled: Bool) throws {
+        try setCommunityRelaysEnabled(enabled)
     }
 
     func setExitNode(identityId: String, peerNodeIdHex: String?) throws {

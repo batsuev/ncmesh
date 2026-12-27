@@ -82,6 +82,11 @@ enum Cmd {
         #[arg(action = clap::ArgAction::Set)]
         enabled: bool,
     },
+    /// Toggle opt-in community/volunteer edge relay discovery.
+    CommunityRelays {
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
     /// Toggle *.mesh split DNS.
     SplitDns {
         #[arg(action = clap::ArgAction::Set)]
@@ -222,6 +227,13 @@ fn build_request_json(cli: &Cli) -> Result<String, String> {
         }
         Cmd::RelayOnly { enabled } => {
             fields.push(("action", JsonValue::String("set_relay_only".into())));
+            fields.push(("enabled", JsonValue::Bool(*enabled)));
+        }
+        Cmd::CommunityRelays { enabled } => {
+            fields.push((
+                "action",
+                JsonValue::String("set_community_relays_enabled".into()),
+            ));
             fields.push(("enabled", JsonValue::Bool(*enabled)));
         }
         Cmd::SplitDns { enabled } => {

@@ -9,10 +9,10 @@ from dataclasses import dataclass
 from typing import Literal
 
 from . import _native
-from ._native import PORT_NORMFS, PORT_WEB, parse_address
+from ._native import CLOSE_REASON_SESSION_REPLACED, PORT_NORMFS, PORT_WEB, parse_address
 
 __all__ = [
-    "MeshClient", "MeshListener", "MeshStream", "PeerStatus", "PORT_NORMFS", "PORT_WEB", "parse_address",
+    "CLOSE_REASON_SESSION_REPLACED", "MeshClient", "MeshListener", "MeshStream", "PeerStatus", "PORT_NORMFS", "PORT_WEB", "parse_address",
 ]
 
 
@@ -110,10 +110,18 @@ class MeshClient:
         relay_only: bool = False,
         allowed_peers: Sequence[str] = (),
         allow_peer: Callable[[str], bool] | None = None,
+        community_relays: bool = False,
     ) -> MeshClient:
         """Open an identity directory. By default no relays or inbound peers are configured."""
         return cls(await _native.start(
-            state_dir, listen, relays, tcp_relays, relay_only, allowed_peers, allow_peer,
+            state_dir,
+            listen,
+            relays,
+            tcp_relays,
+            relay_only,
+            allowed_peers,
+            allow_peer,
+            community_relays,
         ))
 
     async def private_address(self) -> str:

@@ -47,6 +47,7 @@ pub struct PersistedDnsAlias {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PersistedDesktopState {
     pub relay_only: Option<bool>,
+    pub community_relays_enabled: Option<bool>,
     pub split_dns_enabled: Option<bool>,
     pub cgnat_ipv4_enabled: Option<bool>,
     pub inbound_pairing_allowed: Option<bool>,
@@ -262,6 +263,13 @@ fn serialize_tsv(state: &PersistedDesktopState, settings: &VpnSettings) -> io::R
     if let Some(v) = state.relay_only {
         let _ = writeln!(out, "setting\trelay_only\t{}", if v { 1 } else { 0 });
     }
+    if let Some(v) = state.community_relays_enabled {
+        let _ = writeln!(
+            out,
+            "setting\tcommunity_relays_enabled\t{}",
+            if v { 1 } else { 0 }
+        );
+    }
     if let Some(v) = state.split_dns_enabled {
         let _ = writeln!(out, "setting\tsplit_dns\t{}", if v { 1 } else { 0 });
     }
@@ -401,6 +409,7 @@ fn parse_tsv(text: &str, settings: &VpnSettings) -> io::Result<PersistedDesktopS
                 if let Some(flag) = parse_bool_flag(val) {
                     match *key {
                         "relay_only" => state.relay_only = Some(flag),
+                        "community_relays_enabled" => state.community_relays_enabled = Some(flag),
                         "split_dns" => state.split_dns_enabled = Some(flag),
                         "cgnat_ipv4" => state.cgnat_ipv4_enabled = Some(flag),
                         "inbound_pairing_allowed" => state.inbound_pairing_allowed = Some(flag),

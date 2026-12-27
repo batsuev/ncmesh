@@ -12,6 +12,9 @@ type Timers struct {
 	// PeerTimeout ends a session, and its streams, after this much silence.
 	// Pings must go unanswered for at least half of it.
 	PeerTimeout time.Duration
+	// DuplicateGuard protects an active session from a fresh M1 handshake
+	// arriving on a different path (e.g. a cloned container or duplicate seed).
+	DuplicateGuard time.Duration
 }
 
 func (t *Timers) defaults() error {
@@ -22,6 +25,7 @@ func (t *Timers) defaults() error {
 		&t.DirectKeepaliveInterval:    2 * time.Second,
 		&t.DirectDeadTimeout:          3 * time.Second,
 		&t.PeerTimeout:                10 * time.Second,
+		&t.DuplicateGuard:             2500 * time.Millisecond,
 		&t.UpgradeRetryInterval:       30 * time.Second,
 	} {
 		if *field < 0 {
@@ -59,9 +63,21 @@ func (t Timers) unansweredTimeout() time.Duration {
 func (Timers) udpRetryDelay() time.Duration          { return 100 * time.Millisecond }
 func (Timers) queryTTL() time.Duration               { return 5 * time.Second }
 func (Timers) pendingQueries() int                   { return 512 }
-func (Timers) streamStallTimeout() time.Duration     { return 30 * time.Second }
-func (Timers) windowProbeInterval() time.Duration    { return 200 * time.Millisecond }
-func (Timers) maxWindowProbeInterval() time.Duration { return 2 * time.Second }
+func (Timers) maxCommunityUDPRelays() int            { return 4 }
+func (Timers) maxCommunityTCPRelays() int            { return 2 }
+func (Timers) maxHintCommunityRelays() int           { return 2 }
+func (Timers) maxCommunityCatalog() int              { return 128 }
+func (Timers) communityCatalogTTL() time.Duration    { return 5 * time.Minute }
+func (Timers) communityDirectoryPoll() time.Duration { return time.Minute }
+func (Timers) communityDirectoryRetry() time.Duration {
+	return 3 * time.Second
+}
+func (Timers) communityExploreInterval() time.Duration { return 30 * time.Second }
+func (Timers) communityProbeBatch() int                { return 16 }
+func (Timers) communityProbeTimeout() time.Duration    { return 2 * time.Second }
+func (Timers) streamStallTimeout() time.Duration       { return 30 * time.Second }
+func (Timers) windowProbeInterval() time.Duration      { return 200 * time.Millisecond }
+func (Timers) maxWindowProbeInterval() time.Duration   { return 2 * time.Second }
 
 // At most eight fast intervals between retries, bounded by the ordinary
 // keepalive. Clamp before doubling to handle large custom durations.

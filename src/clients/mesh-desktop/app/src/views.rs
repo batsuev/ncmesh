@@ -2308,6 +2308,17 @@ pub fn show_tunnel_security_view(
             {
                 backend.send(BackendCommand::SetRelayOnly(relay_only));
             }
+            left.add_space(6.0);
+            let mut community_relays = snap.community_relays_enabled;
+            if left
+                .checkbox(
+                    &mut community_relays,
+                    "Discover community/volunteer edge relays (opt-in)",
+                )
+                .changed()
+            {
+                backend.send(BackendCommand::SetCommunityRelaysEnabled(community_relays));
+            }
         },
         |right| {
             // Right: Security & Coexistence

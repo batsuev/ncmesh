@@ -42,6 +42,7 @@ pub enum BackendCommand {
     Disconnect,
     RefreshNow,
     SetRelayOnly(bool),
+    SetCommunityRelaysEnabled(bool),
     SetSplitDns(bool),
     SetCgnatIpv4(bool),
     SetExitNode(Option<String>),
@@ -599,6 +600,18 @@ async fn handle_mutation(
                         "Direct UDP path upgrades enabled"
                     },
                 ),
+                BackendCommand::SetCommunityRelaysEnabled(enabled) => (
+                    build_daemon_request(
+                        "set_community_relays_enabled",
+                        iface,
+                        &[("enabled", JsonValue::Bool(enabled))],
+                    ),
+                    if enabled {
+                        "Community relays enabled"
+                    } else {
+                        "Community relays disabled"
+                    },
+                ),
                 BackendCommand::SetSplitDns(enabled) => (
                     build_daemon_request(
                         "set_split_dns",
@@ -750,6 +763,17 @@ async fn handle_mutation(
                             "Relay-only mode enabled"
                         } else {
                             "Direct UDP enabled"
+                        }
+                    })
+                    .map_err(|e| e.to_string()),
+                BackendCommand::SetCommunityRelaysEnabled(enabled) => eng
+                    .set_community_relays_enabled_async(enabled)
+                    .await
+                    .map(|_| {
+                        if enabled {
+                            "Community relays enabled"
+                        } else {
+                            "Community relays disabled"
                         }
                     })
                     .map_err(|e| e.to_string()),

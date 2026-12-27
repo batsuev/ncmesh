@@ -443,6 +443,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     self.syncUnderlayRoutesIfNeeded()
                     reply?(Self.encodeJson(["ok": true]))
 
+                case "set_community_relays_enabled":
+                    let enabled = (obj["enabled"] as? Bool) ?? false
+                    if targetIdentityId == "default" {
+                        try ffi.setCommunityRelaysEnabled(enabled)
+                    } else {
+                        try ffi.setCommunityRelaysEnabled(identityId: targetIdentityId, enabled: enabled)
+                    }
+                    self.syncUnderlayRoutesIfNeeded()
+                    reply?(Self.encodeJson(["ok": true]))
+
                 case "set_exit_node":
                     let peerId = (obj["peer_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                     if targetIdentityId == "default" {

@@ -154,6 +154,9 @@ char *ncmesh_vpn_diagnostics_text(NcmeshVpnHandle *handle);
 /* Toggles relay-only privacy mode at runtime on "default". */
 int32_t ncmesh_vpn_set_relay_only(NcmeshVpnHandle *handle, bool relay_only);
 
+/* Toggles opt-in community/volunteer edge relay discovery at runtime on "default". */
+int32_t ncmesh_vpn_set_community_relays_enabled(NcmeshVpnHandle *handle, bool enabled);
+
 /*
  * Sets or clears the active Exit Node on "default" by peer NodeId, short_id, or name.
  * Pass NULL or "" to return to mesh-only overlay routing.
@@ -271,8 +274,8 @@ int32_t ncmesh_vpn_notify_wake(NcmeshVpnHandle *handle);
  * Returns a newly allocated UTF-8 JSON summary of all managed identities and active
  * single-utun addresses ("default" always first when running):
  *   {"identities":[{"id":...,"kind":"default"|"derived"|"imported","generation":N,
- *     "ephemeral":bool,"running":bool,"relay_only":bool,"split_dns_enabled":bool,
- *     "inbound_pairing_allowed":bool,"exit_node_id":...,"exit_node_name":...,
+ *     "ephemeral":bool,"running":bool,"relay_only":bool,"community_relays_enabled":bool,
+ *     "split_dns_enabled":bool,"inbound_pairing_allowed":bool,"exit_node_id":...,"exit_node_name":...,
  *     "node_id":...,"short_id":...,"overlay_ipv6":...,"cgnat_ipv4":...,
  *     "peers_online":N,"peers_total":N,"rx_mbps":F,"tx_mbps":F,"dns_bindings_count":N}],
  *    "active_local_ipv6_addrs":[...],"active_local_ipv4_addrs":[...],
@@ -383,6 +386,13 @@ int32_t ncmesh_vpn_identity_set_relay_only(
     NcmeshVpnHandle *handle,
     const char *identity_id,
     bool relay_only
+);
+
+/* Toggles opt-in community/volunteer edge relay discovery at runtime on identity_id. */
+int32_t ncmesh_vpn_identity_set_community_relays_enabled(
+    NcmeshVpnHandle *handle,
+    const char *identity_id,
+    bool enabled
 );
 
 /* Sets or clears the active Exit Node on identity_id (NULL or "" clears). */

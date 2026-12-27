@@ -41,6 +41,7 @@ pub(super) fn spawn_relay_connector(
     host: Host,
     relay: SocketAddr,
     is_tcp: bool,
+    custom_url: Option<String>,
     mut outbound: mpsc::Receiver<Box<[u8]>>,
     inbound: mpsc::Sender<InboundTcpRelayFrame>,
     keepalive: Duration,
@@ -48,11 +49,13 @@ pub(super) fn spawn_relay_connector(
     failing: Arc<AtomicBool>,
     stalls: Arc<AtomicU32>,
 ) -> rt::JoinHandle<()> {
-    let url = if is_tcp {
-        format!("wss://{relay}")
-    } else {
-        format!("webrtc://{relay}")
-    };
+    let url = custom_url.unwrap_or_else(|| {
+        if is_tcp {
+            format!("wss://{relay}")
+        } else {
+            format!("webrtc://{relay}")
+        }
+    });
     rt::spawn(async move {
         let mut delay = WebRtcRelay::reconnect_min();
         while !outbound.is_closed() {

@@ -417,6 +417,10 @@ public final class TunnelController {
         try await ipcClient.setRelayOnly(enabled, identityId: identityId)
     }
 
+    public func setCommunityRelaysEnabled(_ enabled: Bool, identityId: String? = nil) async throws {
+        try await ipcClient.setCommunityRelaysEnabled(enabled, identityId: identityId)
+    }
+
     public func setExitNode(_ peerId: String?, identityId: String? = nil) async throws {
         try await ipcClient.setExitNode(peerId, identityId: identityId)
     }

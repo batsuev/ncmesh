@@ -260,6 +260,15 @@ public actor LiveEngineActor {
         }
     }
 
+    public func setCommunityRelaysEnabled(_ enabled: Bool, identityId: String = "default") throws {
+        let engine = try ensureBackend()
+        if identityId == "default" {
+            try engine.setCommunityRelaysEnabled(enabled)
+        } else {
+            try engine.setCommunityRelaysEnabled(identityId: identityId, enabled: enabled)
+        }
+    }
+
     public func setExitNode(_ peerNodeIdHex: String?, identityId: String = "default") throws {
         let engine = try ensureBackend()
         if identityId == "default" {

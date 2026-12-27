@@ -356,6 +356,16 @@ public struct ExtensionIPCClient: Sendable {
         )
     }
 
+    public func setCommunityRelaysEnabled(_ enabled: Bool, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "set_community_relays_enabled",
+            payload: withIdentityId(
+                ["action": "set_community_relays_enabled", "enabled": enabled],
+                identityId: identityId
+            )
+        )
+    }
+
     public func setExitNode(_ peerId: String?, identityId: String? = nil) async throws {
         _ = try await sendAck(
             action: "set_exit_node",

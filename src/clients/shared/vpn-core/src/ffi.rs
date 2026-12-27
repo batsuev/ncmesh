@@ -435,6 +435,18 @@ pub unsafe extern "C" fn ncmesh_vpn_set_relay_only(
     unsafe { ncmesh_vpn_identity_set_relay_only(handle, std::ptr::null(), relay_only) }
 }
 
+/// Toggles opt-in community/volunteer edge relay discovery on `"default"`.
+///
+/// # Safety
+/// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_set_community_relays_enabled(
+    handle: *mut NcmeshVpnHandle,
+    enabled: bool,
+) -> i32 {
+    unsafe { ncmesh_vpn_identity_set_community_relays_enabled(handle, std::ptr::null(), enabled) }
+}
+
 /// Sets or clears the active Exit Node on `"default"`.
 ///
 /// # Safety
@@ -1071,6 +1083,33 @@ pub unsafe extern "C" fn ncmesh_vpn_identity_set_relay_only(
             Err(code) => return code,
         };
         match hub.set_relay_only_for_blocking(id_str, relay_only) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Toggles opt-in community/volunteer edge relay discovery on `identity_id`.
+///
+/// # Safety
+/// `handle` must be a valid live handle; if non-null, `identity_id` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_set_community_relays_enabled(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    enabled: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.set_community_relays_enabled_for_blocking(id_str, enabled) {
             Ok(()) => NCMESH_VPN_OK,
             Err(err) => map_err(err),
         }

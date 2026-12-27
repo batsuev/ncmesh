@@ -153,6 +153,11 @@ impl VpndClient {
             .await
     }
 
+    pub async fn set_community_relays_enabled(&self, enabled: bool) -> Result<Value, String> {
+        self.request_json(&json!({ "action": "set_community_relays_enabled", "enabled": enabled }))
+            .await
+    }
+
     pub async fn dns_bind(&self, label: &str, peer_id: &str) -> Result<Value, String> {
         self.request_json(&json!({
             "action": "bind_dns_name",

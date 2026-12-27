@@ -9,6 +9,8 @@ pub const PACKET_BIND: u32 = 13;
 pub const PACKET_PEERS: u32 = 14;
 pub const PACKET_FORWARD: u32 = 15;
 pub const PACKET_TRUNK: u32 = 16;
+pub const PACKET_RELAYS_REQUEST: u32 = 17;
+pub const PACKET_RELAYS_REPLY: u32 = 18;
 pub const PACKET_ENROLL_PROBE: u32 = 21;
 pub const PACKET_ENROLL_COOKIE: u32 = 22;
 pub const PACKET_ENROLL_PUSH: u32 = 23;
@@ -61,6 +63,7 @@ pub const CONTROL_QUERY: u32 = 7;
 pub const CONTROL_TRUNK: u32 = 8;
 pub const CONTROL_TRUNK_HEAD: u32 = 9;
 pub const CONTROL_TRUNK_TAIL: u32 = 10;
+pub const CONTROL_VOLUNTEERS: u32 = 11;
 #[derive(Debug, Default)]
 pub struct PathSample<'a> {
     pub channel: u32,
@@ -377,6 +380,8 @@ pub struct Auth<'a> {
     pub kem: &'a [u8],
     pub udp: &'a [u8],
     pub tcp: &'a [u8],
+    pub webrtc: &'a [u8],
+    pub wss: &'a [u8],
 }
 #[repr(C)]
 #[derive(Default)]
@@ -389,6 +394,8 @@ struct RawAuth {
     kem: Span,
     udp: Span,
     tcp: Span,
+    webrtc: Span,
+    wss: Span,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Auth(m: *mut RawAuth, dst: *mut u8, cap: usize) -> usize;
@@ -405,6 +412,8 @@ impl<'a> Auth<'a> {
             kem: self.kem.into(),
             udp: self.udp.into(),
             tcp: self.tcp.into(),
+            webrtc: self.webrtc.into(),
+            wss: self.wss.into(),
         };
         write_message(&mut raw, mesh_pb_write_Auth)
     }
@@ -422,6 +431,8 @@ impl<'a> Auth<'a> {
             kem: raw.kem.borrow(input)?,
             udp: raw.udp.borrow(input)?,
             tcp: raw.tcp.borrow(input)?,
+            webrtc: raw.webrtc.borrow(input)?,
+            wss: raw.wss.borrow(input)?,
         })
     }
 }
@@ -643,6 +654,123 @@ impl<'a> Gossip<'a> {
         }
         Some(Self {
             entries: raw.entries.borrow(input)?,
+        })
+    }
+}
+#[derive(Debug, Default)]
+pub struct RelaysRequest<'a> {
+    pub nonce: &'a [u8],
+    pub circuit: &'a [u8],
+    pub transports: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct RawRelaysRequest {
+    nonce: Span,
+    circuit: Span,
+    transports: u32,
+}
+unsafe extern "C" {
+    fn mesh_pb_write_RelaysRequest(m: *mut RawRelaysRequest, dst: *mut u8, cap: usize) -> usize;
+    fn mesh_pb_read_RelaysRequest(m: *mut RawRelaysRequest, src: *const u8, len: usize) -> bool;
+}
+impl<'a> RelaysRequest<'a> {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut raw = RawRelaysRequest {
+            nonce: self.nonce.into(),
+            circuit: self.circuit.into(),
+            transports: self.transports,
+        };
+        write_message(&mut raw, mesh_pb_write_RelaysRequest)
+    }
+    pub fn read(input: &'a [u8]) -> Option<Self> {
+        let mut raw = RawRelaysRequest::default();
+        if !unsafe { mesh_pb_read_RelaysRequest(&mut raw, input.as_ptr(), input.len()) } {
+            return None;
+        }
+        Some(Self {
+            nonce: raw.nonce.borrow(input)?,
+            circuit: raw.circuit.borrow(input)?,
+            transports: raw.transports,
+        })
+    }
+}
+#[derive(Debug, Default)]
+pub struct RelaysReply<'a> {
+    pub nonce: &'a [u8],
+    pub udp: Vec<&'a [u8]>,
+    pub tcp: Vec<&'a [u8]>,
+    pub webrtc: Vec<&'a [u8]>,
+    pub wss: Vec<&'a [u8]>,
+    pub origin: &'a [u8],
+    pub sequence: u64,
+    pub mac: &'a [u8],
+}
+#[repr(C)]
+#[derive(Default)]
+struct RawRelaysReply {
+    nonce: Span,
+    udp: Spans,
+    tcp: Spans,
+    webrtc: Spans,
+    wss: Spans,
+    origin: Span,
+    sequence: u64,
+    mac: Span,
+}
+unsafe extern "C" {
+    fn mesh_pb_write_RelaysReply(m: *mut RawRelaysReply, dst: *mut u8, cap: usize) -> usize;
+    fn mesh_pb_read_RelaysReply(m: *mut RawRelaysReply, src: *const u8, len: usize) -> bool;
+}
+impl<'a> RelaysReply<'a> {
+    pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().expect("too many repeated fields")
+    }
+    pub fn try_encode(&self) -> Result<Vec<u8>, crate::MeshError> {
+        if self.udp.len() > MAX_SPANS
+            || self.tcp.len() > MAX_SPANS
+            || self.webrtc.len() > MAX_SPANS
+            || self.wss.len() > MAX_SPANS
+        {
+            return Err(crate::MeshError::InvalidArgument(
+                "repeated field exceeds 24 entries",
+            ));
+        }
+        check_byte_lengths(
+            std::iter::once(self.nonce.len())
+                .chain(self.udp.iter().map(|b| b.len()))
+                .chain(self.tcp.iter().map(|b| b.len()))
+                .chain(self.webrtc.iter().map(|b| b.len()))
+                .chain(self.wss.iter().map(|b| b.len()))
+                .chain(std::iter::once(self.origin.len()))
+                .chain(std::iter::once(self.mac.len())),
+        )?;
+        let mut raw = RawRelaysReply {
+            nonce: self.nonce.into(),
+            udp: Spans::from_slices(&self.udp),
+            tcp: Spans::from_slices(&self.tcp),
+            webrtc: Spans::from_slices(&self.webrtc),
+            wss: Spans::from_slices(&self.wss),
+            origin: self.origin.into(),
+            sequence: self.sequence,
+            mac: self.mac.into(),
+        };
+        Ok(write_message(&mut raw, mesh_pb_write_RelaysReply))
+    }
+    pub fn read(input: &'a [u8]) -> Option<Self> {
+        let mut raw = RawRelaysReply::default();
+        if !unsafe { mesh_pb_read_RelaysReply(&mut raw, input.as_ptr(), input.len()) } {
+            return None;
+        }
+        Some(Self {
+            nonce: raw.nonce.borrow(input)?,
+            udp: raw.udp.borrow(input)?,
+            tcp: raw.tcp.borrow(input)?,
+            webrtc: raw.webrtc.borrow(input)?,
+            wss: raw.wss.borrow(input)?,
+            origin: raw.origin.borrow(input)?,
+            sequence: raw.sequence,
+            mac: raw.mac.borrow(input)?,
         })
     }
 }
@@ -1557,6 +1685,8 @@ fn check_control_layouts() {
         offset_of!(RawAuth, kem),
         offset_of!(RawAuth, udp),
         offset_of!(RawAuth, tcp),
+        offset_of!(RawAuth, webrtc),
+        offset_of!(RawAuth, wss),
         size_of::<RawSigned>(),
         align_of::<RawSigned>(),
         offset_of!(RawSigned, message),
@@ -1583,6 +1713,21 @@ fn check_control_layouts() {
         size_of::<RawGossip>(),
         align_of::<RawGossip>(),
         offset_of!(RawGossip, entries),
+        size_of::<RawRelaysRequest>(),
+        align_of::<RawRelaysRequest>(),
+        offset_of!(RawRelaysRequest, nonce),
+        offset_of!(RawRelaysRequest, circuit),
+        offset_of!(RawRelaysRequest, transports),
+        size_of::<RawRelaysReply>(),
+        align_of::<RawRelaysReply>(),
+        offset_of!(RawRelaysReply, nonce),
+        offset_of!(RawRelaysReply, udp),
+        offset_of!(RawRelaysReply, tcp),
+        offset_of!(RawRelaysReply, webrtc),
+        offset_of!(RawRelaysReply, wss),
+        offset_of!(RawRelaysReply, origin),
+        offset_of!(RawRelaysReply, sequence),
+        offset_of!(RawRelaysReply, mac),
         size_of::<RawPart>(),
         align_of::<RawPart>(),
         offset_of!(RawPart, id),

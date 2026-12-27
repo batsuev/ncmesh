@@ -51,6 +51,14 @@ type Config struct {
 	// or initiating an outbound connection. Returning false forbids the peer.
 	// A nil hook allows all peers.
 	AllowPeer func(ID) bool
+	// EnableCommunityRelays enables pure-mesh RelaysRequest/RelaysReply catalog
+	// polling and stateless HELLO/CHALLENGE RTT probe-and-pick of verified
+	// community/volunteer relays alongside pinned seed relays.
+	EnableCommunityRelays bool
+	// AllowNonGlobalCommunityRelays permits loopback/private/CGNAT addresses in
+	// Endpoint.AddCommunityRelays and automatic community discovery (for local
+	// loopback tests only; keep false on WAN).
+	AllowNonGlobalCommunityRelays bool
 }
 
 // Endpoint multiplexes peer sessions, datagrams and virtual listeners.
@@ -75,18 +83,28 @@ type Endpoint struct {
 
 	// Protocol state changes are serialized. Blocking DNS, TCP, reads and
 	// application backpressure run outside the critical section.
-	mu        sync.Mutex
-	closed    bool
-	allowPeer func(ID) bool
-	changed   chan struct{}
-	relayOnly bool
-	cookieKey []byte
-	peers     map[ID]*peer
-	listeners map[uint16]*listener
-	relays    map[route]*relay
-	fragments map[assemblyKey]*assembly
-	budget    int
-	refill    time.Time
+	mu                            sync.Mutex
+	closed                        bool
+	allowPeer                     func(ID) bool
+	enableCommunityRelays         bool
+	allowNonGlobalCommunityRelays bool
+	communityUDP                  []netip.AddrPort
+	communityTCP                  []netip.AddrPort
+	communityCatalog              map[communityKey]*communityCandidate
+	communityDirReqs              map[communityDirKey]communityDirReq
+	communityDirCursor            int
+	communityProbes               map[communityProbeKey]time.Time
+	lastCommunityDirPoll          time.Time
+	lastCommunityExplore          time.Time
+	changed                       chan struct{}
+	relayOnly                     bool
+	cookieKey                     []byte
+	peers                         map[ID]*peer
+	listeners                     map[uint16]*listener
+	relays                        map[route]*relay
+	fragments                     map[assemblyKey]*assembly
+	budget                        int
+	refill                        time.Time
 }
 
 type peer struct {
@@ -186,8 +204,13 @@ func Open(cfg Config) (*Endpoint, error) {
 		events: make(chan Event, 256),
 		local:  local, store: store, socket: socket, cover: newCover(cfg.Timers), ctx: ctx, cancel: cancel,
 		changed: make(chan struct{}), cookieKey: random(48),
-		allowPeer: cfg.AllowPeer,
-		peers:     make(map[ID]*peer), listeners: make(map[uint16]*listener),
+		allowPeer:                     cfg.AllowPeer,
+		enableCommunityRelays:         cfg.EnableCommunityRelays,
+		allowNonGlobalCommunityRelays: cfg.AllowNonGlobalCommunityRelays,
+		communityCatalog:              make(map[communityKey]*communityCandidate),
+		communityDirReqs:              make(map[communityDirKey]communityDirReq),
+		communityProbes:               make(map[communityProbeKey]time.Time),
+		peers:                         make(map[ID]*peer), listeners: make(map[uint16]*listener),
 		relays: make(map[route]*relay), fragments: make(map[assemblyKey]*assembly),
 		budget: 64, refill: time.Now(),
 	}
@@ -482,6 +505,13 @@ func (e *Endpoint) ingest(path route, raw []byte) {
 	if e.closed {
 		return
 	}
+	if pkt.RelaysReply != nil {
+		e.handleRelaysReply(path, pkt.RelaysReply, time.Now())
+		return
+	}
+	if !path.tcp && pkt.Challenge != nil && e.handleCommunityProbeChallenge(path.addr, pkt.Challenge, time.Now()) {
+		return
+	}
 	var report *w.Forward
 	if relay := e.relays[path]; relay != nil {
 		if path.tcp {
@@ -547,6 +577,7 @@ func (e *Endpoint) run() {
 			for _, r := range e.relays {
 				e.refresh(r, now)
 			}
+			e.tickCommunityRelays(now)
 			for _, p := range e.peers {
 				e.tick(p, now)
 				for _, s := range p.streams {

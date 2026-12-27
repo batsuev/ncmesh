@@ -150,8 +150,17 @@ export class MeshPeer {
    *   same records at once. Without it, the identity ends with the page.
    * - `lockName`: optional Web Lock name for cross-tab exclusive identity locking.
    * - `name`: optional label in this peer's address.
+   * - `communityRelays`: opt in to pure-mesh community relay discovery (default false).
    */
-  static async open({ relays, lookup, storage, lockName, name, module } = {}) {
+  static async open({
+    relays,
+    lookup,
+    storage,
+    lockName,
+    name,
+    module,
+    communityRelays = false,
+  } = {}) {
     if (!relays?.length) throw new TypeError('expected at least one relay URL');
     const explicitStorage = storage !== undefined;
     const store = storage ?? new MemoryStorage();
@@ -180,7 +189,11 @@ export class MeshPeer {
       await init(module && { module_or_path: module });
       const host = new Host(store, { lookup, wsRelays });
       try {
-        return new MeshPeer(await Core.open(host, addresses, name), host, releaseLock);
+        return new MeshPeer(
+          await Core.open(host, addresses, name, Boolean(communityRelays)),
+          host,
+          releaseLock,
+        );
       } catch (err) {
         host.close();
         throw err;
@@ -260,7 +273,12 @@ export class MeshPeer {
       try {
         if (event.type === 'connect') this.onconnect?.(event.peer);
         if (event.type === 'close') this.ondisconnect?.(event.peer, event.data);
-        if (event.type === 'duplicate') this.onduplicate?.(event.peer, event.data);
+        if (event.type === 'duplicate') {
+          this.onduplicate?.(event.peer, {
+            active: this.#host.displayRelay(event.data.active),
+            conflicting: this.#host.displayRelay(event.data.conflicting),
+          });
+        }
         if (event.type === 'message') this.onmessage?.(event.peer, event.data);
       } catch (err) {
         // As for any event handler: report it and carry on.

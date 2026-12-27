@@ -52,6 +52,8 @@ struct RawAuth {
     struct gremlin_bytes kem;
     struct gremlin_bytes udp;
     struct gremlin_bytes tcp;
+    struct gremlin_bytes webrtc;
+    struct gremlin_bytes wss;
 };
 struct RawSigned {
     struct gremlin_bytes message;
@@ -78,6 +80,21 @@ struct RawAdvertisement {
 };
 struct RawGossip {
     struct spans entries;
+};
+struct RawRelaysRequest {
+    struct gremlin_bytes nonce;
+    struct gremlin_bytes circuit;
+    uint32_t transports;
+};
+struct RawRelaysReply {
+    struct gremlin_bytes nonce;
+    struct spans udp;
+    struct spans tcp;
+    struct spans webrtc;
+    struct spans wss;
+    struct gremlin_bytes origin;
+    uint64_t sequence;
+    struct gremlin_bytes mac;
 };
 struct RawPart {
     uint64_t id;
@@ -257,6 +274,8 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawAuth, kem),
     offsetof(struct RawAuth, udp),
     offsetof(struct RawAuth, tcp),
+    offsetof(struct RawAuth, webrtc),
+    offsetof(struct RawAuth, wss),
     sizeof(struct RawSigned), _Alignof(struct RawSigned),
     offsetof(struct RawSigned, message),
     offsetof(struct RawSigned, signature),
@@ -277,6 +296,19 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawAdvertisement, tcp),
     sizeof(struct RawGossip), _Alignof(struct RawGossip),
     offsetof(struct RawGossip, entries),
+    sizeof(struct RawRelaysRequest), _Alignof(struct RawRelaysRequest),
+    offsetof(struct RawRelaysRequest, nonce),
+    offsetof(struct RawRelaysRequest, circuit),
+    offsetof(struct RawRelaysRequest, transports),
+    sizeof(struct RawRelaysReply), _Alignof(struct RawRelaysReply),
+    offsetof(struct RawRelaysReply, nonce),
+    offsetof(struct RawRelaysReply, udp),
+    offsetof(struct RawRelaysReply, tcp),
+    offsetof(struct RawRelaysReply, webrtc),
+    offsetof(struct RawRelaysReply, wss),
+    offsetof(struct RawRelaysReply, origin),
+    offsetof(struct RawRelaysReply, sequence),
+    offsetof(struct RawRelaysReply, mac),
     sizeof(struct RawPart), _Alignof(struct RawPart),
     offsetof(struct RawPart, id),
     offsetof(struct RawPart, index),

@@ -3,7 +3,7 @@ mod settings;
 mod webrtc;
 mod ws;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -16,14 +16,17 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
 use ncmesh::cover;
-use ncmesh::dns::{Dns, Hosts};
+use ncmesh::dns::{Dns, Hosts, parse_wss_host_port};
+use ncmesh::protobuf::{self as pb, encode_endpoint};
 pub use ncmesh::service::PeerConnectHook;
 use ncmesh::store::DurableStore;
 use ncmesh::{
-    EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT, RelayCandidate,
-    RelayDatagramKind, RelayHop, RelayLink, RelayPeers, RelayRateLimits, RelayState,
-    RelayTransport, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes,
-    relay_bind_node, relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_hello_node,
+    CircuitId, EncodedPath, MonotonicClock, NodeId, RELAY_BIND_SIZE, RELAY_HELLO_SIZE,
+    RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT, RelayCandidate, RelayDatagramKind, RelayHop,
+    RelayLink, RelayPeers, RelayRateLimits, RelayState, RelayTransport, RelayTrunkHeader,
+    SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes, relay_bind_encode,
+    relay_bind_node, relay_challenge_check, relay_forward_unwrap, relay_forward_unwrap_ttl,
+    relay_forward_wrap, relay_forward_wrap_ttl, relay_hello_encode, relay_hello_node,
     relay_peers_decode, relay_peers_encode, relay_trunk_decode, relay_trunk_encode,
     relay_trunk_step,
 };
@@ -34,6 +37,7 @@ use crate::federation::{
     BridgeTable, FederationEngine, OutboundTrunkPacket, PendingBindLookup, RelayDuplicateEvent,
     TrunkEndpoint, is_federation_packet,
 };
+pub use crate::federation::{RelayTier, VerifiedVolunteer, VolunteerPolicy};
 pub use crate::webrtc::WEBRTC_CERT_SHA256;
 use crate::webrtc::{BoundWebRtcListener, Outbound as WebRtcOutbound};
 pub use crate::ws::TlsConfig;
@@ -89,6 +93,11 @@ pub struct RelayConfig {
     pub advertise_udp_addrs: Vec<SocketAddr>,
     /// Optional public TCP endpoint(s) advertised to peer relays in gossip & LSAs.
     pub advertise_tcp_addrs: Vec<SocketAddr>,
+    /// Optional public WebRTC UDP endpoint(s) advertised to Core relays for browser discovery.
+    pub advertise_webrtc_addrs: Vec<SocketAddr>,
+    /// Optional public TLS WebSocket (`wss://`) `host:port` advertised to Core relays
+    /// for browser discovery (verified via multi-`A`/`AAAA` DNS + TCP forwarding canary).
+    pub advertise_wss: Option<String>,
     /// Seed neighbor relays dialed over UDP trunks (with automatic TCP fallback if also listed).
     pub peer_relays: Vec<SocketAddr>,
     /// Named federation seeds. Refreshed while this server is running.
@@ -110,8 +119,18 @@ pub struct RelayConfig {
     pub duplicate_observer: Option<DuplicateObserver>,
     /// Enable automatic transitive relay discovery and peering via gossip.
     pub enable_gossip: bool,
+    /// Accept un-allowlisted community/volunteer edge relays into an isolated Tier-1
+    /// leaf pool (return-routable, `/24`+`/48` subnet-diverse, health-gated, excluded
+    /// from Core LSAs/gossip/HRW and unable to evict Core relays).
+    pub allow_volunteer_relays: bool,
+    /// Allow loopback/private/CGNAT volunteer addresses when `allow_volunteer_relays`
+    /// is enabled (for local integration tests only; keep `false` on public WAN relays).
+    pub allow_non_global_volunteers: bool,
     /// Optional real TLS 1.3 + WebSocket (`wss://`) configuration multiplexed on `--tcp-listen`.
     pub tls: Option<TlsConfig>,
+    /// Optional extra PEM CA roots trusted by active `wss://` volunteer canaries
+    /// (in addition to WebPKI roots; primarily for local loopback TLS tests).
+    pub wss_canary_roots_pem: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for RelayConfig {
@@ -129,6 +148,8 @@ impl fmt::Debug for RelayConfig {
             .field("state_dir", &self.state_dir)
             .field("advertise_udp_addrs", &self.advertise_udp_addrs)
             .field("advertise_tcp_addrs", &self.advertise_tcp_addrs)
+            .field("advertise_webrtc_addrs", &self.advertise_webrtc_addrs)
+            .field("advertise_wss", &self.advertise_wss)
             .field("peer_relays", &self.peer_relays)
             .field("peer_hosts", &self.peer_hosts)
             .field("peer_tcp_relays", &self.peer_tcp_relays)
@@ -136,7 +157,16 @@ impl fmt::Debug for RelayConfig {
             .field("relay_connect_hook", &self.relay_connect_hook.is_some())
             .field("duplicate_observer", &self.duplicate_observer.is_some())
             .field("enable_gossip", &self.enable_gossip)
+            .field("allow_volunteer_relays", &self.allow_volunteer_relays)
+            .field(
+                "allow_non_global_volunteers",
+                &self.allow_non_global_volunteers,
+            )
             .field("tls", &self.tls)
+            .field(
+                "wss_canary_roots_pem_len",
+                &self.wss_canary_roots_pem.as_ref().map(Vec::len),
+            )
             .finish()
     }
 }
@@ -157,6 +187,8 @@ impl Default for RelayConfig {
             state_dir: None,
             advertise_udp_addrs: Vec::new(),
             advertise_tcp_addrs: Vec::new(),
+            advertise_webrtc_addrs: Vec::new(),
+            advertise_wss: None,
             peer_relays: Vec::new(),
             peer_hosts: Hosts::default(),
             peer_tcp_relays: Vec::new(),
@@ -164,7 +196,10 @@ impl Default for RelayConfig {
             relay_connect_hook: None,
             duplicate_observer: None,
             enable_gossip: true,
+            allow_volunteer_relays: false,
+            allow_non_global_volunteers: false,
             tls: None,
+            wss_canary_roots_pem: None,
         }
     }
 }
@@ -188,6 +223,11 @@ impl RelayConfig {
         }
         if self.work_interval_ms == 0 {
             bail!("--work-interval-ms must be >= 1");
+        }
+        if let Some(wss) = &self.advertise_wss
+            && parse_wss_host_port(wss.as_bytes()).is_none()
+        {
+            bail!("--advertise-wss must be a valid host:port without scheme or path");
         }
         if let Some(tls) = &self.tls {
             if self.tcp_listen_addrs.is_empty() {
@@ -213,6 +253,8 @@ pub struct AtomicRelayStats {
     pub active_tcp_conns: AtomicU64,
     pub active_webrtc_conns: AtomicU64,
     pub active_peer_relays: AtomicU64,
+    pub active_volunteers: AtomicU64,
+    pub verified_volunteers: AtomicU64,
     /// Sampled during maintenance, periodic reporting and shutdown.
     pub active_bridges: AtomicU64,
     pub duplicate_client_binds: AtomicU64,
@@ -232,6 +274,8 @@ pub struct RelayStatsSnapshot {
     pub active_tcp_conns: u64,
     pub active_webrtc_conns: u64,
     pub active_peer_relays: u64,
+    pub active_volunteers: u64,
+    pub verified_volunteers: u64,
     pub active_bridges: u64,
     pub duplicate_client_binds: u64,
     pub duplicate_relays: u64,
@@ -251,6 +295,8 @@ impl AtomicRelayStats {
             active_tcp_conns: self.active_tcp_conns.load(Ordering::Relaxed),
             active_webrtc_conns: self.active_webrtc_conns.load(Ordering::Relaxed),
             active_peer_relays: self.active_peer_relays.load(Ordering::Relaxed),
+            active_volunteers: self.active_volunteers.load(Ordering::Relaxed),
+            verified_volunteers: self.verified_volunteers.load(Ordering::Relaxed),
             active_bridges: self.active_bridges.load(Ordering::Relaxed),
             duplicate_client_binds: self.duplicate_client_binds.load(Ordering::Relaxed),
             duplicate_relays: self.duplicate_relays.load(Ordering::Relaxed),
@@ -472,6 +518,9 @@ enum RelayCommand {
         peer_id: NodeId,
         done: oneshot::Sender<()>,
     },
+    VerifiedVolunteers {
+        done: oneshot::Sender<Vec<VerifiedVolunteer>>,
+    },
 }
 
 /// Runtime control handle for a running [`RelayServer`].
@@ -515,6 +564,26 @@ impl RelayHandle {
         rx.await
             .map_err(|_| anyhow::anyhow!("relay server stopped"))
     }
+
+    /// Returns the bounded list of health-verified Tier-1 volunteer edge relays
+    /// currently connected to this relay, ordered by link quality and uptime.
+    pub async fn verified_volunteers(&self) -> Result<Vec<VerifiedVolunteer>> {
+        let (done, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RelayCommand::VerifiedVolunteers { done })
+            .await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))
+    }
+}
+
+struct ClientCircuitMeta {
+    node_id: NodeId,
+    addr: SocketAddr,
+    expires_ms: u64,
+    last_dir_ms: u64,
+    self_token: Option<[u8; ncmesh::RELAY_TOKEN_SIZE]>,
 }
 
 pub struct RelayServer {
@@ -525,6 +594,7 @@ pub struct RelayServer {
     tcp_listeners: Vec<BoundTcpListener>,
     tcp_clients: HashMap<(usize, SocketAddr), TcpClientHandle>,
     ws_server: Option<Arc<WsServer>>,
+    wss_tls_client: Arc<rustls::ClientConfig>,
     webrtc_listeners: Vec<BoundWebRtcListener>,
     /// Connection ID of each open data channel.
     webrtc_clients: HashMap<(usize, SocketAddr), u64>,
@@ -539,6 +609,11 @@ pub struct RelayServer {
     cmd_tx: mpsc::Sender<RelayCommand>,
     cmd_rx: Option<mpsc::Receiver<RelayCommand>>,
     live_clients: Vec<(NodeId, u16)>,
+    /// O(1) index of active client circuits for authenticating `RelaysRequest`
+    /// without scanning the relay slot table.
+    live_client_circuits: HashMap<CircuitId, ClientCircuitMeta>,
+    canary_tasks: tokio::task::JoinSet<(NodeId, bool, Option<bool>)>,
+    canary_in_flight: HashSet<NodeId>,
     state: RelayState,
     federation: FederationEngine,
     trunk_budgets: HashMap<NodeId, ncmesh::TrunkBudget>,
@@ -866,6 +941,270 @@ fn reserve_trunk_frames(
     tx.try_reserve_many(count).ok()
 }
 
+/// Active end-to-end client `HELLO -> CHALLENGE -> BIND -> FORWARD` canary probe
+/// against a volunteer relay's advertised UDP or TCP endpoint. Detects blackhole
+/// volunteers that answer Core trunk pings while dropping real client data.
+async fn run_volunteer_canary(addr: SocketAddr, is_tcp: bool, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async move {
+        let mut raw_a = [0u8; 48];
+        let mut raw_b = [0u8; 48];
+        let mut magic = [0u8; 32];
+        if random_bytes(&mut raw_a).is_err()
+            || random_bytes(&mut raw_b).is_err()
+            || random_bytes(&mut magic).is_err()
+        {
+            return false;
+        }
+        let id_a = NodeId(raw_a);
+        let id_b = NodeId(raw_b);
+        if id_a == NodeId::ZERO || id_b == NodeId::ZERO || id_a == id_b {
+            return false;
+        }
+
+        let canary_inner = pb::Probe {
+            nonce: &magic,
+            commitment: &raw_a,
+            padding: &[0u8; 71],
+        }
+        .encode();
+        if canary_inner.is_empty() {
+            return false;
+        }
+
+        if is_tcp {
+            use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+            let (Ok(sa), Ok(sb)) = (
+                cover::connect(addr, cover::server_name()).await,
+                cover::connect(addr, cover::server_name()).await,
+            ) else {
+                return false;
+            };
+            let _ = sa.set_nodelay(true);
+            let _ = sb.set_nodelay(true);
+            let (ra, wa) = sa.into_split();
+            let (rb, wb) = sb.into_split();
+            let mut ra = BufReader::new(ra);
+            let mut wa = BufWriter::new(wa);
+            let mut rb = BufReader::new(rb);
+            let mut wb = BufWriter::new(wb);
+
+            let tcp_bind = async |r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+                                  w: &mut BufWriter<tokio::net::tcp::OwnedWriteHalf>,
+                                  self_id: &NodeId,
+                                  target_id: &NodeId|
+                   -> Option<RelayPeers> {
+                let mut nonce = [0u8; 16];
+                random_bytes(&mut nonce).ok()?;
+                let mut hello = [0u8; RELAY_HELLO_SIZE];
+                relay_hello_encode(self_id, &nonce, &mut hello);
+                cover::write_tls_frame(w, &hello).await.ok()?;
+                w.flush().await.ok()?;
+
+                let mut rx = [0u8; UDP_CAP];
+                let clen = cover::read_tls_frame(r, &mut rx).await.ok()??;
+                relay_challenge_check(&rx[..clen], self_id, &nonce).ok()?;
+
+                let mut bind = [0u8; RELAY_BIND_SIZE];
+                relay_bind_encode(&rx[..clen], self_id, &nonce, target_id, &mut bind).ok()?;
+                cover::write_tls_frame(w, &bind).await.ok()?;
+                w.flush().await.ok()?;
+
+                let plen = cover::read_tls_frame(r, &mut rx).await.ok()??;
+                relay_peers_decode(&rx[..plen], &nonce).ok()
+            };
+
+            if tcp_bind(&mut ra, &mut wa, &id_a, &NodeId::ZERO)
+                .await
+                .is_none()
+            {
+                return false;
+            }
+            let Some(peers_b) = tcp_bind(&mut rb, &mut wb, &id_b, &id_a).await else {
+                return false;
+            };
+            let Some(cand) = peers_b.candidates.first() else {
+                return false;
+            };
+            let mut fwd = [0u8; UDP_CAP];
+            let Ok(flen) = relay_forward_wrap(&cand.circuit_id, &canary_inner, &mut fwd) else {
+                return false;
+            };
+            if cover::write_tls_frame(&mut wb, &fwd[..flen]).await.is_err()
+                || wb.flush().await.is_err()
+            {
+                return false;
+            }
+            let mut rx = [0u8; UDP_CAP];
+            let Ok(Some(len)) = cover::read_tls_frame(&mut ra, &mut rx).await else {
+                return false;
+            };
+            relay_forward_unwrap(&rx[..len]).is_ok_and(|(_, inner)| inner == canary_inner)
+        } else {
+            let bind_addr: SocketAddr = match addr {
+                SocketAddr::V4(v4) if v4.ip().is_loopback() => {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+                }
+                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                SocketAddr::V6(v6) if v6.ip().is_loopback() => {
+                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0)
+                }
+                SocketAddr::V6(_) => {
+                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+                }
+            };
+            let (Ok(sock_a), Ok(sock_b)) = (
+                cover::Socket::bind(bind_addr).await,
+                cover::Socket::bind(bind_addr).await,
+            ) else {
+                return false;
+            };
+
+            let udp_bind = async |sock: &cover::Socket,
+                                  self_id: &NodeId,
+                                  target_id: &NodeId|
+                   -> Option<RelayPeers> {
+                let mut nonce = [0u8; 16];
+                random_bytes(&mut nonce).ok()?;
+                let mut hello = [0u8; RELAY_HELLO_SIZE];
+                relay_hello_encode(self_id, &nonce, &mut hello);
+                sock.send_to(&hello, addr).await.ok()?;
+
+                let mut rx = [0u8; UDP_CAP];
+                let (clen, from) = sock.recv_from(&mut rx).await.ok()?;
+                if canonicalize_socket_addr(from) != canonicalize_socket_addr(addr) {
+                    return None;
+                }
+                relay_challenge_check(&rx[..clen], self_id, &nonce).ok()?;
+
+                let mut bind = [0u8; RELAY_BIND_SIZE];
+                relay_bind_encode(&rx[..clen], self_id, &nonce, target_id, &mut bind).ok()?;
+                sock.send_to(&bind, addr).await.ok()?;
+
+                let (plen, from2) = sock.recv_from(&mut rx).await.ok()?;
+                if canonicalize_socket_addr(from2) != canonicalize_socket_addr(addr) {
+                    return None;
+                }
+                relay_peers_decode(&rx[..plen], &nonce).ok()
+            };
+
+            if udp_bind(&sock_a, &id_a, &NodeId::ZERO).await.is_none() {
+                return false;
+            }
+            let Some(peers_b) = udp_bind(&sock_b, &id_b, &id_a).await else {
+                return false;
+            };
+            let Some(cand) = peers_b.candidates.first() else {
+                return false;
+            };
+            let mut fwd = [0u8; UDP_CAP];
+            let Ok(flen) = relay_forward_wrap(&cand.circuit_id, &canary_inner, &mut fwd) else {
+                return false;
+            };
+            if sock_b.send_to(&fwd[..flen], addr).await.is_err() {
+                return false;
+            }
+            let mut rx = [0u8; UDP_CAP];
+            let Ok((len, from)) = sock_a.recv_from(&mut rx).await else {
+                return false;
+            };
+            canonicalize_socket_addr(from) == canonicalize_socket_addr(addr)
+                && relay_forward_unwrap(&rx[..len]).is_ok_and(|(_, inner)| inner == canary_inner)
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Verifies that every resolved `A`/`AAAA` IP for a volunteer's advertised
+/// `wss://` hostname is valid, bounded in count, includes the volunteer's own
+/// observed trunk IP (proving ownership), and contains zero private/loopback
+/// /CGNAT records when `allow_non_global` is false (anti-DNS-rebinding/SSRF).
+fn validate_wss_resolved_ips(ep_ip: IpAddr, resolved: &[IpAddr], allow_non_global: bool) -> bool {
+    let ep_canon = canonicalize_socket_addr(SocketAddr::new(ep_ip, 1)).ip();
+    let mut unique: Vec<IpAddr> = Vec::new();
+    for &ip in resolved {
+        let canon = canonicalize_socket_addr(SocketAddr::new(ip, 1)).ip();
+        if !unique.contains(&canon) {
+            unique.push(canon);
+        }
+    }
+    if unique.is_empty() || unique.len() > settings::Volunteer::max_wss_dns_addrs() {
+        return false;
+    }
+    if !unique.contains(&ep_canon) {
+        return false;
+    }
+    if !allow_non_global
+        && unique
+            .iter()
+            .any(|ip| !ncmesh::service::is_global_wan_ip(*ip))
+    {
+        return false;
+    }
+    true
+}
+
+/// Resolves all `A`/`AAAA` records of a volunteer's advertised `wss://`
+/// `host:port`, checks multi-DNS ownership and WAN scope on the full set, and
+/// verifies real TLS 1.3 + RFC 6455 WebSocket forwarding on EVERY resolved IP
+/// concurrently inside one bounded `timeout` budget so a malicious multi-`A`
+/// volunteer cannot starve Core canary slots.
+async fn verify_wss_multi_dns(
+    ep_ip: IpAddr,
+    wss_host_port: &str,
+    allow_non_global: bool,
+    tls_client: Arc<rustls::ClientConfig>,
+    timeout: Duration,
+) -> bool {
+    let Some((raw_host, _port)) = wss_host_port.rsplit_once(':') else {
+        return false;
+    };
+    let host_only = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .to_owned();
+    let host_header = wss_host_port.to_owned();
+    tokio::time::timeout(timeout, async move {
+        let Ok(addrs) = tokio::net::lookup_host(host_header.as_str()).await else {
+            return false;
+        };
+        let mut targets: Vec<SocketAddr> = Vec::new();
+        let mut ips: Vec<IpAddr> = Vec::new();
+        for raw in addrs {
+            let canon = canonicalize_socket_addr(raw);
+            if canon.port() == 0 {
+                return false;
+            }
+            if !targets.contains(&canon) {
+                targets.push(canon);
+                ips.push(canon.ip());
+            }
+        }
+        if !validate_wss_resolved_ips(ep_ip, &ips, allow_non_global) {
+            return false;
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        for target in targets {
+            let h_only = host_only.clone();
+            let h_hdr = host_header.clone();
+            let tls = Arc::clone(&tls_client);
+            jobs.spawn(
+                async move { ws::run_wss_forwarding_canary(target, &h_only, &h_hdr, tls).await },
+            );
+        }
+        while let Some(res) = jobs.join_next().await {
+            if !matches!(res, Ok(true)) {
+                jobs.abort_all();
+                return false;
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
+}
+
 impl RelayServer {
     pub async fn bind(config: RelayConfig) -> Result<Self> {
         config.validate()?;
@@ -923,6 +1262,8 @@ impl RelayServer {
             .as_ref()
             .map(|tls| WsServer::new(tls).map(Arc::new))
             .transpose()?;
+        let wss_tls_client =
+            ws::build_wss_canary_client_config(config.wss_canary_roots_pem.as_deref())?;
 
         let mut tcp_listeners = Vec::with_capacity(config.tcp_listen_addrs.len());
         for addr in &config.tcp_listen_addrs {
@@ -954,14 +1295,30 @@ impl RelayServer {
                 .map(|s| s.local_addr)
                 .find(|a| !a.ip().is_unspecified())
         });
-        let adv_tcp = config.advertise_tcp_addrs.first().copied().or_else(|| {
-            tcp_listeners
-                .iter()
-                .map(|l| l.local_addr)
-                .find(|a| !a.ip().is_unspecified())
-        });
+        let adv_tcp = config
+            .advertise_tcp_addrs
+            .first()
+            .copied()
+            .or_else(|| {
+                tcp_listeners
+                    .iter()
+                    .map(|l| l.local_addr)
+                    .find(|a| !a.ip().is_unspecified())
+            })
+            .or_else(|| tcp_listeners.first().map(|l| l.local_addr));
+        let adv_webrtc = config
+            .advertise_webrtc_addrs
+            .first()
+            .copied()
+            .or_else(|| {
+                webrtc_listeners
+                    .iter()
+                    .map(|l| l.udp.local_addr)
+                    .find(|a| !a.ip().is_unspecified())
+            })
+            .or_else(|| webrtc_listeners.first().map(|l| l.udp.local_addr));
 
-        let federation = FederationEngine::new(
+        let mut federation = FederationEngine::new(
             relay_seed,
             adv_udp,
             adv_tcp,
@@ -971,6 +1328,13 @@ impl RelayServer {
             config.enable_gossip,
         )
         .context("failed to initialize relay federation engine")?;
+        federation.set_adv_webrtc(adv_webrtc);
+        federation.set_adv_wss(config.advertise_wss.clone());
+        federation.set_volunteer_policy(VolunteerPolicy {
+            enabled: config.allow_volunteer_relays,
+            allow_non_global: config.allow_non_global_volunteers,
+            require_canary: config.allow_volunteer_relays,
+        });
 
         let (out_tcp_in_tx, out_tcp_in_rx) = mpsc::channel(512);
         let (cmd_tx, cmd_rx) = mpsc::channel(settings::command_queue());
@@ -987,6 +1351,7 @@ impl RelayServer {
             tcp_listeners,
             tcp_clients: HashMap::new(),
             ws_server,
+            wss_tls_client,
             webrtc_listeners,
             webrtc_clients: HashMap::new(),
             outbound_tcp_trunks: HashMap::new(),
@@ -998,6 +1363,9 @@ impl RelayServer {
             cmd_tx,
             cmd_rx: Some(cmd_rx),
             live_clients: Vec::new(),
+            live_client_circuits: HashMap::new(),
+            canary_tasks: tokio::task::JoinSet::new(),
+            canary_in_flight: HashSet::new(),
             state,
             federation,
             trunk_budgets: HashMap::new(),
@@ -1294,6 +1662,10 @@ impl RelayServer {
                 self.disconnect_peer_now(peer_id).await;
                 let _ = done.send(());
             }
+            RelayCommand::VerifiedVolunteers { done } => {
+                let now = self.now_ms();
+                let _ = done.send(self.federation.verified_volunteers(now));
+            }
         }
     }
 
@@ -1322,6 +1694,8 @@ impl RelayServer {
         self.pending_bind_lookups
             .retain(|p| p.client_node_id != peer_id);
         self.live_clients.retain(|(id, _)| *id != peer_id);
+        self.live_client_circuits
+            .retain(|_, meta| meta.node_id != peer_id);
         self.federation.purge_local_client_presence(peer_id);
 
         // 2. Tear down any federated peer relay neighbor, pending auth, bridges, and TCP trunks.
@@ -1442,6 +1816,14 @@ impl RelayServer {
         }
         self.stats.active_peer_relays.store(
             self.federation.active_neighbor_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.stats.active_volunteers.store(
+            self.federation.active_volunteer_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.stats.verified_volunteers.store(
+            self.federation.verified_volunteer_count(now_ms) as u64,
             Ordering::Relaxed,
         );
     }
@@ -1603,8 +1985,17 @@ impl RelayServer {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let src_is_volunteer = self.federation.is_volunteer_neighbor(&neighbor);
+        if src_is_volunteer && hdr.src_relay != neighbor.short_relay_id() {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let dst_short = hdr.dst_relay;
         if dst_short != self.federation.local_short_id() {
+            if src_is_volunteer {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             // Zero-per-flow-state intermediate transit relay step (`hop_ttl >= 2` proved in C11).
             let Ok((wlen, hdr)) = relay_trunk_step(datagram, tx_buf) else {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -1679,6 +2070,134 @@ impl RelayServer {
         .await;
     }
 
+    async fn handle_relays_request(
+        &mut self,
+        src_listener: ListenerRef,
+        peer_addr: SocketAddr,
+        peer_canon: SocketAddr,
+        datagram: &[u8],
+        now: u64,
+    ) {
+        let Some(req) = pb::RelaysRequest::read(datagram) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let (Ok(nonce), Ok(circuit_raw)) = (
+            <[u8; 16]>::try_from(req.nonce),
+            <[u8; 16]>::try_from(req.circuit),
+        ) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let circuit = CircuitId(circuit_raw);
+        let Some(meta) = self.live_client_circuits.get_mut(&circuit) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if meta.addr != peer_canon || now >= meta.expires_ms {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if meta.last_dir_ms != 0
+            && now.saturating_sub(meta.last_dir_ms)
+                < settings::Volunteer::client_directory_interval_ms()
+        {
+            return;
+        }
+        meta.last_dir_ms = now;
+        let client_token = meta.self_token;
+
+        let mask = if req.transports == 0 {
+            u32::MAX
+        } else {
+            req.transports
+        };
+        let sample = self.federation.sample_global_volunteers(now, &nonce);
+        let mut udp_enc: Vec<Vec<u8>> = if mask & ncmesh::service::RELAYS_TRANSPORT_UDP != 0 {
+            sample
+                .udp
+                .into_iter()
+                .map(|a| encode_endpoint(Some(a)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut tcp_enc: Vec<Vec<u8>> = if mask & ncmesh::service::RELAYS_TRANSPORT_TCP != 0 {
+            sample
+                .tcp
+                .into_iter()
+                .map(|a| encode_endpoint(Some(a)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut webrtc_enc: Vec<Vec<u8>> = if mask & ncmesh::service::RELAYS_TRANSPORT_WEBRTC != 0 {
+            sample
+                .webrtc
+                .into_iter()
+                .map(|a| encode_endpoint(Some(a)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut wss_enc: Vec<Vec<u8>> = if mask & ncmesh::service::RELAYS_TRANSPORT_WSS != 0 {
+            sample.wss.into_iter().map(String::into_bytes).collect()
+        } else {
+            Vec::new()
+        };
+        let payload = loop {
+            let udp_refs: Vec<&[u8]> = udp_enc.iter().map(Vec::as_slice).collect();
+            let tcp_refs: Vec<&[u8]> = tcp_enc.iter().map(Vec::as_slice).collect();
+            let webrtc_refs: Vec<&[u8]> = webrtc_enc.iter().map(Vec::as_slice).collect();
+            let wss_refs: Vec<&[u8]> = wss_enc.iter().map(Vec::as_slice).collect();
+            let mac = client_token.map(|tok| {
+                ncmesh::service::relays_reply_mac(
+                    &tok,
+                    &nonce,
+                    &udp_refs,
+                    &tcp_refs,
+                    &webrtc_refs,
+                    &wss_refs,
+                )
+            });
+            let msg = pb::RelaysReply {
+                nonce: &nonce,
+                udp: udp_refs,
+                tcp: tcp_refs,
+                webrtc: webrtc_refs,
+                wss: wss_refs,
+                origin: &[],
+                sequence: 0,
+                mac: mac.as_ref().map_or(&[][..], |m| &m[..]),
+            };
+            if let Ok(encoded) = msg.try_encode()
+                && encoded.len() <= UDP_CAP
+            {
+                break encoded;
+            }
+            if wss_enc.len() >= webrtc_enc.len()
+                && wss_enc.len() >= tcp_enc.len()
+                && wss_enc.len() >= udp_enc.len()
+                && !wss_enc.is_empty()
+            {
+                wss_enc.pop();
+            } else if webrtc_enc.len() >= tcp_enc.len()
+                && webrtc_enc.len() >= udp_enc.len()
+                && !webrtc_enc.is_empty()
+            {
+                webrtc_enc.pop();
+            } else if tcp_enc.len() >= udp_enc.len() && !tcp_enc.is_empty() {
+                tcp_enc.pop();
+            } else if !udp_enc.is_empty() {
+                udp_enc.pop();
+            } else {
+                return;
+            }
+        };
+        self.send_to_listener_client(src_listener, peer_addr, &payload, None)
+            .await;
+    }
+
     async fn handle_datagram(
         &mut self,
         src_listener: ListenerRef,
@@ -1712,6 +2231,15 @@ impl RelayServer {
                     .await;
             }
             self.flush_federation_io(now).await;
+            return;
+        }
+
+        // 1b. Client in-band global verified volunteer catalog query (`RelaysRequest`).
+        //     Requires a live 16-byte bound circuit matching `peer_canon` (O(1) lookup,
+        //     proving IP return-routability with zero UDP amplification).
+        if pb::packet_kind(datagram) == pb::PACKET_RELAYS_REQUEST {
+            self.handle_relays_request(src_listener, peer_addr, peer_canon, datagram, now)
+                .await;
             return;
         }
 
@@ -1833,9 +2361,26 @@ impl RelayServer {
         //    queued on the new socket so the old FIN does not race ahead of Peers.
         let mut retire_tcp = None;
         if let Some(bind_nonce) = bind_nonce_opt {
+            let decoded_peers = relay_peers_decode(&tx_buf[..out_len], &bind_nonce).ok();
             let mut bound_node_id = NodeId::ZERO;
             if let Some(slot_snap) = self.state.find_slot_by_path(&client_path, now) {
                 bound_node_id = slot_snap.node_id;
+                let prev = self.live_client_circuits.get(&slot_snap.circuit_id);
+                let last_dir_ms = prev.map_or(0, |m| m.last_dir_ms);
+                let self_token = decoded_peers
+                    .as_ref()
+                    .and_then(|p| p.self_token)
+                    .or_else(|| prev.and_then(|m| m.self_token));
+                self.live_client_circuits.insert(
+                    slot_snap.circuit_id,
+                    ClientCircuitMeta {
+                        node_id: slot_snap.node_id,
+                        addr: peer_canon,
+                        expires_ms: slot_snap.expires_ms,
+                        last_dir_ms,
+                        self_token,
+                    },
+                );
                 if let Some((prev_slot, prev_path)) = handover_prev
                     && prev_slot == slot_snap.slot_idx
                     && prev_path != client_path
@@ -1863,7 +2408,7 @@ impl RelayServer {
                 );
             }
 
-            if let Ok(mut peers_msg) = relay_peers_decode(&tx_buf[..out_len], &bind_nonce)
+            if let Some(mut peers_msg) = decoded_peers
                 && peers_msg.peer_id != NodeId::ZERO
                 && peers_msg.candidates.len() < 4
             {
@@ -1940,6 +2485,66 @@ impl RelayServer {
         self.on_federation_tick().await;
     }
 
+    fn schedule_volunteer_canaries(&mut self, now: u64) {
+        let max_conc = settings::Volunteer::max_concurrent_canaries();
+        let avail = max_conc.saturating_sub(self.canary_in_flight.len());
+        if avail == 0 {
+            return;
+        }
+        let due = self
+            .federation
+            .volunteers_needing_canary(now, &self.canary_in_flight, avail);
+        let timeout = settings::Volunteer::canary_timeout();
+        let allow_non_global = self.config.allow_non_global_volunteers;
+        for target in due {
+            let relay_id = target.relay_id;
+            let checking_wss = target.wss.is_some();
+            self.federation
+                .mark_canary_started(relay_id, checking_wss, now);
+            self.canary_in_flight.insert(relay_id);
+            let tls_client = Arc::clone(&self.wss_tls_client);
+            self.canary_tasks.spawn(async move {
+                let passed = run_volunteer_canary(target.addr, target.is_tcp, timeout).await;
+                let wss_result = if let Some(wss) = target.wss.as_deref() {
+                    if passed {
+                        Some(
+                            verify_wss_multi_dns(
+                                target.ep_ip,
+                                wss,
+                                allow_non_global,
+                                tls_client,
+                                timeout,
+                            )
+                            .await,
+                        )
+                    } else {
+                        Some(false)
+                    }
+                } else {
+                    None
+                };
+                (relay_id, passed, wss_result)
+            });
+        }
+    }
+
+    async fn on_canary_finished(
+        &mut self,
+        relay_id: NodeId,
+        passed: bool,
+        wss_result: Option<bool>,
+    ) {
+        self.canary_in_flight.remove(&relay_id);
+        let now = self.now_ms();
+        self.federation
+            .record_canary_result(relay_id, passed, wss_result, now);
+        self.stats.verified_volunteers.store(
+            self.federation.verified_volunteer_count(now) as u64,
+            Ordering::Relaxed,
+        );
+        self.flush_federation_io(now).await;
+    }
+
     async fn on_federation_tick(&mut self) {
         let now = self.now_ms();
         self.bridges.prune(now);
@@ -1972,6 +2577,9 @@ impl RelayServer {
         }
         self.trunk_budgets
             .retain(|id, _| self.federation.has_neighbor(id));
+        self.live_client_circuits
+            .retain(|_, meta| now < meta.expires_ms);
+        self.schedule_volunteer_canaries(now);
         let state_ref = &self.state;
         self.client_slots_by_node.retain(|node_id, slots| {
             slots.retain(|(s, _)| {
@@ -2000,6 +2608,14 @@ impl RelayServer {
             .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
         self.stats.active_peer_relays.store(
             self.federation.active_neighbor_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.stats.active_volunteers.store(
+            self.federation.active_volunteer_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.stats.verified_volunteers.store(
+            self.federation.verified_volunteer_count(now) as u64,
             Ordering::Relaxed,
         );
         self.stats
@@ -2124,6 +2740,11 @@ impl RelayServer {
                     }
                     _ = fed_ticker.tick() => {
                         self.on_federation_tick().await;
+                    }
+                    Some(res) = self.canary_tasks.join_next(), if !self.canary_tasks.is_empty() => {
+                        if let Ok((relay_id, passed, wss_result)) = res {
+                            self.on_canary_finished(relay_id, passed, wss_result).await;
+                        }
                     }
                     _ = stats_ticker.tick(), if stats_enabled => {
                         self.log_periodic_stats();
@@ -2351,6 +2972,11 @@ impl RelayServer {
                     _ = fed_ticker.tick() => {
                         self.on_federation_tick().await;
                     }
+                    Some(res) = self.canary_tasks.join_next(), if !self.canary_tasks.is_empty() => {
+                        if let Ok((relay_id, passed, wss_result)) = res {
+                            self.on_canary_finished(relay_id, passed, wss_result).await;
+                        }
+                    }
                     _ = stats_ticker.tick(), if stats_enabled => {
                         self.log_periodic_stats();
                     }
@@ -2377,6 +3003,8 @@ impl RelayServer {
             self.stats.active_tcp_conns.store(0, Ordering::Relaxed);
         }
 
+        self.canary_tasks.shutdown().await;
+        self.canary_in_flight.clear();
         for (_, conn) in self.outbound_tcp_trunks.drain() {
             conn.stop().await;
         }
@@ -2780,5 +3408,42 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn wss_multi_dns_validation_enforces_ownership_scope_and_cap() {
+        let ep: IpAddr = "203.0.113.10".parse().unwrap();
+        let sib1: IpAddr = "203.0.113.11".parse().unwrap();
+        let sib2: IpAddr = "2001:db8:abcd::1".parse().unwrap();
+
+        // Single-A, dual-stack A+AAAA, and multi-A WAN pool owning `ep` pass.
+        assert!(validate_wss_resolved_ips(ep, &[ep], false));
+        assert!(validate_wss_resolved_ips(ep, &[ep, sib1, sib2], false));
+
+        // Empty set or DNS set that does not include the volunteer's IP fails.
+        assert!(!validate_wss_resolved_ips(ep, &[], false));
+        assert!(!validate_wss_resolved_ips(ep, &[sib1, sib2], false));
+
+        // Mixed public + private/loopback/CGNAT sibling A record fails (anti-SSRF/rebinding).
+        for private in ["127.0.0.1", "10.0.0.5", "192.168.1.1", "100.64.0.1", "::1"] {
+            let bad: IpAddr = private.parse().unwrap();
+            assert!(
+                !validate_wss_resolved_ips(ep, &[ep, bad], false),
+                "must reject mixed WAN + {private}"
+            );
+        }
+        // Loopback is allowed only when `allow_non_global = true` (local tests).
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(validate_wss_resolved_ips(lo, &[lo], true));
+        assert!(!validate_wss_resolved_ips(lo, &[lo], false));
+
+        // Exceeding max_wss_dns_addrs() (8) distinct IPs fails.
+        let mut too_many: Vec<IpAddr> = (10..19)
+            .map(|i| format!("203.0.113.{i}").parse().unwrap())
+            .collect();
+        assert_eq!(too_many.len(), settings::Volunteer::max_wss_dns_addrs() + 1);
+        assert!(!validate_wss_resolved_ips(ep, &too_many, false));
+        too_many.pop();
+        assert!(validate_wss_resolved_ips(ep, &too_many, false));
     }
 }

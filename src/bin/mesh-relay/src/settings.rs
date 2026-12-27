@@ -171,6 +171,116 @@ impl Federation {
     }
 }
 
+/// Open volunteer edge-relay admission, probation, and directory policies.
+pub(crate) struct Volunteer;
+
+impl Volunteer {
+    /// Maximum concurrent authenticated volunteer edge relays per Core relay.
+    /// Isolated from `Federation::max_graph_relays()` so volunteers never evict
+    /// Core relays or bloat the global LSA graph.
+    pub(crate) const fn max_volunteers() -> usize {
+        512
+    }
+
+    /// Valid authenticated ping/pong rounds required before a volunteer
+    /// graduates from `Probation` to `Verified`.
+    pub(crate) const fn probation_pongs() -> u32 {
+        3
+    }
+
+    /// Maximum smoothed probe loss (in basis points, `0..=10_000`) for a
+    /// volunteer to be considered `Verified` (`500` = 5.0%).
+    pub(crate) const fn max_loss_bp() -> u32 {
+        500
+    }
+
+    /// Maximum smoothed RTT in milliseconds for a volunteer to be `Verified`.
+    pub(crate) const fn max_rtt_ms() -> u32 {
+        1_500
+    }
+
+    /// Maximum verified volunteers returned in a single directory query.
+    pub(crate) const fn max_directory_results() -> usize {
+        32
+    }
+
+    /// Maximum cached `SignedPresence` records attributable to one volunteer,
+    /// preventing a single untrusted volunteer from filling the global table.
+    pub(crate) const fn max_presence_per_volunteer() -> usize {
+        128
+    }
+
+    /// Global ceiling on cached `SignedPresence` records across ALL volunteers
+    /// combined (25% of `Federation::max_presence_records()`), preventing colluding
+    /// volunteers from starving Core relay presence records.
+    pub(crate) const fn max_total_volunteer_presence() -> usize {
+        Federation::max_presence_records() / 4
+    }
+
+    /// Maximum volunteer `SignedPresence` records retained per target client ID
+    /// (never allowed to evict a Core relay presence record).
+    pub(crate) const fn max_volunteer_presence_per_client() -> usize {
+        2
+    }
+
+    /// Interval between Core-to-Core verified volunteer catalog sync frames.
+    pub(crate) const fn catalog_sync_interval_ms() -> u64 {
+        15_000
+    }
+
+    /// Lifetime of verified volunteer entries learned from another Core relay.
+    pub(crate) const fn remote_catalog_ttl_ms() -> u64 {
+        60_000
+    }
+
+    /// Maximum UDP or TCP volunteer addresses accepted from a single Core neighbor.
+    pub(crate) const fn max_remote_volunteers_per_core() -> usize {
+        24
+    }
+
+    /// Minimum interval between `RelaysReply` responses for one bound client circuit.
+    pub(crate) const fn client_directory_interval_ms() -> u64 {
+        2_000
+    }
+
+    /// Maximum UDP or TCP endpoints returned in a single `RelaysReply` packet
+    /// (matches Gremlin's 24-span repeated field bound).
+    pub(crate) const fn max_reply_entries() -> usize {
+        24
+    }
+
+    /// Interval between active end-to-end forwarding canary probes per volunteer.
+    pub(crate) const fn canary_interval_ms() -> u64 {
+        60_000
+    }
+
+    /// Retry interval after a failed forwarding canary probe.
+    pub(crate) const fn canary_retry_ms() -> u64 {
+        10_000
+    }
+
+    /// Maximum age of a passing forwarding canary before re-verification is required.
+    pub(crate) const fn canary_ttl_ms() -> u64 {
+        180_000
+    }
+
+    /// End-to-end timeout for a single volunteer forwarding canary probe.
+    pub(crate) const fn canary_timeout() -> Duration {
+        Duration::from_secs(3)
+    }
+
+    /// Maximum concurrent background canary tasks per Core relay.
+    pub(crate) const fn max_concurrent_canaries() -> usize {
+        8
+    }
+
+    /// Maximum distinct `A`/`AAAA` records accepted when verifying a volunteer's
+    /// advertised `wss://` hostname (caps multi-DNS canary fan-out).
+    pub(crate) const fn max_wss_dns_addrs() -> usize {
+        8
+    }
+}
+
 /// TCP listener and outbound federation trunk socket settings.
 pub(crate) struct TcpServer;
 

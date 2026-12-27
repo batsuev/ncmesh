@@ -44,6 +44,14 @@ struct Cli {
     #[arg(long = "advertise-tcp")]
     advertise_tcp: Vec<SocketAddr>,
 
+    /// Public WebRTC UDP endpoint(s) advertised to Core relays for browser peer discovery.
+    #[arg(long = "advertise-webrtc")]
+    advertise_webrtc: Vec<SocketAddr>,
+
+    /// Public TLS WebSocket (`wss://`) `host:port` advertised to Core relays for browser discovery.
+    #[arg(long = "advertise-wss")]
+    advertise_wss: Option<String>,
+
     /// Seed peer relay endpoint(s) (`host:port`, `udp://host:port`, or `tcp://host:port`).
     #[arg(long = "peer-relay")]
     peer_relay: Vec<String>,
@@ -59,6 +67,10 @@ struct Cli {
     /// Disable automatic transitive relay peering via gossip (keep static `--peer-relay` links only).
     #[arg(long)]
     no_relay_gossip: bool,
+
+    /// Accept un-allowlisted community/volunteer edge relays into an isolated Tier-1 leaf pool.
+    #[arg(long)]
+    allow_volunteer_relays: bool,
 
     /// Maximum concurrent relay circuit slots (1..=65536).
     #[arg(long, default_value_t = 4096)]
@@ -132,6 +144,13 @@ async fn main() -> Result<()> {
         allowed_relay_ids.insert(id);
     }
     let relay_connect_hook: Option<mesh_relay::PeerConnectHook> = if allowed_relay_ids.is_empty() {
+        if cli.allow_volunteer_relays
+            && (!cli.peer_relay.is_empty() || !cli.peer_tcp_relay.is_empty())
+        {
+            bail!(
+                "--allow-volunteer-relays with --peer-relay/--peer-tcp-relay requires --allow-relay-id to distinguish trusted Core relays from untrusted volunteers"
+            );
+        }
         None
     } else {
         Some(std::sync::Arc::new(move |id| {
@@ -163,6 +182,8 @@ async fn main() -> Result<()> {
         state_dir: cli.state_dir,
         advertise_udp_addrs: cli.advertise_udp,
         advertise_tcp_addrs: cli.advertise_tcp,
+        advertise_webrtc_addrs: cli.advertise_webrtc,
+        advertise_wss: cli.advertise_wss,
         peer_relays: ips.udp,
         peer_tcp_relays: ips.tcp,
         peer_hosts,
@@ -170,7 +191,10 @@ async fn main() -> Result<()> {
         relay_connect_hook,
         duplicate_observer: None,
         enable_gossip: !cli.no_relay_gossip,
+        allow_volunteer_relays: cli.allow_volunteer_relays,
+        allow_non_global_volunteers: false,
         tls,
+        wss_canary_roots_pem: None,
     };
 
     let server = RelayServer::bind(config).await?;

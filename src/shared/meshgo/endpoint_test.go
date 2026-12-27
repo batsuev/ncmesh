@@ -10,11 +10,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
 )
 
 func testPeer(t *testing.T, c Config) *Endpoint {
@@ -412,6 +415,268 @@ func TestUnspecifiedIPv6ListenerServesBothFamilies(t *testing.T) {
 		roundTrip(t, a, b, 1, b.LocalAddr().String())
 		c := testPeer(t, Config{Listen: host + ":0"})
 		roundTrip(t, c, a, 2, netip.AddrPortFrom(c.LocalAddr().Addr(), a.LocalAddr().Port()).String())
+	}
+}
+
+func TestAddCommunityRelaysGuardsAndPreservesSeeds(t *testing.T) {
+	seedUDP := "127.0.0.1:47620"
+	seedTCP := "127.0.0.1:443"
+	e := testPeer(t, Config{
+		Listen:    "127.0.0.1:0",
+		Relays:    []string{seedUDP},
+		TCPRelays: []string{seedTCP},
+	})
+
+	// 1. Rejects non-global / special / port-0 addresses by default.
+	rejected, err := e.AddCommunityRelays([]CommunityRelay{
+		{Addr: netip.MustParseAddrPort("127.0.0.1:47621"), TCP: false},
+		{Addr: netip.MustParseAddrPort("10.0.0.5:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("192.168.1.5:443"), TCP: true},
+		{Addr: netip.MustParseAddrPort("100.64.1.2:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("169.254.1.2:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("198.51.100.1:0"), TCP: false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rejected != 0 {
+		t.Fatalf("expected 0 non-global relays admitted, got %d", rejected)
+	}
+
+	// 2. Enforces /24 diversity and maxCommunityUDPRelays() == 4.
+	udpAdded, err := e.AddCommunityRelays([]CommunityRelay{
+		{Addr: netip.MustParseAddrPort("198.51.100.1:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("198.51.100.2:47620"), TCP: false}, // same /24
+		{Addr: netip.MustParseAddrPort("198.51.101.1:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("198.51.102.1:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("198.51.103.1:47620"), TCP: false},
+		{Addr: netip.MustParseAddrPort("198.51.104.1:47620"), TCP: false}, // over cap
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if udpAdded != e.timers.maxCommunityUDPRelays() {
+		t.Fatalf("expected %d UDP community relays, got %d", e.timers.maxCommunityUDPRelays(), udpAdded)
+	}
+
+	// 3. Enforces /24 + /48 diversity and maxCommunityTCPRelays() == 2.
+	tcpAdded, err := e.AddCommunityRelays([]CommunityRelay{
+		{Addr: netip.MustParseAddrPort("[2001:db8:1::1]:443"), TCP: true},
+		{Addr: netip.MustParseAddrPort("[2001:db8:1::2]:443"), TCP: true}, // same /48
+		{Addr: netip.MustParseAddrPort("[2001:db8:2::1]:443"), TCP: true},
+		{Addr: netip.MustParseAddrPort("[2001:db8:3::1]:443"), TCP: true}, // over cap
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tcpAdded != e.timers.maxCommunityTCPRelays() {
+		t.Fatalf("expected %d TCP community relays, got %d", e.timers.maxCommunityTCPRelays(), tcpAdded)
+	}
+
+	// 4. Pinned seeds remain intact alongside community relays.
+	e.mu.Lock()
+	if e.relays[route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}] == nil {
+		e.mu.Unlock()
+		t.Fatal("pinned UDP seed was displaced")
+	}
+	if e.relays[route{addr: netip.MustParseAddrPort(seedTCP), tcp: true}] == nil {
+		e.mu.Unlock()
+		t.Fatal("pinned TCP seed was displaced")
+	}
+	if e.relays[route{addr: netip.MustParseAddrPort("198.51.100.1:47620"), tcp: false}] == nil {
+		e.mu.Unlock()
+		t.Fatal("admitted community UDP relay missing")
+	}
+	if e.relays[route{addr: netip.MustParseAddrPort("198.51.100.2:47620"), tcp: false}] != nil {
+		e.mu.Unlock()
+		t.Fatal("same-/24 duplicate community UDP relay should not be present")
+	}
+	e.mu.Unlock()
+
+	// 5. SetCommunityRelays rotates out offline relays for fresh online ones
+	//    without touching pinned seeds.
+	freshUDP := netip.MustParseAddrPort("198.51.110.1:47620")
+	freshTCP := netip.MustParseAddrPort("[2001:db8:10::1]:443")
+	kept, err := e.SetCommunityRelays([]CommunityRelay{
+		{Addr: freshUDP, TCP: false},
+		{Addr: freshTCP, TCP: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept != 2 {
+		t.Fatalf("expected 2 community relays after rotation, got %d", kept)
+	}
+	e.mu.Lock()
+	if e.relays[route{addr: netip.MustParseAddrPort("198.51.100.1:47620"), tcp: false}] != nil {
+		e.mu.Unlock()
+		t.Fatal("retired community UDP relay should have been removed")
+	}
+	if e.relays[route{addr: freshUDP, tcp: false}] == nil || e.relays[route{addr: freshTCP, tcp: true}] == nil {
+		e.mu.Unlock()
+		t.Fatal("fresh community relays missing after rotation")
+	}
+	if e.relays[route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}] == nil || e.relays[route{addr: netip.MustParseAddrPort(seedTCP), tcp: true}] == nil {
+		e.mu.Unlock()
+		t.Fatal("pinned seeds were displaced during rotation")
+	}
+	e.mu.Unlock()
+
+	// 6. Clearing community relays still preserves pinned seeds.
+	cleared, err := e.SetCommunityRelays(nil)
+	if err != nil || cleared != 0 {
+		t.Fatalf("expected 0 after clear, got %d (%v)", cleared, err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.relays[route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}] == nil || e.relays[route{addr: netip.MustParseAddrPort(seedTCP), tcp: true}] == nil {
+		t.Fatal("pinned seeds were displaced on clear")
+	}
+}
+
+func TestCommunityProbeAndPickHysteresisAndTimeout(t *testing.T) {
+	seedUDP := "127.0.0.1:47620"
+	e := testPeer(t, Config{
+		Listen:                "127.0.0.1:0",
+		Relays:                []string{seedUDP},
+		EnableCommunityRelays: true,
+	})
+
+	now := time.Now()
+	put := func(s string, rtt uint32) netip.AddrPort {
+		ap := netip.MustParseAddrPort(s)
+		e.communityCatalog[communityKey{addr: ap, tcp: false}] = &communityCandidate{
+			addr:       ap,
+			rttMS:      rtt,
+			hasRTT:     true,
+			lastProbed: now,
+			lastSeen:   now,
+		}
+		return ap
+	}
+
+	e.mu.Lock()
+	a120 := put("198.51.100.1:47620", 120)
+	a90 := put("198.51.101.1:47620", 90)
+	put("198.51.102.1:47620", 80)
+	put("198.51.103.1:47620", 60)
+	e.reconcileCommunityRelays(now)
+	if len(e.communityUDP) != 4 {
+		e.mu.Unlock()
+		t.Fatalf("expected 4 UDP relays, got %d", len(e.communityUDP))
+	}
+
+	// Marginal challenger (115ms vs worst 120ms) is ignored by hysteresis.
+	a115 := put("198.51.104.1:47620", 115)
+	e.reconcileCommunityRelays(now)
+	if slices.Contains(e.communityUDP, a115) {
+		e.mu.Unlock()
+		t.Fatal("marginal challenger should not displace active relay")
+	}
+
+	// Much faster challenger (25ms vs worst 120ms) wins and swaps out 120ms.
+	a25 := put("198.51.105.1:47620", 25)
+	e.reconcileCommunityRelays(now)
+	if !slices.Contains(e.communityUDP, a25) || slices.Contains(e.communityUDP, a120) {
+		e.mu.Unlock()
+		t.Fatalf("expected 25ms challenger to displace 120ms relay: %v", e.communityUDP)
+	}
+
+	// Probe timeout evicts a90 while preserving pinned seed.
+	e.communityProbes[communityProbeKey{addr: a90, nonce: [16]byte{9}}] = now
+	e.tickCommunityRelays(now.Add(e.timers.communityProbeTimeout() + 10*time.Millisecond))
+	if slices.Contains(e.communityUDP, a90) {
+		e.mu.Unlock()
+		t.Fatal("timed-out community relay should have been evicted")
+	}
+	if e.relays[route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}] == nil {
+		e.mu.Unlock()
+		t.Fatal("pinned seed was displaced")
+	}
+	e.mu.Unlock()
+}
+
+func TestCommunityRelaysCappedInHintsOrder(t *testing.T) {
+	seedUDP := "127.0.0.1:47620"
+	e := testPeer(t, Config{
+		Listen: "127.0.0.1:0",
+		Relays: []string{seedUDP},
+	})
+	c1 := netip.MustParseAddrPort("198.51.100.1:47620")
+	c2 := netip.MustParseAddrPort("198.51.101.1:47620")
+	c3 := netip.MustParseAddrPort("198.51.102.1:47620")
+	n, err := e.AddCommunityRelays([]CommunityRelay{
+		{Addr: c1, TCP: false},
+		{Addr: c2, TCP: false},
+		{Addr: c3, TCP: false},
+	})
+	if err != nil || n != 3 {
+		t.Fatalf("expected 3 community relays admitted, got %d (%v)", n, err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.timers.maxHintCommunityRelays() != 2 {
+		t.Fatalf("unexpected hint cap: %d", e.timers.maxHintCommunityRelays())
+	}
+	if !e.isPinnedSeedRoute(route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}) {
+		t.Fatal("pinned seed route not recognized")
+	}
+	if e.isPinnedSeedRoute(route{addr: c1, tcp: false}) {
+		t.Fatal("community relay must not be classified as pinned seed")
+	}
+}
+
+func TestRelaysReplyMACAndTCPFailureRotation(t *testing.T) {
+	seedUDP := "127.0.0.1:47620"
+	e := testPeer(t, Config{
+		Listen:                "127.0.0.1:0",
+		Relays:                []string{seedUDP},
+		EnableCommunityRelays: true,
+	})
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := time.Now()
+	seedRoute := route{addr: netip.MustParseAddrPort(seedUDP), tcp: false}
+	tok := [16]byte{0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42}
+	nonce := [16]byte{0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17}
+
+	enc := func(s string) []byte {
+		ap := netip.MustParseAddrPort(s)
+		return (&w.Endpoint{Ip: ap.Addr().AsSlice(), Port: uint32(ap.Port())}).Marshal()
+	}
+	t1 := netip.MustParseAddrPort("198.51.100.1:443")
+	t2 := netip.MustParseAddrPort("198.51.101.1:443")
+	t3 := netip.MustParseAddrPort("198.51.102.1:443")
+	tcpRaw := [][]byte{enc(t1.String()), enc(t2.String()), enc(t3.String())}
+
+	// 1. Forged MAC must be rejected.
+	e.communityDirReqs[communityDirKey{relay: seedRoute, nonce: nonce}] = communityDirReq{sent: now, token: tok}
+	e.handleRelaysReply(seedRoute, &w.RelaysReply{
+		Nonce: nonce[:],
+		Tcp:   tcpRaw[:1],
+		Mac:   bytes.Repeat([]byte{0xff}, 16),
+	}, now)
+	if len(e.communityCatalog) != 0 {
+		t.Fatalf("forged RelaysReply MAC must be rejected, got %d entries", len(e.communityCatalog))
+	}
+
+	// 2. Valid MAC admits all 3 TCP candidates and activates top 2.
+	e.communityDirReqs[communityDirKey{relay: seedRoute, nonce: nonce}] = communityDirReq{sent: now, token: tok}
+	mac := relaysReplyMAC(tok, nonce, nil, tcpRaw, nil, nil)
+	e.handleRelaysReply(seedRoute, &w.RelaysReply{
+		Nonce: nonce[:],
+		Tcp:   tcpRaw,
+		Mac:   mac[:],
+	}, now)
+	if !slices.Equal(e.communityTCP, []netip.AddrPort{t1, t2}) {
+		t.Fatalf("expected [t1 t2], got %v", e.communityTCP)
+	}
+
+	// 3. Failure on t1 rotates t1 out in favor of healthy t3.
+	e.communityCatalog[communityKey{addr: t1, tcp: true}].failures = 1
+	e.reconcileCommunityRelays(now)
+	if slices.Contains(e.communityTCP, t1) || !slices.Contains(e.communityTCP, t2) || !slices.Contains(e.communityTCP, t3) {
+		t.Fatalf("expected failed t1 to rotate out for t3, got %v", e.communityTCP)
 	}
 }
 

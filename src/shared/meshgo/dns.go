@@ -102,6 +102,168 @@ func (e *Endpoint) SetRelays(udp, tcp []string) error {
 	return nil
 }
 
+// CommunityRelay describes a candidate untrusted volunteer/community relay address.
+type CommunityRelay struct {
+	Addr netip.AddrPort
+	TCP  bool
+}
+
+type communitySubnetBucket struct {
+	kind uint8 // 0=loopback port, 1=v4/24, 2=v6/48
+	port uint16
+	b    [6]byte
+}
+
+func subnetBucketFor(ap netip.AddrPort) communitySubnetBucket {
+	ip := ap.Addr().Unmap()
+	if ip.IsLoopback() {
+		return communitySubnetBucket{kind: 0, port: ap.Port()}
+	}
+	if ip.Is4() {
+		o := ip.As4()
+		return communitySubnetBucket{kind: 1, b: [6]byte{o[0], o[1], o[2]}}
+	}
+	o := ip.As16()
+	return communitySubnetBucket{kind: 2, b: [6]byte{o[0], o[1], o[2], o[3], o[4], o[5]}}
+}
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isNonRoutableSpecialIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	if ip.Is4() {
+		o := ip.As4()
+		return o[0] == 0 || o == [4]byte{255, 255, 255, 255}
+	}
+	return false
+}
+
+func isGlobalWANIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return !ip.IsLoopback() && !isNonRoutableSpecialIP(ip) && !ip.IsPrivate() && !cgnatPrefix.Contains(ip)
+}
+
+// AddCommunityRelays safely admits bounded, subnet-diverse community/volunteer
+// relays alongside pinned seed relays without displacing configured seeds.
+// Rejects non-global IPs (unless Config.AllowNonGlobalCommunityRelays is set),
+// enforces /24 IPv4 and /48 IPv6 subnet diversity, and respects community caps.
+// Returns the number of newly admitted relays.
+func (e *Endpoint) AddCommunityRelays(candidates []CommunityRelay) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return 0, net.ErrClosed
+	}
+	added := 0
+	local := e.LocalAddr()
+	for _, c := range candidates {
+		if !c.Addr.IsValid() {
+			continue
+		}
+		ap := netip.AddrPortFrom(c.Addr.Addr().Unmap(), c.Addr.Port())
+		if !validEndpoint(ap) || isNonRoutableSpecialIP(ap.Addr()) {
+			continue
+		}
+		if !e.allowNonGlobalCommunityRelays && !isGlobalWANIP(ap.Addr()) {
+			continue
+		}
+		if !c.TCP && !reaches(local, ap.Addr()) {
+			continue
+		}
+		path := route{addr: ap, tcp: c.TCP}
+		if e.relays[path] != nil {
+			continue
+		}
+		bucket := subnetBucketFor(ap)
+		if c.TCP {
+			if len(e.communityTCP) >= e.timers.maxCommunityTCPRelays() ||
+				slices.ContainsFunc(e.communityTCP, func(a netip.AddrPort) bool { return subnetBucketFor(a) == bucket }) {
+				continue
+			}
+			e.communityTCP = append(e.communityTCP, ap)
+		} else {
+			if len(e.communityUDP) >= e.timers.maxCommunityUDPRelays() ||
+				slices.ContainsFunc(e.communityUDP, func(a netip.AddrPort) bool { return subnetBucketFor(a) == bucket }) {
+				continue
+			}
+			e.communityUDP = append(e.communityUDP, ap)
+		}
+		added++
+	}
+	if added > 0 {
+		e.updateRoutes()
+	}
+	return added, nil
+}
+
+// SetCommunityRelays replaces the current community/volunteer relay set with a
+// fresh bounded, subnet-diverse list (e.g. as relays go offline or come online)
+// without ever displacing configured seed relays. Retires removed community
+// relays cleanly and returns the number of active community relays admitted.
+func (e *Endpoint) SetCommunityRelays(candidates []CommunityRelay) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return 0, net.ErrClosed
+	}
+	local := e.LocalAddr()
+	pinned := make(map[route]bool)
+	for t := range e.names {
+		if t.kind == "direct" {
+			continue
+		}
+		ips := e.answers[t.host]
+		if a, err := netip.ParseAddr(t.host); err == nil {
+			ips = []netip.Addr{a}
+		}
+		for _, ip := range ips {
+			pinned[route{addr: netip.AddrPortFrom(ip.Unmap(), t.port), tcp: t.kind == "tcp"}] = true
+		}
+	}
+	var nextUDP, nextTCP []netip.AddrPort
+	for _, c := range candidates {
+		if !c.Addr.IsValid() {
+			continue
+		}
+		ap := netip.AddrPortFrom(c.Addr.Addr().Unmap(), c.Addr.Port())
+		if !validEndpoint(ap) || isNonRoutableSpecialIP(ap.Addr()) {
+			continue
+		}
+		if !e.allowNonGlobalCommunityRelays && !isGlobalWANIP(ap.Addr()) {
+			continue
+		}
+		if !c.TCP && !reaches(local, ap.Addr()) {
+			continue
+		}
+		if pinned[route{addr: ap, tcp: c.TCP}] {
+			continue
+		}
+		bucket := subnetBucketFor(ap)
+		if c.TCP {
+			if len(nextTCP) >= e.timers.maxCommunityTCPRelays() ||
+				slices.Contains(nextTCP, ap) ||
+				slices.ContainsFunc(nextTCP, func(a netip.AddrPort) bool { return subnetBucketFor(a) == bucket }) {
+				continue
+			}
+			nextTCP = append(nextTCP, ap)
+		} else {
+			if len(nextUDP) >= e.timers.maxCommunityUDPRelays() ||
+				slices.Contains(nextUDP, ap) ||
+				slices.ContainsFunc(nextUDP, func(a netip.AddrPort) bool { return subnetBucketFor(a) == bucket }) {
+				continue
+			}
+			nextUDP = append(nextUDP, ap)
+		}
+	}
+	e.communityUDP = nextUDP
+	e.communityTCP = nextTCP
+	e.updateRoutes()
+	return len(nextUDP) + len(nextTCP), nil
+}
+
 // AddRelay registers a single UDP or TCP relay without replacing existing entries.
 func (e *Endpoint) AddRelay(address string, tcp bool) error {
 	udp, tr := []string{address}, []string{}
@@ -260,6 +422,23 @@ func (e *Endpoint) updateRoutes() {
 		return direct
 	}
 	collect(ID{}, e.names)
+	for _, ap := range e.communityUDP {
+		if !reaches(e.LocalAddr(), ap.Addr()) {
+			continue
+		}
+		path := route{addr: ap, tcp: false}
+		if want[path] == nil {
+			want[path] = make(map[ID]bool)
+		}
+		want[path][ID{}] = true
+	}
+	for _, ap := range e.communityTCP {
+		path := route{addr: ap, tcp: true}
+		if want[path] == nil {
+			want[path] = make(map[ID]bool)
+		}
+		want[path][ID{}] = true
+	}
 	for id, p := range e.peers {
 		direct := collect(id, p.targets)
 		collect(id, p.learned)

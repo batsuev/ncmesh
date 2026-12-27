@@ -19,6 +19,8 @@ typedef struct wire_Packet {
 	const wire_Peers *	peers;
 	const wire_Forward *	forward;
 	const wire_Trunk *	trunk;
+	const wire_RelaysRequest *	relays_request;
+	const wire_RelaysReply *	relays_reply;
 	const wire_EnrollProbe *	enroll_probe;
 	const wire_EnrollCookie *	enroll_cookie;
 	const wire_EnrollPush *	enroll_push;
@@ -99,6 +101,18 @@ wire_Packet_size(const wire_Packet *m)
 	}
 	if (m->trunk != NULL) {
 		size_t _child_size = wire_Trunk_size(m->trunk);
+		s += 2
+		   + gremlin_varint_size(_child_size)
+		   + _child_size;
+	}
+	if (m->relays_request != NULL) {
+		size_t _child_size = wire_RelaysRequest_size(m->relays_request);
+		s += 2
+		   + gremlin_varint_size(_child_size)
+		   + _child_size;
+	}
+	if (m->relays_reply != NULL) {
+		size_t _child_size = wire_RelaysReply_size(m->relays_reply);
 		s += 2
 		   + gremlin_varint_size(_child_size)
 		   + _child_size;
@@ -212,6 +226,16 @@ wire_Packet_encode_at(const wire_Packet *m, uint8_t * __restrict__ _buf, size_t 
 		_off = gremlin_varint_encode_at(_buf, _off, wire_Trunk_cached_size(m->trunk));
 		_off = wire_Trunk_encode_at(m->trunk, _buf, _off);
 	}
+	if (m->relays_request != NULL) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 138u);
+		_off = gremlin_varint_encode_at(_buf, _off, wire_RelaysRequest_cached_size(m->relays_request));
+		_off = wire_RelaysRequest_encode_at(m->relays_request, _buf, _off);
+	}
+	if (m->relays_reply != NULL) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 146u);
+		_off = gremlin_varint_encode_at(_buf, _off, wire_RelaysReply_cached_size(m->relays_reply));
+		_off = wire_RelaysReply_encode_at(m->relays_reply, _buf, _off);
+	}
 	if (m->enroll_probe != NULL) {
 		_off = gremlin_varint32_encode_at(_buf, _off, 170u);
 		_off = gremlin_varint_encode_at(_buf, _off, wire_EnrollProbe_cached_size(m->enroll_probe));
@@ -276,6 +300,8 @@ typedef struct wire_Packet_reader {
 		unsigned	peers : 1;
 		unsigned	forward : 1;
 		unsigned	trunk : 1;
+		unsigned	relays_request : 1;
+		unsigned	relays_reply : 1;
 		unsigned	enroll_probe : 1;
 		unsigned	enroll_cookie : 1;
 		unsigned	enroll_push : 1;
@@ -296,6 +322,8 @@ typedef struct wire_Packet_reader {
 	struct gremlin_bytes	peers;
 	struct gremlin_bytes	forward;
 	struct gremlin_bytes	trunk;
+	struct gremlin_bytes	relays_request;
+	struct gremlin_bytes	relays_reply;
 	struct gremlin_bytes	enroll_probe;
 	struct gremlin_bytes	enroll_cookie;
 	struct gremlin_bytes	enroll_push;
@@ -312,14 +340,16 @@ typedef struct wire_Packet_reader {
       (r->_has.fragment ==> gremlin_span_at((uint8_t *)r->fragment.data, r->fragment.len, s, n)) &&
       (r->_has.record ==> gremlin_span_at((uint8_t *)r->record.data, r->record.len, s, n)) &&
       (r->_has.hello ==> gremlin_span_at((uint8_t *)r->hello.data, r->hello.len, s, n)) &&
-      (r->_has.challenge ==> gremlin_span_at((uint8_t *)r->challenge.data, r->challenge.len, s, n));
+      (r->_has.challenge ==> gremlin_span_at((uint8_t *)r->challenge.data, r->challenge.len, s, n)) &&
+      (r->_has.bind ==> gremlin_span_at((uint8_t *)r->bind.data, r->bind.len, s, n));
 */
 
 /*@ predicate wire_Packet_reader_spans_1{L}(wire_Packet_reader *r, uint8_t *s, integer n) =
-      (r->_has.bind ==> gremlin_span_at((uint8_t *)r->bind.data, r->bind.len, s, n)) &&
       (r->_has.peers ==> gremlin_span_at((uint8_t *)r->peers.data, r->peers.len, s, n)) &&
       (r->_has.forward ==> gremlin_span_at((uint8_t *)r->forward.data, r->forward.len, s, n)) &&
       (r->_has.trunk ==> gremlin_span_at((uint8_t *)r->trunk.data, r->trunk.len, s, n)) &&
+      (r->_has.relays_request ==> gremlin_span_at((uint8_t *)r->relays_request.data, r->relays_request.len, s, n)) &&
+      (r->_has.relays_reply ==> gremlin_span_at((uint8_t *)r->relays_reply.data, r->relays_reply.len, s, n)) &&
       (r->_has.enroll_probe ==> gremlin_span_at((uint8_t *)r->enroll_probe.data, r->enroll_probe.len, s, n)) &&
       (r->_has.enroll_cookie ==> gremlin_span_at((uint8_t *)r->enroll_cookie.data, r->enroll_cookie.len, s, n));
 */
@@ -486,6 +516,28 @@ wire_Packet_reader_init(wire_Packet_reader *r, const uint8_t *src, size_t len)
 			r->trunk.len = d.bytes.len;
 			/*@ assert gremlin_span_at((uint8_t *)r->trunk.data, r->trunk.len, (uint8_t *)src, len); */
 			r->_has.trunk = 1;
+			continue;
+		}
+		if (t.value == 138u /* field 17, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->relays_request.data = d.bytes.data;
+			r->relays_request.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->relays_request.data, r->relays_request.len, (uint8_t *)src, len); */
+			r->_has.relays_request = 1;
+			continue;
+		}
+		if (t.value == 146u /* field 18, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->relays_reply.data = d.bytes.data;
+			r->relays_reply.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->relays_reply.data, r->relays_reply.len, (uint8_t *)src, len); */
+			r->_has.relays_reply = 1;
 			continue;
 		}
 		if (t.value == 170u /* field 21, GREMLIN_WIRE_LEN_PREFIX */) {
@@ -878,6 +930,62 @@ wire_Packet_reader_get_trunk(const wire_Packet_reader *r, wire_Trunk_reader *out
 		return wire_Trunk_reader_init(out, NULL, 0);
 	}
 	return wire_Trunk_reader_init(out, r->trunk.data, r->trunk.len);
+}
+
+/*@ requires \valid(out);
+    requires r == \null || (\valid_read(r) && wire_Packet_reader_ok(r, r->src_len) &&
+               (r->src_len == 0 ||
+                \valid_read(r->src + (0 .. r->src_len - 1))) &&
+               \separated(out, r) &&
+               \separated(out, r->src + (0 .. r->src_len - 1)));
+    assigns *out;
+    ensures r != \null && r->_has.relays_request ==>
+              out->src == r->relays_request.data && out->src_len == r->relays_request.len;
+    ensures r == \null || !r->_has.relays_request ==> out->src_len == 0;
+    ensures \result == GREMLIN_OK ==>
+              wire_RelaysRequest_reader_ok(out, out->src_len) &&
+              (out->src_len == 0 ||
+               \valid_read(out->src + (0 .. out->src_len - 1)));
+    ensures \result == GREMLIN_OK || \result == GREMLIN_ERROR_TRUNCATED ||
+            \result == GREMLIN_ERROR_OVERFLOW ||
+            \result == GREMLIN_ERROR_INVALID_WIRE_TYPE ||
+            \result == GREMLIN_ERROR_INVALID_FIELD_NUM;
+*/
+static inline enum gremlin_error
+wire_Packet_reader_get_relays_request(const wire_Packet_reader *r, wire_RelaysRequest_reader *out)
+{
+	if (r == NULL || !r->_has.relays_request) {
+		return wire_RelaysRequest_reader_init(out, NULL, 0);
+	}
+	return wire_RelaysRequest_reader_init(out, r->relays_request.data, r->relays_request.len);
+}
+
+/*@ requires \valid(out);
+    requires r == \null || (\valid_read(r) && wire_Packet_reader_ok(r, r->src_len) &&
+               (r->src_len == 0 ||
+                \valid_read(r->src + (0 .. r->src_len - 1))) &&
+               \separated(out, r) &&
+               \separated(out, r->src + (0 .. r->src_len - 1)));
+    assigns *out;
+    ensures r != \null && r->_has.relays_reply ==>
+              out->src == r->relays_reply.data && out->src_len == r->relays_reply.len;
+    ensures r == \null || !r->_has.relays_reply ==> out->src_len == 0;
+    ensures \result == GREMLIN_OK ==>
+              wire_RelaysReply_reader_ok(out, out->src_len) &&
+              (out->src_len == 0 ||
+               \valid_read(out->src + (0 .. out->src_len - 1)));
+    ensures \result == GREMLIN_OK || \result == GREMLIN_ERROR_TRUNCATED ||
+            \result == GREMLIN_ERROR_OVERFLOW ||
+            \result == GREMLIN_ERROR_INVALID_WIRE_TYPE ||
+            \result == GREMLIN_ERROR_INVALID_FIELD_NUM;
+*/
+static inline enum gremlin_error
+wire_Packet_reader_get_relays_reply(const wire_Packet_reader *r, wire_RelaysReply_reader *out)
+{
+	if (r == NULL || !r->_has.relays_reply) {
+		return wire_RelaysReply_reader_init(out, NULL, 0);
+	}
+	return wire_RelaysReply_reader_init(out, r->relays_reply.data, r->relays_reply.len);
 }
 
 /*@ requires \valid(out);

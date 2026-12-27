@@ -424,6 +424,67 @@ test('Host routes wss:// relays through connectWs and restores display URLs', as
   assert.equal(host.displayRelay('webrtc://192.0.2.1:47621'), 'webrtc://192.0.2.1:47621');
 });
 
+test('MeshPeer translates pinned and community WSS URLs in onduplicate', async () => {
+  const wsRelays = new Map([['wss://[2001:db8:4d53::1]:443', 'wss://mesh.normacore.dev/ws']]);
+  const host = new Host(new MemoryStorage(), { wsRelays });
+  const events = [
+    {
+      type: 'duplicate',
+      peer: 'peer-dup-id',
+      data: {
+        active: 'wss://[2001:db8:4d53::1]:443',
+        conflicting: 'wss://edge.example.com:443',
+      },
+    },
+    {
+      type: 'duplicate',
+      peer: 'peer-dup-id',
+      data: {
+        active: 'webrtc://192.0.2.1:47621',
+        conflicting: 'wss://[2001:db8:4d53::1]:443',
+      },
+    },
+  ];
+  let idx = 0;
+  let releaseNext;
+  const gate = new Promise((resolve) => { releaseNext = resolve; });
+  const core = {
+    id: 'local-id',
+    async nextEvent() {
+      await gate;
+      return events[idx++];
+    },
+    async close() {},
+  };
+  const seen = [];
+  let done;
+  const received = new Promise((resolve) => { done = resolve; });
+  const peer = new MeshPeer(core, host);
+  peer.onduplicate = (id, info) => {
+    seen.push([id, info]);
+    if (seen.length === events.length) done();
+  };
+  releaseNext();
+  await received;
+  await peer.close();
+  assert.deepEqual(seen, [
+    [
+      'peer-dup-id',
+      {
+        active: 'wss://mesh.normacore.dev/ws',
+        conflicting: 'wss://edge.example.com:443',
+      },
+    ],
+    [
+      'peer-dup-id',
+      {
+        active: 'webrtc://192.0.2.1:47621',
+        conflicting: 'wss://mesh.normacore.dev/ws',
+      },
+    ],
+  ]);
+});
+
 test('closing ends everything that waits', options, async (t) => {
   const relay = await startRelay(t);
   const { address } = await openNative(t, relay);

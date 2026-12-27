@@ -163,6 +163,8 @@ struct StartClientConfig {
     tcp_relays: Vec<String>,
     #[serde(default)]
     use_default_relays: bool,
+    #[serde(default)]
+    community_relays: bool,
     max_peers: Option<usize>,
     auto_upgrade_direct: Option<bool>,
     #[serde(default)]
@@ -478,6 +480,7 @@ unsafe extern "C" fn napi_start_client_json(env: napi_env, info: napi_callback_i
                 .set_relays(&cfg.relays, &cfg.tcp_relays)
                 .map_err(|e| e.to_string())?;
             svc_cfg.use_default_relays = cfg.use_default_relays;
+            svc_cfg.enable_community_relays = cfg.community_relays;
             if let Some(mp) = cfg.max_peers {
                 svc_cfg.max_peers = mp.max(1);
             }

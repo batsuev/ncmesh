@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::fmt::Display;
+use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -96,9 +97,11 @@ impl Peer {
         host: Host,
         relays: Vec<String>,
         name: Option<String>,
+        community_relays: Option<bool>,
     ) -> Result<Peer, JsError> {
         let mut config = MeshServiceConfig::browser(host);
         config.node_name = name;
+        config.enable_community_relays = community_relays.unwrap_or(false);
         let mut udp_specs = Vec::new();
         let mut tcp_specs = Vec::new();
         for entry in relays {
@@ -192,10 +195,63 @@ impl Peer {
     /// The next event, or undefined after the peer closed.
     #[wasm_bindgen(js_name = nextEvent)]
     pub async fn next_event(&self) -> JsValue {
-        match self.events.lock().await.recv().await {
-            Some(e) => event(e),
-            None => JsValue::UNDEFINED,
+        let Some(e) = self.events.lock().await.recv().await else {
+            return JsValue::UNDEFINED;
+        };
+        self.event(e).await
+    }
+
+    async fn format_endpoint(&self, addr: SocketAddr) -> String {
+        if let IpAddr::V6(v6) = addr.ip() {
+            let seg = v6.segments();
+            if seg[0] == 0x2001 && seg[1] == 0x0db8 && seg[2] == 0x4d53 {
+                if seg[3] == 0x0001
+                    && let Some(url) = self.handle.display_relay_url(addr).await
+                {
+                    return url;
+                }
+                if seg[3] == 0x0000 || seg[3] == 0x0001 {
+                    return format!("wss://{addr}");
+                }
+            }
         }
+        format!("webrtc://{addr}")
+    }
+
+    async fn event(&self, event: MeshEvent) -> JsValue {
+        let (kind, id, extra) = match event {
+            MeshEvent::PeerConnected { peer_id, .. } => ("connect", peer_id, JsValue::UNDEFINED),
+            MeshEvent::PeerMigrated { peer_id, .. } => ("migrate", peer_id, JsValue::UNDEFINED),
+            MeshEvent::PeerClosed { peer_id, reason } => ("close", peer_id, reason.into()),
+            MeshEvent::DuplicatePeerDetected {
+                peer_id,
+                active_endpoint,
+                conflicting_endpoint,
+            } => {
+                let active = self.format_endpoint(active_endpoint).await;
+                let conflicting = self.format_endpoint(conflicting_endpoint).await;
+                (
+                    "duplicate",
+                    peer_id,
+                    object([
+                        ("active", active.into()),
+                        ("conflicting", conflicting.into()),
+                    ]),
+                )
+            }
+            MeshEvent::MessageReceived {
+                peer_id, payload, ..
+            } => (
+                "message",
+                peer_id,
+                Uint8Array::from(payload.as_slice()).into(),
+            ),
+        };
+        object([
+            ("type", kind.into()),
+            ("peer", id.to_b64url().into()),
+            ("data", extra),
+        ])
     }
 
     /// Tell connected peers, then stop.
@@ -212,7 +268,11 @@ impl Peer {
 fn status(s: &PeerStatus) -> JsValue {
     let relay = match &s.transport {
         Some(TransportKind::Relayed { relay, .. }) => format!("webrtc://{relay}").into(),
-        Some(TransportKind::RelayedTcp { relay, .. }) => format!("wss://{relay}").into(),
+        Some(TransportKind::RelayedTcp { relay, .. }) => s
+            .relay_url
+            .as_deref()
+            .map_or_else(|| format!("wss://{relay}"), str::to_owned)
+            .into(),
         _ => JsValue::NULL,
     };
     let hops: Array = s
@@ -238,38 +298,6 @@ fn status(s: &PeerStatus) -> JsValue {
             s.loss_bp
                 .map_or(JsValue::NULL, |v| (f64::from(v) / 10_000.0).into()),
         ),
-    ])
-}
-
-fn event(event: MeshEvent) -> JsValue {
-    let (kind, id, extra) = match event {
-        MeshEvent::PeerConnected { peer_id, .. } => ("connect", peer_id, JsValue::UNDEFINED),
-        MeshEvent::PeerMigrated { peer_id, .. } => ("migrate", peer_id, JsValue::UNDEFINED),
-        MeshEvent::PeerClosed { peer_id, reason } => ("close", peer_id, reason.into()),
-        MeshEvent::DuplicatePeerDetected {
-            peer_id,
-            active_endpoint,
-            conflicting_endpoint,
-        } => (
-            "duplicate",
-            peer_id,
-            object([
-                ("active", active_endpoint.to_string().into()),
-                ("conflicting", conflicting_endpoint.to_string().into()),
-            ]),
-        ),
-        MeshEvent::MessageReceived {
-            peer_id, payload, ..
-        } => (
-            "message",
-            peer_id,
-            Uint8Array::from(payload.as_slice()).into(),
-        ),
-    };
-    object([
-        ("type", kind.into()),
-        ("peer", id.to_b64url().into()),
-        ("data", extra),
     ])
 }
 

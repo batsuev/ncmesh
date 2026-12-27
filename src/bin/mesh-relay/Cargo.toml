@@ -17,6 +17,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
 tokio = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+webpki-root-certs = "1.0.12"
 str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"] }
 
 [dev-dependencies]

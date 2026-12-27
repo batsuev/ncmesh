@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import NetworkExtension
 import Testing
@@ -4383,5 +4384,193 @@ struct SysxHardeningTests {
         #expect(sysxRows[0]["inbound_pairing_allowed"] as? Bool == false)
         #expect(sysxRows[0]["rx_mbps"] as? Double == 1.5)
         await sysxStore.shutdownAsync()
+    }
+
+    @Test("CTAP2 CBOR codec, COSE P-256 key agreement, AES-256-CBC, and authData parsers roundtrip")
+    func ctap2CborAndCryptoParsersRoundtrip() throws {
+        // 1. Canonical CBOR encode/decode roundtrip across all CTAP2 types.
+        let sample: CtapCborValue = .map([
+            (.text("rk"), .bool(false)),
+            (.unsigned(1), .bytes(Data([0x01, 0x02, 0x03, 0x04]))),
+            (.negative(-7), .text("ES256")),
+            (.unsigned(4), .array([.unsigned(25), .negative(-25), .bool(true)]))
+        ])
+        let encoded = CtapCbor.encode(sample)
+        let decoded = try CtapCbor.decode(encoded)
+        #expect(decoded.mapValue(forInt: 1)?.bytesValue == Data([0x01, 0x02, 0x03, 0x04]))
+        #expect(decoded.mapValue(forInt: -7)?.textValue == "ES256")
+        #expect(decoded.mapValue(forText: "rk")?.boolValue == false)
+        #expect(decoded.mapValue(forInt: 4)?.arrayValue?.count == 3)
+
+        // 2. makeCredential authData credential ID extraction.
+        var makeAuth = Data(repeating: 0xAA, count: 32) // rpIdHash
+        makeAuth.append(0x41)                            // flags: UP | AT
+        makeAuth.append(contentsOf: [0, 0, 0, 1])        // signCount
+        makeAuth.append(Data(repeating: 0xBB, count: 16)) // aaguid
+        let credId = Data([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04])
+        makeAuth.append(contentsOf: [0x00, UInt8(credId.count)])
+        makeAuth.append(credId)
+        let parsedCred = try Ctap2Parser.extractCredentialId(fromAuthData: makeAuth)
+        #expect(parsedCred == credId)
+
+        // 3. getAssertion authData encrypted hmac-secret extraction + AES-256-CBC roundtrip.
+        let key = Data(repeating: 0x55, count: 32)
+        let plainSecret = Data((0..<32).map { UInt8($0 &+ 1) })
+        let encSecret = try Ctap2Parser.aes256CbcNoPad(key: key, data: plainSecret, encrypt: true)
+        var assertAuth = Data(repeating: 0x11, count: 32) // rpIdHash
+        assertAuth.append(0x81)                           // flags: UP | ED
+        assertAuth.append(contentsOf: [0, 0, 0, 2])       // signCount
+        assertAuth.append(CtapCbor.encode(.map([(.text("hmac-secret"), .bytes(encSecret))])))
+        let extractedEnc = try Ctap2Parser.extractEncryptedHmacSecret(fromAuthData: assertAuth)
+        let decrypted = try Ctap2Parser.aes256CbcNoPad(key: key, data: extractedEnc, encrypt: false)
+        #expect(decrypted == plainSecret)
+
+        // 4. COSE P-256 encode/parse roundtrip.
+        let priv = CryptoKit.P256.KeyAgreement.PrivateKey()
+        let cose = try Ctap2Parser.encodeCoseP256PublicKey(priv.publicKey)
+        let parsedPub = try Ctap2Parser.parseCoseP256PublicKey(cose)
+        #expect(parsedPub.x963Representation == priv.publicKey.x963Representation)
+    }
+
+    @Test("HardwareKeyCustody multi-slot FIDO2 + ChalResp Rust FFI roundtrip and transient seed wipe")
+    func hardwareKeyCustodyMultiSlotFfiRoundtrip() throws {
+        struct MockMacHwDriver: HardwareKeyDriver {
+            let nitrokey = AttachedHardwareKey(
+                vendorId: "20a0",
+                productId: "42b2",
+                serial: nil,
+                product: "Nitrokey 3",
+                locationId: 0x14100000,
+                supportsFido2: true,
+                supportsChalResp: false
+            )
+            let yubikey = AttachedHardwareKey(
+                vendorId: "1050",
+                productId: "0407",
+                serial: "44556677",
+                product: "YubiKey 5",
+                locationId: 0x14200000,
+                supportsFido2: true,
+                supportsChalResp: true
+            )
+
+            func enumerateAttached(settings: NcmeshSettings) -> [AttachedHardwareKey] {
+                [nitrokey, yubikey]
+            }
+
+            func fido2Enroll(
+                rpId: String,
+                userName: String,
+                pin: String?,
+                target: AttachedHardwareKey?,
+                settings: NcmeshSettings,
+                onStatus: (@Sendable (String) -> Void)?
+            ) throws -> (credIdB64: String, device: AttachedHardwareKey) {
+                let dev = target ?? nitrokey
+                return (Data("cred-\(dev.vendorId)-\(rpId)".utf8).base64EncodedString(), dev)
+            }
+
+            func fido2AssertHmacSecret(
+                rpId: String,
+                credIdB64: String,
+                salt: Data,
+                pin: String?,
+                target: AttachedHardwareKey?,
+                settings: NcmeshSettings,
+                onStatus: (@Sendable (String) -> Void)?
+            ) throws -> (secret: Data, device: AttachedHardwareKey) {
+                let dev = target ?? nitrokey
+                let digest = CryptoKit.SHA256.hash(data: Data((credIdB64 + ":").utf8) + salt)
+                return (Data(digest), dev)
+            }
+
+            func chalResp(
+                slot: UInt8,
+                challenge: Data,
+                settings: NcmeshSettings
+            ) throws -> (secret: Data, device: AttachedHardwareKey) {
+                let digest = CryptoKit.SHA256.hash(data: Data([slot]) + challenge)
+                return (Data(digest.prefix(20)), yubikey)
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ncmesh-mac-hwkey-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let custody = HardwareKeyCustody(settings: .standard, driver: MockMacHwDriver())
+
+        // 1. Enroll primary FIDO2 Nitrokey slot (generates a fresh seed).
+        let enrolled = try custody.enroll(
+            stateDir: tempDir,
+            mode: .fido2HmacSecret,
+            label: "nitrokey-primary",
+            generateIfMissing: true,
+            keepPlaintext: false
+        )
+        #expect(enrolled.hasEnvelope)
+        #expect(!enrolled.hasPlaintextSeed)
+        #expect(enrolled.slots.count == 1)
+        #expect(enrolled.slots[0].attached)
+
+        // 2. Add backup ChalResp YubiKey slot.
+        let added = try custody.addBackupSlot(
+            stateDir: tempDir,
+            newMode: .chalRespHmacSha1,
+            newLabel: "yubikey-backup",
+            newChalRespSlot: 2
+        )
+        #expect(added.slots.count == 2)
+        #expect(added.nodeId == enrolled.nodeId)
+
+        // 3. Unlock session into TransientHwkeySeedDir and verify secure cleanup wipes file & dir.
+        let session = try custody.unlockSession(stateDir: tempDir)
+        let seedBytes = session.seedBox.copyBytes()
+        #expect(seedBytes.count == 32)
+        let transient = try TransientHwkeySeedDir(seedBytes: seedBytes, settings: .standard)
+        let seedFile = transient.directoryURL.appendingPathComponent(".crypto_seed")
+        #expect(FileManager.default.fileExists(atPath: seedFile.path))
+        transient.cleanup()
+        #expect(!FileManager.default.fileExists(atPath: seedFile.path))
+        #expect(!FileManager.default.fileExists(atPath: transient.directoryURL.path))
+        session.seedBox.wipeNow()
+
+        // 4. Verify unlock & remove primary slot (refusing removal of last remaining slot).
+        let verified = try custody.verifyUnlock(stateDir: tempDir)
+        #expect(verified.nodeId == enrolled.nodeId)
+
+        let afterRemove = try custody.removeSlot(stateDir: tempDir, selector: "nitrokey-primary")
+        #expect(afterRemove.slots.count == 1)
+        #expect(throws: HardwareKeyError.self) {
+            _ = try custody.removeSlot(stateDir: tempDir, selector: "yubikey-backup")
+        }
+
+        // 5. Unseal back to plaintext .crypto_seed via backup YubiKey slot.
+        let unsealedNodeId = try custody.unseal(stateDir: tempDir, keepSealed: false)
+        #expect(unsealedNodeId == enrolled.nodeId)
+        let finalStatus = try custody.inspect(stateDir: tempDir)
+        #expect(!finalStatus.hasEnvelope)
+        #expect(finalStatus.hasPlaintextSeed)
+    }
+
+    @Test("ExtensionIPCClient supports hwkey_keepalive and decodes hwkey tunnel info")
+    func extensionIpcHwkeyKeepaliveAndInfo() async throws {
+        let transport = MockIPCTransport { obj in
+            switch obj["action"] as? String ?? "" {
+            case "hwkey_keepalive":
+                return Data(#"{"ok":true}"#.utf8)
+            case "get_tunnel_info":
+                return Data(#"{"ok":true,"interface_name":"utun9","app_group_used":true,"state_dir":"/tmp/s","hwkey_active":true,"hwkey_slot":"primary-yubikey"}"#.utf8)
+            default:
+                return Data(#"{"ok":true}"#.utf8)
+            }
+        }
+        let client = ExtensionIPCClient(transport: transport)
+        try await client.hwkeyKeepalive()
+        let info = try await client.requestTunnelInfo()
+        #expect(info.hwkeyActive == true)
+        #expect(info.hwkeySlotLabel == "primary-yubikey")
+        #expect(info.interfaceName == "utun9")
     }
 }

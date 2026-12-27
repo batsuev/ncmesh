@@ -6,6 +6,7 @@ pub mod diag_ping;
 pub mod engine;
 pub mod ffi;
 pub mod hub;
+pub mod hwkey;
 pub mod identity_backup;
 pub mod identity_keyring;
 mod json;
@@ -27,6 +28,11 @@ pub use diag_ping::{
 };
 pub use engine::{InboundCallback, RouteSnapshot, VpnConfig, VpnEngine, VpnError};
 pub use hub::{HubIdentitiesSnapshot, LocalIdentitySnapshot, MultiIdentityHub};
+pub use hwkey::{
+    HardwareKeyEnvelope, HardwareKeyMode, HardwareKeySlot, HardwareKeySlotMeta,
+    hwkey_add_slot_json, hwkey_enroll_json, hwkey_generate_challenge_hex, hwkey_inspect_json,
+    hwkey_remove_slot_json, hwkey_unseal_json, hwkey_unwrap_seed, hwkey_verify_json,
+};
 pub use identity_backup::{
     BackupError, ExportIdentityResult, ImportIdentityResult, RawSeedExportResult,
     export_identity_backup, export_raw_seed, import_identity_backup,

@@ -54,6 +54,7 @@ let package = Package(
                 .linkedLibrary("resolv"),
                 .linkedFramework("Security"),
                 .linkedFramework("LocalAuthentication"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("NetworkExtension"),
                 .linkedFramework("SystemExtensions"),

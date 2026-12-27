@@ -553,6 +553,111 @@ char *ncmesh_vpn_import_identity_backup_json(
 /* Frees a heap-allocated UTF-8 string returned by ncmesh_vpn_*. Safe to pass NULL. */
 void ncmesh_vpn_free_string(char *ptr);
 
+/* ============================================================================
+ * Cross-Platform Hardware Security Key Custody (.crypto_seed.hwkey)
+ * ============================================================================ */
+
+/* Securely wipes len bytes in buf using mesh_crypto_wipe. Safe when buf == NULL or len == 0. */
+void ncmesh_vpn_wipe_bytes(uint8_t *buf, size_t len);
+
+/*
+ * Generates a fresh 32-byte CSPRNG challenge/salt encoded as 64 lowercase hex characters.
+ * Caller must release with ncmesh_vpn_free_string. Returns NULL on error.
+ */
+char *ncmesh_vpn_hwkey_generate_challenge_hex(void);
+
+/*
+ * Inspects <seed_dir> (or <state_dir> when seed_dir == NULL) for .crypto_seed.hwkey and
+ * plaintext .crypto_seed, returning a JSON summary:
+ *   {"ok":true,"has_envelope":bool,"has_plaintext_seed":bool,"node_id":"..."|null,
+ *    "slots":[...],"error":null}
+ * Caller must release with ncmesh_vpn_free_string.
+ */
+char *ncmesh_vpn_hwkey_inspect_json(
+    const char *state_dir,
+    const char *seed_dir
+);
+
+/*
+ * Seals .crypto_seed (or generates a fresh 32-byte seed when generate_if_missing is true)
+ * into a new 0600 .crypto_seed.hwkey envelope using the caller-provided hardware secret.
+ * Wipes plaintext .crypto_seed on disk unless keep_plaintext is true.
+ * Caller must release with ncmesh_vpn_free_string.
+ */
+char *ncmesh_vpn_hwkey_enroll_json(
+    const char *state_dir,
+    const char *seed_dir,
+    const char *slot_meta_json,
+    const uint8_t *secret,
+    size_t secret_len,
+    bool generate_if_missing,
+    bool keep_plaintext
+);
+
+/*
+ * Unwraps .crypto_seed.hwkey using an enrolled slot + hardware secret and appends a backup
+ * hardware key slot. Caller must release with ncmesh_vpn_free_string.
+ */
+char *ncmesh_vpn_hwkey_add_slot_json(
+    const char *state_dir,
+    const char *seed_dir,
+    const char *unlock_slot_selector,
+    const uint8_t *unlock_secret,
+    size_t unlock_secret_len,
+    const char *new_slot_meta_json,
+    const uint8_t *new_secret,
+    size_t new_secret_len
+);
+
+/*
+ * Verifies an enrolled slot + hardware secret against .crypto_seed.hwkey without writing
+ * plaintext to disk. Caller must release with ncmesh_vpn_free_string.
+ */
+char *ncmesh_vpn_hwkey_verify_json(
+    const char *state_dir,
+    const char *seed_dir,
+    const char *slot_selector,
+    const uint8_t *secret,
+    size_t secret_len
+);
+
+/*
+ * Unwraps the 32-byte .crypto_seed from .crypto_seed.hwkey into out_seed_32.
+ * Refuses if a plaintext .crypto_seed coexists on disk.
+ * Returns NCMESH_VPN_OK (0) on success, negative NcmeshVpnStatus on error.
+ */
+int32_t ncmesh_vpn_hwkey_unwrap_seed(
+    const char *state_dir,
+    const char *seed_dir,
+    const char *slot_selector,
+    const uint8_t *secret,
+    size_t secret_len,
+    uint8_t *out_seed_32
+);
+
+/*
+ * Removes an enrolled hardware key slot by ID or label. Refuses removing the last remaining slot.
+ * Caller must release with ncmesh_vpn_free_string.
+ */
+char *ncmesh_vpn_hwkey_remove_slot_json(
+    const char *state_dir,
+    const char *seed_dir,
+    const char *slot_selector
+);
+
+/*
+ * Unseals .crypto_seed.hwkey back into a 0600 plaintext .crypto_seed on disk, removing
+ * .crypto_seed.hwkey unless keep_sealed is true. Caller must release with ncmesh_vpn_free_string.
+ */
+char *ncmesh_vpn_hwkey_unseal_json(
+    const char *state_dir,
+    const char *seed_dir,
+    const char *slot_selector,
+    const uint8_t *secret,
+    size_t secret_len,
+    bool keep_sealed
+);
+
 #ifdef __cplusplus
 }
 #endif

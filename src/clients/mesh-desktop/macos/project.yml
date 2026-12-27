@@ -40,6 +40,7 @@ targets:
     dependencies:
       - sdk: Security.framework
       - sdk: LocalAuthentication.framework
+      - sdk: IOKit.framework
       - sdk: SystemConfiguration.framework
       - sdk: NetworkExtension.framework
       - sdk: SystemExtensions.framework
@@ -108,5 +109,6 @@ targets:
       - sdk: SystemExtensions.framework
       - sdk: Security.framework
       - sdk: LocalAuthentication.framework
+      - sdk: IOKit.framework
       - sdk: SystemConfiguration.framework
       - sdk: CoreImage.framework

@@ -76,6 +76,10 @@ public final class VpnStore {
     private var shouldSyncKeychainSeed: Bool = false
     private var isShutDown: Bool = false
     private let keychainSeedStore: KeychainSeedStore
+    private let hardwareKeyCustody: HardwareKeyCustody
+    @ObservationIgnored private let hardwareKeyMonitor: MacHidHardwareKeyMonitor
+    @ObservationIgnored private var activeHwkeySessionDir: TransientHwkeySeedDir? = nil
+    @ObservationIgnored private var activeHwkeyDevice: AttachedHardwareKey? = nil
     private let biometricAuthorizer: any BiometricAuthorizing
     private let hostAppVersionsProvider: @Sendable () -> (shortVersion: String?, bundleVersion: String?)
     private var detectedTunnelInfo: TunnelRuntimeInfo? = nil
@@ -97,6 +101,13 @@ public final class VpnStore {
     public var backgroundExtensionStatus: NEVPNStatus = .invalid
     public var staleExtensionNotice: StaleExtensionNotice? = nil
     public var isKeychainSeedProtected: Bool = false
+    public var hwkeyStatus: HardwareKeyStatus = .empty
+    public var activeHwkeySlotLabel: String? = nil
+    public var isHwkeyOperationInFlight: Bool = false
+    public var hwkeyProgressMessage: String? = nil
+    public var lastHwkeyStatusMessage: String? = nil
+    public var lastHwkeyError: String? = nil
+    public var hwkeyPinPromptReason: String? = nil
     public var isIdentityBackupInFlight: Bool = false
     public var lastIdentityBackupStatus: String? = nil
     public var lastIdentityBackupError: String? = nil
@@ -197,10 +208,14 @@ public final class VpnStore {
         hostAppVersionsProvider: (@Sendable () -> (shortVersion: String?, bundleVersion: String?))? = nil,
         keychainSeedStore: KeychainSeedStore? = nil,
         biometricAuthorizer: (any BiometricAuthorizing)? = nil,
-        autoStartLocalMcp: Bool? = nil
+        autoStartLocalMcp: Bool? = nil,
+        hardwareKeyCustody: HardwareKeyCustody? = nil,
+        hardwareKeyMonitor: MacHidHardwareKeyMonitor? = nil
     ) {
         self.settings = settings
         self.keychainSeedStore = keychainSeedStore ?? KeychainSeedStore(settings: settings)
+        self.hardwareKeyCustody = hardwareKeyCustody ?? HardwareKeyCustody(settings: settings)
+        self.hardwareKeyMonitor = hardwareKeyMonitor ?? MacHidHardwareKeyMonitor(settings: settings)
         self.biometricAuthorizer = biometricAuthorizer ?? LocalAuthenticationAuthorizer()
         self.shouldSyncKeychainSeed = (keychainSeedStore != nil)
             || (backendFactory == nil && settings.bundle.stateDirectoryOverridePath == nil)
@@ -212,9 +227,7 @@ public final class VpnStore {
         }
         self.liveEngine = LiveEngineActor(
             settings: settings,
-            backendFactory: backendFactory ?? { cfg in
-                try VpnFFIBridge(settings: cfg)
-            }
+            backendFactory: backendFactory
         )
         self.tunnelController = tunnelController ?? TunnelController(settings: settings)
         self.shouldAutoDetectSystemExtension = autoDetectSystemExtension
@@ -313,6 +326,7 @@ public final class VpnStore {
         isShutDown = true
         stopHeartbeat()
         stopLocalMcpServerInternal()
+        teardownHardwareKeyMonitoringAndSeed()
         vpnEnabled = false
         let engine = liveEngine
         enqueueOperation {
@@ -336,6 +350,7 @@ public final class VpnStore {
         isShutDown = true
         stopHeartbeat()
         stopLocalMcpServerInternal()
+        teardownHardwareKeyMonitoringAndSeed()
         operationChain?.cancel()
         operationChain = nil
         let engine = liveEngine
@@ -926,6 +941,19 @@ public final class VpnStore {
                     }
                 }
                 do {
+                    self.refreshHardwareKeyStatusSync()
+                    if self.hwkeyStatus.hasEnvelope {
+                        self.isKeychainSeedProtected = false
+                        self.vpnEnabled = false
+                        self.posture.identitySeedPosture = "Hardware Key (Locked)"
+                        self.logEvent(
+                            kind: .security,
+                            title: "Hardware security key required",
+                            detail: "Identity is sealed in .crypto_seed.hwkey — attach an enrolled key and click Connect.",
+                            tone: .warn
+                        )
+                        return
+                    }
                     self.syncLocalKeychainSeed(saveAfterStart: false)
                     try await self.liveEngine.start()
                     self.syncLocalKeychainSeed(saveAfterStart: true)
@@ -1101,15 +1129,25 @@ public final class VpnStore {
                 guard let self, self.engineMode == .liveLocal else { return }
                 do {
                     if enabled {
-                        try await self.liveEngine.start()
+                        let dirs = self.resolveHardwareKeyDirectories()
+                        if self.hardwareKeyCustody.hasEnvelope(stateDir: dirs.stateDir, seedDir: dirs.seedDir) {
+                            try await self.startLiveLocalWithHardwareKey(pin: nil)
+                        } else {
+                            try await self.liveEngine.start()
+                        }
                         self.liveShareUriCache = nil
                     } else {
                         try await self.liveEngine.stop()
+                        self.teardownHardwareKeyMonitoringAndSeed()
+                        await self.liveEngine.configureSeedDirectoryOverride(nil)
                     }
                     self.lastEngineError = nil
                     await self.pollLiveBackendSnapshotAsync(forceShareUri: enabled)
                 } catch {
                     self.vpnEnabled = previous
+                    if let hwErr = error as? HardwareKeyError, hwErr.needsPinPrompt {
+                        self.hwkeyPinPromptReason = hwErr.localizedDescription
+                    }
                     self.lastEngineError = error.localizedDescription
                     self.logEvent(kind: .security, title: "Engine toggle failed", detail: error.localizedDescription, tone: .error)
                 }
@@ -1127,20 +1165,35 @@ public final class VpnStore {
                 guard self.engineMode == .systemExtension else { return }
                 do {
                     if enabled {
-                        try await self.tunnelController.startTunnel(
-                            relayOnly: relayOnlyFlag,
-                            exitNodeId: exitId,
-                            splitDns: splitDnsFlag,
-                            cgnatIpv4: cgnatFlag
-                        )
+                        let dirs = self.resolveHardwareKeyDirectories()
+                        if self.hardwareKeyCustody.hasEnvelope(stateDir: dirs.stateDir, seedDir: dirs.seedDir) {
+                            try await self.startSystemExtensionWithHardwareKey(
+                                relayOnly: relayOnlyFlag,
+                                exitNodeId: exitId,
+                                splitDns: splitDnsFlag,
+                                cgnatIpv4: cgnatFlag,
+                                pin: nil
+                            )
+                        } else {
+                            try await self.tunnelController.startTunnel(
+                                relayOnly: relayOnlyFlag,
+                                exitNodeId: exitId,
+                                splitDns: splitDnsFlag,
+                                cgnatIpv4: cgnatFlag
+                            )
+                        }
                         self.lastEngineError = nil
                         await self.pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: false)
                     } else {
                         await self.tunnelController.stopTunnel()
+                        self.teardownHardwareKeyMonitoringAndSeed()
                         self.lastEngineError = nil
                     }
                 } catch {
                     self.vpnEnabled = previous
+                    if let hwErr = error as? HardwareKeyError, hwErr.needsPinPrompt {
+                        self.hwkeyPinPromptReason = hwErr.localizedDescription
+                    }
                     self.lastEngineError = error.localizedDescription
                     self.logEvent(kind: .security, title: "System Extension error", detail: error.localizedDescription, tone: .error)
                 }
@@ -2392,6 +2445,17 @@ public final class VpnStore {
     public func syncLocalKeychainSeed(saveAfterStart: Bool = false) -> KeychainSeedPosture {
         let stateDir = settings.defaultStateDirectoryURL()
         KeychainSeedStore.excludeDirectoryFromBackup(stateDir)
+        if hardwareKeyCustody.hasEnvelope(stateDir: stateDir) {
+            if shouldSyncKeychainSeed {
+                _ = keychainSeedStore.deleteMasterSeed()
+            }
+            isKeychainSeedProtected = false
+            if engineMode == .liveLocal {
+                posture.identitySeedPosture = activeHwkeySlotLabel.map { "Hardware Key (\($0))" }
+                    ?? "Hardware Key (Locked)"
+            }
+            return .diskOnlyFallback(reason: "Sealed with hardware security key (.crypto_seed.hwkey)")
+        }
         guard shouldSyncKeychainSeed else {
             isKeychainSeedProtected = false
             return .diskOnlyFallback(reason: "Keychain sync skipped for isolated backend")
@@ -2995,6 +3059,17 @@ public final class VpnStore {
                 }
             }
             guard engineMode == .systemExtension else { return }
+            if let activeDevice = activeHwkeyDevice, vpnEnabled {
+                let custody = hardwareKeyCustody
+                let stillPresent = await Task.detached(priority: .utility) {
+                    custody.enumerateAttachedKeys().contains { activeDevice.matchesRemoval($0) }
+                }.value
+                if !stillPresent {
+                    handleHardwareKeyDetached()
+                    return
+                }
+                try? await tunnelController.sendHwkeyKeepalive()
+            }
             applyLiveSnapshot(snapshot)
             updateStaleExtensionNotice(snapshotVersion: snapshot.version)
         } catch {
@@ -4093,6 +4168,473 @@ public final class VpnStore {
             ipv4: "—",
             defaultShareUri: ""
         )
+    }
+
+    // MARK: - Hardware Security Key Custody (FIDO2 CTAP2 hmac-secret & ChalResp)
+
+    public func resolveHardwareKeyDirectories() -> (stateDir: URL, seedDir: URL?) {
+        switch engineMode {
+        case .systemExtension:
+            let storage = AppGroupStorage.resolveDirectories(settings: settings)
+            return (storage.stateDir, storage.seedDir)
+        case .liveLocal, .preview:
+            return (settings.defaultStateDirectoryURL(), nil)
+        }
+    }
+
+    public func refreshHardwareKeyStatus() {
+        guard engineMode != .preview else {
+            hwkeyStatus = .empty
+            return
+        }
+        let dirs = resolveHardwareKeyDirectories()
+        let custody = hardwareKeyCustody
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result: Result<HardwareKeyStatus, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try custody.inspect(stateDir: dirs.stateDir, seedDir: dirs.seedDir) }
+            }.value
+            switch result {
+            case let .success(status):
+                self.hwkeyStatus = status
+                if status.hasEnvelope {
+                    self.isKeychainSeedProtected = false
+                    self.posture.identitySeedPosture = self.activeHwkeySlotLabel.map { "Hardware Key (\($0))" }
+                        ?? "Hardware Key (Attach-Only)"
+                }
+            case let .failure(err):
+                self.lastHwkeyError = err.localizedDescription
+            }
+        }
+    }
+
+    private func refreshHardwareKeyStatusSync() {
+        let dirs = resolveHardwareKeyDirectories()
+        if let status = try? hardwareKeyCustody.inspect(stateDir: dirs.stateDir, seedDir: dirs.seedDir) {
+            hwkeyStatus = status
+        }
+    }
+
+    public func connectWithHardwareKey(pin: String?) async {
+        hwkeyPinPromptReason = nil
+        lastHwkeyError = nil
+        let previous = vpnEnabled
+        vpnEnabled = true
+        switch engineMode {
+        case .liveLocal:
+            do {
+                try await startLiveLocalWithHardwareKey(pin: pin)
+                liveShareUriCache = nil
+                lastEngineError = nil
+                await pollLiveBackendSnapshotAsync(forceShareUri: true)
+            } catch {
+                vpnEnabled = previous
+                if let hwErr = error as? HardwareKeyError, hwErr.needsPinPrompt {
+                    hwkeyPinPromptReason = hwErr.localizedDescription
+                }
+                lastHwkeyError = error.localizedDescription
+                lastEngineError = error.localizedDescription
+            }
+        case .systemExtension:
+            isExtensionToggleInFlight = true
+            defer { isExtensionToggleInFlight = false }
+            do {
+                try await startSystemExtensionWithHardwareKey(
+                    relayOnly: relayOnly,
+                    exitNodeId: exitNodeId,
+                    splitDns: splitDnsEnabled,
+                    cgnatIpv4: ipv4CgnatEnabled,
+                    pin: pin
+                )
+                lastEngineError = nil
+                await pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: false)
+            } catch {
+                vpnEnabled = previous
+                if let hwErr = error as? HardwareKeyError, hwErr.needsPinPrompt {
+                    hwkeyPinPromptReason = hwErr.localizedDescription
+                }
+                lastHwkeyError = error.localizedDescription
+                lastEngineError = error.localizedDescription
+            }
+        case .preview:
+            break
+        }
+    }
+
+    public func enrollHardwareKey(
+        mode: HardwareKeyMode,
+        label: String,
+        chalRespSlot: UInt8 = 2,
+        pin: String? = nil,
+        pinRequired: Bool = false
+    ) async throws {
+        guard engineMode != .preview else {
+            throw HardwareKeyError.envelopeError("Switch to Local Mesh or System Extension mode to enroll a hardware key.")
+        }
+        isHwkeyOperationInFlight = true
+        lastHwkeyError = nil
+        lastHwkeyStatusMessage = nil
+        hwkeyProgressMessage = "Preparing hardware security key enrollment…"
+        defer {
+            isHwkeyOperationInFlight = false
+            hwkeyProgressMessage = nil
+        }
+
+        // Stop active engine/tunnel cleanly before sealing .crypto_seed on disk.
+        if engineMode == .liveLocal {
+            try? await liveEngine.stop()
+            await liveEngine.shutdown()
+        } else if engineMode == .systemExtension && vpnEnabled {
+            await tunnelController.stopTunnel()
+        }
+        teardownHardwareKeyMonitoringAndSeed()
+        vpnEnabled = false
+
+        let dirs = resolveHardwareKeyDirectories()
+        let custody = hardwareKeyCustody
+        let statusCb: @Sendable (String) -> Void = { [weak self] msg in
+            Task { @MainActor in
+                self?.hwkeyProgressMessage = msg
+            }
+        }
+        let updated: HardwareKeyStatus = try await Task.detached(priority: .userInitiated) {
+            try custody.enroll(
+                stateDir: dirs.stateDir,
+                seedDir: dirs.seedDir,
+                mode: mode,
+                label: label,
+                chalRespSlot: chalRespSlot,
+                pin: pin,
+                pinRequired: pinRequired,
+                generateIfMissing: true,
+                keepPlaintext: false,
+                onStatus: statusCb
+            )
+        }.value
+
+        if shouldSyncKeychainSeed {
+            _ = keychainSeedStore.deleteMasterSeed()
+        }
+        isKeychainSeedProtected = false
+        hwkeyStatus = updated
+        posture.identitySeedPosture = "Hardware Key (Locked)"
+        lastHwkeyStatusMessage = "Enrolled '\(label)' (\(mode.displayName)). Plaintext seed wiped from disk & Keychain."
+        logEvent(
+            kind: .security,
+            title: "Hardware security key enrolled",
+            detail: "Sealed identity into .crypto_seed.hwkey with slot '\(label)' (\(mode.displayName)).",
+            tone: .ok
+        )
+    }
+
+    public func addBackupHardwareKey(
+        unlockPin: String?,
+        newMode: HardwareKeyMode,
+        newLabel: String,
+        newChalRespSlot: UInt8 = 2,
+        newPin: String?,
+        newPinRequired: Bool = false
+    ) async throws {
+        guard engineMode != .preview else {
+            throw HardwareKeyError.envelopeError("Hardware keys are unavailable in Demo mode.")
+        }
+        isHwkeyOperationInFlight = true
+        lastHwkeyError = nil
+        lastHwkeyStatusMessage = nil
+        hwkeyProgressMessage = "Authenticate with an enrolled key, then enroll your backup key…"
+        defer {
+            isHwkeyOperationInFlight = false
+            hwkeyProgressMessage = nil
+        }
+
+        let dirs = resolveHardwareKeyDirectories()
+        let custody = hardwareKeyCustody
+        let statusCb: @Sendable (String) -> Void = { [weak self] msg in
+            Task { @MainActor in
+                self?.hwkeyProgressMessage = msg
+            }
+        }
+        let updated: HardwareKeyStatus = try await Task.detached(priority: .userInitiated) {
+            try custody.addBackupSlot(
+                stateDir: dirs.stateDir,
+                seedDir: dirs.seedDir,
+                unlockPin: unlockPin,
+                newMode: newMode,
+                newLabel: newLabel,
+                newChalRespSlot: newChalRespSlot,
+                newPin: newPin,
+                newPinRequired: newPinRequired,
+                onStatus: statusCb
+            )
+        }.value
+
+        hwkeyStatus = updated
+        lastHwkeyStatusMessage = "Added backup hardware key '\(newLabel)' (\(updated.slots.count) slots enrolled)."
+        logEvent(
+            kind: .security,
+            title: "Backup hardware key added",
+            detail: "Added slot '\(newLabel)' (\(newMode.displayName)); \(updated.slots.count) slots active.",
+            tone: .ok
+        )
+    }
+
+    public func verifyHardwareKey(pin: String? = nil) async throws {
+        guard engineMode != .preview else { return }
+        isHwkeyOperationInFlight = true
+        lastHwkeyError = nil
+        lastHwkeyStatusMessage = nil
+        hwkeyProgressMessage = "Touch your hardware security key to verify…"
+        defer {
+            isHwkeyOperationInFlight = false
+            hwkeyProgressMessage = nil
+        }
+
+        let dirs = resolveHardwareKeyDirectories()
+        let custody = hardwareKeyCustody
+        let statusCb: @Sendable (String) -> Void = { [weak self] msg in
+            Task { @MainActor in
+                self?.hwkeyProgressMessage = msg
+            }
+        }
+        let verified = try await Task.detached(priority: .userInitiated) {
+            try custody.verifyUnlock(
+                stateDir: dirs.stateDir,
+                seedDir: dirs.seedDir,
+                pin: pin,
+                onStatus: statusCb
+            )
+        }.value
+
+        let shortNode = String(verified.nodeId.prefix(8))
+        lastHwkeyStatusMessage = "Verified unlock via '\(verified.slot.label)' (node \(shortNode)…)."
+        refreshHardwareKeyStatus()
+    }
+
+    public func removeHardwareKeySlot(_ selector: String) async throws {
+        guard engineMode != .preview else { return }
+        isHwkeyOperationInFlight = true
+        lastHwkeyError = nil
+        lastHwkeyStatusMessage = nil
+        defer { isHwkeyOperationInFlight = false }
+
+        let dirs = resolveHardwareKeyDirectories()
+        let custody = hardwareKeyCustody
+        let updated = try await Task.detached(priority: .userInitiated) {
+            try custody.removeSlot(stateDir: dirs.stateDir, seedDir: dirs.seedDir, selector: selector)
+        }.value
+
+        hwkeyStatus = updated
+        lastHwkeyStatusMessage = "Removed hardware key slot '\(selector)'."
+        logEvent(
+            kind: .security,
+            title: "Hardware key slot removed",
+            detail: "Removed '\(selector)'; \(updated.slots.count) enrolled slot(s) remaining.",
+            tone: .warn
+        )
+    }
+
+    public func unsealHardwareKey(pin: String? = nil, keepSealed: Bool = false) async throws {
+        guard engineMode != .preview else { return }
+        isHwkeyOperationInFlight = true
+        lastHwkeyError = nil
+        lastHwkeyStatusMessage = nil
+        hwkeyProgressMessage = "Touch your hardware security key to unseal…"
+        defer {
+            isHwkeyOperationInFlight = false
+            hwkeyProgressMessage = nil
+        }
+
+        let dirs = resolveHardwareKeyDirectories()
+        let custody = hardwareKeyCustody
+        let statusCb: @Sendable (String) -> Void = { [weak self] msg in
+            Task { @MainActor in
+                self?.hwkeyProgressMessage = msg
+            }
+        }
+        let nodeId = try await Task.detached(priority: .userInitiated) {
+            try custody.unseal(
+                stateDir: dirs.stateDir,
+                seedDir: dirs.seedDir,
+                pin: pin,
+                keepSealed: keepSealed,
+                onStatus: statusCb
+            )
+        }.value
+
+        teardownHardwareKeyMonitoringAndSeed()
+        await liveEngine.configureSeedDirectoryOverride(nil)
+        if !keepSealed && engineMode == .liveLocal {
+            syncLocalKeychainSeed(saveAfterStart: true)
+        }
+        refreshHardwareKeyStatus()
+        let shortNode = String(nodeId.prefix(8))
+        lastHwkeyStatusMessage = keepSealed
+            ? "Exported plaintext .crypto_seed for \(shortNode)… (kept .crypto_seed.hwkey)."
+            : "Unsealed identity \(shortNode)… back to local disk/Keychain custody."
+        logEvent(
+            kind: .security,
+            title: "Hardware key custody unsealed",
+            detail: lastHwkeyStatusMessage ?? "",
+            tone: .warn
+        )
+    }
+
+    private func startLiveLocalWithHardwareKey(pin: String?) async throws {
+        isHwkeyOperationInFlight = true
+        hwkeyProgressMessage = "Touch your hardware security key to unlock…"
+        defer {
+            isHwkeyOperationInFlight = false
+            hwkeyProgressMessage = nil
+        }
+
+        let dirs = resolveHardwareKeyDirectories()
+        let custody = hardwareKeyCustody
+        let statusCb: @Sendable (String) -> Void = { [weak self] msg in
+            Task { @MainActor in
+                self?.hwkeyProgressMessage = msg
+            }
+        }
+        let session = try await Task.detached(priority: .userInitiated) {
+            try custody.unlockSession(
+                stateDir: dirs.stateDir,
+                seedDir: dirs.seedDir,
+                pin: pin,
+                onStatus: statusCb
+            )
+        }.value
+
+        var rawSeed = session.seedBox.copyBytes()
+        defer {
+            wipeMutableData(&rawSeed)
+            session.seedBox.wipeNow()
+        }
+        let transientDir = try TransientHwkeySeedDir(seedBytes: rawSeed, settings: settings)
+        activeHwkeySessionDir?.cleanup()
+        activeHwkeySessionDir = transientDir
+        activeHwkeySlotLabel = session.slot.label
+        activeHwkeyDevice = session.device
+
+        await liveEngine.configureSeedDirectoryOverride(transientDir.directoryURL)
+        do {
+            try await liveEngine.start()
+        } catch {
+            teardownHardwareKeyMonitoringAndSeed()
+            await liveEngine.configureSeedDirectoryOverride(nil)
+            throw error
+        }
+
+        isLiveEngineAvailable = true
+        isKeychainSeedProtected = false
+        posture.identitySeedPosture = "Hardware Key (\(session.slot.label))"
+        hardwareKeyMonitor.startMonitoring(target: session.device) { [weak self] in
+            Task { @MainActor in
+                self?.handleHardwareKeyDetached()
+            }
+        }
+        logEvent(
+            kind: .security,
+            title: "Unlocked with hardware key",
+            detail: "Session unlocked via '\(session.slot.label)' (\(session.device.displayName)); attach-only monitor active.",
+            tone: .ok
+        )
+    }
+
+    private func startSystemExtensionWithHardwareKey(
+        relayOnly: Bool,
+        exitNodeId: String?,
+        splitDns: Bool,
+        cgnatIpv4: Bool,
+        pin: String?
+    ) async throws {
+        isHwkeyOperationInFlight = true
+        hwkeyProgressMessage = "Touch your hardware security key to unlock System Extension…"
+        defer {
+            isHwkeyOperationInFlight = false
+            hwkeyProgressMessage = nil
+        }
+
+        let dirs = resolveHardwareKeyDirectories()
+        let custody = hardwareKeyCustody
+        let statusCb: @Sendable (String) -> Void = { [weak self] msg in
+            Task { @MainActor in
+                self?.hwkeyProgressMessage = msg
+            }
+        }
+        let session = try await Task.detached(priority: .userInitiated) {
+            try custody.unlockSession(
+                stateDir: dirs.stateDir,
+                seedDir: dirs.seedDir,
+                pin: pin,
+                onStatus: statusCb
+            )
+        }.value
+
+        var rawSeed = session.seedBox.copyBytes()
+        defer {
+            wipeMutableData(&rawSeed)
+            session.seedBox.wipeNow()
+        }
+
+        try await tunnelController.startTunnel(
+            relayOnly: relayOnly,
+            exitNodeId: exitNodeId,
+            splitDns: splitDns,
+            cgnatIpv4: cgnatIpv4,
+            hwkeySessionSeed: rawSeed,
+            hwkeySlotLabel: session.slot.label
+        )
+        activeHwkeySlotLabel = session.slot.label
+        activeHwkeyDevice = session.device
+        posture.identitySeedPosture = "Hardware Key (\(session.slot.label))"
+        hardwareKeyMonitor.startMonitoring(target: session.device) { [weak self] in
+            Task { @MainActor in
+                self?.handleHardwareKeyDetached()
+            }
+        }
+        logEvent(
+            kind: .security,
+            title: "System Extension unlocked with hardware key",
+            detail: "Unlocked via '\(session.slot.label)' (\(session.device.displayName)); instant detach protection active.",
+            tone: .ok
+        )
+    }
+
+    /// Invoked immediately when `IOHIDManager` reports the unlocking hardware key was unplugged.
+    public func handleHardwareKeyDetached() {
+        guard activeHwkeyDevice != nil || activeHwkeySessionDir != nil else { return }
+        let removedLabel = activeHwkeySlotLabel ?? "hardware key"
+        teardownHardwareKeyMonitoringAndSeed()
+        vpnEnabled = false
+        posture.identitySeedPosture = "Hardware Key (Locked)"
+        lastHwkeyStatusMessage = nil
+        lastHwkeyError = "Hardware key '\(removedLabel)' unplugged — tunnel stopped and session seed wiped."
+
+        let mode = engineMode
+        let engine = liveEngine
+        enqueueOperation { [weak self] in
+            guard let self else { return }
+            if mode == .liveLocal {
+                try? await engine.stop()
+                await engine.configureSeedDirectoryOverride(nil)
+            } else if mode == .systemExtension {
+                await self.tunnelController.stopTunnel()
+            }
+            self.refreshHardwareKeyStatus()
+        }
+        logEvent(
+            kind: .security,
+            title: "Hardware security key unplugged",
+            detail: "'\(removedLabel)' removed — tunnel stopped and transient session seed wiped immediately.",
+            tone: .warn
+        )
+    }
+
+    private func teardownHardwareKeyMonitoringAndSeed() {
+        hardwareKeyMonitor.stopMonitoring()
+        activeHwkeySessionDir?.cleanup()
+        activeHwkeySessionDir = nil
+        activeHwkeySlotLabel = nil
+        activeHwkeyDevice = nil
     }
 }
 

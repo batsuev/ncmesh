@@ -166,19 +166,25 @@ public struct TunnelRuntimeInfo: Equatable, Sendable {
     public let stateDir: String?
     public let shortVersion: String?
     public let bundleVersion: String?
+    public let hwkeyActive: Bool
+    public let hwkeySlotLabel: String?
 
     public init(
         interfaceName: String?,
         appGroupUsed: Bool,
         stateDir: String?,
         shortVersion: String? = nil,
-        bundleVersion: String? = nil
+        bundleVersion: String? = nil,
+        hwkeyActive: Bool = false,
+        hwkeySlotLabel: String? = nil
     ) {
         self.interfaceName = interfaceName
         self.appGroupUsed = appGroupUsed
         self.stateDir = stateDir
         self.shortVersion = shortVersion
         self.bundleVersion = bundleVersion
+        self.hwkeyActive = hwkeyActive
+        self.hwkeySlotLabel = hwkeySlotLabel
     }
 }
 
@@ -198,6 +204,8 @@ public struct ExtensionIPCClient: Sendable {
         let stateDir: String?
         let shortVersion: String?
         let bundleVersion: String?
+        let hwkeyActive: Bool?
+        let hwkeySlot: String?
 
         private enum CodingKeys: String, CodingKey {
             case ok
@@ -207,6 +215,8 @@ public struct ExtensionIPCClient: Sendable {
             case stateDir = "state_dir"
             case shortVersion = "short_version"
             case bundleVersion = "bundle_version"
+            case hwkeyActive = "hwkey_active"
+            case hwkeySlot = "hwkey_slot"
         }
     }
 
@@ -303,12 +313,17 @@ public struct ExtensionIPCClient: Sendable {
         let cleanedBundleVersion = parsed.bundleVersion?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .nilIfEmpty
+        let cleanedHwkeySlot = parsed.hwkeySlot?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
         return TunnelRuntimeInfo(
             interfaceName: cleanedInterface,
             appGroupUsed: parsed.appGroupUsed ?? false,
             stateDir: cleanedStateDir,
             shortVersion: cleanedShortVersion,
-            bundleVersion: cleanedBundleVersion
+            bundleVersion: cleanedBundleVersion,
+            hwkeyActive: parsed.hwkeyActive ?? false,
+            hwkeySlotLabel: cleanedHwkeySlot
         )
     }
 
@@ -560,6 +575,10 @@ public struct ExtensionIPCClient: Sendable {
             )
         }
         return parsed
+    }
+
+    public func hwkeyKeepalive() async throws {
+        _ = try await sendAck(action: "hwkey_keepalive", payload: ["action": "hwkey_keepalive"])
     }
 
     // MARK: - Private Helpers

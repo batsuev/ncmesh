@@ -931,6 +931,72 @@ impl<'a> HubSettings<'a> {
     }
 }
 
+/// Scoped view over multi-slot hardware security key envelope (`.crypto_seed.hwkey`) bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct HardwareKeySettings<'a>(&'a VpnSettings);
+
+impl<'a> HardwareKeySettings<'a> {
+    /// Sealed hardware-key envelope filename under `<seed_dir>`.
+    pub const fn envelope_filename(&self) -> &'static str {
+        ".crypto_seed.hwkey"
+    }
+
+    /// Supported `.crypto_seed.hwkey` envelope schema version.
+    pub const fn envelope_version(&self) -> u32 {
+        1
+    }
+
+    /// Maximum number of enrolled hardware key slots per identity.
+    pub const fn max_slots(&self) -> usize {
+        self.0.hwkey_max_slots
+    }
+
+    /// Maximum accepted byte length when reading or writing `.crypto_seed.hwkey`.
+    pub const fn max_envelope_bytes(&self) -> usize {
+        self.0.hwkey_max_envelope_bytes
+    }
+
+    /// Maximum byte length of a caller-supplied slot metadata JSON string over FFI.
+    pub const fn max_slot_meta_json_bytes(&self) -> usize {
+        8192
+    }
+
+    /// Maximum UTF-8 length of a user-friendly slot label.
+    pub const fn max_label_len(&self) -> usize {
+        64
+    }
+
+    /// Minimum accepted hardware-derived secret length (bytes).
+    pub const fn min_secret_len(&self) -> usize {
+        16
+    }
+
+    /// Maximum accepted hardware-derived secret length (bytes).
+    pub const fn max_secret_len(&self) -> usize {
+        128
+    }
+
+    /// POSIX file mode for `.crypto_seed.hwkey` and unsealed `.crypto_seed`.
+    pub const fn envelope_file_mode(&self) -> u32 {
+        0o600
+    }
+
+    /// POSIX directory mode for newly created seed directories.
+    pub const fn seed_dir_mode(&self) -> u32 {
+        0o700
+    }
+
+    /// Default FIDO2 relying party identifier for `hmac-secret` credentials.
+    pub const fn default_fido2_rp_id(&self) -> &'static str {
+        "ncmesh.hwkey"
+    }
+
+    /// Maximum JSON parser nesting depth for `.crypto_seed.hwkey` and FFI metadata.
+    pub const fn max_json_depth(&self) -> usize {
+        8
+    }
+}
+
 /// Root settings aggregate for `ncmesh-vpn-core`.
 #[derive(Debug, Clone)]
 pub struct VpnSettings {
@@ -974,6 +1040,8 @@ pub struct VpnSettings {
     max_identity_registry_lines: usize,
     max_hub_nat_flows: usize,
     hub_nat_flow_ttl: Duration,
+    hwkey_max_slots: usize,
+    hwkey_max_envelope_bytes: usize,
 }
 
 impl Default for VpnSettings {
@@ -1021,6 +1089,8 @@ impl Default for VpnSettings {
             max_identity_registry_lines: 512,
             max_hub_nat_flows: 2048,
             hub_nat_flow_ttl: Duration::from_secs(120),
+            hwkey_max_slots: 8,
+            hwkey_max_envelope_bytes: 64 * 1024,
         }
     }
 }
@@ -1076,6 +1146,10 @@ impl VpnSettings {
 
     pub fn hub(&self) -> HubSettings<'_> {
         HubSettings(self)
+    }
+
+    pub fn hwkey(&self) -> HardwareKeySettings<'_> {
+        HardwareKeySettings(self)
     }
 
     /// Builder override for max reverse-NAT flows in `MultiIdentityHub` (useful in tests).

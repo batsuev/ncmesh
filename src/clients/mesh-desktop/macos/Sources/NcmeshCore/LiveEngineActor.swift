@@ -25,29 +25,47 @@ public struct LivePollBundle: Sendable {
 /// runs off `@MainActor` and serializes lifecycle mutations cleanly.
 public actor LiveEngineActor {
     private let settings: NcmeshSettings
-    private let backendFactory: @Sendable (NcmeshSettings) throws -> any VpnEngineBackend
+    private let backendFactory: @Sendable (NcmeshSettings, URL?) throws -> any VpnEngineBackend
     private var backend: (any VpnEngineBackend)?
+    private var seedDirOverride: URL?
     private let emergencyBackendLock = OSAllocatedUnfairLock<(any VpnEngineBackend)?>(initialState: nil)
 
     public init(
         settings: NcmeshSettings = .standard,
-        backendFactory: @escaping @Sendable (NcmeshSettings) throws -> any VpnEngineBackend = { cfg in
-            try VpnFFIBridge(settings: cfg)
-        }
+        backendFactory: (@Sendable (NcmeshSettings) throws -> any VpnEngineBackend)? = nil
     ) {
         self.settings = settings
-        self.backendFactory = backendFactory
+        if let customFactory = backendFactory {
+            self.backendFactory = { cfg, _ in
+                try customFactory(cfg)
+            }
+        } else {
+            self.backendFactory = { cfg, seedDir in
+                try VpnFFIBridge(settings: cfg, seedDir: seedDir)
+            }
+        }
     }
 
     public var isLoaded: Bool {
         backend != nil
     }
 
+    /// Updates the transient seed directory override (used for hardware-key attach-only sessions).
+    /// Tears down any loaded backend handle when the directory changes so the next `start()` opens
+    /// `ncmesh-vpn-core` against the new `seedDir`.
+    public func configureSeedDirectoryOverride(_ dir: URL?) {
+        guard seedDirOverride != dir else { return }
+        if backend != nil {
+            shutdown()
+        }
+        seedDirOverride = dir
+    }
+
     private func ensureBackend() throws -> any VpnEngineBackend {
         if let existing = backend {
             return existing
         }
-        let created = try backendFactory(settings)
+        let created = try backendFactory(settings, seedDirOverride)
         backend = created
         emergencyBackendLock.withLock { $0 = created }
         return created

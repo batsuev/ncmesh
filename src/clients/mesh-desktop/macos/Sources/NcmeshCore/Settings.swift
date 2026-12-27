@@ -301,12 +301,77 @@ public struct NcmeshSettings: Sendable, Equatable {
         }
     }
 
+    /// USB hardware security key custody settings (FIDO2 CTAP2 `hmac-secret` + optional `ykchalresp`).
+    public struct HardwareKeyConfig: Sendable, Equatable {
+        public let envelopeFilename: String
+        public let fido2RpId: String
+        public let fido2UserName: String
+        public let fido2UsagePage: Int
+        public let fido2Usage: Int
+        public let yubicoVendorId: Int
+        public let ctapTimeoutSeconds: Double
+        public let chalRespTimeoutSeconds: Double
+        public let extensionLeaseSeconds: Double
+        public let extensionLeaseCheckIntervalSeconds: Double
+        public let sessionSeedDirPrefix: String
+        public let ykChalRespSearchPaths: [String]
+        public let ykInfoSearchPaths: [String]
+        public let maxSlots: Int
+        public let maxLabelLength: Int
+        public let maxCborDepth: Int
+
+        public init(
+            envelopeFilename: String = ".crypto_seed.hwkey",
+            fido2RpId: String = "ncmesh.hwkey",
+            fido2UserName: String = "ncmesh-node",
+            fido2UsagePage: Int = 0xF1D0,
+            fido2Usage: Int = 0x01,
+            yubicoVendorId: Int = 0x1050,
+            ctapTimeoutSeconds: Double = 35.0,
+            chalRespTimeoutSeconds: Double = 30.0,
+            extensionLeaseSeconds: Double = 15.0,
+            extensionLeaseCheckIntervalSeconds: Double = 2.0,
+            sessionSeedDirPrefix: String = "ncmesh-hwkey-",
+            ykChalRespSearchPaths: [String] = [
+                "/opt/homebrew/bin/ykchalresp",
+                "/usr/local/bin/ykchalresp",
+                "/usr/bin/ykchalresp"
+            ],
+            ykInfoSearchPaths: [String] = [
+                "/opt/homebrew/bin/ykinfo",
+                "/usr/local/bin/ykinfo",
+                "/usr/bin/ykinfo"
+            ],
+            maxSlots: Int = 8,
+            maxLabelLength: Int = 64,
+            maxCborDepth: Int = 12
+        ) {
+            self.envelopeFilename = envelopeFilename
+            self.fido2RpId = fido2RpId
+            self.fido2UserName = fido2UserName
+            self.fido2UsagePage = fido2UsagePage
+            self.fido2Usage = fido2Usage
+            self.yubicoVendorId = yubicoVendorId
+            self.ctapTimeoutSeconds = ctapTimeoutSeconds
+            self.chalRespTimeoutSeconds = chalRespTimeoutSeconds
+            self.extensionLeaseSeconds = extensionLeaseSeconds
+            self.extensionLeaseCheckIntervalSeconds = extensionLeaseCheckIntervalSeconds
+            self.sessionSeedDirPrefix = sessionSeedDirPrefix
+            self.ykChalRespSearchPaths = ykChalRespSearchPaths
+            self.ykInfoSearchPaths = ykInfoSearchPaths
+            self.maxSlots = maxSlots
+            self.maxLabelLength = maxLabelLength
+            self.maxCborDepth = maxCborDepth
+        }
+    }
+
     public let tunnel: TunnelConfig
     public let bundle: BundleConfig
     public let telemetry: TelemetryConfig
     public let capacity: CapacityConfig
     public let identitySecurity: IdentitySecurityConfig
     public let localMcp: LocalMcpConfig
+    public let hardwareKey: HardwareKeyConfig
 
     public static let standard = NcmeshSettings()
 
@@ -316,7 +381,8 @@ public struct NcmeshSettings: Sendable, Equatable {
         telemetry: TelemetryConfig = TelemetryConfig(),
         capacity: CapacityConfig = CapacityConfig(),
         identitySecurity: IdentitySecurityConfig = IdentitySecurityConfig(),
-        localMcp: LocalMcpConfig = LocalMcpConfig()
+        localMcp: LocalMcpConfig = LocalMcpConfig(),
+        hardwareKey: HardwareKeyConfig = HardwareKeyConfig()
     ) {
         self.tunnel = tunnel
         self.bundle = bundle
@@ -324,6 +390,7 @@ public struct NcmeshSettings: Sendable, Equatable {
         self.capacity = capacity
         self.identitySecurity = identitySecurity
         self.localMcp = localMcp
+        self.hardwareKey = hardwareKey
     }
 
     // MARK: - Context-Scoped Accessors
@@ -354,6 +421,11 @@ public struct NcmeshSettings: Sendable, Equatable {
     }
     public func masterKeychainServiceName() -> String { identitySecurity.masterKeychainServiceName }
     public func masterKeychainAccountName() -> String { identitySecurity.masterKeychainAccountName }
+    public func hardwareKeyEnvelopeFilename() -> String { hardwareKey.envelopeFilename }
+    public func hardwareKeyExtensionLeaseSeconds() -> Double { max(3.0, hardwareKey.extensionLeaseSeconds) }
+    public func hardwareKeyLeaseCheckIntervalSeconds() -> Double {
+        max(0.5, hardwareKey.extensionLeaseCheckIntervalSeconds)
+    }
     public func defaultStateDirectoryURL() -> URL {
         if let overridePath = bundle.stateDirectoryOverridePath, !overridePath.isEmpty {
             return URL(fileURLWithPath: overridePath, isDirectory: true)

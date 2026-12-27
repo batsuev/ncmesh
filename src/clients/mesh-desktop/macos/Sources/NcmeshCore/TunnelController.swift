@@ -317,7 +317,9 @@ public final class TunnelController {
         relayOnly: Bool,
         exitNodeId: String?,
         splitDns: Bool,
-        cgnatIpv4: Bool
+        cgnatIpv4: Bool,
+        hwkeySessionSeed: Data? = nil,
+        hwkeySlotLabel: String? = nil
     ) async throws {
         if injectedIPCClient != nil {
             onStatusChange?(.connected)
@@ -358,6 +360,14 @@ public final class TunnelController {
         }
         if let hostCidrs {
             options["host_occupied_cidrs"] = hostCidrs as NSString
+        }
+        if let hwkeySessionSeed, !hwkeySessionSeed.isEmpty {
+            // Passed strictly in memory-only startTunnel XPC options (never persisted in providerConfiguration).
+            options["hwkey_session_seed"] = hwkeySessionSeed as NSData
+            options["hwkey_lease_seconds"] = NSNumber(value: settings.hardwareKeyExtensionLeaseSeconds())
+            if let hwkeySlotLabel, !hwkeySlotLabel.isEmpty {
+                options["hwkey_slot_label"] = hwkeySlotLabel as NSString
+            }
         }
         try manager.connection.startVPNTunnel(options: options)
     }
@@ -487,6 +497,10 @@ public final class TunnelController {
 
     public func notifyWake() async throws {
         try await ipcClient.notifyWake()
+    }
+
+    public func sendHwkeyKeepalive() async throws {
+        try await ipcClient.hwkeyKeepalive()
     }
 
     public func exportIdentityBackup(

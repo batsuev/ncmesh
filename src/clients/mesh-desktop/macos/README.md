@@ -117,6 +117,25 @@ Note: Pairing with `ncmesh-browser-peer.html` over WebRTC delivers raw IPv6
 datagrams end-to-end and supports app-layer **Ping** from the UI, while kernel
 `ping6` Echo Replies require an L3/TUN peer with an ICMPv6 stack.
 
+## Hardware Security Key Custody (FIDO2 `hmac-secret` & YubiKey OTP)
+
+Open **Tunnel & Security → Hardware Security Key Custody** in `ncmesh.app` to seal your 32-byte
+post-quantum `.crypto_seed` into a multi-slot `.crypto_seed.hwkey` envelope (byte-for-byte
+compatible with `ncmesh-vpnd` / `ncmesh-vpnctl` on Linux):
+
+- **Zero external installs (FIDO2 CTAP2 `hmac-secret`)**: Built directly on Apple `IOKit.hid`,
+  `CryptoKit`, and `CommonCrypto` — works out of the box with YubiKey 5 / Security Key,
+  Nitrokey 3, SoloKey / Solo 2, Google Titan, Feitian, Token2, and other CTAP2 keys (both
+  PIN-less and PIN-protected).
+- **Optional OTP Challenge-Response**: Supports YubiKey OTP Slot 1/2 when `ykchalresp`
+  (`brew install ykpers`) is installed.
+- **Work-only-while-attached**: Removes `.crypto_seed` from disk and macOS Keychain; unlocks
+  only into a transient per-session directory (`Local Mesh`) or memory-only XPC
+  `startTunnel(options:)` (`System Extension`), stops the tunnel and wipes the session seed
+  immediately via `IOHIDManagerRegisterDeviceRemovalCallback` when unplugged, and enforces a
+  host-app keepalive lease inside `MeshTunnelExtension` so quitting `ncmesh.app` cannot bypass
+  unplug protection.
+
 ## Tests & Static Checks
 
 ```sh

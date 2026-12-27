@@ -19,6 +19,11 @@ use std::sync::Arc;
 use crate::addr_space::{format_occupied_cidrs, probe_host_occupied_ranges};
 use crate::engine::{InboundCallback, VpnConfig, VpnError};
 use crate::hub::MultiIdentityHub;
+use crate::hwkey::{
+    encode_error_json as hwkey_error_json, hwkey_add_slot_json, hwkey_enroll_json,
+    hwkey_generate_challenge_hex, hwkey_inspect_json, hwkey_remove_slot_json, hwkey_unseal_json,
+    hwkey_unwrap_seed, hwkey_verify_json,
+};
 use crate::identity_backup::{
     ExportIdentityResult, ImportIdentityResult, export_identity_backup, import_identity_backup,
 };
@@ -1747,4 +1752,377 @@ pub unsafe extern "C" fn ncmesh_vpn_free_string(ptr: *mut c_char) {
         // Wipe freed buffers in case the caller held a private share URI.
         wipe_bytes(&mut bytes);
     }));
+}
+
+// ============================================================================
+// Cross-Platform Hardware Security Key Custody (.crypto_seed.hwkey)
+// ============================================================================
+
+/// Securely overwrites `len` bytes at `buf` using `mesh_crypto_wipe`.
+///
+/// # Safety
+/// If `len > 0`, `buf` must be a valid writable pointer to at least `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_wipe_bytes(buf: *mut u8, len: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if buf.is_null() || len == 0 {
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+        wipe_bytes(slice);
+    }));
+}
+
+/// Generates a fresh 32-byte CSPRNG challenge/salt encoded as 64 lowercase hex characters.
+///
+/// # Safety
+/// Caller must free the returned string with `ncmesh_vpn_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_hwkey_generate_challenge_hex() -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| match hwkey_generate_challenge_hex() {
+        Ok(hex) => into_c_string(hex),
+        Err(_) => std::ptr::null_mut(),
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Inspects `<seed_dir>` for `.crypto_seed.hwkey` and `.crypto_seed`, returning a JSON summary.
+///
+/// # Safety
+/// Non-null string arguments must be valid NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_hwkey_inspect_json(
+    state_dir: *const c_char,
+    seed_dir: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let settings = VpnSettings::default();
+        let limits = settings.limits();
+        let state_dir_str = match unsafe { read_required_str(state_dir, limits.max_ffi_path_len()) }
+        {
+            Ok(s) => s,
+            Err(_) => return into_c_string(hwkey_error_json("invalid or empty state_dir")),
+        };
+        let seed_dir_opt = match unsafe { read_optional_str(seed_dir, limits.max_ffi_path_len()) } {
+            Ok(opt) => opt.map(PathBuf::from),
+            Err(_) => return into_c_string(hwkey_error_json("invalid seed_dir")),
+        };
+        into_c_string(hwkey_inspect_json(
+            PathBuf::from(state_dir_str).as_path(),
+            seed_dir_opt.as_deref(),
+            &settings,
+        ))
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Seals `.crypto_seed` (or generates a new 32-byte seed) into `.crypto_seed.hwkey`.
+///
+/// # Safety
+/// Non-null string arguments must be valid NUL-terminated UTF-8; `secret` must point to
+/// `secret_len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_hwkey_enroll_json(
+    state_dir: *const c_char,
+    seed_dir: *const c_char,
+    slot_meta_json: *const c_char,
+    secret: *const u8,
+    secret_len: usize,
+    generate_if_missing: bool,
+    keep_plaintext: bool,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let settings = VpnSettings::default();
+        let limits = settings.limits();
+        let hcfg = settings.hwkey();
+        let state_dir_str = match unsafe { read_required_str(state_dir, limits.max_ffi_path_len()) }
+        {
+            Ok(s) => s,
+            Err(_) => return into_c_string(hwkey_error_json("invalid or empty state_dir")),
+        };
+        let seed_dir_opt = match unsafe { read_optional_str(seed_dir, limits.max_ffi_path_len()) } {
+            Ok(opt) => opt.map(PathBuf::from),
+            Err(_) => return into_c_string(hwkey_error_json("invalid seed_dir")),
+        };
+        let meta_str = match unsafe {
+            read_required_str(slot_meta_json, hcfg.max_slot_meta_json_bytes())
+        } {
+            Ok(s) => s,
+            Err(_) => return into_c_string(hwkey_error_json("invalid or empty slot_meta_json")),
+        };
+        if secret.is_null()
+            || secret_len < hcfg.min_secret_len()
+            || secret_len > hcfg.max_secret_len()
+        {
+            return into_c_string(hwkey_error_json("invalid hardware key secret buffer"));
+        }
+        let secret_slice = unsafe { std::slice::from_raw_parts(secret, secret_len) };
+        into_c_string(hwkey_enroll_json(
+            PathBuf::from(state_dir_str).as_path(),
+            seed_dir_opt.as_deref(),
+            meta_str,
+            secret_slice,
+            generate_if_missing,
+            keep_plaintext,
+            &settings,
+        ))
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Unwraps `.crypto_seed.hwkey` with an enrolled slot and appends a backup hardware key slot.
+///
+/// # Safety
+/// Non-null string arguments must be valid NUL-terminated UTF-8; secret pointers must be valid
+/// for their respective lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_hwkey_add_slot_json(
+    state_dir: *const c_char,
+    seed_dir: *const c_char,
+    unlock_slot_selector: *const c_char,
+    unlock_secret: *const u8,
+    unlock_secret_len: usize,
+    new_slot_meta_json: *const c_char,
+    new_secret: *const u8,
+    new_secret_len: usize,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let settings = VpnSettings::default();
+        let limits = settings.limits();
+        let hcfg = settings.hwkey();
+        let state_dir_str = match unsafe { read_required_str(state_dir, limits.max_ffi_path_len()) }
+        {
+            Ok(s) => s,
+            Err(_) => return into_c_string(hwkey_error_json("invalid or empty state_dir")),
+        };
+        let seed_dir_opt = match unsafe { read_optional_str(seed_dir, limits.max_ffi_path_len()) } {
+            Ok(opt) => opt.map(PathBuf::from),
+            Err(_) => return into_c_string(hwkey_error_json("invalid seed_dir")),
+        };
+        let unlock_sel =
+            match unsafe { read_required_str(unlock_slot_selector, hcfg.max_label_len()) } {
+                Ok(s) => s,
+                Err(_) => return into_c_string(hwkey_error_json("invalid unlock_slot_selector")),
+            };
+        let meta_str =
+            match unsafe { read_required_str(new_slot_meta_json, hcfg.max_slot_meta_json_bytes()) }
+            {
+                Ok(s) => s,
+                Err(_) => return into_c_string(hwkey_error_json("invalid new_slot_meta_json")),
+            };
+        if unlock_secret.is_null()
+            || unlock_secret_len < hcfg.min_secret_len()
+            || unlock_secret_len > hcfg.max_secret_len()
+            || new_secret.is_null()
+            || new_secret_len < hcfg.min_secret_len()
+            || new_secret_len > hcfg.max_secret_len()
+        {
+            return into_c_string(hwkey_error_json("invalid hardware key secret buffer"));
+        }
+        let unlock_slice = unsafe { std::slice::from_raw_parts(unlock_secret, unlock_secret_len) };
+        let new_slice = unsafe { std::slice::from_raw_parts(new_secret, new_secret_len) };
+        into_c_string(hwkey_add_slot_json(
+            PathBuf::from(state_dir_str).as_path(),
+            seed_dir_opt.as_deref(),
+            unlock_sel,
+            unlock_slice,
+            meta_str,
+            new_slice,
+            &settings,
+        ))
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Verifies an enrolled slot + hardware secret against `.crypto_seed.hwkey`.
+///
+/// # Safety
+/// Non-null string arguments must be valid NUL-terminated UTF-8; `secret` must be valid for `secret_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_hwkey_verify_json(
+    state_dir: *const c_char,
+    seed_dir: *const c_char,
+    slot_selector: *const c_char,
+    secret: *const u8,
+    secret_len: usize,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let settings = VpnSettings::default();
+        let limits = settings.limits();
+        let hcfg = settings.hwkey();
+        let state_dir_str = match unsafe { read_required_str(state_dir, limits.max_ffi_path_len()) }
+        {
+            Ok(s) => s,
+            Err(_) => return into_c_string(hwkey_error_json("invalid or empty state_dir")),
+        };
+        let seed_dir_opt = match unsafe { read_optional_str(seed_dir, limits.max_ffi_path_len()) } {
+            Ok(opt) => opt.map(PathBuf::from),
+            Err(_) => return into_c_string(hwkey_error_json("invalid seed_dir")),
+        };
+        let sel = match unsafe { read_required_str(slot_selector, hcfg.max_label_len()) } {
+            Ok(s) => s,
+            Err(_) => return into_c_string(hwkey_error_json("invalid slot_selector")),
+        };
+        if secret.is_null()
+            || secret_len < hcfg.min_secret_len()
+            || secret_len > hcfg.max_secret_len()
+        {
+            return into_c_string(hwkey_error_json("invalid hardware key secret buffer"));
+        }
+        let secret_slice = unsafe { std::slice::from_raw_parts(secret, secret_len) };
+        into_c_string(hwkey_verify_json(
+            PathBuf::from(state_dir_str).as_path(),
+            seed_dir_opt.as_deref(),
+            sel,
+            secret_slice,
+            &settings,
+        ))
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Unwraps the 32-byte `.crypto_seed` from `.crypto_seed.hwkey` into `out_seed_32`.
+/// Refuses if a plaintext `.crypto_seed` coexists on disk.
+///
+/// # Safety
+/// Non-null string arguments must be valid NUL-terminated UTF-8; `secret` must point to
+/// `secret_len` readable bytes; `out_seed_32` must point to 32 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_hwkey_unwrap_seed(
+    state_dir: *const c_char,
+    seed_dir: *const c_char,
+    slot_selector: *const c_char,
+    secret: *const u8,
+    secret_len: usize,
+    out_seed_32: *mut u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let settings = VpnSettings::default();
+        let limits = settings.limits();
+        let hcfg = settings.hwkey();
+        if out_seed_32.is_null() {
+            return NCMESH_VPN_ERR_INVALID_ARG;
+        }
+        let state_dir_str = match unsafe { read_required_str(state_dir, limits.max_ffi_path_len()) }
+        {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let seed_dir_opt = match unsafe { read_optional_str(seed_dir, limits.max_ffi_path_len()) } {
+            Ok(opt) => opt.map(PathBuf::from),
+            Err(code) => return code,
+        };
+        let sel = match unsafe { read_required_str(slot_selector, hcfg.max_label_len()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if secret.is_null()
+            || secret_len < hcfg.min_secret_len()
+            || secret_len > hcfg.max_secret_len()
+        {
+            return NCMESH_VPN_ERR_INVALID_ARG;
+        }
+        let secret_slice = unsafe { std::slice::from_raw_parts(secret, secret_len) };
+        match hwkey_unwrap_seed(
+            PathBuf::from(state_dir_str).as_path(),
+            seed_dir_opt.as_deref(),
+            sel,
+            secret_slice,
+            &settings,
+        ) {
+            Ok(seed) => {
+                let dst = unsafe { std::slice::from_raw_parts_mut(out_seed_32, 32) };
+                dst.copy_from_slice(seed.as_bytes());
+                NCMESH_VPN_OK
+            }
+            Err(_) => NCMESH_VPN_ERR_INTERNAL,
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Removes an enrolled hardware key slot (refuses removing the last remaining slot).
+///
+/// # Safety
+/// Non-null string arguments must be valid NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_hwkey_remove_slot_json(
+    state_dir: *const c_char,
+    seed_dir: *const c_char,
+    slot_selector: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let settings = VpnSettings::default();
+        let limits = settings.limits();
+        let hcfg = settings.hwkey();
+        let state_dir_str = match unsafe { read_required_str(state_dir, limits.max_ffi_path_len()) }
+        {
+            Ok(s) => s,
+            Err(_) => return into_c_string(hwkey_error_json("invalid or empty state_dir")),
+        };
+        let seed_dir_opt = match unsafe { read_optional_str(seed_dir, limits.max_ffi_path_len()) } {
+            Ok(opt) => opt.map(PathBuf::from),
+            Err(_) => return into_c_string(hwkey_error_json("invalid seed_dir")),
+        };
+        let sel = match unsafe { read_required_str(slot_selector, hcfg.max_label_len()) } {
+            Ok(s) => s,
+            Err(_) => return into_c_string(hwkey_error_json("invalid slot_selector")),
+        };
+        into_c_string(hwkey_remove_slot_json(
+            PathBuf::from(state_dir_str).as_path(),
+            seed_dir_opt.as_deref(),
+            sel,
+            &settings,
+        ))
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Unseals `.crypto_seed.hwkey` back into a `0600` plaintext `.crypto_seed` on disk.
+///
+/// # Safety
+/// Non-null string arguments must be valid NUL-terminated UTF-8; `secret` must be valid for `secret_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_hwkey_unseal_json(
+    state_dir: *const c_char,
+    seed_dir: *const c_char,
+    slot_selector: *const c_char,
+    secret: *const u8,
+    secret_len: usize,
+    keep_sealed: bool,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let settings = VpnSettings::default();
+        let limits = settings.limits();
+        let hcfg = settings.hwkey();
+        let state_dir_str = match unsafe { read_required_str(state_dir, limits.max_ffi_path_len()) }
+        {
+            Ok(s) => s,
+            Err(_) => return into_c_string(hwkey_error_json("invalid or empty state_dir")),
+        };
+        let seed_dir_opt = match unsafe { read_optional_str(seed_dir, limits.max_ffi_path_len()) } {
+            Ok(opt) => opt.map(PathBuf::from),
+            Err(_) => return into_c_string(hwkey_error_json("invalid seed_dir")),
+        };
+        let sel = match unsafe { read_required_str(slot_selector, hcfg.max_label_len()) } {
+            Ok(s) => s,
+            Err(_) => return into_c_string(hwkey_error_json("invalid slot_selector")),
+        };
+        if secret.is_null()
+            || secret_len < hcfg.min_secret_len()
+            || secret_len > hcfg.max_secret_len()
+        {
+            return into_c_string(hwkey_error_json("invalid hardware key secret buffer"));
+        }
+        let secret_slice = unsafe { std::slice::from_raw_parts(secret, secret_len) };
+        into_c_string(hwkey_unseal_json(
+            PathBuf::from(state_dir_str).as_path(),
+            seed_dir_opt.as_deref(),
+            sel,
+            secret_slice,
+            keep_sealed,
+            &settings,
+        ))
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }

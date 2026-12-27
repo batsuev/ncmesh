@@ -7,11 +7,38 @@ struct TunnelSecurityView: View {
     @Bindable var store: VpnStore
 
     @State private var activeBackupSheet: BackupSheetMode? = nil
+    @State private var activeHwkeySheet: HwkeySheetMode? = nil
+    @State private var hwkeyModeChoice: HardwareKeyMode = .fido2HmacSecret
+    @State private var hwkeyChalRespSlot: UInt8 = 2
+    @State private var hwkeyLabelInput: String = "primary-key"
+    @State private var hwkeyPinInput: String = ""
+    @State private var hwkeyUnlockPinInput: String = ""
+    @State private var hwkeyPinRequired: Bool = false
+    @State private var hwkeyKeepSealed: Bool = false
+    @State private var hwkeySheetError: String? = nil
     @State private var pendingImportArmored: String = ""
     @State private var pendingImportFilename: String = ""
     @State private var passphraseInput: String = ""
     @State private var confirmPassphraseInput: String = ""
     @State private var sheetErrorMessage: String? = nil
+
+    private enum HwkeySheetMode: Identifiable {
+        case enroll
+        case addBackup
+        case verify
+        case unseal
+        case unlockPin
+
+        var id: String {
+            switch self {
+            case .enroll: return "hwkey-enroll"
+            case .addBackup: return "hwkey-add"
+            case .verify: return "hwkey-verify"
+            case .unseal: return "hwkey-unseal"
+            case .unlockPin: return "hwkey-pin"
+            }
+        }
+    }
 
     private enum BackupSheetMode: Identifiable {
         case exportBackup
@@ -29,12 +56,26 @@ struct TunnelSecurityView: View {
         VStack(alignment: .leading, spacing: DS.space32) {
             headerSection
             specColumnsSection
+            hardwareKeySection
             identityBackupSection
             localAgentMcpSection
             diagnosticsSection
         }
+        .onAppear {
+            store.refreshHardwareKeyStatus()
+        }
+        .onChange(of: store.hwkeyPinPromptReason) { _, reason in
+            if reason != nil {
+                hwkeyPinInput = ""
+                hwkeySheetError = reason
+                activeHwkeySheet = .unlockPin
+            }
+        }
         .sheet(item: $activeBackupSheet) { mode in
             backupPassphraseSheet(mode: mode)
+        }
+        .sheet(item: $activeHwkeySheet) { mode in
+            hardwareKeySheet(mode: mode)
         }
     }
 
@@ -385,13 +426,385 @@ struct TunnelSecurityView: View {
     // MARK: - Identity Backup & Portability
 
     private var isKeychainMasterKeyActive: Bool {
-        store.engineMode == .liveLocal && store.isKeychainSeedProtected
+        !store.hwkeyStatus.hasEnvelope && store.engineMode == .liveLocal && store.isKeychainSeedProtected
     }
 
     private var identitySeedPostureLabel: String {
-        isKeychainMasterKeyActive
+        if store.hwkeyStatus.hasEnvelope {
+            if let slot = store.activeHwkeySlotLabel {
+                return "Hardware Key (\(slot))"
+            }
+            return "Hardware Key (Attach-Only)"
+        }
+        return isKeychainMasterKeyActive
             ? "Keychain Master Key (ThisDeviceOnly)"
             : store.posture.identitySeedPosture
+    }
+
+    // MARK: - Hardware Security Key Custody
+
+    private var hardwareKeySection: some View {
+        VStack(alignment: .leading, spacing: DS.space12) {
+            HairlineDivider(subtle: true)
+                .padding(.bottom, DS.space4)
+
+            HStack(alignment: .firstTextBaseline, spacing: DS.space12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    EyebrowLabel("Hardware Security Key Custody")
+                    Text("Seal your 32-byte post-quantum seed into .crypto_seed.hwkey using FIDO2 CTAP2 hmac-secret (YubiKey, Nitrokey, SoloKey, Titan, Feitian, Token2) or YubiKey OTP Challenge-Response. Tunnel stops and wipes the session seed the instant the key is unplugged.")
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: DS.space12)
+
+                SemanticPill(
+                    text: store.hwkeyStatus.hasEnvelope
+                        ? (store.activeHwkeySlotLabel != nil ? "Unlocked (Attach-Only)" : "Sealed (Locked)")
+                        : "Software / Keychain",
+                    tone: store.hwkeyStatus.hasEnvelope
+                        ? (store.activeHwkeySlotLabel != nil ? .ok : .warn)
+                        : .neutral,
+                    showDot: true,
+                    horizontalPadding: 9,
+                    verticalPadding: 3
+                )
+            }
+
+            if !store.hwkeyStatus.attachedKeys.isEmpty {
+                HStack(spacing: DS.space8) {
+                    StatusDotView(tone: .ok, size: 7)
+                    Text("Attached USB keys: \(store.hwkeyStatus.attachedKeys.map(\.displayName).joined(separator: ", "))")
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                HStack(spacing: DS.space8) {
+                    StatusDotView(tone: .neutral, size: 7)
+                    Text("No USB security key detected.")
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                }
+            }
+
+            if store.hwkeyStatus.hasEnvelope && !store.hwkeyStatus.slots.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(store.hwkeyStatus.slots) { slot in
+                        HStack(spacing: DS.space12) {
+                            StatusDotView(tone: slot.attached ? .ok : .neutral, size: 7)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: DS.space8) {
+                                    Text(slot.label)
+                                        .font(DS.Typography.uiBodyMedium)
+                                        .foregroundStyle(DS.Colors.primaryText)
+                                    Text(slot.id)
+                                        .font(DS.Typography.metaMono)
+                                        .foregroundStyle(DS.Colors.secondaryText)
+                                }
+                                Text("\(slot.modeDetailLabel) · \(slot.deviceDisplayName)\(slot.serial.map { " · #\($0)" } ?? "")")
+                                    .font(DS.Typography.meta)
+                                    .foregroundStyle(DS.Colors.secondaryText)
+                            }
+                            Spacer(minLength: DS.space8)
+                            SemanticPill(
+                                text: slot.attached ? "Attached" : "Detached",
+                                tone: slot.attached ? .ok : .neutral,
+                                showDot: false,
+                                horizontalPadding: 8,
+                                verticalPadding: 2
+                            )
+                            Button("Remove") {
+                                Task {
+                                    do {
+                                        try await store.removeHardwareKeySlot(slot.id)
+                                    } catch {
+                                        store.lastHwkeyError = error.localizedDescription
+                                    }
+                                }
+                            }
+                            .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                            .disabled(store.hwkeyStatus.slots.count <= 1 || store.isHwkeyOperationInFlight)
+                        }
+                        .padding(.vertical, 8)
+                        HairlineDivider(subtle: true)
+                    }
+                }
+            }
+
+            HStack(spacing: DS.space12) {
+                if !store.hwkeyStatus.hasEnvelope {
+                    Button("Enroll Hardware Key…") {
+                        hwkeyModeChoice = .fido2HmacSecret
+                        hwkeyChalRespSlot = 2
+                        hwkeyLabelInput = "primary-key"
+                        hwkeyPinInput = ""
+                        hwkeyPinRequired = false
+                        hwkeySheetError = nil
+                        activeHwkeySheet = .enroll
+                    }
+                    .buttonStyle(PrimaryActionButtonStyle())
+                    .disabled(store.engineMode == .preview || store.isHwkeyOperationInFlight)
+                } else {
+                    Button("Add Backup Key…") {
+                        hwkeyModeChoice = .fido2HmacSecret
+                        hwkeyChalRespSlot = 2
+                        hwkeyLabelInput = "backup-key-\(store.hwkeyStatus.slots.count + 1)"
+                        hwkeyUnlockPinInput = ""
+                        hwkeyPinInput = ""
+                        hwkeyPinRequired = false
+                        hwkeySheetError = nil
+                        activeHwkeySheet = .addBackup
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                    .disabled(store.engineMode == .preview || store.isHwkeyOperationInFlight)
+
+                    Button("Verify Unlock…") {
+                        hwkeyPinInput = ""
+                        hwkeySheetError = nil
+                        activeHwkeySheet = .verify
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                    .disabled(store.engineMode == .preview || store.isHwkeyOperationInFlight)
+
+                    Button("Unseal…") {
+                        hwkeyPinInput = ""
+                        hwkeyKeepSealed = false
+                        hwkeySheetError = nil
+                        activeHwkeySheet = .unseal
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                    .disabled(store.engineMode == .preview || store.isHwkeyOperationInFlight)
+                }
+
+                Button("Refresh Keys") {
+                    store.refreshHardwareKeyStatus()
+                }
+                .buttonStyle(SecondaryActionButtonStyle())
+                .disabled(store.isHwkeyOperationInFlight)
+
+                if store.isHwkeyOperationInFlight {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                Spacer()
+            }
+
+            if let progress = store.hwkeyProgressMessage, !progress.isEmpty {
+                HStack(spacing: DS.space8) {
+                    StatusDotView(tone: .primary, size: 7)
+                    Text(progress)
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let okMsg = store.lastHwkeyStatusMessage, !okMsg.isEmpty {
+                HStack(spacing: DS.space8) {
+                    StatusDotView(tone: .ok, size: 7)
+                    Text(okMsg)
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.ok)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let errMsg = store.lastHwkeyError, !errMsg.isEmpty {
+                HStack(spacing: DS.space8) {
+                    StatusDotView(tone: .error, size: 7)
+                    Text(errMsg)
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func hardwareKeySheet(mode: HwkeySheetMode) -> some View {
+        VStack(alignment: .leading, spacing: DS.space16) {
+            Text(hwkeySheetTitle(mode))
+                .font(DS.Typography.sectionTitle)
+                .foregroundStyle(DS.Colors.primaryText)
+
+            Text(hwkeySheetSubtitle(mode))
+                .font(DS.Typography.meta)
+                .foregroundStyle(DS.Colors.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if mode == .enroll || mode == .addBackup {
+                VStack(alignment: .leading, spacing: DS.space8) {
+                    Text("Key Label")
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                    TextField("primary-key", text: $hwkeyLabelInput)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                VStack(alignment: .leading, spacing: DS.space8) {
+                    Text("Protocol Standard")
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                    Picker("Protocol", selection: $hwkeyModeChoice) {
+                        Text("FIDO2 hmac-secret (All Vendors, Built-In)").tag(HardwareKeyMode.fido2HmacSecret)
+                        Text("YubiKey OTP Challenge-Response (ykchalresp)").tag(HardwareKeyMode.chalRespHmacSha1)
+                    }
+                    .pickerStyle(.radioGroup)
+                }
+
+                if hwkeyModeChoice == .chalRespHmacSha1 {
+                    Picker("OTP Slot", selection: $hwkeyChalRespSlot) {
+                        Text("Slot 1").tag(UInt8(1))
+                        Text("Slot 2 (Recommended)").tag(UInt8(2))
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+
+            if mode == .addBackup {
+                VStack(alignment: .leading, spacing: DS.space8) {
+                    Text("Existing Enrolled Key FIDO2 PIN (optional)")
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                    SecureField("Leave empty if no PIN is set", text: $hwkeyUnlockPinInput)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+
+            if mode == .verify || mode == .unseal || mode == .unlockPin || hwkeyModeChoice == .fido2HmacSecret {
+                VStack(alignment: .leading, spacing: DS.space8) {
+                    Text(mode == .addBackup ? "New Key FIDO2 PIN (optional)" : "FIDO2 PIN (optional unless set on key)")
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                    SecureField("Leave empty if no PIN is set", text: $hwkeyPinInput)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+
+            if mode == .unseal {
+                Toggle("Keep .crypto_seed.hwkey alongside unsealed .crypto_seed", isOn: $hwkeyKeepSealed)
+                    .font(DS.Typography.uiBody)
+            }
+
+            if let progress = store.hwkeyProgressMessage, !progress.isEmpty {
+                HStack(spacing: DS.space8) {
+                    ProgressView().controlSize(.small)
+                    Text(progress)
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.primaryText)
+                }
+            }
+
+            if let err = hwkeySheetError, !err.isEmpty {
+                Text(err)
+                    .font(DS.Typography.meta)
+                    .foregroundStyle(DS.Colors.error)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    store.hwkeyPinPromptReason = nil
+                    activeHwkeySheet = nil
+                }
+                .buttonStyle(SecondaryActionButtonStyle())
+                .disabled(store.isHwkeyOperationInFlight)
+
+                Button(hwkeySheetActionLabel(mode)) {
+                    submitHardwareKeySheet(mode: mode)
+                }
+                .buttonStyle(PrimaryActionButtonStyle())
+                .disabled(store.isHwkeyOperationInFlight)
+            }
+        }
+        .padding(DS.space24)
+        .frame(width: 480)
+    }
+
+    private func hwkeySheetTitle(_ mode: HwkeySheetMode) -> String {
+        switch mode {
+        case .enroll: return "Enroll Hardware Security Key"
+        case .addBackup: return "Add Backup Hardware Key"
+        case .verify: return "Verify Hardware Key Unlock"
+        case .unseal: return "Unseal Identity Seed"
+        case .unlockPin: return "Enter FIDO2 Security Key PIN"
+        }
+    }
+
+    private func hwkeySheetSubtitle(_ mode: HwkeySheetMode) -> String {
+        switch mode {
+        case .enroll:
+            return "Attach your USB security key. FIDO2 enrollment will blink twice (once to create the hmac-secret credential, once to seal the seed). Plaintext .crypto_seed will be wiped from disk and macOS Keychain."
+        case .addBackup:
+            return "First authenticate with an already-enrolled key, then enroll your backup key (can be a different vendor or mode)."
+        case .verify:
+            return "Test unlocking .crypto_seed.hwkey in memory without writing plaintext to disk."
+        case .unseal:
+            return "Decrypt .crypto_seed.hwkey back into a local 0600 .crypto_seed file."
+        case .unlockPin:
+            return "Your FIDO2 security key requires its PIN before unlocking this ncmesh identity."
+        }
+    }
+
+    private func hwkeySheetActionLabel(_ mode: HwkeySheetMode) -> String {
+        switch mode {
+        case .enroll: return "Enroll & Seal"
+        case .addBackup: return "Add Backup Key"
+        case .verify: return "Verify"
+        case .unseal: return "Unseal Seed"
+        case .unlockPin: return "Unlock & Connect"
+        }
+    }
+
+    private func submitHardwareKeySheet(mode: HwkeySheetMode) {
+        hwkeySheetError = nil
+        let pinOpt = hwkeyPinInput.isEmpty ? nil : hwkeyPinInput
+        let unlockPinOpt = hwkeyUnlockPinInput.isEmpty ? nil : hwkeyUnlockPinInput
+        let label = hwkeyLabelInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        Task {
+            do {
+                switch mode {
+                case .enroll:
+                    try await store.enrollHardwareKey(
+                        mode: hwkeyModeChoice,
+                        label: label.isEmpty ? "primary-key" : label,
+                        chalRespSlot: hwkeyChalRespSlot,
+                        pin: pinOpt,
+                        pinRequired: hwkeyPinRequired || pinOpt != nil
+                    )
+                case .addBackup:
+                    try await store.addBackupHardwareKey(
+                        unlockPin: unlockPinOpt,
+                        newMode: hwkeyModeChoice,
+                        newLabel: label.isEmpty ? "backup-key" : label,
+                        newChalRespSlot: hwkeyChalRespSlot,
+                        newPin: pinOpt,
+                        newPinRequired: hwkeyPinRequired || pinOpt != nil
+                    )
+                case .verify:
+                    try await store.verifyHardwareKey(pin: pinOpt)
+                case .unseal:
+                    try await store.unsealHardwareKey(pin: pinOpt, keepSealed: hwkeyKeepSealed)
+                case .unlockPin:
+                    await store.connectWithHardwareKey(pin: pinOpt)
+                    if let err = store.lastHwkeyError {
+                        hwkeySheetError = err
+                        return
+                    }
+                }
+                hwkeyPinInput = ""
+                hwkeyUnlockPinInput = ""
+                activeHwkeySheet = nil
+            } catch {
+                hwkeySheetError = error.localizedDescription
+            }
+        }
     }
 
     private var identityBackupSection: some View {

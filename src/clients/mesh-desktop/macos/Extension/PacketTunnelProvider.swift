@@ -79,6 +79,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private var activeRelayOnly: Bool = false
     private var activeHostOccupiedCidrs: String?
     private var usedAppGroup: Bool = false
+    private var transientHwkeySeedDir: TransientHwkeySeedDir?
+    private var hwkeySlotLabel: String?
+    private var hwkeyLeaseSeconds: Double = 0
+    private var hwkeyLeaseDeadline: Date?
+    private var hwkeyLeaseTimer: DispatchSourceTimer?
+    private var isHwkeyLeaseTimerSuspended = false
 
     private var appliedRouteState = AppliedRouteState(settings: .standard)
     private var inFlightRouteState: AppliedRouteState?
@@ -105,6 +111,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             .providerConfiguration?["host_occupied_cidrs"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 }
         let hostOccupiedCidrs = optionsHostCidrs ?? profileHostCidrs
+        let hwkeySessionSeed: Data? = options?["hwkey_session_seed"] as? Data
+        let hwkeySlotLabel: String? = (options?["hwkey_slot_label"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let hwkeyLeaseSeconds: Double = max(
+            3.0,
+            (options?["hwkey_lease_seconds"] as? NSNumber)?.doubleValue ?? settings.hardwareKeyExtensionLeaseSeconds()
+        )
         let finishBox = UncheckedSendable(value: completionHandler)
 
         controlQueue.async { [weak self] in
@@ -131,7 +143,39 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             do {
                 let storage = try AppGroupStorage.prepareDirectories(settings: self.settings)
                 self.activeStateDirPath = storage.stateDir.path
-                self.activeSeedDirPath = storage.seedDir.path
+                let envFileURL = storage.seedDir.appendingPathComponent(self.settings.hardwareKeyEnvelopeFilename())
+                let hasHwkeyEnvelope = FileManager.default.fileExists(atPath: envFileURL.path)
+
+                let effectiveSeedDir: URL
+                if let sessionSeed = hwkeySessionSeed {
+                    guard sessionSeed.count == self.settings.identitySecurity.seedByteLength else {
+                        throw NSError(
+                            domain: self.settings.bundle.tunnelExtensionBundleIdentifier,
+                            code: Int(EINVAL),
+                            userInfo: [NSLocalizedDescriptionKey: "Invalid hardware key session seed length."]
+                        )
+                    }
+                    let transient = try TransientHwkeySeedDir(seedBytes: sessionSeed, settings: self.settings)
+                    self.transientHwkeySeedDir = transient
+                    self.hwkeySlotLabel = hwkeySlotLabel ?? "hwkey"
+                    self.hwkeyLeaseSeconds = hwkeyLeaseSeconds
+                    self.hwkeyLeaseDeadline = Date().addingTimeInterval(hwkeyLeaseSeconds)
+                    effectiveSeedDir = transient.directoryURL
+                } else if hasHwkeyEnvelope {
+                    throw NSError(
+                        domain: self.settings.bundle.tunnelExtensionBundleIdentifier,
+                        code: Int(EACCES),
+                        userInfo: [NSLocalizedDescriptionKey: "Identity is protected by a hardware security key; connect via ncmesh.app with your enrolled key attached."]
+                    )
+                } else {
+                    self.transientHwkeySeedDir = nil
+                    self.hwkeySlotLabel = nil
+                    self.hwkeyLeaseSeconds = 0
+                    self.hwkeyLeaseDeadline = nil
+                    effectiveSeedDir = storage.seedDir
+                }
+
+                self.activeSeedDirPath = effectiveSeedDir.path
                 self.activeNodeName = requestedNodeName
                 self.activeRelayOnly = relayOnly
                 self.activeHostOccupiedCidrs = hostOccupiedCidrs
@@ -139,7 +183,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 let ffi = try VpnFFIBridge(
                     settings: self.settings,
                     stateDir: storage.stateDir,
-                    seedDir: storage.seedDir,
+                    seedDir: effectiveSeedDir,
                     nodeName: requestedNodeName,
                     useDefaultRelays: true,
                     relayOnly: relayOnly,
@@ -220,6 +264,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
                         self.startUnderlayPathMonitor()
                         self.startUnderlayRouteSyncTimer()
+                        if self.transientHwkeySeedDir != nil {
+                            self.startHwkeyLeaseTimer()
+                        }
                         self.beginOutboundPacketReadLoop()
                         let resolvedIface = self.activeInterfaceName ?? self.settings.tunnel.defaultInterfaceName
                         self.logger.info(
@@ -266,6 +313,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             }
             self.logger.info("macOS sleep event received by MeshTunnelExtension — pausing route sync timer")
             self.pauseUnderlayRouteSyncTimer()
+            self.pauseHwkeyLeaseTimer()
             finishBox.value()
         }
     }
@@ -275,6 +323,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             guard let self else { return }
             self.logger.info("macOS wake event — resuming route sync timer and notifying vpn-core to re-probe paths")
             self.resumeUnderlayRouteSyncTimer()
+            if self.transientHwkeySeedDir != nil && self.hwkeyLeaseSeconds > 0 {
+                self.hwkeyLeaseDeadline = Date().addingTimeInterval(self.hwkeyLeaseSeconds)
+                self.resumeHwkeyLeaseTimer()
+            }
             try? self.bridge?.notifyWake()
             self.syncUnderlayRoutesIfNeeded()
         }
@@ -430,7 +482,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                        !bundleVersion.isEmpty {
                         info["bundle_version"] = bundleVersion
                     }
+                    info["hwkey_active"] = (self.transientHwkeySeedDir != nil)
+                    if let hwSlot = self.hwkeySlotLabel, !hwSlot.isEmpty {
+                        info["hwkey_slot"] = hwSlot
+                    }
                     reply?(Self.encodeJson(info))
+
+                case "hwkey_keepalive":
+                    if self.transientHwkeySeedDir != nil && self.hwkeyLeaseSeconds > 0 {
+                        self.hwkeyLeaseDeadline = Date().addingTimeInterval(self.hwkeyLeaseSeconds)
+                    }
+                    reply?(Self.encodeJson(["ok": true]))
 
                 case "set_relay_only":
                     let enabled = (obj["enabled"] as? Bool) ?? false
@@ -1116,6 +1178,50 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         routeSyncTimer = nil
     }
 
+    private func startHwkeyLeaseTimer() {
+        cancelHwkeyLeaseTimer()
+        let intervalMs = Int(settings.hardwareKeyLeaseCheckIntervalSeconds() * 1000.0)
+        let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+        timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.isStopping else { return }
+            guard let deadline = self.hwkeyLeaseDeadline, Date() > deadline else { return }
+            self.logger.warning("Hardware security key host lease expired — tearing down tunnel and wiping transient seed")
+            self.teardownEngine()
+            let err = NSError(
+                domain: self.settings.bundle.tunnelExtensionBundleIdentifier,
+                code: Int(ETIMEDOUT),
+                userInfo: [NSLocalizedDescriptionKey: "Hardware security key presence lease expired."]
+            )
+            self.cancelTunnelWithError(err)
+        }
+        timer.resume()
+        isHwkeyLeaseTimerSuspended = false
+        hwkeyLeaseTimer = timer
+    }
+
+    private func pauseHwkeyLeaseTimer() {
+        guard let timer = hwkeyLeaseTimer, !isHwkeyLeaseTimerSuspended else { return }
+        timer.suspend()
+        isHwkeyLeaseTimerSuspended = true
+    }
+
+    private func resumeHwkeyLeaseTimer() {
+        guard let timer = hwkeyLeaseTimer, isHwkeyLeaseTimerSuspended else { return }
+        timer.resume()
+        isHwkeyLeaseTimerSuspended = false
+    }
+
+    private func cancelHwkeyLeaseTimer() {
+        guard let timer = hwkeyLeaseTimer else { return }
+        if isHwkeyLeaseTimerSuspended {
+            timer.resume()
+            isHwkeyLeaseTimerSuspended = false
+        }
+        timer.cancel()
+        hwkeyLeaseTimer = nil
+    }
+
     // MARK: - Teardown
 
     private func teardownEngine() {
@@ -1125,6 +1231,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             state.bridge = nil
         }
         cancelUnderlayRouteSyncTimer()
+        cancelHwkeyLeaseTimer()
         pathMonitor?.cancel()
         pathMonitor = nil
 
@@ -1147,8 +1254,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         pendingBridge = nil
         bridge?.shutdown()
         bridge = nil
+        transientHwkeySeedDir?.cleanup()
+        transientHwkeySeedDir = nil
+        hwkeySlotLabel = nil
+        hwkeyLeaseSeconds = 0
+        hwkeyLeaseDeadline = nil
         activeInterfaceName = nil
         activeStateDirPath = nil
+        activeSeedDirPath = nil
         usedAppGroup = false
     }
 

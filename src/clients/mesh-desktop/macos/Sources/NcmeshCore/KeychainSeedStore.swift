@@ -259,6 +259,13 @@ public final class KeychainSeedStore: Sendable {
         saveMasterSeedToKeychain(stateDir: stateDir, seedDir: seedDir)
     }
 
+    /// Removes the single local master seed from macOS Keychain (used when sealing the seed
+    /// into a hardware security key `.crypto_seed.hwkey` envelope so no plaintext copy remains).
+    @discardableResult
+    public func deleteMasterSeed() -> Bool {
+        backend.deleteSeed(service: masterServiceName, account: masterAccountName)
+    }
+
     // MARK: - Private Single-Account Keychain Chokepoint & File Helpers
 
     private func persistMasterSeedToKeychain(_ seed: Data) -> KeychainSeedPosture {

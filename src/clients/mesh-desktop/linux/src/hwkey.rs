@@ -3265,4 +3265,65 @@ mod tests {
             b64_std_encode(&[0x77u8; 24])
         );
     }
+
+    #[test]
+    fn cross_platform_envelope_parity_with_vpn_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let linux_settings = LinuxVpnSettings::default();
+        let core_settings = ncmesh_vpn_core::VpnSettings::default();
+
+        // Seal on Linux driver -> unwrap cleanly via vpn-core (macOS/FFI path).
+        let driver = MockHardwareKeyDriver::new(vec![MockKey {
+            device: AttachedHardwareKey {
+                usb_devpath: "1-2".to_string(),
+                vendor_id: "1050".to_string(),
+                product_id: "0406".to_string(),
+                serial: None,
+                product: Some("YubiKey FIDO+CCID".to_string()),
+                fido2_device: Some("/dev/hidraw7".to_string()),
+            },
+            fido2_master: Some([0x42u8; 32]),
+            chalresp_slot2: None,
+            attached: true,
+        }]);
+        let opts = EnrollSlotOptions {
+            mode: HardwareKeyMode::Fido2HmacSecret,
+            label: Some("shared-key".to_string()),
+            chalresp_slot: 2,
+            pin_required: false,
+            target_device: None,
+            target_serial: None,
+            generate_if_missing: true,
+        };
+        let (env, slot) =
+            enroll_hardware_key(dir.path(), None, &opts, &driver, &linux_settings).unwrap();
+
+        let inspect = ncmesh_vpn_core::hwkey_inspect_json(dir.path(), None, &core_settings);
+        assert!(inspect.contains("\"ok\":true"), "{inspect}");
+        assert!(inspect.contains(&env.node_id.to_string()), "{inspect}");
+
+        let (hw_secret, _) = driver
+            .fido2_assert_hmac_secret(
+                slot.rp_id.as_deref().unwrap(),
+                slot.cred_id_b64.as_deref().unwrap(),
+                &slot.challenge,
+                slot.pin_required,
+                None,
+                None,
+                None,
+                &linux_settings,
+            )
+            .unwrap();
+        let core_seed = ncmesh_vpn_core::hwkey_unwrap_seed(
+            dir.path(),
+            None,
+            "shared-key",
+            &hw_secret,
+            &core_settings,
+        )
+        .unwrap();
+        let linux_seed =
+            unwrap_seed_from_slot(env.version, env.node_id, &slot, &hw_secret).unwrap();
+        assert_eq!(core_seed.as_bytes(), linux_seed.as_bytes());
+    }
 }

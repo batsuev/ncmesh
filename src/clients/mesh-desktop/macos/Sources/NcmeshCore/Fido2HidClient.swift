@@ -463,15 +463,16 @@ private final class HidRemovalContext: @unchecked Sendable {
     }
 }
 
+private struct SendableOpaquePointer: @unchecked Sendable {
+    let raw: UnsafeMutableRawPointer
+}
+
 /// Native macOS `IOKit.hid` USB FIDO2 + YubiKey detector and live removal monitor.
 public final class MacHidHardwareKeyMonitor: @unchecked Sendable {
     private let settings: NcmeshSettings
-    private let lock = OSAllocatedUnfairLock<MonitorState>(initialState: MonitorState())
-
-    private struct MonitorState {
-        var manager: IOHIDManager?
-        var queue: DispatchQueue?
-    }
+    private let lock = NSLock()
+    private var activeManager: IOHIDManager?
+    private var activeQueue: DispatchQueue?
 
     public init(settings: NcmeshSettings = .standard) {
         self.settings = settings
@@ -550,7 +551,7 @@ public final class MacHidHardwareKeyMonitor: @unchecked Sendable {
         IOHIDManagerSetDeviceMatchingMultiple(manager, matches as CFArray)
         let queue = DispatchQueue(label: "net.normacore.ncmesh.hwkey.monitor", qos: .userInitiated)
         let ctx = HidRemovalContext(target: target, onDetached: onDetached)
-        let retainedPtr = Unmanaged.passRetained(ctx).toOpaque()
+        let retainedPtr = SendableOpaquePointer(raw: Unmanaged.passRetained(ctx).toOpaque())
         let cfgSettings = settings
 
         let removalCallback: IOHIDDeviceCallback = { context, _, _, device in
@@ -560,17 +561,17 @@ public final class MacHidHardwareKeyMonitor: @unchecked Sendable {
                 box.handleRemoval(device: removed)
             }
         }
-        IOHIDManagerRegisterDeviceRemovalCallback(manager, removalCallback, retainedPtr)
+        IOHIDManagerRegisterDeviceRemovalCallback(manager, removalCallback, retainedPtr.raw)
         IOHIDManagerSetCancelHandler(manager) {
-            Unmanaged<HidRemovalContext>.fromOpaque(retainedPtr).release()
+            Unmanaged<HidRemovalContext>.fromOpaque(retainedPtr.raw).release()
         }
         IOHIDManagerSetDispatchQueue(manager, queue)
         IOHIDManagerActivate(manager)
 
-        lock.withLock { state in
-            state.manager = manager
-            state.queue = queue
-        }
+        lock.lock()
+        activeManager = manager
+        activeQueue = queue
+        lock.unlock()
 
         // Guard against a race where the key was unplugged right before activation.
         let stillAttached = Self.enumerateAttachedKeys(settings: cfgSettings)
@@ -581,12 +582,11 @@ public final class MacHidHardwareKeyMonitor: @unchecked Sendable {
     }
 
     public func stopMonitoring() {
-        let manager: IOHIDManager? = lock.withLock { state in
-            let current = state.manager
-            state.manager = nil
-            state.queue = nil
-            return current
-        }
+        lock.lock()
+        let manager = activeManager
+        activeManager = nil
+        activeQueue = nil
+        lock.unlock()
         if let manager {
             IOHIDManagerCancel(manager)
         }

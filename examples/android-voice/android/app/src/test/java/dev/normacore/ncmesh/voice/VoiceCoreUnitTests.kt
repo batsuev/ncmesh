@@ -77,6 +77,7 @@ class VoiceCoreUnitTests {
 
         assertTrue(VoiceAddressClassifier.isRoomInvite(invite))
         assertFalse(VoiceAddressClassifier.isCallAddress(invite))
+        assertEquals("Team", VoiceAddressClassifier.extractRoomName(invite))
     }
 
     @Test

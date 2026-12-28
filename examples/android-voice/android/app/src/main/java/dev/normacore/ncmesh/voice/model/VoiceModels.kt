@@ -3,6 +3,31 @@ package dev.normacore.ncmesh.voice.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+enum class VoiceTab(val label: String) {
+    CALLS("Calls"),
+    CONTACTS("Contacts"),
+    ROOMS("Rooms"),
+    PROFILE("Me"),
+}
+
+@Serializable
+enum class CallDirection {
+    INCOMING,
+    OUTGOING,
+    MISSED,
+    ROOM,
+}
+
+@Serializable
+data class CallHistoryEntry(
+    val id: String,
+    val title: String,
+    val direction: CallDirection,
+    val timestampMs: Long,
+    val durationSec: Long = 0L,
+    val targetPayload: String = "",
+)
+
 @Serializable
 data class ParticipantSnapshot(
     @SerialName("peer_id") val peerId: String = "",
@@ -98,6 +123,7 @@ data class VoiceUiState(
     val callDurationSec: Long = 0,
     val rxCodecLabel: String = "G.711 u-law 16k / Opus 48k",
     val contacts: List<SavedContact> = emptyList(),
+    val callHistory: List<CallHistoryEntry> = emptyList(),
     val toast: String? = null,
     val lastError: String? = null,
 )
@@ -135,5 +161,21 @@ object VoiceAddressClassifier {
             }
         }
         return "Peer"
+    }
+
+    fun extractRoomName(raw: String): String {
+        val t = raw.trim()
+        if (t.startsWith("ncmesh-voice:?")) {
+            val query = t.removePrefix("ncmesh-voice:?")
+            for (part in query.split('&')) {
+                val eq = part.indexOf('=')
+                if (eq > 0 && part.substring(0, eq) == "n") {
+                    return runCatching {
+                        java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+                    }.getOrDefault("Voice Room").trim().ifEmpty { "Voice Room" }
+                }
+            }
+        }
+        return "Voice Room"
     }
 }

@@ -7,6 +7,8 @@ import android.telecom.DisconnectCause
 import dev.normacore.ncmesh.voice.VoiceAppSettings
 import dev.normacore.ncmesh.voice.audio.VoiceAudioEngine
 import dev.normacore.ncmesh.voice.model.AudioRouteKind
+import dev.normacore.ncmesh.voice.model.CallDirection
+import dev.normacore.ncmesh.voice.model.CallHistoryEntry
 import dev.normacore.ncmesh.voice.model.NativeEventEnvelope
 import dev.normacore.ncmesh.voice.model.SavedContact
 import dev.normacore.ncmesh.voice.model.VoiceAddressClassifier
@@ -32,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.UUID
 
 /**
  * Single-owner orchestrator bridging:
@@ -39,7 +42,7 @@ import java.io.File
  * - Android Telecom `ConnectionService` / `NcmeshCallConnection`
  * - Native `VoiceAudioEngine` (AudioRecord/AudioTrack + u-law + MediaCodec Opus)
  * - Hardware Android Keystore AES-256-GCM seed custody
- * - Jetpack Compose UI via `StateFlow<VoiceUiState>`
+ * - Real persisted Call History & Contacts + Jetpack Compose `StateFlow<VoiceUiState>`
  */
 object VoiceCallController : VoiceNativeCallback {
     private val settings = VoiceAppSettings.Standard
@@ -67,6 +70,7 @@ object VoiceCallController : VoiceNativeCallback {
     private var audioEngine: VoiceAudioEngine? = null
     private var statusPollJob: Job? = null
     private var callStartedAtMs: Long = 0L
+    private var activeHistoryId: String? = null
 
     private val engineLock = Any()
 
@@ -78,11 +82,13 @@ object VoiceCallController : VoiceNativeCallback {
             phoneAccountManager = NcmeshPhoneAccountManager(appContext, settings)
             val registered = phoneAccountManager?.registerPhoneAccount() == true
             val contacts = loadContacts()
+            val history = loadHistory()
             val savedName = loadDisplayName()
             _uiState.update {
                 it.copy(
                     phoneAccountRegistered = registered,
                     contacts = contacts,
+                    callHistory = history,
                     status = it.status.copy(displayName = savedName),
                 )
             }
@@ -101,6 +107,7 @@ object VoiceCallController : VoiceNativeCallback {
     fun setDisplayName(name: String) {
         val clean = name.trim().take(settings.ui.maxDisplayNameChars).ifEmpty { "Android" }
         saveDisplayName(clean)
+        _uiState.update { it.copy(status = it.status.copy(displayName = clean)) }
         scope.launch {
             synchronized(engineLock) {
                 if (nativeHandle != 0L) {
@@ -178,6 +185,7 @@ object VoiceCallController : VoiceNativeCallback {
 
     fun shutdownEngine() {
         scope.launch {
+            finalizeActiveHistoryDuration()
             stopAudioEngine()
             detachAndFinishConnection(DisconnectCause.LOCAL)
             statusPollJob?.cancel()
@@ -209,7 +217,7 @@ object VoiceCallController : VoiceNativeCallback {
     }
 
     fun startGroupRoom(roomName: String) {
-        val label = roomName.trim().ifEmpty { "${loadDisplayName()}'s Call" }
+        val label = roomName.trim().ifEmpty { "${loadDisplayName()}'s Room" }
         VoiceCallService.startStandby(appContext)
         val placed = phoneAccountManager?.placeOutgoingCall(label, MODE_HOST_ROOM, label) == true
         if (!placed) {
@@ -222,18 +230,20 @@ object VoiceCallController : VoiceNativeCallback {
         if (trimmed.isEmpty()) return
         VoiceCallService.startStandby(appContext)
         if (VoiceAddressClassifier.isCallAddress(trimmed)) {
-            val targetName = VoiceAddressClassifier.extractDisplayName(trimmed)
+            val savedContactName = _uiState.value.contacts.firstOrNull { it.callCard == trimmed }?.name
+            val targetName = savedContactName ?: VoiceAddressClassifier.extractDisplayName(trimmed)
             val placed = phoneAccountManager?.placeOutgoingCall(targetName, MODE_DIRECT_CALL, trimmed) == true
             if (!placed) {
                 scope.launch { executeOutgoingInternal(null, MODE_DIRECT_CALL, trimmed, targetName) }
             }
         } else if (VoiceAddressClassifier.isRoomInvite(trimmed)) {
-            val placed = phoneAccountManager?.placeOutgoingCall("Voice Room", MODE_JOIN_ROOM, trimmed) == true
+            val roomLabel = VoiceAddressClassifier.extractRoomName(trimmed)
+            val placed = phoneAccountManager?.placeOutgoingCall(roomLabel, MODE_JOIN_ROOM, trimmed) == true
             if (!placed) {
-                scope.launch { executeOutgoingInternal(null, MODE_JOIN_ROOM, trimmed, "Voice Room") }
+                scope.launch { executeOutgoingInternal(null, MODE_JOIN_ROOM, trimmed, roomLabel) }
             }
         } else {
-            showToast("Paste a ncmesh-call: card or ncmesh-voice: room invite")
+            showToast("Paste a valid Call Card or Room Invite")
         }
     }
 
@@ -267,15 +277,18 @@ object VoiceCallController : VoiceNativeCallback {
             if (h == 0L) error("Engine not running")
             when (mode) {
                 MODE_HOST_ROOM -> {
-                    VoiceNativeBridge.nativeCreateRoom(h, payload)
+                    val invite = VoiceNativeBridge.nativeCreateRoom(h, payload)
+                    recordHistoryEntry(displayName, CallDirection.ROOM, invite)
                     conn?.setActive()
                 }
                 MODE_JOIN_ROOM -> {
                     VoiceNativeBridge.nativeJoinRoom(h, payload)
+                    recordHistoryEntry(displayName, CallDirection.ROOM, payload)
                     conn?.setActive()
                 }
                 MODE_DIRECT_CALL -> {
                     VoiceNativeBridge.nativePlaceCall(h, payload, "Call with $displayName")
+                    recordHistoryEntry(displayName, CallDirection.OUTGOING, payload)
                     conn?.setDialing()
                 }
             }
@@ -331,12 +344,18 @@ object VoiceCallController : VoiceNativeCallback {
             boundService?.dismissIncomingCallUi()
             val h = nativeHandle
             if (h == 0L) return@launch
+            val ring = _uiState.value.status.incomingRing
             try {
                 VoiceNativeBridge.nativeAcceptIncomingCall(h, callId)
                 activeConnection?.setActive()
                 callStartedAtMs = System.currentTimeMillis()
+                recordHistoryEntry(
+                    title = ring?.callerName?.ifBlank { "Incoming Call" } ?: "Incoming Call",
+                    direction = CallDirection.INCOMING,
+                    targetPayload = ring?.rawInvite.orEmpty(),
+                )
                 startAudioEngine()
-                val room = _uiState.value.status.incomingRing?.roomName ?: "ncmesh Call"
+                val room = ring?.roomName ?: "ncmesh Call"
                 boundService?.promoteOngoingCallNotification(room, _uiState.value.audioRoute)
                 refreshStatusNow()
             } catch (t: Throwable) {
@@ -350,6 +369,15 @@ object VoiceCallController : VoiceNativeCallback {
     fun declineIncomingCall(callId: String, reason: String = "declined") {
         scope.launch {
             boundService?.dismissIncomingCallUi()
+            val ring = _uiState.value.status.incomingRing
+            if (ring != null && (callId.isEmpty() || ring.callId == callId)) {
+                recordHistoryEntry(
+                    title = ring.callerName.ifBlank { "Caller" },
+                    direction = CallDirection.MISSED,
+                    targetPayload = "",
+                    trackAsActive = false,
+                )
+            }
             val h = nativeHandle
             if (h != 0L) {
                 runCatching { VoiceNativeBridge.nativeDeclineIncomingCall(h, callId, reason) }
@@ -365,6 +393,7 @@ object VoiceCallController : VoiceNativeCallback {
 
     private fun hangupCallInternal(finishTelecom: Boolean) {
         scope.launch {
+            finalizeActiveHistoryDuration()
             stopAudioEngine()
             val h = nativeHandle
             if (h != 0L) {
@@ -374,7 +403,14 @@ object VoiceCallController : VoiceNativeCallback {
                 detachAndFinishConnection(DisconnectCause.LOCAL)
             }
             callStartedAtMs = 0L
-            _uiState.update { it.copy(onHold = false, callDurationSec = 0, localSpeaking = false, localLevel = 0) }
+            _uiState.update {
+                it.copy(
+                    onHold = false,
+                    callDurationSec = 0,
+                    localSpeaking = false,
+                    localLevel = 0,
+                )
+            }
             boundService?.promoteStandbyNotification()
             refreshStatusNow()
         }
@@ -433,11 +469,11 @@ object VoiceCallController : VoiceNativeCallback {
         boundService?.updateAudioRouteEffects(inCall, current)
     }
 
-    fun saveContact(name: String, callCard: String) {
+    fun saveContact(name: String, callCard: String): Boolean {
         val cleanCard = callCard.trim()
         if (!VoiceAddressClassifier.isCallAddress(cleanCard)) {
             showToast("Enter a valid ncmesh-call: card or ncmesh:// address")
-            return
+            return false
         }
         val cleanName = name.trim().ifEmpty { VoiceAddressClassifier.extractDisplayName(cleanCard) }
             .take(settings.ui.maxDisplayNameChars)
@@ -447,12 +483,30 @@ object VoiceCallController : VoiceNativeCallback {
         persistContacts(updated)
         _uiState.update { it.copy(contacts = updated) }
         showToast("Saved $cleanName")
+        return true
+    }
+
+    fun renameContact(callCard: String, newName: String) {
+        val clean = newName.trim().take(settings.ui.maxDisplayNameChars)
+        if (clean.isEmpty()) return
+        val updated = _uiState.value.contacts.map {
+            if (it.callCard == callCard) it.copy(name = clean) else it
+        }
+        persistContacts(updated)
+        _uiState.update { it.copy(contacts = updated) }
+        showToast("Updated contact")
     }
 
     fun removeContact(callCard: String) {
         val updated = _uiState.value.contacts.filterNot { it.callCard == callCard }
         persistContacts(updated)
         _uiState.update { it.copy(contacts = updated) }
+    }
+
+    fun clearCallHistory() {
+        persistHistory(emptyList())
+        _uiState.update { it.copy(callHistory = emptyList()) }
+        showToast("Call history cleared")
     }
 
     fun showToast(message: String) {
@@ -463,7 +517,7 @@ object VoiceCallController : VoiceNativeCallback {
         }
     }
 
-    // --- Native Callbacks (invoked from Rust Tokio threads) ---
+    // --- Native Callbacks ---
 
     override fun onNativeAudioFrame(
         peerId: String,
@@ -492,6 +546,15 @@ object VoiceCallController : VoiceNativeCallback {
                 }
             }
             "call_cancelled" -> {
+                val ring = _uiState.value.status.incomingRing
+                if (ring != null) {
+                    recordHistoryEntry(
+                        title = ring.callerName.ifBlank { "Caller" },
+                        direction = CallDirection.MISSED,
+                        targetPayload = "",
+                        trackAsActive = false,
+                    )
+                }
                 boundService?.dismissIncomingCallUi()
                 detachAndFinishConnection(DisconnectCause.MISSED)
                 showToast(if (env.reason == "timeout") "Missed call" else "Caller hung up")
@@ -526,6 +589,39 @@ object VoiceCallController : VoiceNativeCallback {
                 refreshStatusNow()
             }
         }
+    }
+
+    private fun recordHistoryEntry(
+        title: String,
+        direction: CallDirection,
+        targetPayload: String,
+        trackAsActive: Boolean = true,
+    ) {
+        val id = UUID.randomUUID().toString()
+        if (trackAsActive) activeHistoryId = id
+        val entry = CallHistoryEntry(
+            id = id,
+            title = title,
+            direction = direction,
+            timestampMs = System.currentTimeMillis(),
+            durationSec = 0L,
+            targetPayload = targetPayload,
+        )
+        val updated = (listOf(entry) + _uiState.value.callHistory).take(MAX_HISTORY_ITEMS)
+        persistHistory(updated)
+        _uiState.update { it.copy(callHistory = updated) }
+    }
+
+    private fun finalizeActiveHistoryDuration() {
+        val hid = activeHistoryId ?: return
+        activeHistoryId = null
+        if (callStartedAtMs <= 0L) return
+        val durSec = ((System.currentTimeMillis() - callStartedAtMs) / 1000L).coerceAtLeast(0L)
+        val updated = _uiState.value.callHistory.map {
+            if (it.id == hid) it.copy(durationSec = durSec) else it
+        }
+        persistHistory(updated)
+        _uiState.update { it.copy(callHistory = updated) }
     }
 
     private fun startAudioEngine() {
@@ -621,9 +717,18 @@ object VoiceCallController : VoiceNativeCallback {
 
     private fun loadDisplayName(): String {
         val prefs = appContext.getSharedPreferences(settings.storage.prefsName, Context.MODE_PRIVATE)
-        val defaultName = Build.MODEL?.takeIf { it.isNotBlank() }?.take(settings.ui.maxDisplayNameChars)
-            ?: "Android"
-        return prefs.getString(KEY_DISPLAY_NAME, defaultName)?.ifBlank { defaultName } ?: defaultName
+        val rawModel = Build.MODEL.orEmpty().trim()
+        val friendlyDefault = if (
+            rawModel.isBlank() ||
+            rawModel.contains("sdk_gphone", ignoreCase = true) ||
+            rawModel.contains("emulator", ignoreCase = true)
+        ) {
+            "My Phone"
+        } else {
+            rawModel.take(settings.ui.maxDisplayNameChars)
+        }
+        return prefs.getString(KEY_DISPLAY_NAME, friendlyDefault)?.ifBlank { friendlyDefault }
+            ?: friendlyDefault
     }
 
     private fun saveDisplayName(name: String) {
@@ -642,10 +747,23 @@ object VoiceCallController : VoiceNativeCallback {
         prefs.edit().putString(KEY_CONTACTS, json.encodeToString(list)).apply()
     }
 
+    private fun loadHistory(): List<CallHistoryEntry> {
+        val prefs = appContext.getSharedPreferences(settings.storage.prefsName, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_HISTORY, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<CallHistoryEntry>>(raw) }.getOrDefault(emptyList())
+    }
+
+    private fun persistHistory(list: List<CallHistoryEntry>) {
+        val prefs = appContext.getSharedPreferences(settings.storage.prefsName, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_HISTORY, json.encodeToString(list)).apply()
+    }
+
     private const val MODE_HOST_ROOM = "host_room"
     private const val MODE_JOIN_ROOM = "join_room"
     private const val MODE_DIRECT_CALL = "direct_call"
     private const val KEY_DISPLAY_NAME = "display_name"
     private const val KEY_RELAYS = "relays_csv"
     private const val KEY_CONTACTS = "saved_contacts_json"
+    private const val KEY_HISTORY = "call_history_json"
+    private const val MAX_HISTORY_ITEMS = 50
 }

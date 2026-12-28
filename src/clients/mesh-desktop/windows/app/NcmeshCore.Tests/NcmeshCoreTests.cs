@@ -54,7 +54,8 @@ public sealed class NcmeshCoreTests
             var shareUri = await bridge.ShareUriAsync("default", permanentPrivate: true, includeRelays: false, includeDirect: false);
             Assert.StartsWith("ncmesh://", shareUri, StringComparison.Ordinal);
 
-            var preview = VpnFfiBridge.ParseUriPreview(shareUri + "?relay=198.51.100.1:443&token=topsecret");
+            var baseUri = shareUri.Split('#', 2)[0];
+            var preview = VpnFfiBridge.ParseUriPreview(baseUri + "?relay=198.51.100.1:443&token=topsecret#win-test");
             Assert.True(preview.Valid);
             Assert.DoesNotContain("topsecret", preview.RedactedUri ?? string.Empty, StringComparison.Ordinal);
 

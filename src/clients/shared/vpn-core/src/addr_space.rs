@@ -289,7 +289,16 @@ impl HostProbeMetadata {
                 {
                     "iphlpapi unicast only (route table unavailable)".to_string()
                 }
-                #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+                #[cfg(target_os = "android")]
+                {
+                    "getifaddrs only (Android route handoff)".to_string()
+                }
+                #[cfg(not(any(
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "windows",
+                    target_os = "android"
+                )))]
                 {
                     "getifaddrs only (sysctl unavailable)".to_string()
                 }

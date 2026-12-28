@@ -2942,6 +2942,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn linux_netlink_route_parser_handles_v4_v6_self_exclusion_and_filters() {
         use std::collections::HashSet;

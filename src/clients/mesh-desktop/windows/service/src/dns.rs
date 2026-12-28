@@ -315,7 +315,9 @@ fn flush_dns_resolver_cache() {
     if module.is_null() {
         return;
     }
-    if let Some(proc_ptr) = unsafe { GetProcAddress(module, b"DnsFlushResolverCache\0".as_ptr()) } {
+    if let Some(proc_ptr) =
+        unsafe { GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast()) }
+    {
         let flush: unsafe extern "system" fn() -> i32 = unsafe { std::mem::transmute(proc_ptr) };
         let _ = unsafe { flush() };
     }

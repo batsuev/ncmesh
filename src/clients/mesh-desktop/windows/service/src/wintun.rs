@@ -75,10 +75,12 @@ mod imp {
         inner: Arc<WintunVtable>,
     }
 
-    unsafe fn load_sym<T>(module: HMODULE, name: &[u8]) -> Result<T, String> {
-        let ptr = unsafe { GetProcAddress(module, name.as_ptr()) }.ok_or_else(|| {
-            let sym = String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]);
-            format!("wintun.dll missing required symbol '{sym}'")
+    unsafe fn load_sym<T>(module: HMODULE, name: &std::ffi::CStr) -> Result<T, String> {
+        let ptr = unsafe { GetProcAddress(module, name.as_ptr().cast()) }.ok_or_else(|| {
+            format!(
+                "wintun.dll missing required symbol '{}'",
+                name.to_string_lossy()
+            )
         })?;
         Ok(unsafe { std::mem::transmute_copy(&ptr) })
     }
@@ -109,21 +111,18 @@ mod imp {
             let vtable = unsafe {
                 WintunVtable {
                     module,
-                    create_adapter: load_sym(module, b"WintunCreateAdapter\0")?,
-                    open_adapter: load_sym(module, b"WintunOpenAdapter\0")?,
-                    close_adapter: load_sym(module, b"WintunCloseAdapter\0")?,
-                    get_adapter_luid: load_sym(module, b"WintunGetAdapterLUID\0")?,
-                    get_running_driver_version: load_sym(
-                        module,
-                        b"WintunGetRunningDriverVersion\0",
-                    )?,
-                    start_session: load_sym(module, b"WintunStartSession\0")?,
-                    end_session: load_sym(module, b"WintunEndSession\0")?,
-                    get_read_wait_event: load_sym(module, b"WintunGetReadWaitEvent\0")?,
-                    receive_packet: load_sym(module, b"WintunReceivePacket\0")?,
-                    release_receive_packet: load_sym(module, b"WintunReleaseReceivePacket\0")?,
-                    allocate_send_packet: load_sym(module, b"WintunAllocateSendPacket\0")?,
-                    send_packet: load_sym(module, b"WintunSendPacket\0")?,
+                    create_adapter: load_sym(module, c"WintunCreateAdapter")?,
+                    open_adapter: load_sym(module, c"WintunOpenAdapter")?,
+                    close_adapter: load_sym(module, c"WintunCloseAdapter")?,
+                    get_adapter_luid: load_sym(module, c"WintunGetAdapterLUID")?,
+                    get_running_driver_version: load_sym(module, c"WintunGetRunningDriverVersion")?,
+                    start_session: load_sym(module, c"WintunStartSession")?,
+                    end_session: load_sym(module, c"WintunEndSession")?,
+                    get_read_wait_event: load_sym(module, c"WintunGetReadWaitEvent")?,
+                    receive_packet: load_sym(module, c"WintunReceivePacket")?,
+                    release_receive_packet: load_sym(module, c"WintunReleaseReceivePacket")?,
+                    allocate_send_packet: load_sym(module, c"WintunAllocateSendPacket")?,
+                    send_packet: load_sym(module, c"WintunSendPacket")?,
                 }
             };
             Ok(Self {

@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+NcmeshIos.xcodeproj/
+Frameworks/
+build/
+DerivedData/
+*.xcarchive
+*.ipa

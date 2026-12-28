@@ -1,0 +1,4 @@
+module CNcmeshVpn [system] {
+    header "ncmesh_vpn.h"
+    export *
+}

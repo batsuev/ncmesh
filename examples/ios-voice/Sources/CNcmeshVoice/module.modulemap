@@ -1,0 +1,4 @@
+module CNcmeshVoice [system] {
+    header "ncmesh_voice.h"
+    export *
+}

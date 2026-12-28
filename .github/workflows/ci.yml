@@ -523,6 +523,51 @@ jobs:
           gradle --no-daemon testDebugUnitTest assembleDebug -Pncmesh.abis=arm64-v8a -Pncmesh.rustProfile=debug
           ls -lh app/build/outputs/apk/debug/*.apk
 
+  ios-apps:
+    name: iOS VPN and Voice apps (Swift 6, NetworkExtension, CallKit)
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools (iOS)
+        run: brew install nasm cmake ninja bindgen xcodegen
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Verify iOS C headers stay synced with Rust cores
+        run: |
+          cmp -s src/clients/shared/vpn-core/include/ncmesh_vpn.h src/clients/mesh-mobile/ios/Sources/CNcmeshVpn/ncmesh_vpn.h
+          cmp -s examples/android-voice/rust/include/ncmesh_voice.h examples/ios-voice/Sources/CNcmeshVoice/ncmesh_voice.h
+          clang -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only src/clients/mesh-mobile/ios/Sources/CNcmeshVpn/ncmesh_vpn.h
+          clang -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only examples/ios-voice/Sources/CNcmeshVoice/ncmesh_voice.h
+
+      - name: Build host Rust cores and run SwiftPM unit tests (VPN + Voice)
+        run: |
+          cargo build --locked -p ncmesh-vpn-core -p ncmesh-voice-core
+          (cd src/clients/mesh-mobile/ios && swift test --disable-sandbox)
+          (cd examples/ios-voice && swift test --disable-sandbox)
+
+      - name: Build iOS VPN app + PacketTunnel Extension (iOS Simulator)
+        run: ./src/clients/mesh-mobile/ios/Scripts/build-ios-app.sh debug iphonesimulator
+
+      - name: Build iOS Voice CallKit app (iOS Simulator)
+        run: ./examples/ios-voice/Scripts/build-ios-voice.sh debug iphonesimulator
+
+      - name: Cross-compile Rust VPN and Voice cores for iOS device (aarch64-apple-ios)
+        run: |
+          ./src/clients/mesh-mobile/ios/Scripts/build-rust-ios.sh debug iphoneos
+          ./examples/ios-voice/Scripts/build-rust-ios.sh debug iphoneos
+
   mobile-targets:
     name: Mobile and 32-bit targets (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}

@@ -3045,7 +3045,7 @@ fn ffi_probe_host_occupied_cidrs_and_create_with_host_routes() {
     let settings = VpnSettings::default();
     assert!(probed.len() <= settings.addr_space().max_handoff_cidrs_bytes());
     let parsed = parse_occupied_cidrs(&probed, &settings);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(
         !parsed.ipv4.is_empty() || !parsed.ipv6.is_empty(),
         "expected non-empty host routes from live probe, got: {probed:?}"

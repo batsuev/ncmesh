@@ -5,7 +5,9 @@ use std::time::Duration;
 use ncmesh_mcp::allowlist::ExposeAllowlist;
 use ncmesh_mcp::bridge::{resolve_bridge_endpoint, serve_bridge};
 use ncmesh_mcp::http::HttpServer;
-use ncmesh_mcp::mcp::{McpBackend, serve_stdio};
+use ncmesh_mcp::mcp::McpBackend;
+#[cfg(unix)]
+use ncmesh_mcp::mcp::serve_stdio;
 use ncmesh_mcp::pool::{IdentityPool, PoolConfig};
 use ncmesh_mcp::settings::McpSettings;
 use serde_json::{Value, json};

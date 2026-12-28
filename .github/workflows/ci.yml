@@ -460,6 +460,49 @@ jobs:
       - name: Build native WinUI 3 NcmeshApp (x64)
         run: dotnet build src/clients/mesh-desktop/windows/app/NcmeshApp/NcmeshApp.csproj -c Debug -p:Platform=x64 -r win-x64
 
+  android-app:
+    name: Android app (NDK JNI, VpnService, Compose APK)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build nasm libclang-dev clang
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install bindgen-cli
+        run: cargo install --locked bindgen-cli
+
+      - name: Build ncmesh-vpn-core staticlib for arm64-v8a
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: ./src/clients/mesh-mobile/android/scripts/build-rust-android.sh debug arm64-v8a
+
+      - name: Run Android JVM unit tests and assemble debug APK
+        working-directory: src/clients/mesh-mobile/android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          gradle --version
+          gradle --no-daemon testDebugUnitTest assembleDebug -Pncmesh.abis=arm64-v8a -Pncmesh.rustProfile=debug
+          ls -lh app/build/outputs/apk/debug/*.apk
+
   mobile-targets:
     name: Mobile and 32-bit targets (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}

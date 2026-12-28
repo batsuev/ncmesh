@@ -465,8 +465,14 @@ public sealed record UriPreviewModel
     [JsonPropertyName("cgnat_ipv4")]
     public string? CgnatIpv4 { get; init; }
 
-    [JsonPropertyName("has_invite")]
-    public bool HasInvite { get; init; }
+    [JsonPropertyName("is_permanent_private")]
+    public bool IsPermanentPrivate { get; init; }
+
+    [JsonPropertyName("has_query_params")]
+    public bool HasQueryParams { get; init; }
+
+    [JsonPropertyName("embedded_relay")]
+    public string? EmbeddedRelay { get; init; }
 
     [JsonPropertyName("redacted_uri")]
     public string? RedactedUri { get; init; }

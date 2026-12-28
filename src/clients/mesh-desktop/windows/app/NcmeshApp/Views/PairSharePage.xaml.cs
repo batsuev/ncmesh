@@ -64,7 +64,7 @@ public sealed partial class PairSharePage : Page
         var preview = VpnFfiBridge.ParseUriPreview(text);
         if (preview.Valid)
         {
-            UriPreviewText.Text = $"Valid {(preview.HasInvite ? "private invite" : "public NodeId")} · {preview.ShortId} · IPv6 {preview.OverlayIpv6} · IPv4 {preview.CgnatIpv4}";
+            UriPreviewText.Text = $"Valid {(preview.IsPermanentPrivate ? "permanent private" : "public NodeId")} · {preview.ShortId} · IPv6 {preview.OverlayIpv6} · IPv4 {preview.CgnatIpv4}";
             PairButton.IsEnabled = true;
         }
         else

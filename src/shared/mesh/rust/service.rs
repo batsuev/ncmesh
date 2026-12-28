@@ -245,12 +245,7 @@ impl LifecycleBacklog {
     }
 }
 
-/// Synchronous admission predicate evaluated with a peer's 48-byte public [`NodeId`]
-/// before accepting an inbound enrollment or handshake, or initiating an outbound one.
-/// Returning `false` forbids the connection.
-pub type PeerConnectHook = Arc<dyn Fn(NodeId) -> bool + Send + Sync>;
-
-/// Tri-state admission decision returned by [`PeerAuthHook`] for a peer's 48-byte
+/// Tri-state admission decision returned by [`PeerConnectHook`] for a peer's 48-byte
 /// public [`NodeId`]. Supports immediate `Allow` / `Deny` or deferred `WaitingAuth`
 /// for asynchronous external access services.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,9 +292,11 @@ impl From<bool> for ConnectDecision {
     }
 }
 
-/// Tri-state admission hook evaluated with a peer's 48-byte public [`NodeId`].
-/// Takes precedence over [`MeshServiceConfig::connect_hook`] when installed.
-pub type PeerAuthHook = Arc<dyn Fn(NodeId) -> ConnectDecision + Send + Sync>;
+/// Synchronous tri-state admission hook evaluated with a peer's 48-byte public [`NodeId`]
+/// before accepting an inbound enrollment or handshake, or initiating an outbound one.
+/// Returns [`ConnectDecision::Allow`], [`ConnectDecision::Deny`], or
+/// [`ConnectDecision::WaitingAuth`] for asynchronous access services.
+pub type PeerConnectHook = Arc<dyn Fn(NodeId) -> ConnectDecision + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
@@ -357,15 +354,11 @@ pub struct MeshServiceConfig {
     /// Periodic background upgrade re-probing interval while on a relay (`RS-3` / `RS-4`).
     pub upgrade_retry_interval: Duration,
     /// Optional peer authorization hook evaluated with each peer's 48-byte public [`NodeId`].
-    /// Returning `false` forbids inbound enrollments/handshakes and outbound connections for
-    /// that peer. `None` allows all peers (default).
+    /// Supports immediate `Allow` / `Deny` or deferred `WaitingAuth` replies for asynchronous
+    /// access services. `None` allows all peers (default).
     pub connect_hook: Option<PeerConnectHook>,
-    /// Optional tri-state authorization hook supporting `Allow`, `Deny`, and deferred
-    /// `WaitingAuth` replies for asynchronous access services. Takes precedence over
-    /// `connect_hook` when set.
-    pub auth_hook: Option<PeerAuthHook>,
-    /// Default fallback retry interval advertised in `WAITING_AUTH` replies when an
-    /// auth hook does not supply an explicit timestamp. Defaults to `2 s`.
+    /// Default fallback retry interval advertised in `WAITING_AUTH` replies when
+    /// `connect_hook` returns `WaitingAuth` without an explicit timestamp. Defaults to `2 s`.
     pub auth_wait_retry: Duration,
     /// Enable automatic pure-mesh discovery (`RelaysRequest` / `RelaysReply`) and
     /// stateless RTT probe-and-pick of verified community/volunteer relays alongside
@@ -389,7 +382,6 @@ impl std::fmt::Debug for MeshServiceConfig {
             .field("use_default_relays", &self.use_default_relays)
             .field("max_peers", &self.max_peers)
             .field("has_connect_hook", &self.connect_hook.is_some())
-            .field("has_auth_hook", &self.auth_hook.is_some())
             .field("auth_wait_retry", &self.auth_wait_retry)
             .finish()
     }
@@ -460,7 +452,6 @@ impl MeshServiceConfig {
             duplicate_guard: Liveness::duplicate_guard(),
             upgrade_retry_interval: Duration::from_secs(30),
             connect_hook: None,
-            auth_hook: None,
             auth_wait_retry: settings::AuthWait::default_retry(),
             enable_community_relays: false,
             allow_non_global_community_relays: false,
@@ -494,10 +485,6 @@ enum Command {
     },
     SetConnectHook {
         hook: Option<PeerConnectHook>,
-        resp: oneshot::Sender<()>,
-    },
-    SetAuthHook {
-        hook: Option<PeerAuthHook>,
         resp: oneshot::Sender<()>,
     },
     NotifyAuthUpdated {
@@ -771,23 +758,12 @@ impl MeshHandle {
         rx.await.map_err(|_| MeshError::Rejected)
     }
 
-    /// Installs, replaces, or clears (`None`) the synchronous peer connect hook evaluated
-    /// with each peer's 48-byte public [`NodeId`].
+    /// Installs, replaces, or clears (`None`) the tri-state peer connect hook evaluated
+    /// with each peer's 48-byte public [`NodeId`] (`Allow` / `Deny` / `WaitingAuth`).
     pub async fn set_connect_hook(&self, hook: Option<PeerConnectHook>) -> Result<(), MeshError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::SetConnectHook { hook, resp: tx })
-            .await
-            .map_err(|_| MeshError::Rejected)?;
-        rx.await.map_err(|_| MeshError::Rejected)
-    }
-
-    /// Installs, replaces, or clears (`None`) the tri-state peer authorization hook
-    /// supporting `Allow`, `Deny`, and `WaitingAuth`.
-    pub async fn set_auth_hook(&self, hook: Option<PeerAuthHook>) -> Result<(), MeshError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(Command::SetAuthHook { hook, resp: tx })
             .await
             .map_err(|_| MeshError::Rejected)?;
         rx.await.map_err(|_| MeshError::Rejected)
@@ -2987,11 +2963,8 @@ impl MeshService {
     }
 
     fn raw_peer_auth_decision(&self, peer_id: NodeId) -> ConnectDecision {
-        if let Some(hook) = &self.config.auth_hook {
-            return hook(peer_id);
-        }
         match &self.config.connect_hook {
-            Some(hook) => ConnectDecision::from(hook(peer_id)),
+            Some(hook) => hook(peer_id),
             None => ConnectDecision::Allow,
         }
     }
@@ -5566,7 +5539,6 @@ impl MeshService {
         let mut deferred_local: Vec<(NodeId, Option<u64>)> = Vec::new();
 
         let connect_hook = self.config.connect_hook.clone();
-        let auth_hook = self.config.auth_hook.clone();
         for enroll in self.outbound_enrolls.values_mut() {
             if self
                 .waiting_auth
@@ -5575,12 +5547,9 @@ impl MeshService {
             {
                 continue;
             }
-            let decision = if let Some(hook) = &auth_hook {
-                hook(enroll.target_id)
-            } else if let Some(hook) = &connect_hook {
-                ConnectDecision::from(hook(enroll.target_id))
-            } else {
-                ConnectDecision::Allow
+            let decision = match &connect_hook {
+                Some(hook) => hook(enroll.target_id),
+                None => ConnectDecision::Allow,
             };
             match decision {
                 ConnectDecision::Deny => continue,
@@ -7657,11 +7626,6 @@ impl MeshService {
             }
             Command::SetConnectHook { hook, resp } => {
                 self.config.connect_hook = hook;
-                let _ = resp.send(());
-                false
-            }
-            Command::SetAuthHook { hook, resp } => {
-                self.config.auth_hook = hook;
                 let _ = resp.send(());
                 false
             }
@@ -10106,7 +10070,7 @@ mod tests {
 
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
         cfg.connect_hook = Some(Arc::new(move |pid| {
-            pid != blocked_id || allow_flag.load(Ordering::SeqCst)
+            (pid != blocked_id || allow_flag.load(Ordering::SeqCst)).into()
         }));
         let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
         let local_id = svc.hub.local_node_id();
@@ -10200,7 +10164,7 @@ mod tests {
         let target_addr = svc_b
             .build_local_address(false)
             .with_invite(svc_b.contact_key.clone());
-        svc_a.config.connect_hook = Some(Arc::new(move |pid| pid != id_b));
+        svc_a.config.connect_hook = Some(Arc::new(move |pid| (pid != id_b).into()));
         assert!(svc_a.register_target_address(target_addr, 10).is_err());
 
         // Auto-connect must not initiate a handshake to a forbidden peer.
@@ -10211,7 +10175,7 @@ mod tests {
 
         // Now allow on A, forbid A on B, and feed A's full M1 into B.
         svc_a.config.connect_hook = None;
-        svc_b.config.connect_hook = Some(Arc::new(move |pid| pid != id_a));
+        svc_b.config.connect_hook = Some(Arc::new(move |pid| (pid != id_a).into()));
         svc_a.hub.connect(0, 1, &path_ab, 30).unwrap();
 
         // Drive PROBE -> COOKIE -> M1 fragments from A into B.
@@ -10335,7 +10299,7 @@ mod tests {
         .unwrap();
 
         // Forbid id1 on node 2 and break all connections with id1.
-        h2.set_connect_hook(Some(Arc::new(move |pid| pid != id1)))
+        h2.set_connect_hook(Some(Arc::new(move |pid| (pid != id1).into())))
             .await
             .unwrap();
         h2.disconnect_peer(id1, 42).await.unwrap();
@@ -10979,7 +10943,7 @@ mod tests {
 
         let mut cfg_b =
             MeshServiceConfig::new(dir_b.path().to_path_buf(), "127.0.0.1:0".parse().unwrap());
-        cfg_b.auth_hook = Some(Arc::new(move |_| {
+        cfg_b.connect_hook = Some(Arc::new(move |_| {
             if approved_hook.load(Ordering::Acquire) {
                 ConnectDecision::Allow
             } else {
@@ -11132,7 +11096,7 @@ mod tests {
             name: Some("init".into()),
         }];
         cfg_resp.auth_wait_retry = Duration::from_millis(300);
-        cfg_resp.auth_hook = Some(Arc::new(move |_| {
+        cfg_resp.connect_hook = Some(Arc::new(move |_| {
             if approved_hook.load(Ordering::Acquire) {
                 ConnectDecision::Allow
             } else {

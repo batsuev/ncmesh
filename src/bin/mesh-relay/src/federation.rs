@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ncmesh::dns::parse_wss_host_port;
 use ncmesh::protobuf::{self as pb, decode_endpoint, encode_endpoint};
 use ncmesh::quality::ProbeLoss;
-use ncmesh::service::{ConnectDecision, PeerAuthHook, PeerConnectHook};
+use ncmesh::service::{ConnectDecision, PeerConnectHook};
 
 use crate::settings::{AuthWait, Federation as Limits, Volunteer as VolunteerLimits};
 
@@ -1028,7 +1028,6 @@ pub struct FederationEngine {
     adv_webrtc: Option<SocketAddr>,
     adv_wss: Option<String>,
     relay_connect_hook: Option<PeerConnectHook>,
-    relay_auth_hook: Option<PeerAuthHook>,
     auth_wait_retry_ms: u32,
     waiting_inbound: HashMap<NodeId, WaitingInboundRelay>,
     remote_auth_wait: HashMap<TrunkEndpoint, (u64, NodeId, [u8; 16])>,
@@ -1113,7 +1112,6 @@ impl FederationEngine {
             adv_webrtc: None,
             adv_wss: None,
             relay_connect_hook,
-            relay_auth_hook: None,
             auth_wait_retry_ms: AuthWait::default_retry_ms(),
             waiting_inbound: HashMap::new(),
             remote_auth_wait: HashMap::new(),
@@ -1650,10 +1648,6 @@ impl FederationEngine {
         self.relay_connect_hook = hook;
     }
 
-    pub fn set_relay_auth_hook(&mut self, hook: Option<PeerAuthHook>) {
-        self.relay_auth_hook = hook;
-    }
-
     pub fn set_auth_wait_retry_ms(&mut self, retry_ms: u32) {
         self.auth_wait_retry_ms = AuthWait::clamp_retry_ms(retry_ms, AuthWait::default_retry_ms());
     }
@@ -1662,11 +1656,8 @@ impl FederationEngine {
         if *relay_id == self.local_id || relay_id.short_relay_id() == self.local_short {
             return ConnectDecision::Deny;
         }
-        if let Some(hook) = &self.relay_auth_hook {
-            return hook(*relay_id);
-        }
         match &self.relay_connect_hook {
-            Some(hook) => ConnectDecision::from(hook(*relay_id)),
+            Some(hook) => hook(*relay_id),
             None => ConnectDecision::Allow,
         }
     }
@@ -1982,7 +1973,7 @@ impl FederationEngine {
         if *relay_id == self.local_id || relay_id.short_relay_id() == self.local_short {
             return false;
         }
-        if self.relay_auth_hook.is_some() || self.relay_connect_hook.is_some() {
+        if self.relay_connect_hook.is_some() {
             return matches!(self.relay_auth_decision(relay_id), ConnectDecision::Allow);
         }
         if !self.volunteer_policy.enabled {
@@ -2022,7 +2013,7 @@ impl FederationEngine {
                 .get(&bucket)
                 .is_none_or(|&owner| owner == relay_id);
         }
-        if self.relay_auth_hook.is_some() || self.relay_connect_hook.is_some() {
+        if self.relay_connect_hook.is_some() {
             return matches!(self.relay_auth_decision(&relay_id), ConnectDecision::Allow);
         }
         if self.is_static_target(ep) {
@@ -4928,8 +4919,8 @@ mod routing_tests {
         let mut b = test_relay();
         let b_id = b.local_id;
         let a_id = a.local_id;
-        a.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id == b_id)));
-        b.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id == a_id)));
+        a.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| (id == b_id).into())));
+        b.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| (id == a_id).into())));
         let real = udp_endpoint("192.0.2.1:42");
         let forwarder = udp_endpoint("198.51.100.9:666");
 
@@ -5002,7 +4993,7 @@ mod routing_tests {
         );
 
         let a_id = a.local_id;
-        b.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id != a_id)));
+        b.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| (id != a_id).into())));
         let dropped = b.disconnect_relay(a_id, 3);
         assert_eq!(dropped, vec![ep]);
         assert!(!b.has_neighbor(&a_id));
@@ -6424,7 +6415,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            Some(std::sync::Arc::new(|_| false)),
+            Some(std::sync::Arc::new(|_| ConnectDecision::Deny)),
             true,
         )
         .unwrap();
@@ -6575,7 +6566,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            Some(std::sync::Arc::new(|_| false)),
+            Some(std::sync::Arc::new(|_| ConnectDecision::Deny)),
             true,
         )
         .unwrap();
@@ -6655,7 +6646,8 @@ mod routing_tests {
             is_tcp: false,
         };
 
-        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == core1_id || id == core2_id);
+        let hook: PeerConnectHook =
+            std::sync::Arc::new(move |id| (id == core1_id || id == core2_id).into());
         let mut core1 = FederationEngine::new(
             core1_seed,
             Some(core1_addr),
@@ -6806,7 +6798,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            Some(std::sync::Arc::new(|_| false)),
+            Some(std::sync::Arc::new(|_| ConnectDecision::Deny)),
             true,
         )
         .unwrap();
@@ -6908,7 +6900,8 @@ mod routing_tests {
             is_tcp: false,
         };
 
-        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == core1_id || id == core2_id);
+        let hook: PeerConnectHook =
+            std::sync::Arc::new(move |id| (id == core1_id || id == core2_id).into());
         let mut core1 = FederationEngine::new(
             core1_seed,
             Some(core1_addr),
@@ -7031,7 +7024,8 @@ mod routing_tests {
             is_tcp: false,
         };
 
-        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == core1_id || id == core2_id);
+        let hook: PeerConnectHook =
+            std::sync::Arc::new(move |id| (id == core1_id || id == core2_id).into());
         let mut core1 = FederationEngine::new(
             core1_seed,
             Some(core1_addr),
@@ -7197,7 +7191,7 @@ mod routing_tests {
         };
 
         let hook: PeerConnectHook =
-            std::sync::Arc::new(move |id| id == c1_id || id == c2_id || id == c3_id);
+            std::sync::Arc::new(move |id| (id == c1_id || id == c2_id || id == c3_id).into());
         let mk_core = |seed, addr, peers: &[SocketAddr]| {
             let mut e =
                 FederationEngine::new(seed, Some(addr), None, peers, &[], Some(hook.clone()), true)
@@ -7344,7 +7338,8 @@ mod routing_tests {
             addr: vol_addr,
             is_tcp: false,
         };
-        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == c1_id || id == c2_id);
+        let hook: PeerConnectHook =
+            std::sync::Arc::new(move |id| (id == c1_id || id == c2_id).into());
 
         let mut core1 = FederationEngine::new(
             c1_seed,
@@ -7485,7 +7480,7 @@ mod routing_tests {
 
         // Restrict Core tier to core2's ID and enable volunteer intake.
         let c2_id = core2_a.local_id;
-        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == c2_id);
+        let hook: PeerConnectHook = std::sync::Arc::new(move |id| (id == c2_id).into());
         let mut core = FederationEngine::new(
             SigningSeed::derive_from_root(&[0x11; 32]),
             Some("198.51.100.1:47620".parse().unwrap()),
@@ -7579,7 +7574,7 @@ mod routing_tests {
 
         let approved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let approved_hook = std::sync::Arc::clone(&approved);
-        r2.set_relay_auth_hook(Some(std::sync::Arc::new(move |_| {
+        r2.set_relay_connect_hook(Some(std::sync::Arc::new(move |_| {
             if approved_hook.load(std::sync::atomic::Ordering::Acquire) {
                 ConnectDecision::Allow
             } else {

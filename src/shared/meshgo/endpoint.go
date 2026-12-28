@@ -47,14 +47,11 @@ type Config struct {
 
 	Timers        Timers
 	VerifyHorizon uint64 // Lifetime AEAD verification budget. Defaults to 2^50.
-	// AllowPeer is an optional synchronous connect hook evaluated with each
+	// AllowPeer is an optional synchronous tri-state connect hook evaluated with each
 	// peer's 48-byte public ID before accepting an inbound enrollment/handshake
-	// or initiating an outbound connection. Returning false forbids the peer.
-	// A nil hook allows all peers.
-	AllowPeer func(ID) bool
-	// AuthPeer is an optional tri-state admission hook supporting AuthAllow,
-	// AuthDeny, and deferred AuthWaiting replies. Takes precedence over AllowPeer.
-	AuthPeer func(ID) AuthDecision
+	// or initiating an outbound connection. Supports AuthAllow, AuthDeny, and
+	// deferred AuthWaiting replies. A nil hook allows all peers.
+	AllowPeer func(ID) AuthDecision
 	// EnableCommunityRelays enables pure-mesh RelaysRequest/RelaysReply catalog
 	// polling and stateless HELLO/CHALLENGE RTT probe-and-pick of verified
 	// community/volunteer relays alongside pinned seed relays.
@@ -89,8 +86,7 @@ type Endpoint struct {
 	// application backpressure run outside the critical section.
 	mu                            sync.Mutex
 	closed                        bool
-	allowPeer                     func(ID) bool
-	authPeer                      func(ID) AuthDecision
+	allowPeer                     func(ID) AuthDecision
 	waitingAuth                   map[ID]*waitingAuthEntry
 	relayAuthWait                 map[route]time.Time
 	enableCommunityRelays         bool
@@ -213,7 +209,6 @@ func Open(cfg Config) (*Endpoint, error) {
 		local:  local, store: store, socket: socket, cover: newCover(cfg.Timers), ctx: ctx, cancel: cancel,
 		changed: make(chan struct{}), cookieKey: random(48),
 		allowPeer:                     cfg.AllowPeer,
-		authPeer:                      cfg.AuthPeer,
 		waitingAuth:                   make(map[ID]*waitingAuthEntry),
 		relayAuthWait:                 make(map[route]time.Time),
 		enableCommunityRelays:         cfg.EnableCommunityRelays,
@@ -252,11 +247,8 @@ type waitingAuthEntry struct {
 }
 
 func (e *Endpoint) authDecision(id ID) AuthDecision {
-	if e.authPeer != nil {
-		return e.authPeer(id)
-	}
-	if e.allowPeer != nil && !e.allowPeer(id) {
-		return DenyAuth()
+	if e.allowPeer != nil {
+		return e.allowPeer(id)
 	}
 	return AllowAuth()
 }

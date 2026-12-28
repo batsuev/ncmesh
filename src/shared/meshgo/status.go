@@ -58,7 +58,7 @@ const (
 	AuthWaiting
 )
 
-// AuthDecision is returned by Config.AuthPeer / Endpoint.SetAuthHook.
+// AuthDecision is returned by Config.AllowPeer / Endpoint.SetAllowPeer.
 type AuthDecision struct {
 	Kind AuthDecisionKind
 	// NextRequestAt is the optional clean timestamp for the next auth/connect
@@ -66,8 +66,14 @@ type AuthDecision struct {
 	NextRequestAt time.Time
 }
 
-func AllowAuth() AuthDecision   { return AuthDecision{Kind: AuthAllow} }
-func DenyAuth() AuthDecision    { return AuthDecision{Kind: AuthDeny} }
+func AllowAuth() AuthDecision { return AuthDecision{Kind: AuthAllow} }
+func DenyAuth() AuthDecision  { return AuthDecision{Kind: AuthDeny} }
+func AllowIf(ok bool) AuthDecision {
+	if ok {
+		return AllowAuth()
+	}
+	return DenyAuth()
+}
 func WaitingAuth() AuthDecision { return AuthDecision{Kind: AuthWaiting} }
 func WaitingAuthUntil(at time.Time) AuthDecision {
 	return AuthDecision{Kind: AuthWaiting, NextRequestAt: at}
@@ -362,18 +368,10 @@ func (e *Endpoint) ClosePeer(id ID, reason byte) error {
 	return nil
 }
 
-// SetAllowPeer installs, replaces, or clears (nil) the synchronous peer connect hook.
-func (e *Endpoint) SetAllowPeer(fn func(ID) bool) {
+// SetAllowPeer installs, replaces, or clears (nil) the tri-state peer connect hook.
+func (e *Endpoint) SetAllowPeer(fn func(ID) AuthDecision) {
 	e.mu.Lock()
 	e.allowPeer = fn
-	e.signal()
-	e.mu.Unlock()
-}
-
-// SetAuthHook installs, replaces, or clears (nil) the tri-state peer authorization hook.
-func (e *Endpoint) SetAuthHook(fn func(ID) AuthDecision) {
-	e.mu.Lock()
-	e.authPeer = fn
 	e.signal()
 	e.mu.Unlock()
 }

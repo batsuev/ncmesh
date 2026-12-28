@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ncmesh import MeshClient, PeerStatus, parse_address
+from ncmesh import WAITING_AUTH, MeshClient, PeerStatus, WaitingAuth, parse_address
 
 
 class Streams(unittest.IsolatedAsyncioTestCase):
@@ -197,3 +197,53 @@ class Streams(unittest.IsolatedAsyncioTestCase):
             )
         status = await server.peer_status(peer.mesh_id)
         self.assertFalse(status.connected)
+
+    async def test_waiting_auth_hook_and_immediate_wakeup(self):
+        approved = False
+        server = await self.start(
+            "wait_server",
+            allow_peer=lambda _pid: True if approved else WAITING_AUTH,
+        )
+        peer = await self.start("wait_peer")
+        contact = await server.private_address()
+        listener = await server.listen(113)
+
+        connect_task = asyncio.create_task(
+            peer.open_stream(
+                contact, 113, direct_addrs=[server.local_addr], timeout=5,
+            )
+        )
+
+        # Wait for both sides to enter WAITING_AUTH with a clean next_auth_request_ms.
+        for _ in range(100):
+            st_p = await peer.peer_status(server.mesh_id)
+            st_s = await server.peer_status(peer.mesh_id)
+            if (
+                st_p is not None
+                and st_p.state == "waiting_auth"
+                and st_s is not None
+                and st_s.state == "waiting_auth"
+            ):
+                break
+            await asyncio.sleep(0.02)
+        self.assertIsNotNone(st_p)
+        self.assertEqual(st_p.state, "waiting_auth")
+        self.assertIsNotNone(st_p.next_auth_request_ms)
+        self.assertIsNotNone(st_s)
+        self.assertEqual(st_s.state, "waiting_auth")
+        self.assertIsNotNone(st_s.next_auth_request_ms)
+
+        # Approve and trigger immediate wakeup -> completes well before 2s default fallback.
+        approved = True
+        await server.notify_auth_updated(peer.mesh_id)
+
+        s_out = await asyncio.wait_for(connect_task, 1.5)
+        s_in = await asyncio.wait_for(listener.accept(), 1.5)
+        self.addCleanup(s_out.close)
+        self.addCleanup(s_in.close)
+        await s_out.write_all(b"hi")
+        self.assertEqual(await asyncio.wait_for(s_in.readexactly(2), 2), b"hi")
+
+        st_done = await peer.peer_status(server.mesh_id)
+        self.assertEqual(st_done.state, "connected")
+        self.assertIsNone(st_done.next_auth_request_ms)

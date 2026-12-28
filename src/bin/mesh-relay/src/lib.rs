@@ -18,9 +18,7 @@ use log::{debug, info, warn};
 use ncmesh::cover;
 use ncmesh::dns::{Dns, Hosts, parse_wss_host_port};
 use ncmesh::protobuf::{self as pb, encode_endpoint};
-pub use ncmesh::service::{
-    ConnectDecision, DEFAULT_WAITING_AUTH_RETRY_MS, PeerAuthHook, PeerConnectHook,
-};
+pub use ncmesh::service::{ConnectDecision, DEFAULT_WAITING_AUTH_RETRY_MS, PeerConnectHook};
 use ncmesh::store::DurableStore;
 use ncmesh::{
     CircuitId, EncodedPath, MonotonicClock, NodeId, RELAY_BIND_SIZE, RELAY_HELLO_SIZE,
@@ -107,24 +105,16 @@ pub struct RelayConfig {
     /// Seed neighbor relays dialed over Tier-3 TCP trunks (supports NATed/UDP-blocked edge relays).
     pub peer_tcp_relays: Vec<SocketAddr>,
     /// Optional hook invoked before admitting a client `HELLO` or `BIND`, keyed by
-    /// the client's 48-byte public `NodeId`. Returning `false` drops the request
-    /// immediately before cookie/slot processing. `None` admits all clients.
+    /// the client's 48-byte public `NodeId`. Supports `Allow`, `Deny`, and deferred
+    /// `WaitingAuth` wire replies. `None` admits all clients.
     pub client_connect_hook: Option<PeerConnectHook>,
     /// Optional hook invoked before admitting a peer relay into federation, keyed by
-    /// the peer relay's 48-byte public `NodeId`. Returning `false` rejects handshakes,
-    /// gossip, LSAs, and presence from that relay. `None` uses the open `/24` & `/48`
-    /// subnet-diversity mesh policy.
+    /// the peer relay's 48-byte public `NodeId`. Supports `Allow`, `Deny`, and deferred
+    /// `WaitingAuth` wire replies. `None` uses the open `/24` & `/48` subnet-diversity
+    /// mesh policy.
     pub relay_connect_hook: Option<PeerConnectHook>,
-    /// Optional tri-state client authorization hook supporting `Allow`, `Deny`, and
-    /// deferred `WaitingAuth` wire replies on client `HELLO` / `BIND`. Takes precedence
-    /// over `client_connect_hook` when set.
-    pub client_auth_hook: Option<PeerAuthHook>,
-    /// Optional tri-state federation relay authorization hook supporting `Allow`, `Deny`,
-    /// and deferred `WaitingAuth` wire replies on `NeighborHello` / `AuthInit`. Takes
-    /// precedence over `relay_connect_hook` when set.
-    pub relay_auth_hook: Option<PeerAuthHook>,
     /// Default fallback retry interval advertised in `WAITING_AUTH` wire replies when
-    /// an auth hook omits an explicit timestamp. Defaults to `2 s`.
+    /// a connect hook omits an explicit timestamp. Defaults to `2 s`.
     pub auth_wait_retry: Duration,
     /// Optional observer invoked when duplicate-identity conflicts are detected
     /// (multi-IP client binds without handover, duplicate relay endpoints, or
@@ -168,8 +158,6 @@ impl fmt::Debug for RelayConfig {
             .field("peer_tcp_relays", &self.peer_tcp_relays)
             .field("client_connect_hook", &self.client_connect_hook.is_some())
             .field("relay_connect_hook", &self.relay_connect_hook.is_some())
-            .field("client_auth_hook", &self.client_auth_hook.is_some())
-            .field("relay_auth_hook", &self.relay_auth_hook.is_some())
             .field("auth_wait_retry", &self.auth_wait_retry)
             .field("duplicate_observer", &self.duplicate_observer.is_some())
             .field("enable_gossip", &self.enable_gossip)
@@ -210,8 +198,6 @@ impl Default for RelayConfig {
             peer_tcp_relays: Vec::new(),
             client_connect_hook: None,
             relay_connect_hook: None,
-            client_auth_hook: None,
-            relay_auth_hook: None,
             auth_wait_retry: settings::AuthWait::default_retry(),
             duplicate_observer: None,
             enable_gossip: true,
@@ -533,14 +519,6 @@ enum RelayCommand {
         hook: Option<PeerConnectHook>,
         done: oneshot::Sender<()>,
     },
-    SetClientAuthHook {
-        hook: Option<PeerAuthHook>,
-        done: oneshot::Sender<()>,
-    },
-    SetRelayAuthHook {
-        hook: Option<PeerAuthHook>,
-        done: oneshot::Sender<()>,
-    },
     NotifyClientAuthUpdated {
         peer_id: NodeId,
         done: oneshot::Sender<()>,
@@ -576,33 +554,11 @@ impl RelayHandle {
             .map_err(|_| anyhow::anyhow!("relay server stopped"))
     }
 
-    /// Installs or clears the federation relay connect hook (keyed by 48-byte public `NodeId`).
+    /// Installs or clears the federation relay connect hook (`Allow` / `Deny` / `WaitingAuth`).
     pub async fn set_relay_connect_hook(&self, hook: Option<PeerConnectHook>) -> Result<()> {
         let (done, rx) = oneshot::channel();
         self.cmd_tx
             .send(RelayCommand::SetRelayConnectHook { hook, done })
-            .await
-            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("relay server stopped"))
-    }
-
-    /// Installs or clears the tri-state client authorization hook (`Allow` / `Deny` / `WaitingAuth`).
-    pub async fn set_client_auth_hook(&self, hook: Option<PeerAuthHook>) -> Result<()> {
-        let (done, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(RelayCommand::SetClientAuthHook { hook, done })
-            .await
-            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("relay server stopped"))
-    }
-
-    /// Installs or clears the tri-state federation relay authorization hook (`Allow` / `Deny` / `WaitingAuth`).
-    pub async fn set_relay_auth_hook(&self, hook: Option<PeerAuthHook>) -> Result<()> {
-        let (done, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(RelayCommand::SetRelayAuthHook { hook, done })
             .await
             .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
         rx.await
@@ -693,7 +649,6 @@ pub struct RelayServer {
     out_tcp_in_tx: mpsc::Sender<OutboundTcpFrame>,
     out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
     client_connect_hook: Option<PeerConnectHook>,
-    client_auth_hook: Option<PeerAuthHook>,
     waiting_clients: HashMap<NodeId, WaitingClientEntry>,
     duplicate_observer: Option<DuplicateObserver>,
     /// O(1) index of active client `(slot_idx, ip)` per `NodeId` for detecting
@@ -1423,7 +1378,6 @@ impl RelayServer {
         .context("failed to initialize relay federation engine")?;
         federation.set_adv_webrtc(adv_webrtc);
         federation.set_adv_wss(config.advertise_wss.clone());
-        federation.set_relay_auth_hook(config.relay_auth_hook.clone());
         let auth_wait_ms = settings::AuthWait::clamp_retry_ms(
             u32::try_from(config.auth_wait_retry.as_millis()).unwrap_or(u32::MAX),
             settings::AuthWait::default_retry_ms(),
@@ -1438,7 +1392,6 @@ impl RelayServer {
         let (out_tcp_in_tx, out_tcp_in_rx) = mpsc::channel(512);
         let (cmd_tx, cmd_rx) = mpsc::channel(settings::command_queue());
         let client_connect_hook = config.client_connect_hook.clone();
-        let client_auth_hook = config.client_auth_hook.clone();
         let duplicate_observer = config.duplicate_observer.clone();
 
         let mut dns = Dns::default();
@@ -1458,7 +1411,6 @@ impl RelayServer {
             out_tcp_in_tx,
             out_tcp_in_rx: Some(out_tcp_in_rx),
             client_connect_hook,
-            client_auth_hook,
             waiting_clients: HashMap::new(),
             duplicate_observer,
             client_slots_by_node: HashMap::new(),
@@ -1760,14 +1712,6 @@ impl RelayServer {
                 self.federation.set_relay_connect_hook(hook);
                 let _ = done.send(());
             }
-            RelayCommand::SetClientAuthHook { hook, done } => {
-                self.client_auth_hook = hook;
-                let _ = done.send(());
-            }
-            RelayCommand::SetRelayAuthHook { hook, done } => {
-                self.federation.set_relay_auth_hook(hook);
-                let _ = done.send(());
-            }
             RelayCommand::NotifyClientAuthUpdated { peer_id, done } => {
                 let prev = self.waiting_clients.remove(&peer_id);
                 if matches!(self.client_auth_decision(peer_id), ConnectDecision::Allow)
@@ -1814,11 +1758,8 @@ impl RelayServer {
     }
 
     fn client_auth_decision(&self, id: NodeId) -> ConnectDecision {
-        if let Some(hook) = &self.client_auth_hook {
-            return hook(id);
-        }
         match &self.client_connect_hook {
-            Some(hook) => ConnectDecision::from(hook(id)),
+            Some(hook) => hook(id),
             None => ConnectDecision::Allow,
         }
     }
@@ -2574,7 +2515,7 @@ impl RelayServer {
         }
 
         // 4. Local C11 relay engine (`HELLO`, `BIND`, or 1-hop local `FORWARD`).
-        if self.client_auth_hook.is_some() || self.client_connect_hook.is_some() {
+        if self.client_connect_hook.is_some() {
             let client_info: Option<(NodeId, Option<[u8; 16]>)> = match in_kind {
                 Some(RelayDatagramKind::Hello) => relay_hello_node(datagram).map(|id| {
                     let nonce =
@@ -3374,7 +3315,7 @@ mod tests {
         let mut server = RelayServer::bind(RelayConfig {
             listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
             stats_interval: Duration::ZERO,
-            client_connect_hook: Some(Arc::new(move |id| id == id_a || id == id_b)),
+            client_connect_hook: Some(Arc::new(move |id| (id == id_a || id == id_b).into())),
             ..Default::default()
         })
         .await
@@ -3445,7 +3386,7 @@ mod tests {
         let (done_tx, _done_rx) = oneshot::channel();
         server
             .handle_command(RelayCommand::SetClientConnectHook {
-                hook: Some(Arc::new(move |id| id == id_b)),
+                hook: Some(Arc::new(move |id| (id == id_b).into())),
                 done: done_tx,
             })
             .await;
@@ -3752,7 +3693,7 @@ mod tests {
         let cfg = RelayConfig {
             listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
             state_dir: Some(dir_r.clone()),
-            client_auth_hook: Some(Arc::new(move |_| {
+            client_connect_hook: Some(Arc::new(move |_| {
                 if approved_hook.load(Ordering::Acquire) {
                     ConnectDecision::Allow
                 } else {

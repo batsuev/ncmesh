@@ -3164,7 +3164,7 @@ mod tests {
         assert!(matches!(wait_task.await.unwrap(), Err(MeshError::Rejected)));
 
         // Forbid id1 on node 2 and break all connections & streams with id1.
-        h2.set_connect_hook(Some(Arc::new(move |pid| pid != id1)))
+        h2.set_connect_hook(Some(Arc::new(move |pid| (pid != id1).into())))
             .await
             .unwrap();
         mux2.disconnect_peer(id1, 13).await.unwrap();

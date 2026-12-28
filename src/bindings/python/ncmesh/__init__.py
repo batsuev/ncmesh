@@ -9,11 +9,41 @@ from dataclasses import dataclass
 from typing import Literal
 
 from . import _native
-from ._native import CLOSE_REASON_SESSION_REPLACED, PORT_NORMFS, PORT_WEB, parse_address
+from ._native import (
+    CLOSE_REASON_SESSION_REPLACED,
+    DEFAULT_WAITING_AUTH_RETRY_MS,
+    PORT_NORMFS,
+    PORT_WEB,
+    parse_address,
+)
 
 __all__ = [
-    "CLOSE_REASON_SESSION_REPLACED", "MeshClient", "MeshListener", "MeshStream", "PeerStatus", "PORT_NORMFS", "PORT_WEB", "parse_address",
+    "CLOSE_REASON_SESSION_REPLACED",
+    "DEFAULT_WAITING_AUTH_RETRY_MS",
+    "MeshClient",
+    "MeshListener",
+    "MeshStream",
+    "PeerStatus",
+    "PORT_NORMFS",
+    "PORT_WEB",
+    "WAITING_AUTH",
+    "WaitingAuth",
+    "parse_address",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class WaitingAuth:
+    """Return from `allow_peer(mesh_id)` to defer admission (`WAITING_AUTH`).
+
+    `next_request_at_ms` is the optional Unix epoch millisecond timestamp of the
+    next request. When `None`, the default retry interval (`2_000 ms`) is used.
+    """
+
+    next_request_at_ms: int | None = None
+
+
+WAITING_AUTH = WaitingAuth()
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +60,8 @@ class PeerStatus:
     relay_hops: tuple[tuple[str, Literal["udp", "tcp", "webrtc", "unknown"]], ...] = ()
     rtt_ms: int | None = None
     loss_bp: int | None = None
+    state: Literal["connected", "waiting_auth", "disconnected"] = "disconnected"
+    next_auth_request_ms: int | None = None
 
 
 class MeshStream:
@@ -109,7 +141,7 @@ class MeshClient:
         tcp_relays: Sequence[str] = (),
         relay_only: bool = False,
         allowed_peers: Sequence[str] = (),
-        allow_peer: Callable[[str], bool] | None = None,
+        allow_peer: Callable[[str], bool | WaitingAuth] | None = None,
         community_relays: bool = False,
     ) -> MeshClient:
         """Open an identity directory. By default no relays or inbound peers are configured."""
@@ -137,8 +169,8 @@ class MeshClient:
         status = await self._endpoint.peer_status(mesh_id)
         if status is None:
             return None
-        *peer, hops, rtt, loss = status
-        return PeerStatus(*peer, tuple(hops), rtt, loss)
+        *peer, hops, rtt, loss, state, next_auth_request_ms = status
+        return PeerStatus(*peer, tuple(hops), rtt, loss, state, next_auth_request_ms)
 
     async def open_stream(
         self,
@@ -153,11 +185,17 @@ class MeshClient:
             raise ConnectionError("Mesh client closed")
         return MeshStream(await self._endpoint.connect(address, port, direct_addrs, timeout))
 
-    def set_allow_peer(self, allow_peer: Callable[[str], bool] | None) -> None:
-        """Install, replace, or clear (None) the synchronous peer connect hook."""
+    def set_allow_peer(self, allow_peer: Callable[[str], bool | WaitingAuth] | None) -> None:
+        """Install, replace, or clear (None) the tri-state peer connect hook."""
         if self._shutdown is not None:
             raise ConnectionError("Mesh client closed")
         self._endpoint.set_allow_peer(allow_peer)
+
+    async def notify_auth_updated(self, mesh_id: str) -> None:
+        """Wake a peer out of `WAITING_AUTH` immediately after external auth resolves."""
+        if self._shutdown is not None:
+            raise ConnectionError("Mesh client closed")
+        await self._endpoint.notify_auth_updated(mesh_id)
 
     async def disconnect_peer(self, mesh_id: str, reason: int = 0) -> None:
         """Break all sessions, pending handshakes, enrollments, and streams with mesh_id."""

@@ -201,8 +201,8 @@ func TestAllowPeerHookAndDisconnectPeer(t *testing.T) {
 
 	a := testPeer(t, Config{})
 	b := testPeer(t, Config{
-		AllowPeer: func(id ID) bool {
-			return id != a.ID() || allowB.Load()
+		AllowPeer: func(id ID) AuthDecision {
+			return AllowIf(id != a.ID() || allowB.Load())
 		},
 	})
 
@@ -212,7 +212,7 @@ func TestAllowPeerHookAndDisconnectPeer(t *testing.T) {
 	}
 
 	// Outbound connect hook rejects locally before dialing.
-	a.SetAllowPeer(func(id ID) bool { return id != b.ID() })
+	a.SetAllowPeer(func(id ID) AuthDecision { return AllowIf(id != b.ID()) })
 	if _, err := a.Connect(t.Context(), testShare(t, b), b.LocalAddr().String()); !errors.Is(err, ErrPeerForbidden) {
 		t.Fatalf("expected ErrPeerForbidden on outbound connect, got %v", err)
 	}
@@ -812,7 +812,7 @@ func TestDuplicateIdentityLiveSessionProtectedAndSilentTakeover(t *testing.T) {
 func TestWaitingAuthWireAndImmediateWakeup(t *testing.T) {
 	var approved atomic.Bool
 	b := testPeer(t, Config{
-		AuthPeer: func(ID) AuthDecision {
+		AllowPeer: func(ID) AuthDecision {
 			if approved.Load() {
 				return AllowAuth()
 			}

@@ -154,7 +154,7 @@ async fn main() -> Result<()> {
         None
     } else {
         Some(std::sync::Arc::new(move |id| {
-            allowed_relay_ids.contains(&id)
+            allowed_relay_ids.contains(&id).into()
         }))
     };
 

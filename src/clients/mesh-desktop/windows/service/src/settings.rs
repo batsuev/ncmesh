@@ -38,6 +38,11 @@ pub struct WindowsVpnSettings {
     exit_route_metric: u32,
     bypass_route_metric: u32,
     wintun_stop_poll_ms: u32,
+    seed_vault_filename: String,
+    runtime_seed_subdir: String,
+    raw_seed_filename: String,
+    seed_byte_len: usize,
+    dpapi_entropy: Vec<u8>,
 }
 
 impl Default for WindowsVpnSettings {
@@ -79,6 +84,11 @@ impl Default for WindowsVpnSettings {
             exit_route_metric: 5,
             bypass_route_metric: 1,
             wintun_stop_poll_ms: 250,
+            seed_vault_filename: "seed.dpapi".to_string(),
+            runtime_seed_subdir: ".runtime-seed".to_string(),
+            raw_seed_filename: ".crypto_seed".to_string(),
+            seed_byte_len: 32,
+            dpapi_entropy: b"ncmesh-windows-service-seed-custody-v1".to_vec(),
         }
     }
 }
@@ -102,6 +112,10 @@ impl WindowsVpnSettings {
 
     pub fn timing(&self) -> TimingSettings<'_> {
         TimingSettings(self)
+    }
+
+    pub fn security(&self) -> SecuritySettings<'_> {
+        SecuritySettings(self)
     }
 }
 
@@ -255,5 +269,30 @@ impl<'a> TimingSettings<'a> {
 
     pub fn shutdown_join_timeout(&self) -> Duration {
         self.0.shutdown_join_timeout
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SecuritySettings<'a>(&'a WindowsVpnSettings);
+
+impl<'a> SecuritySettings<'a> {
+    pub fn seed_vault_filename(&self) -> &'a str {
+        &self.0.seed_vault_filename
+    }
+
+    pub fn runtime_seed_subdir(&self) -> &'a str {
+        &self.0.runtime_seed_subdir
+    }
+
+    pub fn raw_seed_filename(&self) -> &'a str {
+        &self.0.raw_seed_filename
+    }
+
+    pub fn seed_byte_len(&self) -> usize {
+        self.0.seed_byte_len
+    }
+
+    pub fn dpapi_entropy(&self) -> &'a [u8] {
+        &self.0.dpapi_entropy
     }
 }

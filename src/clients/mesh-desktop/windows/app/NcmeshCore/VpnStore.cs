@@ -18,12 +18,14 @@ public sealed class VpnStore : INotifyPropertyChanged, IDisposable
     private readonly string _localStateDir;
     private readonly CancellationTokenSource _lifetimeCts = new();
     private VpnFfiBridge? _localBridge;
+    private PreparedSeedDir? _localPreparedSeed;
     private Task? _pollLoop;
 
     private RuntimeMode _mode = RuntimeMode.LocalMesh;
     private bool _serviceAvailable;
     private string _activeAdapter = "ncmesh0";
     private string _selectedIdentityId;
+    private string _seedCustodyPosture = "Not initialized";
     private VpnSnapshot _snapshot = new();
     private HubIdentitiesSnapshot _identities = new();
     private string _shareUri = "";
@@ -69,6 +71,12 @@ public sealed class VpnStore : INotifyPropertyChanged, IDisposable
     {
         get => _selectedIdentityId;
         private set => SetField(ref _selectedIdentityId, value);
+    }
+
+    public string SeedCustodyPosture
+    {
+        get => _seedCustodyPosture;
+        private set => SetField(ref _seedCustodyPosture, value);
     }
 
     public VpnSnapshot Snapshot
@@ -128,6 +136,9 @@ public sealed class VpnStore : INotifyPropertyChanged, IDisposable
                 ServiceAvailable = true;
                 ActiveAdapter = tunnels[0].Interface;
                 Mode = RuntimeMode.WindowsService;
+                SeedCustodyPosture = string.IsNullOrWhiteSpace(tunnels[0].SeedCustody)
+                    ? "Windows Service state directory"
+                    : tunnels[0].SeedCustody!;
                 await RefreshAsync(ct).ConfigureAwait(false);
             }
             else
@@ -138,6 +149,7 @@ public sealed class VpnStore : INotifyPropertyChanged, IDisposable
                 if (autoStartLocalMesh)
                 {
                     await _localBridge!.StartAsync(ct).ConfigureAwait(false);
+                    SealLocalMasterSeedIfManaged();
                 }
                 await RefreshAsync(ct).ConfigureAwait(false);
             }
@@ -175,6 +187,9 @@ public sealed class VpnStore : INotifyPropertyChanged, IDisposable
                 ServiceAvailable = true;
                 ActiveAdapter = tunnels[0].Interface;
                 Mode = RuntimeMode.WindowsService;
+                SeedCustodyPosture = string.IsNullOrWhiteSpace(tunnels[0].SeedCustody)
+                    ? "Windows Service state directory"
+                    : tunnels[0].SeedCustody!;
                 ShowToast($"Attached to Windows Service ({ActiveAdapter}).", SemanticTone.Success);
             }
             else
@@ -217,6 +232,7 @@ public sealed class VpnStore : INotifyPropertyChanged, IDisposable
                 if (SelectedIdentityId == _settings.Runtime.DefaultIdentityId)
                 {
                     await _localBridge!.StartAsync(ct).ConfigureAwait(false);
+                    SealLocalMasterSeedIfManaged();
                 }
                 else
                 {
@@ -250,6 +266,7 @@ public sealed class VpnStore : INotifyPropertyChanged, IDisposable
                 if (SelectedIdentityId == _settings.Runtime.DefaultIdentityId)
                 {
                     await _localBridge.StopAsync(ct).ConfigureAwait(false);
+                    DisposeLocalBridgeAndWipeRuntimeSeed();
                 }
                 else
                 {
@@ -436,6 +453,11 @@ public sealed class VpnStore : INotifyPropertyChanged, IDisposable
         var res = await backend.ImportIdentityBackupAsync(id, armored, passphrase, ct).ConfigureAwait(false);
         if (res.Ok)
         {
+            if (Mode == RuntimeMode.LocalMesh &&
+                (string.IsNullOrWhiteSpace(id) || id == _settings.Runtime.DefaultIdentityId))
+            {
+                SealLocalMasterSeedIfManaged();
+            }
             await RefreshAsync(ct).ConfigureAwait(false);
             ShowToast($"Imported identity '{id}'.", SemanticTone.Success);
         }
@@ -456,13 +478,37 @@ public sealed class VpnStore : INotifyPropertyChanged, IDisposable
         {
             return;
         }
+        var prepared = _seedStore.PrepareRuntimeSeedDir(_localStateDir);
+        _localPreparedSeed = prepared;
+        SeedCustodyPosture = prepared.Posture.DisplayLabel;
         var hostRoutes = VpnFfiBridge.ProbeHostOccupiedCidrs();
         _localBridge = new VpnFfiBridge(
             stateDir: _localStateDir,
+            seedDir: prepared.SeedDir,
             listenAddr: _settings.Runtime.DefaultListenAddr,
             useDefaultRelays: true,
             relayOnly: false,
             extraOccupiedCidrs: hostRoutes);
+    }
+
+    private void SealLocalMasterSeedIfManaged()
+    {
+        if (_localPreparedSeed is { ManagedTransientDir: true } prepared)
+        {
+            var posture = _seedStore.SealMasterSeedFromRuntime(_localStateDir, prepared.SeedDir);
+            SeedCustodyPosture = posture.DisplayLabel;
+        }
+    }
+
+    private void DisposeLocalBridgeAndWipeRuntimeSeed()
+    {
+        _localBridge?.Dispose();
+        _localBridge = null;
+        if (_localPreparedSeed is { } prepared)
+        {
+            _localPreparedSeed = null;
+            _seedStore.WipeRuntimeSeed(_localStateDir, prepared.SeedDir, prepared.ManagedTransientDir);
+        }
     }
 
     private async Task<List<TunnelSummary>?> TryProbeServiceAsync(CancellationToken ct)
@@ -540,7 +586,6 @@ public sealed class VpnStore : INotifyPropertyChanged, IDisposable
     {
         _lifetimeCts.Cancel();
         _lifetimeCts.Dispose();
-        _localBridge?.Dispose();
-        _localBridge = null;
+        DisposeLocalBridgeAndWipeRuntimeSeed();
     }
 }

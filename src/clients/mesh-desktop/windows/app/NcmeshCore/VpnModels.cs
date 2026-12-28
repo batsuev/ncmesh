@@ -563,6 +563,9 @@ public sealed record TunnelSummary
 
     [JsonPropertyName("probe_source")]
     public string ProbeSource { get; init; } = "";
+
+    [JsonPropertyName("seed_custody")]
+    public string? SeedCustody { get; init; }
 }
 
 public sealed record DaemonTunnelListReply

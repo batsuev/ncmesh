@@ -81,6 +81,7 @@ pub struct TunnelSummary {
     pub split_dns_domain: String,
     pub exit_node_id: Option<String>,
     pub probe_source: String,
+    pub seed_custody: String,
 }
 
 pub fn encode_tunnel_list(tunnels: &[TunnelSummary]) -> String {
@@ -100,6 +101,7 @@ pub fn encode_tunnel_list(tunnels: &[TunnelSummary]) -> String {
                 "split_dns_domain": t.split_dns_domain,
                 "exit_node_id": t.exit_node_id,
                 "probe_source": t.probe_source,
+                "seed_custody": t.seed_custody,
             })
         })
         .collect();

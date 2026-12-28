@@ -102,6 +102,10 @@ fun TunnelSecurityScreen(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Address Space & Dataplane Provenance", style = MaterialTheme.typography.titleMedium)
                     Text(
+                        text = "Seed custody: ${state.seedCustodyPosture}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
                         text = "Probe source: ${state.snapshot.addressSpaceProbeSource.ifBlank { "—" }}",
                         style = MaterialTheme.typography.bodySmall,
                     )

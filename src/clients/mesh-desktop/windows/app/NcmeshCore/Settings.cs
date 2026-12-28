@@ -48,6 +48,9 @@ public sealed class NcmeshSettings
     {
         public string AppFolderName { get; init; } = "ncmesh";
         public string DefaultStateSubdir { get; init; } = "default";
+        public string RuntimeSeedSubdir { get; init; } = ".runtime-seed";
+        public string RawSeedFileName { get; init; } = ".crypto_seed";
+        public int SeedByteLength { get; init; } = 32;
         public string SeedVaultFileName { get; init; } = "seed.dpapi";
         public byte[] DpapiEntropy { get; init; } = "ncmesh-windows-seed-custody-v1"u8.ToArray();
     }

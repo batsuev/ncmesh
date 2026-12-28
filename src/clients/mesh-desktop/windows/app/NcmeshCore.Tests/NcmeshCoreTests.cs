@@ -179,4 +179,90 @@ public sealed class NcmeshCoreTests
             }
         }
     }
+
+    private sealed class FailingDpapiBackend : IDpapiSeedBackend
+    {
+        public byte[] Protect(byte[] plaintext, byte[] entropy) =>
+            throw new CryptographicException("DPAPI unavailable");
+
+        public byte[] Unprotect(byte[] ciphertext, byte[] entropy) =>
+            throw new CryptographicException("DPAPI unavailable");
+    }
+
+    [Fact]
+    public async Task DpapiLifecycleSealsWipesPlaintextAtRestAndRestoresExactNodeId()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"ncmesh-dpapi-live-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new DpapiSeedStore();
+            var rawSeedFile = NcmeshSettings.Standard.Storage.RawSeedFileName;
+            var vaultFile = Path.Combine(tempDir, NcmeshSettings.Standard.Storage.SeedVaultFileName);
+
+            // 1. Fresh start: prepare runtime dir -> start engine -> seal -> stop & wipe plaintext.
+            var prep1 = store.PrepareRuntimeSeedDir(tempDir);
+            Assert.True(prep1.ManagedTransientDir);
+            Assert.True(prep1.Posture.IsDpapiProtected);
+
+            string originalNodeId;
+            using (var bridge1 = new VpnFfiBridge(
+                stateDir: tempDir,
+                seedDir: prep1.SeedDir,
+                nodeName: "dpapi-test",
+                listenAddr: "127.0.0.1:0",
+                useDefaultRelays: false,
+                relayOnly: false))
+            {
+                await bridge1.StartAsync();
+                var sealedPosture = store.SealMasterSeedFromRuntime(tempDir, prep1.SeedDir);
+                Assert.True(sealedPosture.IsDpapiProtected);
+                originalNodeId = (await bridge1.GetSnapshotAsync("default")).Local.NodeId;
+                Assert.False(string.IsNullOrWhiteSpace(originalNodeId));
+                await bridge1.StopAsync();
+            }
+
+            store.WipeRuntimeSeed(tempDir, prep1.SeedDir, prep1.ManagedTransientDir);
+            Assert.True(File.Exists(vaultFile));
+            Assert.False(File.Exists(Path.Combine(prep1.SeedDir, rawSeedFile)));
+            Assert.False(File.Exists(Path.Combine(tempDir, rawSeedFile)));
+
+            // 2. Restart: hydrate from seed.dpapi and verify exact same NodeId.
+            var prep2 = store.PrepareRuntimeSeedDir(tempDir);
+            Assert.True(prep2.Posture.IsDpapiProtected);
+            using (var bridge2 = new VpnFfiBridge(
+                stateDir: tempDir,
+                seedDir: prep2.SeedDir,
+                nodeName: "dpapi-test",
+                listenAddr: "127.0.0.1:0",
+                useDefaultRelays: false,
+                relayOnly: false))
+            {
+                await bridge2.StartAsync();
+                var restoredNodeId = (await bridge2.GetSnapshotAsync("default")).Local.NodeId;
+                Assert.Equal(originalNodeId, restoredNodeId);
+                await bridge2.StopAsync();
+            }
+            store.WipeRuntimeSeed(tempDir, prep2.SeedDir, prep2.ManagedTransientDir);
+
+            // 3. Failing DPAPI backend falls back honestly and NEVER claims DPAPI.
+            var fallbackDir = Path.Combine(tempDir, "fallback");
+            Directory.CreateDirectory(fallbackDir);
+            var failingStore = new DpapiSeedStore(backend: new FailingDpapiBackend());
+            var fallbackPrep = failingStore.PrepareRuntimeSeedDir(fallbackDir);
+            Assert.False(fallbackPrep.ManagedTransientDir);
+            Assert.False(fallbackPrep.Posture.IsDpapiProtected);
+            Assert.DoesNotContain("Windows DPAPI", fallbackPrep.Posture.DisplayLabel, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+            catch
+            {
+            }
+        }
+    }
 }

@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::dns::{apply_split_dns, revert_split_dns};
+use crate::dpapi::{DpapiSeedVault, PreparedServiceSeed, SeedCustodyPosture};
 use crate::ipc::{
     IpcRequest, TunnelSummary, encode_dns_bindings_list, encode_error, encode_ok,
     encode_tunnel_list,
@@ -97,6 +98,9 @@ pub struct WindowsDaemonManager {
     _route_monitor: Option<RouteChangeMonitor>,
     applied: Mutex<AppliedWindowsState>,
     settings: WindowsVpnSettings,
+    seed_vault: DpapiSeedVault,
+    prepared_seed: Mutex<Option<PreparedServiceSeed>>,
+    seed_custody_label: Mutex<String>,
     shutdown_tx: watch::Sender<bool>,
     reader_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     supervisor_task: Mutex<Option<JoinHandle<()>>>,
@@ -144,7 +148,10 @@ impl WindowsDaemonManager {
         )?;
 
         let session = adapter.start_session(settings.tunnel().wintun_ring_capacity())?;
-        let hub = Arc::new(Self::build_hub(&spec)?);
+        let seed_vault = DpapiSeedVault::new(settings.clone());
+        let (effective_spec, prepared_opt, initial_posture) =
+            Self::prepare_spec_seed(&spec, &seed_vault);
+        let hub = Arc::new(Self::build_hub(&effective_spec)?);
 
         // Wire inbound L3 packets from VpnHub -> Wintun ring buffer.
         let session_tx = Arc::clone(&session);
@@ -157,6 +164,15 @@ impl WindowsDaemonManager {
         hub.start_async()
             .await
             .map_err(|err| format!("failed to start VpnHub: {err}"))?;
+
+        let custody_posture = match &prepared_opt {
+            Some(prep) if prep.managed_transient_dir => {
+                seed_vault.seal_master_seed_from_runtime(&spec.state_dir, &prep.seed_dir)
+            }
+            _ => initial_posture,
+        };
+        let custody_label = custody_posture.display_label();
+        info!("Windows VPN master seed custody: {custody_label}");
 
         let (route_monitor, route_rx) = match RouteChangeMonitor::start() {
             Ok((mon, rx)) => (Some(mon), Some(rx)),
@@ -202,6 +218,9 @@ impl WindowsDaemonManager {
             _route_monitor: route_monitor,
             applied: Mutex::new(AppliedWindowsState::default()),
             settings,
+            seed_vault,
+            prepared_seed: Mutex::new(prepared_opt),
+            seed_custody_label: Mutex::new(custody_label),
             shutdown_tx,
             reader_thread: Mutex::new(Some(reader_thread)),
             supervisor_task: Mutex::new(None),
@@ -234,10 +253,19 @@ impl WindowsDaemonManager {
         };
         std::fs::create_dir_all(&spec.state_dir)
             .map_err(|err| format!("failed to create state dir: {err}"))?;
-        let hub = Arc::new(Self::build_hub(&spec)?);
+        let seed_vault = DpapiSeedVault::new(settings.clone());
+        let (effective_spec, prepared_opt, initial_posture) =
+            Self::prepare_spec_seed(&spec, &seed_vault);
+        let hub = Arc::new(Self::build_hub(&effective_spec)?);
         hub.start_async()
             .await
             .map_err(|err| format!("failed to start headless VpnHub: {err}"))?;
+        let custody_posture = match &prepared_opt {
+            Some(prep) if prep.managed_transient_dir => {
+                seed_vault.seal_master_seed_from_runtime(&spec.state_dir, &prep.seed_dir)
+            }
+            _ => initial_posture,
+        };
 
         let (shutdown_tx, _) = watch::channel(false);
         Ok(Arc::new(Self {
@@ -251,11 +279,32 @@ impl WindowsDaemonManager {
             _route_monitor: None,
             applied: Mutex::new(AppliedWindowsState::default()),
             settings,
+            seed_vault,
+            prepared_seed: Mutex::new(prepared_opt),
+            seed_custody_label: Mutex::new(custody_posture.display_label()),
             shutdown_tx,
             reader_thread: Mutex::new(None),
             supervisor_task: Mutex::new(None),
             is_shutdown: AtomicBool::new(false),
         }))
+    }
+
+    fn prepare_spec_seed(
+        spec: &WindowsTunnelSpec,
+        seed_vault: &DpapiSeedVault,
+    ) -> (
+        WindowsTunnelSpec,
+        Option<PreparedServiceSeed>,
+        SeedCustodyPosture,
+    ) {
+        if spec.seed_dir.is_some() {
+            return (spec.clone(), None, SeedCustodyPosture::ExternalSeedDir);
+        }
+        let prepared = seed_vault.prepare_runtime_seed_dir(&spec.state_dir);
+        let posture = prepared.posture.clone();
+        let mut effective = spec.clone();
+        effective.seed_dir = Some(prepared.seed_dir.clone());
+        (effective, Some(prepared), posture)
     }
 
     fn build_hub(spec: &WindowsTunnelSpec) -> Result<MultiIdentityHub, String> {
@@ -570,6 +619,13 @@ impl WindowsDaemonManager {
         }
 
         let _ = self.hub.stop_all_async().await;
+        if let Some(prep) = self.prepared_seed.lock().await.take() {
+            self.seed_vault.wipe_runtime_seed(
+                &self.spec.state_dir,
+                &prep.seed_dir,
+                prep.managed_transient_dir,
+            );
+        }
     }
 
     /// Handles one parsed IPC request and returns a JSON response string.
@@ -610,6 +666,7 @@ impl WindowsDaemonManager {
                     split_dns_domain: self.dns_domain.clone(),
                     exit_node_id: default_rec.and_then(|r| r.exit_node_id.clone()),
                     probe_source: space.probe_source_summary.clone(),
+                    seed_custody: self.seed_custody_label.lock().await.clone(),
                 };
                 encode_tunnel_list(&[summary])
             }
@@ -618,6 +675,7 @@ impl WindowsDaemonManager {
                 "interface": self.adapter_name,
                 "interface_luid": self.interface_luid,
                 "split_dns_domain": self.dns_domain,
+                "seed_custody": self.seed_custody_label.lock().await.clone(),
                 "platform": "windows",
             })
             .to_string(),
@@ -712,6 +770,16 @@ impl WindowsDaemonManager {
                     .await
                 {
                     Ok(imp) => {
+                        if target == "default"
+                            && let Some(prep) = self.prepared_seed.lock().await.as_ref()
+                            && prep.managed_transient_dir
+                        {
+                            let posture = self.seed_vault.seal_master_seed_from_runtime(
+                                &self.spec.state_dir,
+                                &prep.seed_dir,
+                            );
+                            *self.seed_custody_label.lock().await = posture.display_label();
+                        }
                         let _ = self.reconcile_kernel_state().await;
                         json!({
                             "ok": true,

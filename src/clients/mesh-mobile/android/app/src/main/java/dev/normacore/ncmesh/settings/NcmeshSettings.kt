@@ -27,8 +27,11 @@ data class NcmeshSettings(
 
     data class StorageSettings(
         val stateDirName: String = "ncmesh-state",
+        val runtimeSeedDirName: String = ".runtime-seed",
+        val rawSeedFileName: String = ".crypto_seed",
         val seedVaultFileName: String = ".crypto_seed.android.enc",
         val keystoreAlias: String = "ncmesh_android_seed_vault_v1",
+        val seedByteLength: Int = 32,
     )
 
     data class UiSettings(

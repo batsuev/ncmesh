@@ -64,6 +64,7 @@ public sealed partial class TunnelSecurityPage : Page
             _syncingToggles = false;
         }
 
+        SeedCustodyText.Text = $"Seed custody: {_store.SeedCustodyPosture}";
         OverlayPrefixText.Text = $"IPv6 {snap.OverlayIpv6Prefix} (DNS {snap.OverlayIpv6Dns}) · IPv4 {snap.CgnatIpv4Prefix} · MTU {snap.Mtu}";
         ProbeSourceText.Text = $"Host probe: {snap.AddressSpaceProbeSource}";
         SecurityCountersText.Text =

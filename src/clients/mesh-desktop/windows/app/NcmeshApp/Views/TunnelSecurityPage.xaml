@@ -24,6 +24,7 @@
             <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
                 <StackPanel Spacing="6">
                     <TextBlock Text="Address Space &amp; Kernel Route Probe" FontSize="16" FontWeight="SemiBold" />
+                    <TextBlock x:Name="SeedCustodyText" FontSize="12" Opacity="0.9" />
                     <TextBlock x:Name="OverlayPrefixText" FontSize="13" FontFamily="Consolas" />
                     <TextBlock x:Name="ProbeSourceText" FontSize="12" Opacity="0.8" />
                     <TextBlock x:Name="SecurityCountersText" FontSize="12" FontFamily="Consolas" Opacity="0.85" />

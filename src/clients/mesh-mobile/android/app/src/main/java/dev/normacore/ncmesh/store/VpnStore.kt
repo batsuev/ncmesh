@@ -42,6 +42,7 @@ data class VpnUiState(
     val shareUri: String = "",
     val pairInput: String = "",
     val uriPreview: UriPreviewModel? = null,
+    val seedCustodyPosture: String = "Not initialized",
     val toastMessage: String? = null,
     val lastError: String? = null,
 )
@@ -58,8 +59,16 @@ class VpnStore(
     private val _state = MutableStateFlow(VpnUiState())
     val state: StateFlow<VpnUiState> = _state.asStateFlow()
 
+    private val seedStore = AndroidKeystoreSeedStore(settings)
+
     @Volatile
     private var localBridge: VpnEngineBridge? = null
+
+    @Volatile
+    private var localStateDir: File? = null
+
+    @Volatile
+    private var localPreparedSeed: PreparedSeedDir? = null
 
     @Volatile
     private var foregroundActive: Boolean = true
@@ -124,6 +133,10 @@ class VpnStore(
                 withContext(Dispatchers.IO) {
                     if (localBridge == null) {
                         val stateDir = File(appContext.filesDir, settings.storage.stateDirName).apply { mkdirs() }
+                        val preparedSeed = seedStore.prepareRuntimeSeedDir(stateDir)
+                        localStateDir = stateDir
+                        localPreparedSeed = preparedSeed
+
                         val hostCidrs = VpnEngineBridge.probeHostOccupiedCidrs()
                         val modelSlug = Build.MODEL.orEmpty().lowercase()
                             .replace(Regex("[^a-z0-9-]"), "-")
@@ -136,6 +149,7 @@ class VpnStore(
                         }
                         val created = VpnEngineBridge.create(
                             stateDir = stateDir.absolutePath,
+                            seedDir = preparedSeed.seedDir.absolutePath,
                             nodeName = nodeName,
                             listenAddr = settings.tunnel.defaultListenAddr,
                             useDefaultRelays = settings.security.defaultUseDefaultRelays,
@@ -143,6 +157,12 @@ class VpnStore(
                             extraOccupiedCidrs = hostCidrs,
                         )
                         created.start()
+                        val sealedPosture = if (preparedSeed.managedTransientDir) {
+                            seedStore.sealMasterSeedFromRuntime(stateDir, preparedSeed.seedDir)
+                        } else {
+                            preparedSeed.posture
+                        }
+                        _state.update { it.copy(seedCustodyPosture = sealedPosture.displayLabel) }
                         localBridge = created
                     }
                 }
@@ -165,9 +185,18 @@ class VpnStore(
                 } else {
                     withContext(Dispatchers.IO) {
                         val current = localBridge
+                        val stateDir = localStateDir
+                        val prepared = localPreparedSeed
                         localBridge = null
+                        localStateDir = null
+                        localPreparedSeed = null
                         runCatching { current?.stop() }
                         runCatching { current?.close() }
+                        if (stateDir != null && prepared != null) {
+                            runCatching {
+                                seedStore.wipeRuntimeSeed(stateDir, prepared.seedDir, prepared.managedTransientDir)
+                            }
+                        }
                     }
                 }
                 _state.update {
@@ -237,6 +266,11 @@ class VpnStore(
             }
             val (snap, ids, stats) = result
             val serviceError = VpnServiceRegistry.lastError.value
+            val postureLabel = if (currentMode == RuntimeMode.ANDROID_VPN_SERVICE) {
+                VpnServiceRegistry.seedCustodyPosture.value
+            } else {
+                _state.value.seedCustodyPosture
+            }
             if (snap != null) {
                 _state.update {
                     it.copy(
@@ -244,6 +278,7 @@ class VpnStore(
                         snapshot = snap,
                         identities = ids ?: it.identities,
                         tunStats = stats,
+                        seedCustodyPosture = postureLabel,
                         lastError = serviceError,
                     )
                 }
@@ -252,6 +287,7 @@ class VpnStore(
                     it.copy(
                         connected = false,
                         tunStats = stats,
+                        seedCustodyPosture = postureLabel,
                         lastError = serviceError ?: it.lastError,
                     )
                 }
@@ -451,7 +487,18 @@ class VpnStore(
                     it.importBackup(targetId, armored, passphrase)
                         ?: ImportBackupResult(ok = false, error = "VPN service not running")
                 },
-                localCall = { it.importIdentityBackup(targetId, armored, passphrase) },
+                localCall = {
+                    val imported = it.importIdentityBackup(targetId, armored, passphrase)
+                    if (imported.ok && (targetId.isBlank() || targetId == "default")) {
+                        val stateDir = localStateDir
+                        val prepared = localPreparedSeed
+                        if (stateDir != null && prepared != null && prepared.managedTransientDir) {
+                            val posture = seedStore.sealMasterSeedFromRuntime(stateDir, prepared.seedDir)
+                            _state.update { s -> s.copy(seedCustodyPosture = posture.displayLabel) }
+                        }
+                    }
+                    imported
+                },
             )
             res
         }.also {
@@ -478,9 +525,16 @@ class VpnStore(
     override fun close() {
         pollJob?.cancel()
         val current = localBridge
+        val stateDir = localStateDir
+        val prepared = localPreparedSeed
         localBridge = null
+        localStateDir = null
+        localPreparedSeed = null
         runCatching { current?.stop() }
         runCatching { current?.close() }
+        if (stateDir != null && prepared != null) {
+            runCatching { seedStore.wipeRuntimeSeed(stateDir, prepared.seedDir, prepared.managedTransientDir) }
+        }
         scope.cancel()
     }
 }

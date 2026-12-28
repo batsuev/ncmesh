@@ -23,6 +23,9 @@ import dev.normacore.ncmesh.model.TunStats
 import dev.normacore.ncmesh.model.VpnSnapshot
 import dev.normacore.ncmesh.nativebridge.VpnEngineBridge
 import dev.normacore.ncmesh.settings.NcmeshSettings
+import dev.normacore.ncmesh.store.AndroidKeystoreSeedStore
+import dev.normacore.ncmesh.store.PreparedSeedDir
+import dev.normacore.ncmesh.store.SeedCustodyPosture
 import dev.normacore.ncmesh.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +52,9 @@ object VpnServiceRegistry {
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    private val _seedCustodyPosture = MutableStateFlow("Not initialized")
+    val seedCustodyPosture: StateFlow<String> = _seedCustodyPosture.asStateFlow()
+
     @Volatile
     private var activeService: NcmeshVpnService? = null
 
@@ -68,6 +74,10 @@ object VpnServiceRegistry {
         _lastError.value = error
     }
 
+    internal fun setSeedCustodyPosture(label: String) {
+        _seedCustodyPosture.value = label
+    }
+
     fun currentService(): NcmeshVpnService? = activeService
 }
 
@@ -80,6 +90,7 @@ object VpnServiceRegistry {
  */
 class NcmeshVpnService : VpnService() {
     private val settings: NcmeshSettings = NcmeshSettings.Standard
+    private val seedStore: AndroidKeystoreSeedStore = AndroidKeystoreSeedStore(settings)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
 
@@ -88,6 +99,12 @@ class NcmeshVpnService : VpnService() {
 
     @Volatile
     private var tunPfd: ParcelFileDescriptor? = null
+
+    @Volatile
+    private var activeStateDir: File? = null
+
+    @Volatile
+    private var activePreparedSeed: PreparedSeedDir? = null
 
     @Volatile
     private var lastConfigFingerprint: String = ""
@@ -132,14 +149,21 @@ class NcmeshVpnService : VpnService() {
     override fun onDestroy() {
         val currentBridge = bridge
         val currentPfd = tunPfd
+        val stateDir = activeStateDir
+        val prepared = activePreparedSeed
         unregisterNetworkCallback()
         bridge = null
         tunPfd = null
+        activeStateDir = null
+        activePreparedSeed = null
         lastConfigFingerprint = ""
         runCatching { currentBridge?.detachTunFd() }
         runCatching { currentBridge?.stop() }
         runCatching { currentBridge?.close() }
         runCatching { currentPfd?.close() }
+        if (stateDir != null && prepared != null) {
+            runCatching { seedStore.wipeRuntimeSeed(stateDir, prepared.seedDir, prepared.managedTransientDir) }
+        }
         VpnServiceRegistry.detach(this)
         scope.cancel()
         super.onDestroy()
@@ -154,12 +178,17 @@ class NcmeshVpnService : VpnService() {
 
             try {
                 val stateDir = File(filesDir, settings.storage.stateDirName).apply { mkdirs() }
+                val preparedSeed = seedStore.prepareRuntimeSeedDir(stateDir)
+                activeStateDir = stateDir
+                activePreparedSeed = preparedSeed
+                VpnServiceRegistry.setSeedCustodyPosture(preparedSeed.posture.displayLabel)
+
                 val hostRoutes = collectHostRoutesHandoff()
                 val nodeName = buildDefaultNodeName()
 
                 val created = VpnEngineBridge.create(
                     stateDir = stateDir.absolutePath,
-                    seedDir = null,
+                    seedDir = preparedSeed.seedDir.absolutePath,
                     nodeName = nodeName,
                     listenAddr = settings.tunnel.defaultListenAddr,
                     useDefaultRelays = settings.security.defaultUseDefaultRelays,
@@ -168,6 +197,14 @@ class NcmeshVpnService : VpnService() {
                 )
                 created.start()
                 bridge = created
+
+                // Seal newly generated (or existing) master seed into Android Keystore immediately.
+                val sealedPosture = if (preparedSeed.managedTransientDir) {
+                    seedStore.sealMasterSeedFromRuntime(stateDir, preparedSeed.seedDir)
+                } else {
+                    preparedSeed.posture
+                }
+                VpnServiceRegistry.setSeedCustodyPosture(sealedPosture.displayLabel)
 
                 val snap = created.snapshot("default")
                 reconcileTunInterfaceLocked(created, snap)
@@ -197,12 +234,19 @@ class NcmeshVpnService : VpnService() {
         lastConfigFingerprint = ""
         val currentBridge = bridge
         val currentPfd = tunPfd
+        val stateDir = activeStateDir
+        val prepared = activePreparedSeed
         bridge = null
         tunPfd = null
+        activeStateDir = null
+        activePreparedSeed = null
         runCatching { currentBridge?.detachTunFd() }
         runCatching { currentBridge?.stop() }
         runCatching { currentBridge?.close() }
         runCatching { currentPfd?.close() }
+        if (stateDir != null && prepared != null) {
+            runCatching { seedStore.wipeRuntimeSeed(stateDir, prepared.seedDir, prepared.managedTransientDir) }
+        }
     }
 
     private suspend fun monitorTunnelConfigLoop() {
@@ -428,7 +472,18 @@ class NcmeshVpnService : VpnService() {
     fun stopIdentity(id: String): HubIdentitiesSnapshot? = bridge?.stopIdentity(id)
     fun deleteIdentity(id: String): HubIdentitiesSnapshot? = bridge?.deleteIdentity(id)
     fun exportBackup(identityId: String, passphrase: String): ExportBackupResult? = bridge?.exportIdentityBackup(identityId, passphrase)
-    fun importBackup(identityId: String, armored: String, passphrase: String): ImportBackupResult? = bridge?.importIdentityBackup(identityId, armored, passphrase)
+    fun importBackup(identityId: String, armored: String, passphrase: String): ImportBackupResult? {
+        val result = bridge?.importIdentityBackup(identityId, armored, passphrase) ?: return null
+        if (result.ok && (identityId.isBlank() || identityId == "default")) {
+            val stateDir = activeStateDir
+            val prepared = activePreparedSeed
+            if (stateDir != null && prepared != null && prepared.managedTransientDir) {
+                val posture: SeedCustodyPosture = seedStore.sealMasterSeedFromRuntime(stateDir, prepared.seedDir)
+                VpnServiceRegistry.setSeedCustodyPosture(posture.displayLabel)
+            }
+        }
+        return result
+    }
     fun notifyWake() { bridge?.notifyWake() }
 
     companion object {

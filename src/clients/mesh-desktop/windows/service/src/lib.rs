@@ -5,6 +5,7 @@
 //! and a DACL-protected Windows Named Pipe IPC (`\\.\pipe\ncmesh-vpnd`).
 
 pub mod dns;
+pub mod dpapi;
 pub mod ipc;
 pub mod iphelper;
 pub mod manager;

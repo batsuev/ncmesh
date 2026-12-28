@@ -2856,10 +2856,8 @@ mod tests {
         // utun9 and our own lo0 /128 host route must be excluded, keeping en0\t198.18.0.0/15
         // and the other VPN's lo0\tfd7a:115c:a1e0::6/128!
         assert_eq!(base.host_handoff_routes_count, 2);
-        assert_eq!(
-            base.probe_source_summary,
-            "getifaddrs + host handoff (2 routes)"
-        );
+        let expected_handoff = HostProbeMetadata::build_summary(false, 2);
+        assert_eq!(base.probe_source_summary, expected_handoff);
 
         let plan = select_address_space(&base, &settings);
         assert_eq!(plan.ipv6_prefix, Ipv6Cidr::parse_cidr("fd00::/16").unwrap());
@@ -2870,10 +2868,7 @@ mod tests {
         );
         assert_eq!(plan.ipv4_dns_server, Some(Ipv4Addr::new(172, 31, 0, 53)));
         assert!(plan.ipv4_shifted);
-        assert_eq!(
-            plan.probe_source_summary,
-            "getifaddrs + host handoff (2 routes)"
-        );
+        assert_eq!(plan.probe_source_summary, expected_handoff);
         assert_eq!(plan.detected_conflicts.len(), 2);
         assert_eq!(
             plan.detected_conflicts[0],
@@ -2889,20 +2884,27 @@ mod tests {
     fn probe_source_summary_variants_and_ipv6_multi_conflict_recording() {
         #[cfg(target_os = "linux")]
         let expected_kernel = "netlink(RTM_GETROUTE)";
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        let expected_kernel = "iphlpapi(GetIpForwardTable2)";
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let expected_kernel = "sysctl(NET_RT_DUMP)";
+
+        #[cfg(target_os = "windows")]
+        let expected_iface = "iphlpapi";
+        #[cfg(not(target_os = "windows"))]
+        let expected_iface = "getifaddrs";
 
         assert_eq!(
             HostProbeMetadata::build_summary(true, 0),
-            format!("getifaddrs + {expected_kernel}")
+            format!("{expected_iface} + {expected_kernel}")
         );
         assert_eq!(
             HostProbeMetadata::build_summary(false, 42),
-            "getifaddrs + host handoff (42 routes)"
+            format!("{expected_iface} + host handoff (42 routes)")
         );
         assert_eq!(
             HostProbeMetadata::build_summary(true, 42),
-            format!("getifaddrs + {expected_kernel} + host handoff (42 routes)")
+            format!("{expected_iface} + {expected_kernel} + host handoff (42 routes)")
         );
 
         let settings = VpnSettings::default();

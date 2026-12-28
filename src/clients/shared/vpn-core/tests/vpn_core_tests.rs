@@ -2978,10 +2978,11 @@ async fn sandboxed_sysx_handoff_exports_probe_source_conflicts_and_route_event()
         snap.contains("\"cgnat_ipv4_prefix\":\"172.31.0.0/16\""),
         "{snap}"
     );
-    assert!(
-        snap.contains("\"address_space_probe_source\":\"getifaddrs + host handoff (1 route)\""),
-        "{snap}"
+    let expected_probe = format!(
+        "\"address_space_probe_source\":\"{}\"",
+        ncmesh_vpn_core::HostProbeMetadata::build_summary(false, 1)
     );
+    assert!(snap.contains(&expected_probe), "{snap}");
     assert!(
         snap.contains("100.64.0.0/10 skipped — overlaps utun4 (100.64.0.6/32)"),
         "{snap}"

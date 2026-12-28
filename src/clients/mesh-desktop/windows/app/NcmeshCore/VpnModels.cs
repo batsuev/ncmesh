@@ -38,10 +38,10 @@ public sealed record VpnSnapshot
     [JsonPropertyName("community_relays_enabled")]
     public bool CommunityRelaysEnabled { get; init; }
 
-    [JsonPropertyName("split_dns")]
+    [JsonPropertyName("split_dns_enabled")]
     public bool SplitDns { get; init; } = true;
 
-    [JsonPropertyName("cgnat_ipv4")]
+    [JsonPropertyName("cgnat_ipv4_enabled")]
     public bool CgnatIpv4 { get; init; } = true;
 
     [JsonPropertyName("inbound_pairing_allowed")]

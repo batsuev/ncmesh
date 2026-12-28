@@ -732,3 +732,53 @@ impl Cover {
         4096
     }
 }
+
+/// Asynchronous access-control deferral (`WAITING_AUTH`) defaults and bounds.
+pub(crate) struct AuthWait;
+
+impl AuthWait {
+    /// Default retry interval advertised when a connect hook defers admission
+    /// without specifying a custom retry duration.
+    pub(crate) const fn default_retry_ms() -> u32 {
+        2_000
+    }
+
+    pub(crate) const fn default_retry() -> Duration {
+        Duration::from_millis(Self::default_retry_ms() as u64)
+    }
+
+    /// Lower bound applied when clamping wire or hook retry intervals so
+    /// deferred peers cannot spin-loop.
+    pub(crate) const fn min_retry_ms() -> u32 {
+        200
+    }
+
+    /// Upper bound applied when clamping wire or hook retry intervals so a
+    /// spoofed or misconfigured value cannot wedge reconnection indefinitely.
+    pub(crate) const fn max_retry_ms() -> u32 {
+        60_000
+    }
+
+    /// Maximum peers simultaneously tracked in the `WAITING_AUTH` table.
+    pub(crate) const fn max_tracked_peers() -> usize {
+        1_024
+    }
+
+    /// Minimum spacing between wire `WaitingAuth` replies sent for the same peer.
+    pub(crate) const fn reply_cooldown_ms() -> u64 {
+        200
+    }
+
+    /// Clamp a requested retry delay in milliseconds into `[min_retry_ms, max_retry_ms]`,
+    /// substituting `fallback_ms` when `ms == 0`.
+    pub(crate) const fn clamp_retry_ms(ms: u32, fallback_ms: u32) -> u32 {
+        let base = if ms == 0 { fallback_ms } else { ms };
+        if base < Self::min_retry_ms() {
+            Self::min_retry_ms()
+        } else if base > Self::max_retry_ms() {
+            Self::max_retry_ms()
+        } else {
+            base
+        }
+    }
+}

@@ -8,12 +8,14 @@ use ncmesh::{
     hmac_sha384, kem_decaps, kem_encaps, kem_keygen, random_bytes, sha384,
 };
 
+use std::time::Duration;
+
 use ncmesh::dns::parse_wss_host_port;
 use ncmesh::protobuf::{self as pb, decode_endpoint, encode_endpoint};
 use ncmesh::quality::ProbeLoss;
-use ncmesh::service::PeerConnectHook;
+use ncmesh::service::{ConnectDecision, PeerConnectHook};
 
-use crate::settings::{Federation as Limits, Volunteer as VolunteerLimits};
+use crate::settings::{AuthWait, Federation as Limits, Volunteer as VolunteerLimits};
 
 const COOKIE: &[u8] = b"mesh/auth/cookie";
 const TRUNK_KEYS: &[u8] = b"mesh/auth/trunk-keys";
@@ -53,6 +55,7 @@ pub fn is_federation_packet(datagram: &[u8]) -> bool {
             | pb::PACKET_AUTH_INIT
             | pb::PACKET_AUTH_REPLY
             | pb::PACKET_AUTHENTICATED
+            | pb::PACKET_WAITING_AUTH
     )
 }
 
@@ -957,6 +960,15 @@ impl BridgeTable {
 }
 
 #[derive(Clone, Debug)]
+struct WaitingInboundRelay {
+    ep: TrunkEndpoint,
+    nonce: [u8; 16],
+    next_retry_mono_ms: u64,
+    retry_after_ms: u32,
+    last_reply_ms: u64,
+}
+
+#[derive(Clone, Debug)]
 struct DiscoveredRelayTarget {
     udp_addr: Option<SocketAddr>,
     tcp_addr: Option<SocketAddr>,
@@ -1007,6 +1019,9 @@ pub struct FederationEngine {
     adv_webrtc: Option<SocketAddr>,
     adv_wss: Option<String>,
     relay_connect_hook: Option<PeerConnectHook>,
+    auth_wait_retry_ms: u32,
+    waiting_inbound: HashMap<NodeId, WaitingInboundRelay>,
+    remote_auth_wait: HashMap<TrunkEndpoint, (u64, NodeId, [u8; 16])>,
     volunteer_policy: VolunteerPolicy,
     enable_gossip: bool,
 
@@ -1088,6 +1103,9 @@ impl FederationEngine {
             adv_webrtc: None,
             adv_wss: None,
             relay_connect_hook,
+            auth_wait_retry_ms: AuthWait::default_retry_ms(),
+            waiting_inbound: HashMap::new(),
+            remote_auth_wait: HashMap::new(),
             volunteer_policy: VolunteerPolicy::default(),
             enable_gossip,
             targets: HashMap::new(),
@@ -1621,6 +1639,145 @@ impl FederationEngine {
         self.relay_connect_hook = hook;
     }
 
+    pub fn set_auth_wait_retry_ms(&mut self, retry_ms: u32) {
+        self.auth_wait_retry_ms = AuthWait::clamp_retry_ms(retry_ms, AuthWait::default_retry_ms());
+    }
+
+    fn relay_auth_decision(&self, relay_id: &NodeId) -> ConnectDecision {
+        if *relay_id == self.local_id || relay_id.short_relay_id() == self.local_short {
+            return ConnectDecision::Deny;
+        }
+        match &self.relay_connect_hook {
+            Some(hook) => hook(*relay_id),
+            None => ConnectDecision::Allow,
+        }
+    }
+
+    fn resolve_auth_wait(&self, retry_after: Option<Duration>) -> u32 {
+        let fallback = self.auth_wait_retry_ms;
+        match retry_after {
+            Some(delay) => {
+                let raw = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
+                AuthWait::clamp_retry_ms(raw, fallback)
+            }
+            None => fallback,
+        }
+    }
+
+    fn defer_inbound_relay(
+        &mut self,
+        ep: TrunkEndpoint,
+        sender_id: NodeId,
+        nonce: [u8; 16],
+        retry_after: Option<Duration>,
+        req_len: usize,
+        now_ms: u64,
+    ) {
+        let retry_after_ms = self.resolve_auth_wait(retry_after);
+        let next_mono = now_ms.saturating_add(u64::from(retry_after_ms));
+        let can_reply = match self.waiting_inbound.get_mut(&sender_id) {
+            Some(entry) => {
+                let ok = entry.last_reply_ms == 0
+                    || now_ms.saturating_sub(entry.last_reply_ms) >= AuthWait::reply_cooldown_ms();
+                if now_ms >= entry.next_retry_mono_ms {
+                    entry.next_retry_mono_ms = next_mono;
+                    entry.retry_after_ms = retry_after_ms;
+                }
+                entry.ep = ep;
+                entry.nonce = nonce;
+                if ok {
+                    entry.last_reply_ms = now_ms;
+                }
+                ok
+            }
+            None => {
+                if self.waiting_inbound.len() >= AuthWait::max_tracked_peers() {
+                    self.waiting_inbound
+                        .retain(|_, e| now_ms < e.next_retry_mono_ms);
+                }
+                if self.waiting_inbound.len() >= AuthWait::max_tracked_peers()
+                    && let Some(evict) = self
+                        .waiting_inbound
+                        .iter()
+                        .min_by_key(|(_, e)| e.next_retry_mono_ms)
+                        .map(|(&id, _)| id)
+                {
+                    self.waiting_inbound.remove(&evict);
+                }
+                self.waiting_inbound.insert(
+                    sender_id,
+                    WaitingInboundRelay {
+                        ep,
+                        nonce,
+                        next_retry_mono_ms: next_mono,
+                        retry_after_ms,
+                        last_reply_ms: now_ms,
+                    },
+                );
+                true
+            }
+        };
+        if !can_reply {
+            return;
+        }
+        let r_ms = self
+            .waiting_inbound
+            .get(&sender_id)
+            .map_or(retry_after_ms, |e| e.retry_after_ms);
+        let reply = pb::WaitingAuth {
+            nonce: &nonce,
+            peer: self.local_id.as_bytes(),
+            retry_after_ms: r_ms,
+            status: pb::AUTH_WAIT_PENDING,
+        }
+        .encode();
+        if !reply.is_empty() && reply.len() <= req_len {
+            self.enqueue(OutboundTrunkPacket {
+                dst: ep,
+                payload: reply,
+            });
+        }
+    }
+
+    pub fn notify_relay_auth_updated(&mut self, relay_id: NodeId, now_ms: u64) {
+        let prev = self.waiting_inbound.remove(&relay_id);
+        if matches!(self.relay_auth_decision(&relay_id), ConnectDecision::Allow)
+            && let Some(entry) = prev
+        {
+            let reply = pb::WaitingAuth {
+                nonce: &entry.nonce,
+                peer: self.local_id.as_bytes(),
+                retry_after_ms: 0,
+                status: pb::AUTH_WAIT_READY,
+            }
+            .encode();
+            if !reply.is_empty() {
+                self.enqueue(OutboundTrunkPacket {
+                    dst: entry.ep,
+                    payload: reply,
+                });
+            }
+        }
+        let mut wake_eps = Vec::new();
+        self.remote_auth_wait.retain(|ep, (_, id, _)| {
+            if *id == relay_id {
+                wake_eps.push(*ep);
+                false
+            } else {
+                true
+            }
+        });
+        for ep in wake_eps {
+            for t in self.targets.values_mut() {
+                if t.udp_addr == Some(ep.addr) || t.tcp_addr == Some(ep.addr) {
+                    t.last_dial_ms = 0;
+                }
+            }
+            self.outbound_hs.remove(&ep);
+            self.start_handshake(ep, now_ms);
+        }
+    }
+
     fn account_removed_presence(&mut self, removed: &SignedPresence) {
         self.total_presence_records = self.total_presence_records.saturating_sub(1);
         if removed.is_volunteer {
@@ -1706,6 +1863,9 @@ impl FederationEngine {
                 core_topology_changed = true;
             }
         }
+        self.waiting_inbound.remove(&relay_id);
+        self.remote_auth_wait
+            .retain(|_, (_, id, _)| *id != relay_id);
         for ep in self.pending_neighbors.remove_by_relay(relay_id) {
             if !endpoints.contains(&ep) {
                 endpoints.push(ep);
@@ -1788,8 +1948,8 @@ impl FederationEngine {
         if *relay_id == self.local_id || relay_id.short_relay_id() == self.local_short {
             return false;
         }
-        if let Some(hook) = &self.relay_connect_hook {
-            return hook(*relay_id);
+        if self.relay_connect_hook.is_some() {
+            return matches!(self.relay_auth_decision(relay_id), ConnectDecision::Allow);
         }
         if !self.volunteer_policy.enabled {
             return true;
@@ -1828,8 +1988,8 @@ impl FederationEngine {
                 .get(&bucket)
                 .is_none_or(|&owner| owner == relay_id);
         }
-        if let Some(hook) = &self.relay_connect_hook {
-            return hook(relay_id);
+        if self.relay_connect_hook.is_some() {
+            return matches!(self.relay_auth_decision(&relay_id), ConnectDecision::Allow);
         }
         if self.is_static_target(ep) {
             return true;
@@ -2014,6 +2174,10 @@ impl FederationEngine {
             self.short_to_full.contains_key(origin)
                 && now_ms.saturating_sub(cat.updated_ms) <= VolunteerLimits::remote_catalog_ttl_ms()
         });
+        self.waiting_inbound
+            .retain(|_, e| now_ms < e.next_retry_mono_ms);
+        self.remote_auth_wait
+            .retain(|_, (until, _, _)| now_ms < *until);
         if self.lsas.len() != before_lsas {
             core_topology_changed = true;
             route_changed = true;
@@ -2076,6 +2240,13 @@ impl FederationEngine {
                 })
             };
             if let Some(ep) = chosen {
+                if self
+                    .remote_auth_wait
+                    .get(&ep)
+                    .is_some_and(|(until, _, _)| now_ms < *until)
+                {
+                    continue;
+                }
                 if let Some(t) = self.targets.get_mut(&key) {
                     t.last_dial_ms = now_ms;
                     t.failed_dials = t.failed_dials.saturating_add(1);
@@ -2085,6 +2256,7 @@ impl FederationEngine {
                         self.newly_needed_tcp_peers.push(ep.addr);
                     }
                 }
+                self.outbound_hs.remove(&ep);
                 self.start_handshake(ep, now_ms);
             }
         }
@@ -2269,9 +2441,69 @@ impl FederationEngine {
             pb::PACKET_AUTHENTICATED => {
                 return self.on_mac_frame(ep, datagram, live_local_clients, now_ms, charge);
             }
+            pb::PACKET_WAITING_AUTH => self.on_peer_waiting_auth(ep, datagram, now_ms),
             _ => {}
         }
         None
+    }
+
+    fn on_peer_waiting_auth(&mut self, ep: TrunkEndpoint, d: &[u8], now_ms: u64) {
+        if self.neighbor_by_ep.contains_key(&ep) {
+            return;
+        }
+        let Some(msg) = pb::WaitingAuth::read(d) else {
+            return;
+        };
+        let Some(sender_id) = node(msg.peer) else {
+            return;
+        };
+        if sender_id == self.local_id {
+            return;
+        }
+        let Ok(nonce) = <[u8; 16]>::try_from(msg.nonce) else {
+            return;
+        };
+        let matches_hs = self
+            .outbound_hs
+            .get(&ep)
+            .is_some_and(|hs| hs.init_nonce == nonce);
+        let matches_wait = self
+            .remote_auth_wait
+            .get(&ep)
+            .is_some_and(|(_, id, n)| *id == sender_id && *n == nonce);
+        if !matches_hs && !matches_wait {
+            return;
+        }
+        if msg.status == pb::AUTH_WAIT_READY {
+            self.remote_auth_wait.remove(&ep);
+            for t in self.targets.values_mut() {
+                if t.udp_addr == Some(ep.addr) || t.tcp_addr == Some(ep.addr) {
+                    t.last_dial_ms = 0;
+                    t.failed_dials = 0;
+                }
+            }
+            self.outbound_hs.remove(&ep);
+            self.start_handshake(ep, now_ms);
+            return;
+        }
+        let retry_ms = AuthWait::clamp_retry_ms(msg.retry_after_ms, self.auth_wait_retry_ms);
+        let until = now_ms.saturating_add(u64::from(retry_ms));
+        if self.remote_auth_wait.len() >= AuthWait::max_tracked_peers() {
+            self.remote_auth_wait.retain(|_, (exp, _, _)| now_ms < *exp);
+        }
+        if self.remote_auth_wait.len() < AuthWait::max_tracked_peers()
+            || self.remote_auth_wait.contains_key(&ep)
+        {
+            self.remote_auth_wait.insert(ep, (until, sender_id, nonce));
+        }
+        for t in self.targets.values_mut() {
+            if t.udp_addr == Some(ep.addr) || t.tcp_addr == Some(ep.addr) {
+                t.failed_dials = t.failed_dials.saturating_sub(1);
+                if !ep.is_tcp {
+                    t.udp_failures = t.udp_failures.saturating_sub(1);
+                }
+            }
+        }
     }
 
     fn on_peer_hello(&mut self, ep: TrunkEndpoint, d: &[u8], now_ms: u64) {
@@ -2281,12 +2513,16 @@ impl FederationEngine {
         let Some(sender_id) = node(hello.node) else {
             return;
         };
-        if self.classify_inbound_tier(&sender_id, ep).is_none() {
-            return;
-        }
         let Ok(nonce) = <[u8; 16]>::try_from(hello.nonce) else {
             return;
         };
+        if let ConnectDecision::WaitingAuth { retry_after } = self.relay_auth_decision(&sender_id) {
+            self.defer_inbound_relay(ep, sender_id, nonce, retry_after, d.len(), now_ms);
+            return;
+        }
+        if self.classify_inbound_tier(&sender_id, ep).is_none() {
+            return;
+        }
         let bucket = now_ms / Limits::cookie_bucket_ms();
         let needed = pb::NeighborCookie {
             node: self.local_id.as_bytes(),
@@ -2404,6 +2640,10 @@ impl FederationEngine {
         let Ok(init_nonce) = <[u8; 16]>::try_from(frame.nonce) else {
             return;
         };
+        if let ConnectDecision::WaitingAuth { retry_after } = self.relay_auth_decision(&sender_id) {
+            self.defer_inbound_relay(ep, sender_id, init_nonce, retry_after, d.len(), now_ms);
+            return;
+        }
         let Some(tier) = self.classify_inbound_tier(&sender_id, ep) else {
             return;
         };
@@ -4643,8 +4883,8 @@ mod routing_tests {
         let mut b = test_relay();
         let b_id = b.local_id;
         let a_id = a.local_id;
-        a.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id == b_id)));
-        b.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id == a_id)));
+        a.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| (id == b_id).into())));
+        b.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| (id == a_id).into())));
         let real = udp_endpoint("192.0.2.1:42");
         let forwarder = udp_endpoint("198.51.100.9:666");
 
@@ -4717,7 +4957,7 @@ mod routing_tests {
         );
 
         let a_id = a.local_id;
-        b.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id != a_id)));
+        b.set_relay_connect_hook(Some(std::sync::Arc::new(move |id| (id != a_id).into())));
         let dropped = b.disconnect_relay(a_id, 3);
         assert_eq!(dropped, vec![ep]);
         assert!(!b.has_neighbor(&a_id));
@@ -6139,7 +6379,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            Some(std::sync::Arc::new(|_| false)),
+            Some(std::sync::Arc::new(|_| ConnectDecision::Deny)),
             true,
         )
         .unwrap();
@@ -6290,7 +6530,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            Some(std::sync::Arc::new(|_| false)),
+            Some(std::sync::Arc::new(|_| ConnectDecision::Deny)),
             true,
         )
         .unwrap();
@@ -6370,7 +6610,8 @@ mod routing_tests {
             is_tcp: false,
         };
 
-        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == core1_id || id == core2_id);
+        let hook: PeerConnectHook =
+            std::sync::Arc::new(move |id| (id == core1_id || id == core2_id).into());
         let mut core1 = FederationEngine::new(
             core1_seed,
             Some(core1_addr),
@@ -6521,7 +6762,7 @@ mod routing_tests {
             None,
             &[],
             &[],
-            Some(std::sync::Arc::new(|_| false)),
+            Some(std::sync::Arc::new(|_| ConnectDecision::Deny)),
             true,
         )
         .unwrap();
@@ -6623,7 +6864,8 @@ mod routing_tests {
             is_tcp: false,
         };
 
-        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == core1_id || id == core2_id);
+        let hook: PeerConnectHook =
+            std::sync::Arc::new(move |id| (id == core1_id || id == core2_id).into());
         let mut core1 = FederationEngine::new(
             core1_seed,
             Some(core1_addr),
@@ -6746,7 +6988,8 @@ mod routing_tests {
             is_tcp: false,
         };
 
-        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == core1_id || id == core2_id);
+        let hook: PeerConnectHook =
+            std::sync::Arc::new(move |id| (id == core1_id || id == core2_id).into());
         let mut core1 = FederationEngine::new(
             core1_seed,
             Some(core1_addr),
@@ -6912,7 +7155,7 @@ mod routing_tests {
         };
 
         let hook: PeerConnectHook =
-            std::sync::Arc::new(move |id| id == c1_id || id == c2_id || id == c3_id);
+            std::sync::Arc::new(move |id| (id == c1_id || id == c2_id || id == c3_id).into());
         let mk_core = |seed, addr, peers: &[SocketAddr]| {
             let mut e =
                 FederationEngine::new(seed, Some(addr), None, peers, &[], Some(hook.clone()), true)
@@ -7059,7 +7302,8 @@ mod routing_tests {
             addr: vol_addr,
             is_tcp: false,
         };
-        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == c1_id || id == c2_id);
+        let hook: PeerConnectHook =
+            std::sync::Arc::new(move |id| (id == c1_id || id == c2_id).into());
 
         let mut core1 = FederationEngine::new(
             c1_seed,
@@ -7200,7 +7444,7 @@ mod routing_tests {
 
         // Restrict Core tier to core2's ID and enable volunteer intake.
         let c2_id = core2_a.local_id;
-        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == c2_id);
+        let hook: PeerConnectHook = std::sync::Arc::new(move |id| (id == c2_id).into());
         let mut core = FederationEngine::new(
             SigningSeed::derive_from_root(&[0x11; 32]),
             Some("198.51.100.1:47620".parse().unwrap()),
@@ -7258,5 +7502,104 @@ mod routing_tests {
                 conflicting_endpoint: core2_ep2.addr,
             }]
         );
+    }
+
+    #[test]
+    fn relay_auth_hook_waiting_auth_and_immediate_wakeup() {
+        let ep_r2 = TrunkEndpoint {
+            addr: "203.0.113.2:443".parse().unwrap(),
+            is_tcp: false,
+        };
+        let ep_r1 = TrunkEndpoint {
+            addr: "198.51.100.1:443".parse().unwrap(),
+            is_tcp: false,
+        };
+        let mut r1 = FederationEngine::new(
+            SigningSeed::derive_from_root(&[0x31; 32]),
+            Some(ep_r1.addr),
+            None,
+            &[ep_r2.addr],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut r2 = FederationEngine::new(
+            SigningSeed::derive_from_root(&[0x32; 32]),
+            Some(ep_r2.addr),
+            None,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let r1_id = r1.local_id;
+
+        let approved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let approved_hook = std::sync::Arc::clone(&approved);
+        r2.set_relay_connect_hook(Some(std::sync::Arc::new(move |_| {
+            if approved_hook.load(std::sync::atomic::Ordering::Acquire) {
+                ConnectDecision::Allow
+            } else {
+                ConnectDecision::waiting_auth()
+            }
+        })));
+
+        // R1 dials R2 -> R2 replies with compact WaitingAuth(PENDING), not NeighborCookie.
+        r1.on_tick(&[], 100);
+        let hellos = r1.drain_outbox();
+        assert_eq!(hellos.len(), 1);
+        let hello_len = hellos[0].payload.len();
+        assert_eq!(
+            pb::packet_kind(&hellos[0].payload),
+            pb::PACKET_NEIGHBOR_HELLO
+        );
+        r2.on_packet(ep_r1, &hellos[0].payload, &[], 100);
+
+        let replies = r2.drain_outbox();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            pb::packet_kind(&replies[0].payload),
+            pb::PACKET_WAITING_AUTH
+        );
+        assert!(
+            replies[0].payload.len() < hello_len,
+            "WaitingAuth reply must be strictly smaller than NeighborHello"
+        );
+        let msg = pb::WaitingAuth::read(&replies[0].payload).unwrap();
+        assert_eq!(msg.retry_after_ms, AuthWait::default_retry_ms());
+        assert_eq!(msg.status, pb::AUTH_WAIT_PENDING);
+
+        // R1 processes WaitingAuth(PENDING): backs off without re-dialing before 2s.
+        r1.on_packet(ep_r2, &replies[0].payload, &[], 100);
+        r1.on_tick(&[], 1_000);
+        assert!(
+            r1.drain_outbox().is_empty(),
+            "R1 must respect WaitingAuth backoff until retry_after_ms"
+        );
+        assert_eq!(r1.active_neighbor_count(), 0);
+
+        // R2 approves R1 early and triggers immediate wakeup -> sends AUTH_WAIT_READY.
+        approved.store(true, std::sync::atomic::Ordering::Release);
+        r2.notify_relay_auth_updated(r1_id, 500);
+        let wakeups = r2.drain_outbox();
+        assert_eq!(wakeups.len(), 1);
+        let wmsg = pb::WaitingAuth::read(&wakeups[0].payload).unwrap();
+        assert_eq!(wmsg.status, pb::AUTH_WAIT_READY);
+
+        // R1 receives AUTH_WAIT_READY -> immediately dials and finishes full handshake.
+        r1.on_packet(ep_r2, &wakeups[0].payload, &[], 500);
+        for step in 0..6 {
+            let t = 510 + step * 10;
+            for pkt in r1.drain_outbox() {
+                r2.on_packet(ep_r1, &pkt.payload, &[], t);
+            }
+            for pkt in r2.drain_outbox() {
+                r1.on_packet(ep_r2, &pkt.payload, &[], t);
+            }
+        }
+        assert_eq!(r1.active_neighbor_count(), 1);
+        assert_eq!(r2.active_neighbor_count(), 1);
     }
 }

@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-bench"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "aws-lc-sys 0.48.0",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-napi"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "ncmesh",
  "serde",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-netlab"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-node"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-relay"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-test"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2373,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-wasm"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "js-sys",
  "ncmesh",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "aws-lc-sys 0.48.0",
  "cc",
@@ -2517,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-python"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "ncmesh",
  "pyo3",

@@ -54,7 +54,15 @@ func (e *Endpoint) tick(p *peer, now time.Time) {
 		}
 	}
 	if p.current == nil {
-		if !e.allowed(p.id) || !p.auto && p.waiters == 0 && p.hs == nil {
+		if e.isWaitingAuth(p.id, now) || (!p.auto && p.waiters == 0 && p.hs == nil) {
+			return
+		}
+		switch dec := e.authDecision(p.id); dec.Kind {
+		case AuthDeny:
+			return
+		case AuthWaiting:
+			retry := e.timers.clampAuthWait(dec.RetryAfter)
+			e.recordWaitingAuth(p.id, retry, now, route{}, nil, false)
 			return
 		}
 		if now.Sub(p.lastEnroll) > 700*time.Millisecond && (p.hs == nil || p.hs.outgoing == w.Flight_FLIGHT_M1) {
@@ -190,14 +198,21 @@ func reportedHops(f *w.Forward) []RelayHop {
 }
 
 func (e *Endpoint) activate(p *peer, r route, report *w.Forward) {
-	if !e.allowed(p.id) {
+	if dec := e.authDecision(p.id); dec.Kind != AuthAllow {
 		if p.pending != nil {
 			e.transmit(r, p.pending.seal(w.RecordType_RECORD_CLOSE, []byte{1}))
 		}
 		p.hs = nil
 		p.pending = nil
+		if dec.Kind == AuthWaiting {
+			now := time.Now()
+			retry := e.timers.clampAuthWait(dec.RetryAfter)
+			e.recordWaitingAuth(p.id, retry, now, r, nil, false)
+		}
 		return
 	}
+	delete(e.waitingAuth, p.id)
+	p.lastHSNonce = nil
 	if !e.commitPeer(p) {
 		p.hs = nil
 		p.pending = nil

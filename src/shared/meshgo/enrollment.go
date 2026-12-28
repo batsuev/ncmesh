@@ -44,10 +44,19 @@ func (e *Endpoint) validTag(r route, gen, nonce, binding, tag []byte) bool {
 }
 
 func (e *Endpoint) enroll(p *peer) {
-	if !e.allowed(p.id) {
+	now := time.Now()
+	if e.isWaitingAuth(p.id, now) {
 		return
 	}
-	p.lastEnroll = time.Now()
+	switch dec := e.authDecision(p.id); dec.Kind {
+	case AuthDeny:
+		return
+	case AuthWaiting:
+		retry := e.timers.clampAuthWait(dec.RetryAfter)
+		e.recordWaitingAuth(p.id, retry, now, route{}, nil, false)
+		return
+	}
+	p.lastEnroll = now
 	for r := range p.routes {
 		e.sendProbe(p, r)
 	}
@@ -65,8 +74,17 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 			return
 		}
 		id := ID(v.Sender)
-		if id == (ID{}) || id == e.ID() || !e.allowed(id) {
+		if id == (ID{}) || id == e.ID() {
 			return
+		}
+		switch dec := e.authDecision(id); dec.Kind {
+		case AuthDeny:
+			return
+		case AuthWaiting:
+			e.deferInboundPeer(id, dec.RetryAfter, v.Nonce, r, time.Now())
+			return
+		case AuthAllow:
+			delete(e.waitingAuth, id)
 		}
 		gen := binary.BigEndian.AppendUint64(nil, generation())
 		e.send(r, &w.Packet{EnrollCookie: &w.EnrollCookie{Nonce: v.Nonce, Sender: v.Sender, Target: v.Target, Generation: gen, Cookie: e.tag(r, gen, v.Nonce, v.Sender)}})
@@ -114,8 +132,15 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 			return
 		}
 		sender := ID(v.Sender)
-		if sender != (ID{}) && sender != e.ID() && e.allowed(sender) {
+		if sender == (ID{}) || sender == e.ID() {
+			return
+		}
+		switch dec := e.authDecision(sender); dec.Kind {
+		case AuthAllow:
+			delete(e.waitingAuth, sender)
 			e.receiveSealed(r, v)
+		case AuthWaiting:
+			e.deferInboundPeer(sender, dec.RetryAfter, v.Nonce, r, time.Now())
 		}
 	}
 }

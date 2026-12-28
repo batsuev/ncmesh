@@ -406,3 +406,43 @@ impl WebSocket {
         16
     }
 }
+
+/// Asynchronous access-control deferral (`WAITING_AUTH`) defaults and bounds.
+pub(crate) struct AuthWait;
+
+impl AuthWait {
+    pub(crate) const fn default_retry_ms() -> u32 {
+        2_000
+    }
+
+    pub(crate) const fn default_retry() -> Duration {
+        Duration::from_millis(Self::default_retry_ms() as u64)
+    }
+
+    pub(crate) const fn min_retry_ms() -> u32 {
+        200
+    }
+
+    pub(crate) const fn max_retry_ms() -> u32 {
+        60_000
+    }
+
+    pub(crate) const fn max_tracked_peers() -> usize {
+        1_024
+    }
+
+    pub(crate) const fn reply_cooldown_ms() -> u64 {
+        200
+    }
+
+    pub(crate) const fn clamp_retry_ms(ms: u32, fallback_ms: u32) -> u32 {
+        let base = if ms == 0 { fallback_ms } else { ms };
+        if base < Self::min_retry_ms() {
+            Self::min_retry_ms()
+        } else if base > Self::max_retry_ms() {
+            Self::max_retry_ms()
+        } else {
+            base
+        }
+    }
+}

@@ -23,6 +23,11 @@ class ControlKind(enum.IntEnum):
     CONTROL_TRUNK = 8
     CONTROL_TRUNK_HEAD = 9
     CONTROL_TRUNK_TAIL = 10
+    CONTROL_VOLUNTEERS = 11
+
+class AuthWaitStatus(enum.IntEnum):
+    AUTH_WAIT_PENDING = 0
+    AUTH_WAIT_READY = 1
 
 
 # messages
@@ -698,6 +703,8 @@ class Auth:
     kem: typing.Optional[bytes] = None
     udp: typing.Optional[bytes] = None
     tcp: typing.Optional[bytes] = None
+    webrtc: typing.Optional[bytes] = None
+    wss: typing.Optional[bytes] = None
 
     def calc_protobuf_size(self) -> int:
         res = 0
@@ -733,6 +740,14 @@ class Auth:
             bytes_len = len(self.tcp)
             bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
             res += 1 + bytes_len_size + bytes_len
+        if self.webrtc is not None and len(self.webrtc) > 0:
+            bytes_len = len(self.webrtc)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        if self.wss is not None and len(self.wss) > 0:
+            bytes_len = len(self.wss)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
         return res
 
     def encode(self) -> bytes:
@@ -761,6 +776,10 @@ class Auth:
             target.append_bytes(b':', self.udp)
         if self.tcp is not None and len(self.tcp) > 0:
             target.append_bytes(b'B', self.tcp)
+        if self.webrtc is not None and len(self.webrtc) > 0:
+            target.append_bytes(b'J', self.webrtc)
+        if self.wss is not None and len(self.wss) > 0:
+            target.append_bytes(b'R', self.wss)
 
 
 class AuthReader:
@@ -773,6 +792,8 @@ class AuthReader:
         self._kem: typing.Optional[memoryview] = None
         self._udp: typing.Optional[memoryview] = None
         self._tcp: typing.Optional[memoryview] = None
+        self._webrtc: typing.Optional[memoryview] = None
+        self._wss: typing.Optional[memoryview] = None
 
         if not src:
             return
@@ -814,6 +835,14 @@ class AuthReader:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
                     self._tcp = result.value
+                case 9:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._webrtc = result.value
+                case 10:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._wss = result.value
                 case _:
                     offset = self._buf.skip_data(offset, tag.wire)
 
@@ -840,6 +869,12 @@ class AuthReader:
 
     def get_tcp(self) -> memoryview:
         return self._tcp if self._tcp is not None else memoryview(b'')
+
+    def get_webrtc(self) -> memoryview:
+        return self._webrtc if self._webrtc is not None else memoryview(b'')
+
+    def get_wss(self) -> memoryview:
+        return self._wss if self._wss is not None else memoryview(b'')
 
 
 @dataclasses.dataclass
@@ -1263,6 +1298,273 @@ class GossipReader:
 
     def get_entries(self) -> list[memoryview]:
         return self._entries if self._entries is not None else []
+
+
+@dataclasses.dataclass
+class RelaysRequest:
+    # fields
+    nonce: typing.Optional[bytes] = None
+    circuit: typing.Optional[bytes] = None
+    transports: int = 0
+
+    def calc_protobuf_size(self) -> int:
+        res = 0
+        if self.nonce is not None and len(self.nonce) > 0:
+            bytes_len = len(self.nonce)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        if self.circuit is not None and len(self.circuit) > 0:
+            bytes_len = len(self.circuit)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        if self.transports != 0:
+            res += 1 + gremlin.sizes.size_varint(self.transports)
+        return res
+
+    def encode(self) -> bytes:
+        size = self.calc_protobuf_size()
+        if size == 0:
+            return b''
+        buf = bytearray(size)
+        writer = gremlin.Writer(buf)
+        self.encode_to(writer)
+        return bytes(buf)
+
+    def encode_to(self, target: typing.Union[gremlin.Writer, gremlin.StreamingWriter]):
+        if self.nonce is not None and len(self.nonce) > 0:
+            target.append_bytes(b'\n', self.nonce)
+        if self.circuit is not None and len(self.circuit) > 0:
+            target.append_bytes(b'\x12', self.circuit)
+        if self.transports != 0:
+            target.append_uint32(b'\x18', self.transports)
+
+
+class RelaysRequestReader:
+    def __init__(self, src: memoryview):
+        self._nonce: typing.Optional[memoryview] = None
+        self._circuit: typing.Optional[memoryview] = None
+        self._transports: int = 0
+
+        if not src:
+            return
+        self._buf = gremlin.Reader(src)
+        offset = 0
+        while offset < len(src):
+            tag = self._buf.read_tag_at(offset)
+            offset += tag.size
+            match tag.number:
+                case 1:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._nonce = result.value
+                case 2:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._circuit = result.value
+                case 3:
+                    result = self._buf.read_uint32(offset)
+                    offset += result.size
+                    self._transports = result.value
+                case _:
+                    offset = self._buf.skip_data(offset, tag.wire)
+
+    def get_nonce(self) -> memoryview:
+        return self._nonce if self._nonce is not None else memoryview(b'')
+
+    def get_circuit(self) -> memoryview:
+        return self._circuit if self._circuit is not None else memoryview(b'')
+
+    def get_transports(self) -> int:
+        return self._transports
+
+
+@dataclasses.dataclass
+class RelaysReply:
+    # fields
+    nonce: typing.Optional[bytes] = None
+    udp: typing.Optional[list[typing.Optional[bytes]]] = None
+    tcp: typing.Optional[list[typing.Optional[bytes]]] = None
+    webrtc: typing.Optional[list[typing.Optional[bytes]]] = None
+    wss: typing.Optional[list[typing.Optional[bytes]]] = None
+    origin: typing.Optional[bytes] = None
+    sequence: int = 0
+    mac: typing.Optional[bytes] = None
+
+    def calc_protobuf_size(self) -> int:
+        res = 0
+        if self.nonce is not None and len(self.nonce) > 0:
+            bytes_len = len(self.nonce)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        if self.udp:
+            for v in self.udp:
+                res += 1
+                if v is not None:
+                    res += (((len(v) | 1).bit_length() + 6) // 7) + len(v)
+                else:
+                    res += 1
+        if self.tcp:
+            for v in self.tcp:
+                res += 1
+                if v is not None:
+                    res += (((len(v) | 1).bit_length() + 6) // 7) + len(v)
+                else:
+                    res += 1
+        if self.webrtc:
+            for v in self.webrtc:
+                res += 1
+                if v is not None:
+                    res += (((len(v) | 1).bit_length() + 6) // 7) + len(v)
+                else:
+                    res += 1
+        if self.wss:
+            for v in self.wss:
+                res += 1
+                if v is not None:
+                    res += (((len(v) | 1).bit_length() + 6) // 7) + len(v)
+                else:
+                    res += 1
+        if self.origin is not None and len(self.origin) > 0:
+            bytes_len = len(self.origin)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        if self.sequence != 0:
+            res += 9
+        if self.mac is not None and len(self.mac) > 0:
+            bytes_len = len(self.mac)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        return res
+
+    def encode(self) -> bytes:
+        size = self.calc_protobuf_size()
+        if size == 0:
+            return b''
+        buf = bytearray(size)
+        writer = gremlin.Writer(buf)
+        self.encode_to(writer)
+        return bytes(buf)
+
+    def encode_to(self, target: typing.Union[gremlin.Writer, gremlin.StreamingWriter]):
+        if self.nonce is not None and len(self.nonce) > 0:
+            target.append_bytes(b'\n', self.nonce)
+        if self.udp:
+            for v in self.udp:
+                if v is not None:
+                    target.append_bytes(b'\x12', v)
+                else:
+                    target.append_bytes_size_with_tag(b'\x12', 0)
+        if self.tcp:
+            for v in self.tcp:
+                if v is not None:
+                    target.append_bytes(b'\x1a', v)
+                else:
+                    target.append_bytes_size_with_tag(b'\x1a', 0)
+        if self.webrtc:
+            for v in self.webrtc:
+                if v is not None:
+                    target.append_bytes(b'"', v)
+                else:
+                    target.append_bytes_size_with_tag(b'"', 0)
+        if self.wss:
+            for v in self.wss:
+                if v is not None:
+                    target.append_bytes(b'*', v)
+                else:
+                    target.append_bytes_size_with_tag(b'*', 0)
+        if self.origin is not None and len(self.origin) > 0:
+            target.append_bytes(b'2', self.origin)
+        if self.sequence != 0:
+            target.append_fixed64(b'9', self.sequence)
+        if self.mac is not None and len(self.mac) > 0:
+            target.append_bytes(b'B', self.mac)
+
+
+class RelaysReplyReader:
+    def __init__(self, src: memoryview):
+        self._nonce: typing.Optional[memoryview] = None
+        self._udp: typing.Optional[list[memoryview]] = None
+        self._tcp: typing.Optional[list[memoryview]] = None
+        self._webrtc: typing.Optional[list[memoryview]] = None
+        self._wss: typing.Optional[list[memoryview]] = None
+        self._origin: typing.Optional[memoryview] = None
+        self._sequence: int = 0
+        self._mac: typing.Optional[memoryview] = None
+
+        if not src:
+            return
+        self._buf = gremlin.Reader(src)
+        offset = 0
+        while offset < len(src):
+            tag = self._buf.read_tag_at(offset)
+            offset += tag.size
+            match tag.number:
+                case 1:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._nonce = result.value
+                case 2:
+                    result =  self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    if self._udp is None:
+                        self._udp = []
+                    self._udp.append(result.value)
+                case 3:
+                    result =  self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    if self._tcp is None:
+                        self._tcp = []
+                    self._tcp.append(result.value)
+                case 4:
+                    result =  self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    if self._webrtc is None:
+                        self._webrtc = []
+                    self._webrtc.append(result.value)
+                case 5:
+                    result =  self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    if self._wss is None:
+                        self._wss = []
+                    self._wss.append(result.value)
+                case 6:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._origin = result.value
+                case 7:
+                    result = self._buf.read_fixed64(offset)
+                    offset += result.size
+                    self._sequence = result.value
+                case 8:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._mac = result.value
+                case _:
+                    offset = self._buf.skip_data(offset, tag.wire)
+
+    def get_nonce(self) -> memoryview:
+        return self._nonce if self._nonce is not None else memoryview(b'')
+
+    def get_udp(self) -> list[memoryview]:
+        return self._udp if self._udp is not None else []
+
+    def get_tcp(self) -> list[memoryview]:
+        return self._tcp if self._tcp is not None else []
+
+    def get_webrtc(self) -> list[memoryview]:
+        return self._webrtc if self._webrtc is not None else []
+
+    def get_wss(self) -> list[memoryview]:
+        return self._wss if self._wss is not None else []
+
+    def get_origin(self) -> memoryview:
+        return self._origin if self._origin is not None else memoryview(b'')
+
+    def get_sequence(self) -> int:
+        return self._sequence
+
+    def get_mac(self) -> memoryview:
+        return self._mac if self._mac is not None else memoryview(b'')
 
 
 @dataclasses.dataclass
@@ -1930,3 +2232,94 @@ class ContactKeysReader:
 
     def get_encapsulation_key(self) -> memoryview:
         return self._encapsulation_key if self._encapsulation_key is not None else memoryview(b'')
+
+
+@dataclasses.dataclass
+class WaitingAuth:
+    # fields
+    nonce: typing.Optional[bytes] = None
+    peer: typing.Optional[bytes] = None
+    retry_after_ms: int = 0
+    status: AuthWaitStatus = AuthWaitStatus(0)
+
+    def calc_protobuf_size(self) -> int:
+        res = 0
+        if self.nonce is not None and len(self.nonce) > 0:
+            bytes_len = len(self.nonce)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        if self.peer is not None and len(self.peer) > 0:
+            bytes_len = len(self.peer)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
+        if self.retry_after_ms != 0:
+            res += 1 + gremlin.sizes.size_varint(self.retry_after_ms)
+        if self.status != AuthWaitStatus(0):
+            res += 1 + (((self.status.value | 1).bit_length() + 6) // 7)
+        return res
+
+    def encode(self) -> bytes:
+        size = self.calc_protobuf_size()
+        if size == 0:
+            return b''
+        buf = bytearray(size)
+        writer = gremlin.Writer(buf)
+        self.encode_to(writer)
+        return bytes(buf)
+
+    def encode_to(self, target: typing.Union[gremlin.Writer, gremlin.StreamingWriter]):
+        if self.nonce is not None and len(self.nonce) > 0:
+            target.append_bytes(b'\n', self.nonce)
+        if self.peer is not None and len(self.peer) > 0:
+            target.append_bytes(b'\x12', self.peer)
+        if self.retry_after_ms != 0:
+            target.append_uint32(b'\x18', self.retry_after_ms)
+        if self.status != AuthWaitStatus(0):
+            target.append_int32(b' ', self.status.value)
+
+
+class WaitingAuthReader:
+    def __init__(self, src: memoryview):
+        self._nonce: typing.Optional[memoryview] = None
+        self._peer: typing.Optional[memoryview] = None
+        self._retry_after_ms: int = 0
+        self._status: AuthWaitStatus = AuthWaitStatus(0)
+
+        if not src:
+            return
+        self._buf = gremlin.Reader(src)
+        offset = 0
+        while offset < len(src):
+            tag = self._buf.read_tag_at(offset)
+            offset += tag.size
+            match tag.number:
+                case 1:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._nonce = result.value
+                case 2:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._peer = result.value
+                case 3:
+                    result = self._buf.read_uint32(offset)
+                    offset += result.size
+                    self._retry_after_ms = result.value
+                case 4:
+                    result = self._buf.read_int32(offset)
+                    offset += result.size
+                    self._status = AuthWaitStatus(result.value)
+                case _:
+                    offset = self._buf.skip_data(offset, tag.wire)
+
+    def get_nonce(self) -> memoryview:
+        return self._nonce if self._nonce is not None else memoryview(b'')
+
+    def get_peer(self) -> memoryview:
+        return self._peer if self._peer is not None else memoryview(b'')
+
+    def get_retry_after_ms(self) -> int:
+        return self._retry_after_ms
+
+    def get_status(self) -> AuthWaitStatus:
+        return self._status

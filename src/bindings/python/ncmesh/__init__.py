@@ -9,11 +9,77 @@ from dataclasses import dataclass
 from typing import Literal
 
 from . import _native
-from ._native import CLOSE_REASON_SESSION_REPLACED, PORT_NORMFS, PORT_WEB, parse_address
+from ._native import (
+    CLOSE_REASON_SESSION_REPLACED,
+    DEFAULT_WAITING_AUTH_RETRY_MS,
+    PORT_NORMFS,
+    PORT_WEB,
+    parse_address,
+)
 
 __all__ = [
-    "CLOSE_REASON_SESSION_REPLACED", "MeshClient", "MeshListener", "MeshStream", "PeerStatus", "PORT_NORMFS", "PORT_WEB", "parse_address",
+    "ALLOW",
+    "CLOSE_REASON_SESSION_REPLACED",
+    "ConnectDecision",
+    "DEFAULT_WAITING_AUTH_RETRY_MS",
+    "DENY",
+    "MeshClient",
+    "MeshListener",
+    "MeshStream",
+    "PeerStatus",
+    "PORT_NORMFS",
+    "PORT_WEB",
+    "WAITING_AUTH",
+    "parse_address",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectDecision:
+    """Tri-state admission decision returned by `allow_peer(mesh_id)`.
+
+    Use `ALLOW`, `DENY`, `WAITING_AUTH`, `ConnectDecision.allow_if(ok)`, or
+    `ConnectDecision.waiting_auth(retry_after_ms=...)`.
+    """
+
+    kind: Literal["allow", "deny", "waiting_auth"]
+    retry_after_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("allow", "deny", "waiting_auth"):
+            raise ValueError(f"invalid ConnectDecision kind: {self.kind!r}")
+        if self.retry_after_ms is not None:
+            if self.kind != "waiting_auth":
+                raise ValueError("retry_after_ms is only valid for waiting_auth")
+            if (
+                not isinstance(self.retry_after_ms, int)
+                or isinstance(self.retry_after_ms, bool)
+                or self.retry_after_ms < 0
+            ):
+                raise ValueError("retry_after_ms must be a nonnegative integer")
+
+    @classmethod
+    def allow(cls) -> ConnectDecision:
+        return ALLOW
+
+    @classmethod
+    def deny(cls) -> ConnectDecision:
+        return DENY
+
+    @classmethod
+    def allow_if(cls, ok: bool) -> ConnectDecision:
+        return ALLOW if ok else DENY
+
+    @classmethod
+    def waiting_auth(cls, retry_after_ms: int | None = None) -> ConnectDecision:
+        if retry_after_ms is None:
+            return WAITING_AUTH
+        return cls("waiting_auth", retry_after_ms)
+
+
+ALLOW = ConnectDecision("allow")
+DENY = ConnectDecision("deny")
+WAITING_AUTH = ConnectDecision("waiting_auth")
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +96,8 @@ class PeerStatus:
     relay_hops: tuple[tuple[str, Literal["udp", "tcp", "webrtc", "unknown"]], ...] = ()
     rtt_ms: int | None = None
     loss_bp: int | None = None
+    state: Literal["connected", "waiting_auth", "disconnected"] = "disconnected"
+    next_auth_retry_ms: int | None = None
 
 
 class MeshStream:
@@ -109,7 +177,7 @@ class MeshClient:
         tcp_relays: Sequence[str] = (),
         relay_only: bool = False,
         allowed_peers: Sequence[str] = (),
-        allow_peer: Callable[[str], bool] | None = None,
+        allow_peer: Callable[[str], ConnectDecision] | None = None,
         community_relays: bool = False,
     ) -> MeshClient:
         """Open an identity directory. By default no relays or inbound peers are configured."""
@@ -137,8 +205,8 @@ class MeshClient:
         status = await self._endpoint.peer_status(mesh_id)
         if status is None:
             return None
-        *peer, hops, rtt, loss = status
-        return PeerStatus(*peer, tuple(hops), rtt, loss)
+        *peer, hops, rtt, loss, state, next_auth_retry_ms = status
+        return PeerStatus(*peer, tuple(hops), rtt, loss, state, next_auth_retry_ms)
 
     async def open_stream(
         self,
@@ -153,11 +221,17 @@ class MeshClient:
             raise ConnectionError("Mesh client closed")
         return MeshStream(await self._endpoint.connect(address, port, direct_addrs, timeout))
 
-    def set_allow_peer(self, allow_peer: Callable[[str], bool] | None) -> None:
-        """Install, replace, or clear (None) the synchronous peer connect hook."""
+    def set_allow_peer(self, allow_peer: Callable[[str], ConnectDecision] | None) -> None:
+        """Install, replace, or clear (None) the tri-state peer connect hook."""
         if self._shutdown is not None:
             raise ConnectionError("Mesh client closed")
         self._endpoint.set_allow_peer(allow_peer)
+
+    async def notify_auth_updated(self, mesh_id: str) -> None:
+        """Wake a peer out of `WAITING_AUTH` immediately after external auth resolves."""
+        if self._shutdown is not None:
+            raise ConnectionError("Mesh client closed")
+        await self._endpoint.notify_auth_updated(mesh_id)
 
     async def disconnect_peer(self, mesh_id: str, reason: int = 0) -> None:
         """Break all sessions, pending handshakes, enrollments, and streams with mesh_id."""

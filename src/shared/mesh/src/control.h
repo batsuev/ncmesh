@@ -139,6 +139,12 @@ struct RawContactKeys {
     struct gremlin_bytes verification_key;
     struct gremlin_bytes encapsulation_key;
 };
+struct RawWaitingAuth {
+    struct gremlin_bytes nonce;
+    struct gremlin_bytes peer;
+    uint32_t retry_after_ms;
+    uint32_t status;
+};
 struct RawProbe {
     struct gremlin_bytes nonce;
     struct gremlin_bytes commitment;
@@ -345,6 +351,11 @@ static const size_t mesh_control_layout[] = {
     sizeof(struct RawContactKeys), _Alignof(struct RawContactKeys),
     offsetof(struct RawContactKeys, verification_key),
     offsetof(struct RawContactKeys, encapsulation_key),
+    sizeof(struct RawWaitingAuth), _Alignof(struct RawWaitingAuth),
+    offsetof(struct RawWaitingAuth, nonce),
+    offsetof(struct RawWaitingAuth, peer),
+    offsetof(struct RawWaitingAuth, retry_after_ms),
+    offsetof(struct RawWaitingAuth, status),
     sizeof(struct RawProbe), _Alignof(struct RawProbe),
     offsetof(struct RawProbe, nonce),
     offsetof(struct RawProbe, commitment),

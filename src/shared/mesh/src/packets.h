@@ -379,6 +379,28 @@ static inline uint32_t packet_write_EnrollPush(wire_EnrollPush *m, uint8_t *out,
     size_t n = wire_Packet_size(&p);
     return n <= cap && n <= MESH_UDP_CAP ? (uint32_t)wire_Packet_encode_at(&p,out,0) : 0;
 }
+#define PACKET_WAITING_AUTH 25u
+/*@ requires \valid(r);
+    requires n == 0 || \valid_read(d + (0 .. n - 1));
+    requires \separated(r, d + (0 .. n - 1));
+    assigns *r;
+    ensures \result ==> 0 < r->src_len <= MESH_UDP_CAP &&
+            wire_WaitingAuth_reader_ok(r, r->src_len) &&
+            \valid_read(r->src + (0 .. r->src_len - 1)) &&
+            gremlin_span_at((uint8_t *)r->src, r->src_len, (uint8_t *)d, n); */
+static inline bool packet_read_WaitingAuth(wire_WaitingAuth_reader *r, const uint8_t *d, size_t n)
+{
+    wire_Packet_reader p;
+    return n <= MESH_UDP_CAP && wire_Packet_reader_init(&p,d,n) == GREMLIN_OK &&
+        p._has.waiting_auth && packet_single(&p, p.waiting_auth, PACKET_WAITING_AUTH) &&
+        wire_Packet_reader_get_waiting_auth(&p,r) == GREMLIN_OK;
+}
+static inline uint32_t packet_write_WaitingAuth(wire_WaitingAuth *m, uint8_t *out, size_t cap)
+{
+    wire_Packet p = {.waiting_auth = m};
+    size_t n = wire_Packet_size(&p);
+    return n <= cap && n <= MESH_UDP_CAP ? (uint32_t)wire_Packet_encode_at(&p,out,0) : 0;
+}
 #define PACKET_NEIGHBOR_HELLO 31u
 /*@ requires \valid(r);
     requires n == 0 || \valid_read(d + (0 .. n - 1));

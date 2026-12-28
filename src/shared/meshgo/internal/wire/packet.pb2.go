@@ -22,6 +22,7 @@ const (
 	wirePacket_EnrollProbe    gremlin.ProtoWireNumber = 21
 	wirePacket_EnrollCookie   gremlin.ProtoWireNumber = 22
 	wirePacket_EnrollPush     gremlin.ProtoWireNumber = 23
+	wirePacket_WaitingAuth    gremlin.ProtoWireNumber = 25
 	wirePacket_NeighborHello  gremlin.ProtoWireNumber = 31
 	wirePacket_NeighborCookie gremlin.ProtoWireNumber = 32
 	wirePacket_AuthInit       gremlin.ProtoWireNumber = 33
@@ -48,6 +49,7 @@ type PacketReader struct {
 	dataEnrollProbe    *EnrollProbeReader
 	dataEnrollCookie   *EnrollCookieReader
 	dataEnrollPush     *EnrollPushReader
+	dataWaitingAuth    *WaitingAuthReader
 	dataNeighborHello  *NeighborHelloReader
 	dataNeighborCookie *NeighborCookieReader
 	dataAuthInit       *AuthInitReader
@@ -70,6 +72,7 @@ type PacketReader struct {
 	offsetEnrollProbe    int
 	offsetEnrollCookie   int
 	offsetEnrollPush     int
+	offsetWaitingAuth    int
 	offsetNeighborHello  int
 	offsetNeighborCookie int
 	offsetAuthInit       int
@@ -92,6 +95,7 @@ type PacketReader struct {
 	parsedEnrollProbe    bool
 	parsedEnrollCookie   bool
 	parsedEnrollPush     bool
+	parsedWaitingAuth    bool
 	parsedNeighborHello  bool
 	parsedNeighborCookie bool
 	parsedAuthInit       bool
@@ -531,6 +535,33 @@ func (m *PacketReader) readEnrollPush() *EnrollPushReader {
 	return entry
 }
 
+func (m *PacketReader) GetWaitingAuth() *WaitingAuthReader {
+	if m == nil {
+		return nil
+	}
+	return m.readWaitingAuth()
+}
+
+func (m *PacketReader) readWaitingAuth() *WaitingAuthReader {
+	if m.parsedWaitingAuth {
+		return m.dataWaitingAuth
+	}
+	wOffset := m.offsetWaitingAuth
+
+	var entry *WaitingAuthReader
+	if wOffset > 0 {
+		var entryData = m.buf.ReadBytes(wOffset)
+		if len(entryData) > 0 {
+			entry = NewWaitingAuthReader()
+			entry.Unmarshal(entryData)
+		}
+	}
+
+	m.dataWaitingAuth = entry
+	m.parsedWaitingAuth = true
+	return entry
+}
+
 func (m *PacketReader) GetNeighborHello() *NeighborHelloReader {
 	if m == nil {
 		return nil
@@ -709,6 +740,8 @@ func (m *PacketReader) Unmarshal(data []byte) error {
 			m.offsetEnrollCookie = offset
 		case wirePacket_EnrollPush:
 			m.offsetEnrollPush = offset
+		case wirePacket_WaitingAuth:
+			m.offsetWaitingAuth = offset
 		case wirePacket_NeighborHello:
 			m.offsetNeighborHello = offset
 		case wirePacket_NeighborCookie:
@@ -872,6 +905,15 @@ func (m *PacketReader) ToStruct() *Packet {
 	}
 
 	{
+		var data = m.GetWaitingAuth()
+		var structData *WaitingAuth
+		if data != nil {
+			structData = data.ToStruct()
+		}
+		res.WaitingAuth = structData
+	}
+
+	{
 		var data = m.GetNeighborHello()
 		var structData *NeighborHello
 		if data != nil {
@@ -943,6 +985,7 @@ type Packet struct {
 	EnrollProbe    *EnrollProbe    `json:"enroll_probe,omitempty"`
 	EnrollCookie   *EnrollCookie   `json:"enroll_cookie,omitempty"`
 	EnrollPush     *EnrollPush     `json:"enroll_push,omitempty"`
+	WaitingAuth    *WaitingAuth    `json:"waiting_auth,omitempty"`
 	NeighborHello  *NeighborHello  `json:"neighbor_hello,omitempty"`
 	NeighborCookie *NeighborCookie `json:"neighbor_cookie,omitempty"`
 	AuthInit       *AuthInit       `json:"auth_init,omitempty"`
@@ -1046,6 +1089,11 @@ func (s *Packet) MarshalTo(res *gremlin.Writer) {
 		res.AppendBytesTag(wirePacket_EnrollPush, structSize)
 		s.EnrollPush.MarshalTo(res)
 	}
+	if s.WaitingAuth != nil {
+		structSize := s.WaitingAuth.XXX_PbContentSize()
+		res.AppendBytesTag(wirePacket_WaitingAuth, structSize)
+		s.WaitingAuth.MarshalTo(res)
+	}
 	if s.NeighborHello != nil {
 		structSize := s.NeighborHello.XXX_PbContentSize()
 		res.AppendBytesTag(wirePacket_NeighborHello, structSize)
@@ -1123,6 +1171,9 @@ func (s *Packet) Copy() *Packet {
 	}
 	if s.EnrollPush != nil {
 		res.EnrollPush = s.EnrollPush.Copy()
+	}
+	if s.WaitingAuth != nil {
+		res.WaitingAuth = s.WaitingAuth.Copy()
 	}
 	if s.NeighborHello != nil {
 		res.NeighborHello = s.NeighborHello.Copy()
@@ -1271,6 +1322,14 @@ func (s *Packet) XXX_PbContentSize() int {
 		var entrySize = 0
 		entrySize = s.EnrollPush.XXX_PbContentSize()
 		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wirePacket_EnrollPush)
+
+		size += entrySize
+	}
+
+	if s.WaitingAuth != nil {
+		var entrySize = 0
+		entrySize = s.WaitingAuth.XXX_PbContentSize()
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wirePacket_WaitingAuth)
 
 		size += entrySize
 	}

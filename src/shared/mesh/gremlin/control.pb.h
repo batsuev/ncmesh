@@ -20,6 +20,11 @@ typedef enum wire_ControlKind {
 	wire_ControlKind_CONTROL_VOLUNTEERS = 11,
 } wire_ControlKind;
 
+typedef enum wire_AuthWaitStatus {
+	wire_AuthWaitStatus_AUTH_WAIT_PENDING = 0,
+	wire_AuthWaitStatus_AUTH_WAIT_READY = 1,
+} wire_AuthWaitStatus;
+
 typedef struct wire_PathSample {
 	wire_Channel	channel;
 	struct gremlin_bytes	nonce;
@@ -11917,6 +11922,456 @@ wire_ContactKeys_reader_get_encapsulation_key(const wire_ContactKeys_reader *r)
 {
 	if (r == NULL || !r->_has.encapsulation_key) return (struct gremlin_bytes){ NULL, 0 };
 	return r->encapsulation_key;
+}
+
+typedef struct wire_WaitingAuth {
+	struct gremlin_bytes	nonce;
+	struct gremlin_bytes	peer;
+	uint32_t	retry_after_ms;
+	wire_AuthWaitStatus	status;
+	size_t	_size;
+} wire_WaitingAuth;
+
+/*@ requires \valid_read(m);
+    assigns \nothing;
+    ensures \result == m->_size;
+*/
+static inline size_t
+wire_WaitingAuth_cached_size(const wire_WaitingAuth *m)
+{
+	return m->_size;
+}
+
+/*@ axiomatic wire_WaitingAuth_tsize_ax {
+    logic integer wire_WaitingAuth_nonce_size{L}(wire_WaitingAuth *m) =
+      m->nonce.len > 0 ? 1 + varint_size(m->nonce.len) + m->nonce.len : 0;
+
+    logic integer wire_WaitingAuth_peer_size{L}(wire_WaitingAuth *m) =
+      m->peer.len > 0 ? 1 + varint_size(m->peer.len) + m->peer.len : 0;
+
+    logic integer wire_WaitingAuth_retry_after_ms_size{L}(wire_WaitingAuth *m) =
+      m->retry_after_ms != 0 ? 1 + varint_size(m->retry_after_ms) : 0;
+
+    logic integer wire_WaitingAuth_status_size{L}(wire_WaitingAuth *m) =
+      m->status != 0 ? 1 + varint_size(enum_wire(m->status)) : 0;
+
+    logic integer wire_WaitingAuth_tsize{L}(wire_WaitingAuth *m) =
+      wire_WaitingAuth_nonce_size(m) +
+      wire_WaitingAuth_peer_size(m) +
+      wire_WaitingAuth_retry_after_ms_size(m) +
+      wire_WaitingAuth_status_size(m);
+
+    predicate wire_WaitingAuth_own{L1,L2}(wire_WaitingAuth *m) =
+      \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
+      \at(m->nonce.data, L1) == \at(m->nonce.data, L2) &&
+      \at(m->peer.len, L1) == \at(m->peer.len, L2) &&
+      \at(m->peer.data, L1) == \at(m->peer.data, L2) &&
+      \at(m->retry_after_ms, L1) == \at(m->retry_after_ms, L2) &&
+      \at(m->status, L1) == \at(m->status, L2);
+
+    predicate wire_WaitingAuth_nown{L1,L2}(wire_WaitingAuth *m) =
+      \at(m->nonce.len, L1) == \at(m->nonce.len, L2) &&
+      \at(m->nonce.data, L1) == \at(m->nonce.data, L2) &&
+      \at(m->peer.len, L1) == \at(m->peer.len, L2) &&
+      \at(m->peer.data, L1) == \at(m->peer.data, L2) &&
+      \at(m->retry_after_ms, L1) == \at(m->retry_after_ms, L2) &&
+      \at(m->status, L1) == \at(m->status, L2);
+
+    predicate wire_WaitingAuth_dsame{L1,L2}(wire_WaitingAuth *m) =
+      wire_WaitingAuth_own{L1,L2}(m);
+
+    predicate wire_WaitingAuth_csame{L1,L2}(wire_WaitingAuth *m) =
+      \at(m->_size, L1) == \at(m->_size, L2);
+
+    predicate wire_WaitingAuth_sized{L}(wire_WaitingAuth *m) =
+      m->_size == wire_WaitingAuth_tsize(m);
+
+    predicate wire_WaitingAuth_valid{L}(wire_WaitingAuth *m) =
+      \valid(m) &&
+      (m->nonce.len == 0 || \valid_read(m->nonce.data + (0 .. m->nonce.len - 1))) &&
+      (m->peer.len == 0 || \valid_read(m->peer.data + (0 .. m->peer.len - 1)));
+
+    predicate wire_WaitingAuth_bufsep{L}(wire_WaitingAuth *m, uint8_t *b, integer lo, integer hi) =
+      hi < lo || (\separated(b + (lo .. hi), m) &&
+      (m->nonce.len == 0 || \separated(b + (lo .. hi), m->nonce.data + (0 .. m->nonce.len - 1))) &&
+      (m->peer.len == 0 || \separated(b + (lo .. hi), m->peer.data + (0 .. m->peer.len - 1))));
+
+    lemma wire_WaitingAuth_nonce_size_frame{L1,L2}: \forall wire_WaitingAuth *m;
+      wire_WaitingAuth_dsame{L1,L2}(m) ==> \at(wire_WaitingAuth_nonce_size(m), L1) == \at(wire_WaitingAuth_nonce_size(m), L2);
+
+    lemma wire_WaitingAuth_peer_size_frame{L1,L2}: \forall wire_WaitingAuth *m;
+      wire_WaitingAuth_dsame{L1,L2}(m) ==> \at(wire_WaitingAuth_peer_size(m), L1) == \at(wire_WaitingAuth_peer_size(m), L2);
+
+    lemma wire_WaitingAuth_retry_after_ms_size_frame{L1,L2}: \forall wire_WaitingAuth *m;
+      wire_WaitingAuth_dsame{L1,L2}(m) ==> \at(wire_WaitingAuth_retry_after_ms_size(m), L1) == \at(wire_WaitingAuth_retry_after_ms_size(m), L2);
+
+    lemma wire_WaitingAuth_status_size_frame{L1,L2}: \forall wire_WaitingAuth *m;
+      wire_WaitingAuth_dsame{L1,L2}(m) ==> \at(wire_WaitingAuth_status_size(m), L1) == \at(wire_WaitingAuth_status_size(m), L2);
+
+    lemma wire_WaitingAuth_tsize_frame{L1,L2}: \forall wire_WaitingAuth *m;
+      wire_WaitingAuth_dsame{L1,L2}(m) ==> \at(wire_WaitingAuth_tsize(m), L1) == \at(wire_WaitingAuth_tsize(m), L2);
+
+    lemma wire_WaitingAuth_sized_frame{L1,L2}: \forall wire_WaitingAuth *m;
+      wire_WaitingAuth_dsame{L1,L2}(m) ==> wire_WaitingAuth_csame{L1,L2}(m) ==> wire_WaitingAuth_sized{L1}(m) ==> wire_WaitingAuth_sized{L2}(m);
+
+    lemma wire_WaitingAuth_dsame_trans{L1,L2,L3}: \forall wire_WaitingAuth *m;
+      wire_WaitingAuth_dsame{L1,L2}(m) ==> wire_WaitingAuth_dsame{L2,L3}(m) ==> wire_WaitingAuth_dsame{L1,L3}(m);
+
+    lemma wire_WaitingAuth_bufsep_sub{L}: \forall wire_WaitingAuth *m, uint8_t *b, integer lo, hi, lo2, hi2;
+      lo <= lo2 ==> hi2 <= hi ==> wire_WaitingAuth_bufsep(m, b, lo, hi) ==> wire_WaitingAuth_bufsep(m, b, lo2, hi2);
+  }
+*/
+
+/*@ ghost
+  /@ requires wire_WaitingAuth_valid(m);
+     assigns \nothing;
+     ensures wire_WaitingAuth_nonce_size(m) >= 0;
+     ensures wire_WaitingAuth_peer_size(m) >= 0;
+     ensures wire_WaitingAuth_retry_after_ms_size(m) >= 0;
+     ensures wire_WaitingAuth_status_size(m) >= 0;
+     ensures wire_WaitingAuth_tsize(m) >= 0;
+  @/
+  void wire_WaitingAuth_tsize_nonneg(wire_WaitingAuth *m)
+  {
+    /@ assert wire_WaitingAuth_nonce_size(m) >= 0; @/
+    /@ assert wire_WaitingAuth_peer_size(m) >= 0; @/
+    /@ assert wire_WaitingAuth_retry_after_ms_size(m) >= 0; @/
+    /@ assert wire_WaitingAuth_status_size(m) >= 0; @/
+  }
+*/
+
+/*@ requires wire_WaitingAuth_valid(m);
+    requires wire_WaitingAuth_tsize(m) <= 0x7fffffffffffffff;
+    assigns m->_size;
+    ensures \result == \old(wire_WaitingAuth_tsize(m));
+    ensures wire_WaitingAuth_sized(m);
+    ensures wire_WaitingAuth_dsame{Pre,Post}(m);
+*/
+__attribute__((noinline, unused)) static size_t
+wire_WaitingAuth_size(const wire_WaitingAuth *m)
+{
+	size_t s = 0;
+	/*@ ghost wire_WaitingAuth_tsize_nonneg((wire_WaitingAuth *)m); */
+	/*@ ghost _A0: ; */
+	/*@ assert s + \at(wire_WaitingAuth_nonce_size(m), Pre) <= \at(wire_WaitingAuth_tsize(m), Pre); */
+	if (m->nonce.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->nonce.len)
+		   + m->nonce.len;
+	}
+	/*@ assert s == \at(s, _A0) + \at(wire_WaitingAuth_nonce_size(m), Pre); */
+	/*@ ghost _A1: ; */
+	/*@ assert s + \at(wire_WaitingAuth_peer_size(m), Pre) <= \at(wire_WaitingAuth_tsize(m), Pre); */
+	if (m->peer.len > 0) {
+		s += 1
+		   + gremlin_varint_size(m->peer.len)
+		   + m->peer.len;
+	}
+	/*@ assert s == \at(s, _A1) + \at(wire_WaitingAuth_peer_size(m), Pre); */
+	/*@ ghost _A2: ; */
+	/*@ assert s + \at(wire_WaitingAuth_retry_after_ms_size(m), Pre) <= \at(wire_WaitingAuth_tsize(m), Pre); */
+	if (m->retry_after_ms != 0) {
+		s += 1 + gremlin_varint32_size(m->retry_after_ms);
+	}
+	/*@ assert s == \at(s, _A2) + \at(wire_WaitingAuth_retry_after_ms_size(m), Pre); */
+	/*@ ghost _A3: ; */
+	/*@ assert s + \at(wire_WaitingAuth_status_size(m), Pre) <= \at(wire_WaitingAuth_tsize(m), Pre); */
+	if (m->status != 0) {
+		s += 1
+		   + gremlin_varint_size(gremlin_enum_wire(m->status));
+	}
+	/*@ assert s == \at(s, _A3) + \at(wire_WaitingAuth_status_size(m), Pre); */
+	/*@ assert s == \at(wire_WaitingAuth_tsize(m), Pre); */
+	/*@ assert wire_WaitingAuth_dsame{Pre,Here}(m); */
+	/*@ ghost _Aw: ; */
+	((wire_WaitingAuth *)m)->_size = s;
+	/*@ assert \at(m->nonce.len, _Aw) == m->nonce.len; */
+	/*@ assert \at(m->peer.len, _Aw) == m->peer.len; */
+	/*@ assert wire_WaitingAuth_nown{_Aw,Here}((wire_WaitingAuth *)m); */
+	/*@ assert wire_WaitingAuth_own{_Aw,Here}((wire_WaitingAuth *)m); */
+	/*@ assert wire_WaitingAuth_dsame{_Aw,Here}(m); */
+	/*@ assert wire_WaitingAuth_dsame{Pre,Here}(m); */
+	/*@ assert wire_WaitingAuth_tsize(m) == \at(wire_WaitingAuth_tsize(m), Pre); */
+	return s;
+}
+
+/*@ requires wire_WaitingAuth_valid(m) && wire_WaitingAuth_sized(m);
+    requires _off + wire_WaitingAuth_nonce_size(m) <= 0x7fffffffffffffff;
+    requires wire_WaitingAuth_nonce_size(m) == 0 || \valid(_buf + (_off .. _off + wire_WaitingAuth_nonce_size(m) - 1));
+    requires wire_WaitingAuth_bufsep(m, _buf, _off, _off + wire_WaitingAuth_nonce_size(m) - 1);
+    assigns _buf[_off .. _off + wire_WaitingAuth_nonce_size(m) - 1];
+    ensures \result == \old(_off + wire_WaitingAuth_nonce_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_WaitingAuth_encode_nonce_at(const wire_WaitingAuth *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_WaitingAuth_tsize_nonneg((wire_WaitingAuth *)m); */
+	/*@ ghost _A0: ; */
+	if (m->nonce.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 10u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->nonce.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->nonce.data, m->nonce.len);
+	}
+	return _off;
+}
+
+/*@ requires wire_WaitingAuth_valid(m) && wire_WaitingAuth_sized(m);
+    requires _off + wire_WaitingAuth_peer_size(m) <= 0x7fffffffffffffff;
+    requires wire_WaitingAuth_peer_size(m) == 0 || \valid(_buf + (_off .. _off + wire_WaitingAuth_peer_size(m) - 1));
+    requires wire_WaitingAuth_bufsep(m, _buf, _off, _off + wire_WaitingAuth_peer_size(m) - 1);
+    assigns _buf[_off .. _off + wire_WaitingAuth_peer_size(m) - 1];
+    ensures \result == \old(_off + wire_WaitingAuth_peer_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_WaitingAuth_encode_peer_at(const wire_WaitingAuth *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_WaitingAuth_tsize_nonneg((wire_WaitingAuth *)m); */
+	/*@ ghost _A1: ; */
+	if (m->peer.len > 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 18u);
+		_off = gremlin_varint_encode_at(_buf, _off, m->peer.len);
+		_off = gremlin_write_bytes_at(_buf, _off, m->peer.data, m->peer.len);
+	}
+	return _off;
+}
+
+/*@ requires wire_WaitingAuth_valid(m) && wire_WaitingAuth_sized(m);
+    requires _off + wire_WaitingAuth_retry_after_ms_size(m) <= 0x7fffffffffffffff;
+    requires wire_WaitingAuth_retry_after_ms_size(m) == 0 || \valid(_buf + (_off .. _off + wire_WaitingAuth_retry_after_ms_size(m) - 1));
+    requires wire_WaitingAuth_bufsep(m, _buf, _off, _off + wire_WaitingAuth_retry_after_ms_size(m) - 1);
+    assigns _buf[_off .. _off + wire_WaitingAuth_retry_after_ms_size(m) - 1];
+    ensures \result == \old(_off + wire_WaitingAuth_retry_after_ms_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_WaitingAuth_encode_retry_after_ms_at(const wire_WaitingAuth *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_WaitingAuth_tsize_nonneg((wire_WaitingAuth *)m); */
+	/*@ ghost _A2: ; */
+	if (m->retry_after_ms != 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 24u);
+		_off = gremlin_varint32_encode_at(_buf, _off, m->retry_after_ms);
+	}
+	return _off;
+}
+
+/*@ requires wire_WaitingAuth_valid(m) && wire_WaitingAuth_sized(m);
+    requires _off + wire_WaitingAuth_status_size(m) <= 0x7fffffffffffffff;
+    requires wire_WaitingAuth_status_size(m) == 0 || \valid(_buf + (_off .. _off + wire_WaitingAuth_status_size(m) - 1));
+    requires wire_WaitingAuth_bufsep(m, _buf, _off, _off + wire_WaitingAuth_status_size(m) - 1);
+    assigns _buf[_off .. _off + wire_WaitingAuth_status_size(m) - 1];
+    ensures \result == \old(_off + wire_WaitingAuth_status_size(m));
+*/
+static inline __attribute__((always_inline)) size_t
+wire_WaitingAuth_encode_status_at(const wire_WaitingAuth *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_WaitingAuth_tsize_nonneg((wire_WaitingAuth *)m); */
+	/*@ ghost _A3: ; */
+	if (m->status != 0) {
+		_off = gremlin_varint32_encode_at(_buf, _off, 32u);
+		_off = gremlin_varint_encode_at(_buf, _off, gremlin_enum_wire(m->status));
+	}
+	return _off;
+}
+
+/*@ requires wire_WaitingAuth_valid(m) && wire_WaitingAuth_sized(m);
+    requires _off + m->_size <= 0x7fffffffffffffff;
+    requires m->_size == 0 || \valid(_buf + (_off .. _off + m->_size - 1));
+    requires wire_WaitingAuth_bufsep(m, _buf, _off, _off + m->_size - 1);
+    assigns _buf[_off .. _off + m->_size - 1];
+    ensures \result == \old(_off + m->_size);
+*/
+__attribute__((unused)) static size_t
+wire_WaitingAuth_encode_at(const wire_WaitingAuth *m, uint8_t * __restrict__ _buf, size_t _off)
+{
+	/*@ ghost wire_WaitingAuth_tsize_nonneg((wire_WaitingAuth *)m); */
+	/*@ ghost _A0: ; */
+	/*@ assert _off + \at(wire_WaitingAuth_nonce_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_WaitingAuth_encode_nonce_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A0) + \at(wire_WaitingAuth_nonce_size(m), Pre); */
+	/*@ ghost _A1: ; */
+	/*@ assert wire_WaitingAuth_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_WaitingAuth_peer_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_WaitingAuth_encode_peer_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A1) + \at(wire_WaitingAuth_peer_size(m), Pre); */
+	/*@ ghost _A2: ; */
+	/*@ assert wire_WaitingAuth_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_WaitingAuth_retry_after_ms_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_WaitingAuth_encode_retry_after_ms_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A2) + \at(wire_WaitingAuth_retry_after_ms_size(m), Pre); */
+	/*@ ghost _A3: ; */
+	/*@ assert wire_WaitingAuth_own{Pre,Here}(m); */
+	/*@ assert _off + \at(wire_WaitingAuth_status_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
+	_off = wire_WaitingAuth_encode_status_at(m, _buf, _off);
+	/*@ assert _off == \at(_off, _A3) + \at(wire_WaitingAuth_status_size(m), Pre); */
+	/*@ assert _off == \at(_off, Pre) + \at(wire_WaitingAuth_tsize(m), Pre); */
+	return _off;
+}
+
+/*@ requires wire_WaitingAuth_valid(m) && wire_WaitingAuth_sized(m);
+    requires \valid(w);
+    requires w->offset + m->_size <= 0x7fffffffffffffff;
+    requires m->_size == 0 || \valid(w->buf + (w->offset .. w->offset + m->_size - 1));
+    requires wire_WaitingAuth_bufsep(m, w->buf, w->offset, w->offset + m->_size - 1);
+    requires \separated(w, w->buf + (w->offset .. w->offset + m->_size - 1));
+    assigns w->offset, w->buf[w->offset .. w->offset + m->_size - 1];
+    ensures w->offset == \old(w->offset + m->_size);
+*/
+__attribute__((unused)) static void
+wire_WaitingAuth_encode(const wire_WaitingAuth *m, struct gremlin_writer *w)
+{
+	w->offset = wire_WaitingAuth_encode_at(m, w->buf, w->offset);
+}
+
+typedef struct wire_WaitingAuth_reader {
+	const uint8_t	*src;
+	size_t		 src_len;
+	struct {
+		unsigned	nonce : 1;
+		unsigned	peer : 1;
+		unsigned	retry_after_ms : 1;
+		unsigned	status : 1;
+	} _has;
+	struct gremlin_bytes	nonce;
+	struct gremlin_bytes	peer;
+	uint32_t	retry_after_ms;
+	wire_AuthWaitStatus	status;
+} wire_WaitingAuth_reader;
+
+/*@ predicate wire_WaitingAuth_reader_spans{L}(wire_WaitingAuth_reader *r, uint8_t *s, integer n) =
+      (r->_has.nonce ==> gremlin_span_at((uint8_t *)r->nonce.data, r->nonce.len, s, n)) &&
+      (r->_has.peer ==> gremlin_span_at((uint8_t *)r->peer.data, r->peer.len, s, n));
+*/
+
+/*@ predicate wire_WaitingAuth_reader_ok{L}(wire_WaitingAuth_reader *r, integer n) =
+      r->src_len >= n &&
+      wire_WaitingAuth_reader_spans(r, (uint8_t *)r->src, n);
+*/
+
+/*@ requires \valid(r);
+    requires len == 0 || \valid_read(src + (0 .. len - 1));
+    requires \separated(r, src + (0 .. len - 1));
+    assigns *r;
+    ensures r->src == src && r->src_len == len;
+    ensures \result == GREMLIN_OK ==> wire_WaitingAuth_reader_ok(r, len);
+    ensures \result == GREMLIN_OK || \result == GREMLIN_ERROR_TRUNCATED ||
+            \result == GREMLIN_ERROR_OVERFLOW ||
+            \result == GREMLIN_ERROR_INVALID_WIRE_TYPE ||
+            \result == GREMLIN_ERROR_INVALID_FIELD_NUM;
+*/
+static inline enum gremlin_error
+wire_WaitingAuth_reader_init(wire_WaitingAuth_reader *r, const uint8_t *src, size_t len)
+{
+	*r = (wire_WaitingAuth_reader){ .src = src, .src_len = len };
+	size_t offset = 0;
+	/*@ loop invariant offset_in: 0 <= offset <= len;
+	    loop invariant src_kept: r->src == src && r->src_len == len;
+	    loop invariant wire_WaitingAuth_reader_spans: wire_WaitingAuth_reader_spans(r, (uint8_t *)src, len);
+	    loop assigns offset, *r;
+	    loop variant len - offset;
+	*/
+	while (offset < len) {
+		struct gremlin_varint32_decode_result t =
+			gremlin_varint32_decode(src + offset, len - offset);
+		if (t.error != GREMLIN_OK) return t.error;
+		offset += t.consumed;
+		if (t.value == 10u /* field 1, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->nonce.data = d.bytes.data;
+			r->nonce.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->nonce.data, r->nonce.len, (uint8_t *)src, len); */
+			r->_has.nonce = 1;
+			continue;
+		}
+		if (t.value == 18u /* field 2, GREMLIN_WIRE_LEN_PREFIX */) {
+			struct gremlin_bytes_decode_result d =
+				gremlin_bytes_decode_at(src, offset, len);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->peer.data = d.bytes.data;
+			r->peer.len = d.bytes.len;
+			/*@ assert gremlin_span_at((uint8_t *)r->peer.data, r->peer.len, (uint8_t *)src, len); */
+			r->_has.peer = 1;
+			continue;
+		}
+		if (t.value == 24u /* field 3, GREMLIN_WIRE_VARINT */) {
+			struct gremlin_varint32_decode_result d =
+				gremlin_varint32_decode(src + offset, len - offset);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->retry_after_ms = d.value;
+			r->_has.retry_after_ms = true;
+			continue;
+		}
+		if (t.value == 32u /* field 4, GREMLIN_WIRE_VARINT */) {
+			struct gremlin_varint_decode_result d =
+				gremlin_varint_decode(src + offset, len - offset);
+			if (d.error != GREMLIN_OK) return d.error;
+			offset += d.consumed;
+			r->status = (wire_AuthWaitStatus)(int32_t)(uint32_t)d.value;
+			r->_has.status = 1;
+			continue;
+		}
+		unsigned _wt = (unsigned)(t.value % 8u);
+		if (_wt == 6u || _wt == 7u) return GREMLIN_ERROR_INVALID_WIRE_TYPE;
+		if (t.value / 8u == 0u) return GREMLIN_ERROR_INVALID_FIELD_NUM;
+		struct gremlin_skip_result sk =
+			gremlin_skip_data(src + offset, len - offset,
+			                  (enum gremlin_wire_type)_wt);
+		if (sk.error != GREMLIN_OK) return sk.error;
+		offset += sk.consumed;
+	}
+	return GREMLIN_OK;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.nonce ==> \result == r->nonce;
+    ensures !(r != \null && r->_has.nonce) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_WaitingAuth_reader_get_nonce(const wire_WaitingAuth_reader *r)
+{
+	if (r == NULL || !r->_has.nonce) return (struct gremlin_bytes){ NULL, 0 };
+	return r->nonce;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.peer ==> \result == r->peer;
+    ensures !(r != \null && r->_has.peer) ==> \result.data == \null && \result.len == 0;
+*/
+static inline struct gremlin_bytes
+wire_WaitingAuth_reader_get_peer(const wire_WaitingAuth_reader *r)
+{
+	if (r == NULL || !r->_has.peer) return (struct gremlin_bytes){ NULL, 0 };
+	return r->peer;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.retry_after_ms ==> \result == r->retry_after_ms;
+    ensures !(r != \null && r->_has.retry_after_ms) ==> \result == 0;
+*/
+static inline uint32_t
+wire_WaitingAuth_reader_get_retry_after_ms(const wire_WaitingAuth_reader *r)
+{
+	if (r == NULL || !r->_has.retry_after_ms) return 0;
+	return r->retry_after_ms;
+}
+
+/*@ requires r == \null || \valid_read(r);
+    assigns \nothing;
+    ensures r != \null && r->_has.status ==> \result == r->status;
+    ensures !(r != \null && r->_has.status) ==> \result == 0;
+*/
+static inline wire_AuthWaitStatus
+wire_WaitingAuth_reader_get_status(const wire_WaitingAuth_reader *r)
+{
+	if (r == NULL || !r->_has.status) return 0;
+	return r->status;
 }
 
 #endif

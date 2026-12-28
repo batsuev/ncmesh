@@ -44,8 +44,10 @@ client's link into the first relay. It can be `webrtc`, `udp`, `tcp` or
 The method returns `None` for an unknown peer. Query again after a path change.
 
 For incoming connections, set `allowed_peers=[peer_mesh_id]` or pass a
-synchronous `allow_peer=lambda mesh_id: ...` connect hook at startup (updatable
-via `client.set_allow_peer(...)`), then call `listener = await client.listen(port)`
+synchronous `allow_peer=lambda mesh_id: ConnectDecision...` connect hook
+returning `ALLOW`, `DENY`, or `WAITING_AUTH` / `ConnectDecision.waiting_auth(retry_after_ms=...)`
+at startup (updatable via `client.set_allow_peer(...)`, with immediate wakeup via
+`await client.notify_auth_updated(mesh_id)`), then call `listener = await client.listen(port)`
 and `stream = await listener.accept()`. An empty `allowed_peers` list with no
 `allow_peer` hook denies incoming connections. Call `await client.disconnect_peer(mesh_id)`
 to break all active sessions, pending handshakes, and streams for a peer.

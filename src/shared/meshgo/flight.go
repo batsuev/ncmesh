@@ -30,10 +30,22 @@ func (e *Endpoint) startSpeculativeHandshake(p *peer, r route) {
 }
 
 func (e *Endpoint) beginHandshake(p *peer, r route, speculative bool) {
-	if !e.allowed(p.id) || !r.addr.IsValid() && len(p.routes) == 0 || p.hs != nil || p.key == nil || time.Since(p.lastTry) < time.Second {
+	now := time.Now()
+	if e.isWaitingAuth(p.id, now) {
 		return
 	}
-	p.lastTry = time.Now()
+	switch dec := e.authDecision(p.id); dec.Kind {
+	case AuthDeny:
+		return
+	case AuthWaiting:
+		retry := e.timers.clampAuthWait(dec.RetryAfter)
+		e.recordWaitingAuth(p.id, retry, now, route{}, nil, false)
+		return
+	}
+	if !r.addr.IsValid() && len(p.routes) == 0 || p.hs != nil || p.key == nil || now.Sub(p.lastTry) < time.Second {
+		return
+	}
+	p.lastTry = now
 	seq, err := e.store.advance(p.id, 0)
 	if err == nil {
 		p.hs, err = initiate(e.local, p.id, seq)
@@ -43,6 +55,7 @@ func (e *Endpoint) beginHandshake(p *peer, r route, speculative bool) {
 		e.signal()
 		return
 	}
+	p.lastHSNonce = append([]byte(nil), p.hs.nonce...)
 	p.hs.path = r
 	p.hs.speculative = speculative && p.current.valid()
 	e.retry(p)
@@ -158,8 +171,17 @@ func (e *Endpoint) completeFlight(r route, f *w.Fragment, body []byte) {
 			return
 		}
 		p = e.peers[ID(i.Initiator)]
-		if p == nil || p.key == nil || !e.allowed(p.id) || i.Sequence < p.floor || p.err != nil {
+		if p == nil || p.key == nil || i.Sequence < p.floor || p.err != nil {
 			return
+		}
+		switch dec := e.authDecision(p.id); dec.Kind {
+		case AuthDeny:
+			return
+		case AuthWaiting:
+			e.deferInboundPeer(p.id, dec.RetryAfter, f.Nonce, r, time.Now())
+			return
+		case AuthAllow:
+			delete(e.waitingAuth, p.id)
 		}
 		h, err := respond(e.local, p.key, p.ek, m, i)
 		if err != nil {

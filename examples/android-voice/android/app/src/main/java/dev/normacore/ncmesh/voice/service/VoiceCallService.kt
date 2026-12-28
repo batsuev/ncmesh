@@ -1,5 +1,6 @@
 package dev.normacore.ncmesh.voice.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,9 +9,9 @@ import android.app.Person
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
-import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
@@ -20,6 +21,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import dev.normacore.ncmesh.voice.IncomingCallActivity
 import dev.normacore.ncmesh.voice.MainActivity
 import dev.normacore.ncmesh.voice.R
@@ -221,22 +223,48 @@ class VoiceCallService : Service() {
     }
 
     private fun startForegroundCompat(id: Int, notification: Notification, includeMicrophone: Boolean) {
-        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (includeMicrophone) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val preferredType = when {
+                includeMicrophone && hasMic ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                includeMicrophone ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+                else ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+            }
+            val started = runCatching {
+                ServiceCompat.startForeground(this, id, notification, preferredType)
+                true
+            }.getOrDefault(false)
+            if (!started) {
+                runCatching {
+                    ServiceCompat.startForeground(
+                        this,
+                        id,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+                    )
+                }
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (includeMicrophone) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+            val type = if (includeMicrophone && hasMic) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                0
+            }
+            runCatching {
+                ServiceCompat.startForeground(this, id, notification, type)
+            }.onFailure {
+                runCatching { startForeground(id, notification) }
+            }
         } else {
-            0
-        }
-        runCatching {
-            ServiceCompat.startForeground(this, id, notification, fgsType)
-        }.onFailure {
-            startForeground(id, notification)
+            runCatching { startForeground(id, notification) }
         }
     }
 

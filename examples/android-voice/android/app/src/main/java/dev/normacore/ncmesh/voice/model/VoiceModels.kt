@@ -115,6 +115,7 @@ data class VoiceUiState(
     val status: VoiceStatusSnapshot = VoiceStatusSnapshot(),
     val seedCustodyLabel: String = "Android Keystore (pending start)",
     val phoneAccountRegistered: Boolean = false,
+    val hasMicPermission: Boolean = true,
     val onHold: Boolean = false,
     val audioRoute: AudioRouteKind = AudioRouteKind.EARPIECE,
     val availableRoutes: List<AudioRouteKind> = listOf(AudioRouteKind.EARPIECE, AudioRouteKind.SPEAKER),
@@ -129,18 +130,30 @@ data class VoiceUiState(
 )
 
 object VoiceAddressClassifier {
-    fun isCallAddress(raw: String): Boolean {
+    private val VOICE_TOKEN_RE = Regex("""ncmesh-voice:\S+""")
+    private val CALL_TOKEN_RE = Regex("""ncmesh-call:\S+""")
+    private val MESH_URI_RE = Regex("""ncmesh://\S+""")
+
+    fun extractNormalizedToken(raw: String): String {
         val t = raw.trim()
+        VOICE_TOKEN_RE.find(t)?.value?.trimEnd(')', ']', '>', '"', '\'', '.', ',', '!', ';')?.let { return it }
+        CALL_TOKEN_RE.find(t)?.value?.trimEnd(')', ']', '>', '"', '\'', '.', ',', '!', ';')?.let { return it }
+        MESH_URI_RE.find(t)?.value?.trimEnd(')', ']', '>', '"', '\'', '.', ',', '!', ';')?.let { return it }
+        return t
+    }
+
+    fun isCallAddress(raw: String): Boolean {
+        val t = extractNormalizedToken(raw)
         return t.startsWith("ncmesh-call:") || t.startsWith("ncmesh://")
     }
 
     fun isRoomInvite(raw: String): Boolean {
-        val t = raw.trim()
-        return t.startsWith("ncmesh-voice:") || t.contains("#room=ncmesh-voice")
+        val t = extractNormalizedToken(raw)
+        return t.startsWith("ncmesh-voice:") || raw.contains("#room=ncmesh-voice")
     }
 
     fun extractDisplayName(raw: String): String {
-        val t = raw.trim()
+        val t = extractNormalizedToken(raw)
         if (t.startsWith("ncmesh-call:?")) {
             val query = t.removePrefix("ncmesh-call:?")
             for (part in query.split('&')) {
@@ -164,7 +177,7 @@ object VoiceAddressClassifier {
     }
 
     fun extractRoomName(raw: String): String {
-        val t = raw.trim()
+        val t = extractNormalizedToken(raw)
         if (t.startsWith("ncmesh-voice:?")) {
             val query = t.removePrefix("ncmesh-voice:?")
             for (part in query.split('&')) {

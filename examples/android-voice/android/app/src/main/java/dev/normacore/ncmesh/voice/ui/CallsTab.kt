@@ -28,10 +28,12 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -77,6 +79,7 @@ fun CallsTab(
     val context = LocalContext.current
     var showDialSheet by rememberSaveable { mutableStateOf(false) }
     var dialInput by rememberSaveable { mutableStateOf("") }
+    var missedOnly by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(prefillDial) {
         if (!prefillDial.isNullOrBlank()) {
@@ -86,99 +89,141 @@ fun CallsTab(
         }
     }
 
+    val visibleHistory = if (missedOnly) {
+        state.callHistory.filter { it.direction == CallDirection.MISSED }
+    } else {
+        state.callHistory
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
-        if (state.callHistory.isEmpty()) {
-            Column(
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Google-Phone-style Quick Search / Dial Bar
+            Surface(
+                color = VoicePalette.Surface,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, VoicePalette.Border),
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 32.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable { showDialSheet = true },
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(76.dp)
-                        .clip(CircleShape)
-                        .background(VoicePalette.TealSoft),
-                    contentAlignment = Alignment.Center,
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.PhoneInTalk,
-                        contentDescription = null,
-                        tint = VoicePalette.Teal,
-                        modifier = Modifier.size(34.dp),
+                    Icon(Icons.Default.Search, contentDescription = null, tint = VoicePalette.TextMuted, modifier = Modifier.size(20.dp))
+                    Text(
+                        text = "Call a contact, Call Card, or Room invite",
+                        fontSize = 14.sp,
+                        color = VoicePalette.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Spacer(Modifier.height(18.dp))
-                Text(
-                    text = "No recent calls",
-                    style = MaterialTheme.typography.headlineSmall,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Dial a browser or Android peer with their Call Card, or share your card so others can ring your phone.",
-                    fontSize = 14.sp,
-                    color = VoicePalette.TextMuted,
-                    textAlign = TextAlign.Center,
-                )
-                Spacer(Modifier.height(22.dp))
-                Button(
-                    onClick = { showDialSheet = true },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = VoicePalette.Green,
-                        contentColor = Color(0xFF052E16),
-                    ),
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier.height(48.dp),
-                ) {
-                    Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("New Call", fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                }
-                Spacer(Modifier.height(10.dp))
-                if (state.status.callCard.isNotEmpty()) {
-                    OutlinedButton(
-                        onClick = { shareText(context, "Call me on ncmesh Voice", state.status.callCard) },
-                        shape = RoundedCornerShape(999.dp),
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Share My Call Card", fontSize = 13.sp)
-                    }
-                } else {
-                    TextButton(onClick = {
-                        VoiceCallController.toggleAvailability(true)
-                        onOpenProfile()
-                    }) {
-                        Text("Go Online & Get Call Card", color = VoicePalette.Teal, fontSize = 13.sp)
-                    }
-                }
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+
+            if (state.callHistory.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 32.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(76.dp)
+                            .clip(CircleShape)
+                            .background(VoicePalette.TealSoft),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = "Recents",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = VoicePalette.TextMuted,
+                        Icon(
+                            imageVector = Icons.Default.PhoneInTalk,
+                            contentDescription = null,
+                            tint = VoicePalette.Teal,
+                            modifier = Modifier.size(34.dp),
                         )
-                        TextButton(onClick = { VoiceCallController.clearCallHistory() }) {
-                            Text("Clear", fontSize = 12.sp, color = VoicePalette.TextMuted)
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    Text(
+                        text = "No recent calls",
+                        style = MaterialTheme.typography.headlineSmall,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Dial a browser or Android peer with their Call Card, or share your card so others can ring your phone.",
+                        fontSize = 14.sp,
+                        color = VoicePalette.TextMuted,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(22.dp))
+                    Button(
+                        onClick = { showDialSheet = true },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VoicePalette.Green,
+                            contentColor = Color(0xFF052E16),
+                        ),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.height(48.dp),
+                    ) {
+                        Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("New Call", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    if (state.status.callCard.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = { shareText(context, "Call me on ncmesh Voice", state.status.callCard) },
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Share My Call Card", fontSize = 13.sp)
+                        }
+                    } else {
+                        TextButton(onClick = {
+                            VoiceCallController.toggleAvailability(true)
+                            onOpenProfile()
+                        }) {
+                            Text("Go Online & Get Call Card", color = VoicePalette.Teal, fontSize = 13.sp)
                         }
                     }
                 }
-                items(state.callHistory, key = { it.id }) { entry ->
-                    CallHistoryRow(entry = entry)
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 92.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = !missedOnly,
+                                    onClick = { missedOnly = false },
+                                    label = { Text("All", fontSize = 12.sp) },
+                                )
+                                FilterChip(
+                                    selected = missedOnly,
+                                    onClick = { missedOnly = true },
+                                    label = { Text("Missed", fontSize = 12.sp) },
+                                )
+                            }
+                            TextButton(onClick = { VoiceCallController.clearCallHistory() }) {
+                                Text("Clear", fontSize = 12.sp, color = VoicePalette.TextMuted)
+                            }
+                        }
+                    }
+                    items(visibleHistory, key = { it.id }) { entry ->
+                        CallHistoryRow(entry = entry)
+                    }
                 }
             }
         }

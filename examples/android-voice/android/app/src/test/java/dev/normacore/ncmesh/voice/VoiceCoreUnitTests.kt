@@ -78,6 +78,12 @@ class VoiceCoreUnitTests {
         assertTrue(VoiceAddressClassifier.isRoomInvite(invite))
         assertFalse(VoiceAddressClassifier.isCallAddress(invite))
         assertEquals("Team", VoiceAddressClassifier.extractRoomName(invite))
+
+        // Chat-pasted text with surrounding words/punctuation extracts cleanly
+        val chatMessage = "Join our call now: \"$invite\"!"
+        assertTrue(VoiceAddressClassifier.isRoomInvite(chatMessage))
+        assertEquals(invite, VoiceAddressClassifier.extractNormalizedToken(chatMessage))
+        assertEquals("Team", VoiceAddressClassifier.extractRoomName(chatMessage))
     }
 
     @Test

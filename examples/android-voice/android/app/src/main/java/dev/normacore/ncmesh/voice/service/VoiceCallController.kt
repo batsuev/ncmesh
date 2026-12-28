@@ -1,9 +1,12 @@
 package dev.normacore.ncmesh.voice.service
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Build
 import android.telecom.DisconnectCause
+import androidx.core.content.ContextCompat
 import dev.normacore.ncmesh.voice.VoiceAppSettings
 import dev.normacore.ncmesh.voice.audio.VoiceAudioEngine
 import dev.normacore.ncmesh.voice.model.AudioRouteKind
@@ -71,8 +74,18 @@ object VoiceCallController : VoiceNativeCallback {
     private var statusPollJob: Job? = null
     private var callStartedAtMs: Long = 0L
     private var activeHistoryId: String? = null
+    private var pendingOutgoingFallback: Triple<String, String, String>? = null
 
     private val engineLock = Any()
+
+    fun refreshMicPermission() {
+        if (!initialized) return
+        val granted = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        _uiState.update { it.copy(hasMicPermission = granted) }
+    }
 
     fun init(context: Context) {
         if (initialized) return
@@ -87,6 +100,10 @@ object VoiceCallController : VoiceNativeCallback {
             _uiState.update {
                 it.copy(
                     phoneAccountRegistered = registered,
+                    hasMicPermission = ContextCompat.checkSelfPermission(
+                        appContext,
+                        Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED,
                     contacts = contacts,
                     callHistory = history,
                     status = it.status.copy(displayName = savedName),
@@ -218,28 +235,34 @@ object VoiceCallController : VoiceNativeCallback {
 
     fun startGroupRoom(roomName: String) {
         val label = roomName.trim().ifEmpty { "${loadDisplayName()}'s Room" }
-        VoiceCallService.startStandby(appContext)
+        runCatching { VoiceCallService.startStandby(appContext) }
+        pendingOutgoingFallback = Triple(MODE_HOST_ROOM, label, label)
         val placed = phoneAccountManager?.placeOutgoingCall(label, MODE_HOST_ROOM, label) == true
         if (!placed) {
+            pendingOutgoingFallback = null
             scope.launch { executeOutgoingInternal(null, MODE_HOST_ROOM, label, label) }
         }
     }
 
     fun dialOrJoin(rawInput: String) {
-        val trimmed = rawInput.trim()
+        val trimmed = VoiceAddressClassifier.extractNormalizedToken(rawInput)
         if (trimmed.isEmpty()) return
-        VoiceCallService.startStandby(appContext)
+        runCatching { VoiceCallService.startStandby(appContext) }
         if (VoiceAddressClassifier.isCallAddress(trimmed)) {
             val savedContactName = _uiState.value.contacts.firstOrNull { it.callCard == trimmed }?.name
             val targetName = savedContactName ?: VoiceAddressClassifier.extractDisplayName(trimmed)
+            pendingOutgoingFallback = Triple(MODE_DIRECT_CALL, trimmed, targetName)
             val placed = phoneAccountManager?.placeOutgoingCall(targetName, MODE_DIRECT_CALL, trimmed) == true
             if (!placed) {
+                pendingOutgoingFallback = null
                 scope.launch { executeOutgoingInternal(null, MODE_DIRECT_CALL, trimmed, targetName) }
             }
         } else if (VoiceAddressClassifier.isRoomInvite(trimmed)) {
             val roomLabel = VoiceAddressClassifier.extractRoomName(trimmed)
+            pendingOutgoingFallback = Triple(MODE_JOIN_ROOM, trimmed, roomLabel)
             val placed = phoneAccountManager?.placeOutgoingCall(roomLabel, MODE_JOIN_ROOM, trimmed) == true
             if (!placed) {
+                pendingOutgoingFallback = null
                 scope.launch { executeOutgoingInternal(null, MODE_JOIN_ROOM, trimmed, roomLabel) }
             }
         } else {
@@ -248,6 +271,7 @@ object VoiceCallController : VoiceNativeCallback {
     }
 
     fun attachTelecomConnection(conn: NcmeshCallConnection) {
+        pendingOutgoingFallback = null
         activeConnection = conn
     }
 
@@ -317,8 +341,21 @@ object VoiceCallController : VoiceNativeCallback {
         }
     }
 
-    fun onTelecomOutgoingFailed() {
-        showToast("Telecom could not place call; check permissions")
+    fun onTelecomOutgoingFailed(mode: String, payload: String, displayName: String) {
+        val fallback = if (mode.isNotBlank() && payload.isNotBlank()) {
+            Triple(mode, payload, displayName)
+        } else {
+            pendingOutgoingFallback
+        }
+        pendingOutgoingFallback = null
+        if (fallback != null) {
+            // Seamlessly continue the call/room join via direct VoIP audio without blocking the user
+            scope.launch {
+                executeOutgoingInternal(null, fallback.first, fallback.second, fallback.third)
+            }
+        } else {
+            showToast("Could not place call via Phone API")
+        }
     }
 
     fun onTelecomAnswer(callId: String) {
@@ -470,7 +507,7 @@ object VoiceCallController : VoiceNativeCallback {
     }
 
     fun saveContact(name: String, callCard: String): Boolean {
-        val cleanCard = callCard.trim()
+        val cleanCard = VoiceAddressClassifier.extractNormalizedToken(callCard)
         if (!VoiceAddressClassifier.isCallAddress(cleanCard)) {
             showToast("Enter a valid ncmesh-call: card or ncmesh:// address")
             return false

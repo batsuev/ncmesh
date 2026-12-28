@@ -67,6 +67,9 @@ class NcmeshPhoneAccountManager(
         val tm = telecomManager ?: return false
         registerPhoneAccount()
         return runCatching {
+            if (!tm.isOutgoingCallPermitted(phoneAccountHandle)) {
+                return false
+            }
             val outgoingExtras = Bundle().apply {
                 putString(EXTRA_CALLER_NAME, displayName)
                 putString(EXTRA_OUTGOING_MODE, mode)

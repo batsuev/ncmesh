@@ -69,6 +69,11 @@ class NcmeshConnectionService : ConnectionService() {
         connectionManagerPhoneAccount: PhoneAccountHandle?,
         request: ConnectionRequest?,
     ) {
-        VoiceCallController.onTelecomOutgoingFailed()
+        val extras = request?.extras
+        val displayName = extras?.getString(NcmeshPhoneAccountManager.EXTRA_CALLER_NAME)
+            ?.ifBlank { "Voice Room" } ?: "Voice Room"
+        val mode = extras?.getString(NcmeshPhoneAccountManager.EXTRA_OUTGOING_MODE).orEmpty()
+        val payload = extras?.getString(NcmeshPhoneAccountManager.EXTRA_OUTGOING_PAYLOAD).orEmpty()
+        VoiceCallController.onTelecomOutgoingFailed(mode, payload, displayName)
     }
 }

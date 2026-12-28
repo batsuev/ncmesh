@@ -250,67 +250,81 @@ fun ActiveCallScreen(state: VoiceUiState) {
             }
         }
 
-        // Sleek 4-Button Phone Control Dock
-        Surface(
-            color = VoicePalette.Surface,
-            shape = RoundedCornerShape(28.dp),
-            border = BorderStroke(1.dp, VoicePalette.Border),
-            modifier = Modifier.fillMaxWidth(),
+        // Native Phone-Style Control Pad + Centered End Call Button
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 16.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
+            Surface(
+                color = VoicePalette.Surface,
+                shape = RoundedCornerShape(26.dp),
+                border = BorderStroke(1.dp, VoicePalette.Border),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                CallDockButton(
-                    label = if (state.status.muted) "Unmute" else "Mute",
-                    active = state.status.muted,
-                    activeColor = VoicePalette.Red,
-                    onClick = { VoiceCallController.toggleMute() },
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = if (state.status.muted) Icons.Default.MicOff else Icons.Default.Mic,
-                        contentDescription = "Mute",
-                        tint = Color.White,
-                    )
-                }
+                    CallDockButton(
+                        label = if (state.status.muted) "Unmute" else "Mute",
+                        active = state.status.muted,
+                        activeColor = VoicePalette.Red,
+                        onClick = { VoiceCallController.toggleMute() },
+                    ) {
+                        Icon(
+                            imageVector = if (state.status.muted) Icons.Default.MicOff else Icons.Default.Mic,
+                            contentDescription = "Mute",
+                            tint = Color.White,
+                        )
+                    }
 
-                CallDockButton(
-                    label = state.audioRoute.label,
-                    active = state.audioRoute != AudioRouteKind.EARPIECE,
-                    activeColor = VoicePalette.Teal,
-                    onClick = { showAudioSheet = true },
-                ) {
-                    Icon(
-                        imageVector = routeIcon(state.audioRoute),
-                        contentDescription = "Audio Output",
-                        tint = Color.White,
-                    )
-                }
+                    CallDockButton(
+                        label = state.audioRoute.label,
+                        active = state.audioRoute != AudioRouteKind.EARPIECE,
+                        activeColor = VoicePalette.Teal,
+                        onClick = { showAudioSheet = true },
+                    ) {
+                        Icon(
+                            imageVector = routeIcon(state.audioRoute),
+                            contentDescription = "Audio Output",
+                            tint = Color.White,
+                        )
+                    }
 
-                CallDockButton(
-                    label = if (state.onHold) "Resume" else "Hold",
-                    active = state.onHold,
-                    activeColor = VoicePalette.Brass,
-                    onClick = { VoiceCallController.toggleHold() },
-                ) {
-                    Icon(
-                        imageVector = if (state.onHold) Icons.Default.PlayArrow else Icons.Default.Pause,
-                        contentDescription = "Hold",
-                        tint = Color.White,
-                    )
+                    CallDockButton(
+                        label = if (state.onHold) "Resume" else "Hold",
+                        active = state.onHold,
+                        activeColor = VoicePalette.Brass,
+                        onClick = { VoiceCallController.toggleHold() },
+                    ) {
+                        Icon(
+                            imageVector = if (state.onHold) Icons.Default.PlayArrow else Icons.Default.Pause,
+                            contentDescription = "Hold",
+                            tint = Color.White,
+                        )
+                    }
                 }
+            }
 
-                CallDockButton(
-                    label = "End",
-                    active = true,
-                    activeColor = VoicePalette.Red,
-                    onClick = { VoiceCallController.hangupCall() },
-                ) {
-                    Icon(Icons.Default.CallEnd, contentDescription = "Hang Up", tint = Color.White)
-                }
+            IconButton(
+                onClick = { VoiceCallController.hangupCall() },
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(VoicePalette.Red),
+            ) {
+                Icon(
+                    Icons.Default.CallEnd,
+                    contentDescription = "End Call",
+                    tint = Color.White,
+                    modifier = Modifier.size(32.dp),
+                )
             }
         }
     }

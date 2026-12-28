@@ -3,8 +3,10 @@ package dev.normacore.ncmesh.voice
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -23,7 +25,9 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { /* Permissions applied on next call/service start */ }
+    ) {
+        VoiceCallController.refreshMicPermission()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -39,9 +43,15 @@ class MainActivity : ComponentActivity() {
                     state = uiState,
                     pendingDeepLink = pendingDeepLink.value,
                     onDeepLinkConsumed = { pendingDeepLink.value = null },
+                    onRequestMicPermission = { requestMicOrOpenSettings() },
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        VoiceCallController.refreshMicPermission()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -54,6 +64,27 @@ class MainActivity : ComponentActivity() {
         if (!raw.isNullOrEmpty() && (raw.startsWith("ncmesh-call:") || raw.startsWith("ncmesh-voice:"))) {
             pendingDeepLink.value = raw
         }
+    }
+
+    private fun requestMicOrOpenSettings() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            VoiceCallController.refreshMicPermission()
+            return
+        }
+        if (shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+        } else {
+            // Try system prompt first; if permanently denied / restricted, open app settings
+            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+        }
+    }
+
+    fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null),
+        )
+        runCatching { startActivity(intent) }
     }
 
     private fun requestRuntimePermissions() {

@@ -1,0 +1,46 @@
+[package]
+name = "ncmesh-vpn-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "ncmesh_vpn_windows"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ncmesh-vpnd-win"
+path = "src/bin/ncmesh_vpnd_win.rs"
+
+[[bin]]
+name = "ncmesh-vpnctl-win"
+path = "src/bin/ncmesh_vpnctl_win.rs"
+
+[dependencies]
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+ncmesh-vpn-core = { path = "../../../shared/vpn-core" }
+serde_json = "1.0.157"
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.1", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Pipes",
+  "Win32_System_Registry",
+  "Win32_System_Services",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

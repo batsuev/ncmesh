@@ -428,6 +428,38 @@ jobs:
           CGO_ENABLED: "0"
         run: go test -count=1 .
 
+  windows-desktop:
+    name: Windows x86-64 desktop app and VPN service
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and Clippy
+        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+
+      - name: Build ncmesh_vpn_core.dll (cdylib)
+        run: cargo rustc --locked -p ncmesh-vpn-core --lib --crate-type cdylib
+
+      - name: Build Windows VPN service, CLI, and MCP
+        run: cargo build --locked -p ncmesh-vpn-windows -p ncmesh-mcp
+
+      - name: Lint Windows VPN crates with Clippy
+        run: cargo clippy --locked -p ncmesh-vpn-core -p ncmesh-vpn-windows -p ncmesh-mcp --all-targets -- -D warnings
+
+      - name: Test Windows VPN crates
+        run: cargo test --locked --no-fail-fast -p ncmesh-vpn-core -p ncmesh-vpn-windows
+
+      - name: Test C# NcmeshCore against live ncmesh_vpn_core.dll
+        run: dotnet test src/clients/mesh-desktop/windows/app/NcmeshCore.Tests/NcmeshCore.Tests.csproj -c Debug --verbosity normal
+
+      - name: Build native WinUI 3 NcmeshApp (x64)
+        run: dotnet build src/clients/mesh-desktop/windows/app/NcmeshApp/NcmeshApp.csproj -c Debug -p:Platform=x64 -r win-x64
+
   mobile-targets:
     name: Mobile and 32-bit targets (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}

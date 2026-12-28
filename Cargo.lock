@@ -2533,6 +2533,7 @@ dependencies = [
  "ncmesh",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]
@@ -2547,6 +2548,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "ncmesh-vpn-windows"
+version = "0.4.0"
+dependencies = [
+ "clap",
+ "env_logger",
+ "log",
+ "ncmesh-vpn-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]

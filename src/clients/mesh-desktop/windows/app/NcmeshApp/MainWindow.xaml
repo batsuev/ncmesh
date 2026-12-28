@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="NcmeshApp.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="ncmesh">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Top Status & Mode Toolbar -->
+        <Grid Grid.Row="0"
+              Padding="16,10"
+              Background="{ThemeResource LayerFillColorDefaultBrush}"
+              BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+              BorderThickness="0,0,0,1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                <TextBlock Text="ncmesh" FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <ComboBox x:Name="ModeSelector"
+                          Width="220"
+                          FontSize="13"
+                          SelectionChanged="ModeSelector_SelectionChanged">
+                    <ComboBoxItem Content="Windows Service (Wintun)" Tag="service" />
+                    <ComboBoxItem Content="Local Mesh (In-Process)" Tag="local" />
+                </ComboBox>
+                <ComboBox x:Name="IdentitySelector"
+                          Width="160"
+                          FontSize="13"
+                          SelectionChanged="IdentitySelector_SelectionChanged" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <Border x:Name="StatusPill"
+                        CornerRadius="12"
+                        Padding="12,5"
+                        Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                    <TextBlock x:Name="StatusPillText" Text="Disconnected" FontSize="12" FontWeight="SemiBold" />
+                </Border>
+                <Button x:Name="RefreshButton" Content="Refresh" FontSize="13" Click="RefreshButton_Click" />
+                <Button x:Name="ConnectButton"
+                        Content="Connect"
+                        FontSize="13"
+                        Style="{StaticResource AccentButtonStyle}"
+                        Click="ConnectButton_Click" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Toast / Notification Bar -->
+        <InfoBar Grid.Row="1"
+                 x:Name="ToastBar"
+                 IsOpen="False"
+                 IsClosable="True"
+                 CloseButtonClick="ToastBar_CloseButtonClick" />
+
+        <!-- Primary Navigation Shell (mirrors macOS MainWindowView 232px sidebar) -->
+        <NavigationView Grid.Row="2"
+                        x:Name="NavView"
+                        IsBackButtonVisible="Collapsed"
+                        IsSettingsVisible="False"
+                        OpenPaneLength="232"
+                        PaneDisplayMode="Left"
+                        SelectionChanged="NavView_SelectionChanged">
+            <NavigationView.MenuItems>
+                <NavigationViewItemHeader Content="NETWORK" />
+                <NavigationViewItem Content="Peers &amp; Paths" Tag="peers">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE774;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Relays" Tag="relays">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE968;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Pair &amp; Share" Tag="pair">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE71B;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Identities" Tag="identities">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8D7;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItemHeader Content="SYSTEM" />
+                <NavigationViewItem Content="Live Events" Tag="events">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE9D9;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Tunnel &amp; Security" Tag="security">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE72E;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+            </NavigationView.MenuItems>
+
+            <NavigationView.PaneFooter>
+                <StackPanel Padding="14,10" Spacing="4">
+                    <TextBlock x:Name="FooterFqdn" Text="—" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="FooterIpv6" Text="fd00::/16" FontSize="12" Opacity="0.75" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="FooterMode" Text="Local Mesh" FontSize="12" Opacity="0.65" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+            </NavigationView.PaneFooter>
+
+            <Frame x:Name="ContentFrame" Padding="20" />
+        </NavigationView>
+    </Grid>
+</Window>

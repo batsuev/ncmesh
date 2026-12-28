@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="NcmeshApp.Views.PairSharePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ScrollViewer>
+        <StackPanel Spacing="16">
+            <TextBlock Text="Pair &amp; Share" FontSize="22" FontWeight="SemiBold" />
+
+            <!-- Pair a Remote Peer -->
+            <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="Pair Remote Peer" FontSize="16" FontWeight="SemiBold" />
+                    <TextBox x:Name="PairUriBox"
+                             PlaceholderText="Paste ncmesh:// URI..."
+                             FontSize="13"
+                             FontFamily="Consolas"
+                             TextChanged="PairUriBox_TextChanged" />
+                    <TextBlock x:Name="UriPreviewText" Text="Paste a private or public ncmesh:// URI to preview overlay IPv6/IPv4." FontSize="12" Opacity="0.8" TextWrapping="Wrap" />
+                    <Button x:Name="PairButton" Content="Pair Peer" Style="{StaticResource AccentButtonStyle}" FontSize="13" IsEnabled="False" Click="PairButton_Click" />
+                </StackPanel>
+            </Border>
+
+            <!-- Share Local Identity URI -->
+            <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="Share This Device" FontSize="16" FontWeight="SemiBold" />
+                    <StackPanel Orientation="Horizontal" Spacing="16">
+                        <CheckBox x:Name="PermanentPrivateCheck" Content="Permanent private contact" IsChecked="True" FontSize="13" />
+                        <CheckBox x:Name="IncludeRelaysCheck" Content="Include relays" IsChecked="True" FontSize="13" />
+                        <CheckBox x:Name="IncludeDirectCheck" Content="Include direct LAN hint" IsChecked="False" FontSize="13" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Content="Generate Share URI" FontSize="13" Click="GenerateShareButton_Click" />
+                        <Button Content="Copy URI" FontSize="13" Click="CopyShareButton_Click" />
+                    </StackPanel>
+                    <TextBox x:Name="ShareUriBox"
+                             IsReadOnly="True"
+                             TextWrapping="Wrap"
+                             FontFamily="Consolas"
+                             FontSize="12"
+                             PlaceholderText="Click Generate Share URI..." />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

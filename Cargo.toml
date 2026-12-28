@@ -10,6 +10,7 @@ members = [
   "src/bindings/python",
   "src/clients/mesh-desktop/app",
   "src/clients/mesh-desktop/linux",
+  "src/clients/mesh-desktop/windows/service",
   "src/clients/mesh-mcp",
   "src/clients/shared/vpn-core",
   "src/shared/mesh",

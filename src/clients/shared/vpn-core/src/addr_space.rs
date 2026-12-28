@@ -260,15 +260,22 @@ impl HostProbeMetadata {
         };
         #[cfg(target_os = "linux")]
         let kernel_source = "netlink(RTM_GETROUTE)";
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        let kernel_source = "iphlpapi(GetIpForwardTable2)";
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let kernel_source = "sysctl(NET_RT_DUMP)";
+
+        #[cfg(target_os = "windows")]
+        let iface_source = "iphlpapi";
+        #[cfg(not(target_os = "windows"))]
+        let iface_source = "getifaddrs";
 
         match (sysctl_routes_readable, host_handoff_routes_count) {
             (true, n) if n > 0 => {
-                format!("getifaddrs + {kernel_source} + host handoff ({n} {unit})")
+                format!("{iface_source} + {kernel_source} + host handoff ({n} {unit})")
             }
-            (true, _) => format!("getifaddrs + {kernel_source}"),
-            (false, n) if n > 0 => format!("getifaddrs + host handoff ({n} {unit})"),
+            (true, _) => format!("{iface_source} + {kernel_source}"),
+            (false, n) if n > 0 => format!("{iface_source} + host handoff ({n} {unit})"),
             (false, _) => {
                 #[cfg(target_os = "macos")]
                 {
@@ -278,7 +285,11 @@ impl HostProbeMetadata {
                 {
                     "getifaddrs only (netlink unavailable)".to_string()
                 }
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                #[cfg(target_os = "windows")]
+                {
+                    "iphlpapi unicast only (route table unavailable)".to_string()
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
                 {
                     "getifaddrs only (sysctl unavailable)".to_string()
                 }
@@ -979,10 +990,234 @@ pub fn probe_host_occupied_ranges(
     {
         unix_probe::probe_host_occupied_ranges_unix(ignore_v4, ignore_v6, settings)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_probe::probe_host_occupied_ranges_windows(ignore_v4, ignore_v6, settings)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (ignore_v4, ignore_v6, settings);
         HostOccupiedRanges::default()
+    }
+}
+
+/// Pure-Rust aggregation helper for Windows IP Helper unicast + route table rows.
+/// Kept cross-platform so filtering, deduplication, and self-interface exclusion
+/// are verified by unit tests on all hosts.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsRouteEntry {
+    pub iface_name: String,
+    pub iface_luid: u64,
+    pub is_loopback: bool,
+    pub prefix_len: u8,
+    pub v4: Option<Ipv4Addr>,
+    pub v6: Option<Ipv6Addr>,
+}
+
+#[allow(dead_code)]
+pub(crate) fn collect_windows_occupied_ranges(
+    unicast_rows: &[WindowsRouteEntry],
+    route_rows: &[WindowsRouteEntry],
+    routes_readable: bool,
+    ignore_v4: &[Ipv4Addr],
+    ignore_v6: &[Ipv6Addr],
+    settings: &VpnSettings,
+) -> HostOccupiedRanges {
+    use std::collections::HashSet;
+
+    let max_ifaddrs = settings.limits().max_ifaddrs_walk();
+    let max_routes = settings.limits().max_route_entries();
+
+    let mut ignored_luids: HashSet<u64> = HashSet::new();
+    let mut ignored_ifaces: HashSet<String> = HashSet::new();
+    if !ignore_v4.is_empty() || !ignore_v6.is_empty() {
+        for row in unicast_rows.iter().take(max_ifaddrs) {
+            let hit_v4 = row.v4.is_some_and(|ip| ignore_v4.contains(&ip));
+            let hit_v6 = row.v6.is_some_and(|ip| ignore_v6.contains(&ip));
+            if hit_v4 || hit_v6 {
+                ignored_luids.insert(row.iface_luid);
+                ignored_ifaces.insert(row.iface_name.clone());
+            }
+        }
+    }
+
+    let mut out = HostOccupiedRanges::default();
+    let mut seen_v4: HashSet<(String, Ipv4Cidr)> = HashSet::new();
+    let mut seen_v6: HashSet<(String, Ipv6Cidr)> = HashSet::new();
+
+    for row in unicast_rows.iter().take(max_ifaddrs) {
+        if ignored_luids.contains(&row.iface_luid) || ignored_ifaces.contains(&row.iface_name) {
+            continue;
+        }
+        if let Some(ip4) = row.v4
+            && let Some(cidr) = Ipv4Cidr::new(ip4, row.prefix_len)
+            && seen_v4.insert((row.iface_name.clone(), cidr))
+        {
+            out.ipv4.push((row.iface_name.clone(), cidr));
+        }
+        if let Some(ip6) = row.v6
+            && let Some(cidr) = Ipv6Cidr::new(ip6, row.prefix_len)
+            && seen_v6.insert((row.iface_name.clone(), cidr))
+        {
+            out.ipv6.push((row.iface_name.clone(), cidr));
+        }
+    }
+
+    for row in route_rows.iter().take(max_routes) {
+        if row.is_loopback
+            || row.prefix_len == 0
+            || ignored_luids.contains(&row.iface_luid)
+            || ignored_ifaces.contains(&row.iface_name)
+        {
+            continue;
+        }
+        if let Some(ip4) = row.v4 {
+            if ip4.is_loopback() || ip4.is_multicast() || ip4.is_unspecified() {
+                continue;
+            }
+            if row.prefix_len == 32 && ignore_v4.contains(&ip4) {
+                continue;
+            }
+            if let Some(cidr) = Ipv4Cidr::new(ip4, row.prefix_len)
+                && seen_v4.insert((row.iface_name.clone(), cidr))
+            {
+                out.ipv4.push((row.iface_name.clone(), cidr));
+            }
+        }
+        if let Some(ip6) = row.v6 {
+            if ip6.is_loopback()
+                || ip6.is_multicast()
+                || ip6.is_unspecified()
+                || (ip6.segments()[0] & 0xffc0) == 0xfe80
+            {
+                continue;
+            }
+            if row.prefix_len == 128 && ignore_v6.contains(&ip6) {
+                continue;
+            }
+            if let Some(cidr) = Ipv6Cidr::new(ip6, row.prefix_len)
+                && seen_v6.insert((row.iface_name.clone(), cidr))
+            {
+                out.ipv6.push((row.iface_name.clone(), cidr));
+            }
+        }
+    }
+
+    let mut sorted_ignored: Vec<String> = ignored_ifaces.into_iter().collect();
+    sorted_ignored.sort();
+    out.ignored_ifaces = sorted_ignored;
+    out.sysctl_routes_readable = routes_readable;
+    out.host_handoff_routes_count = 0;
+    out.probe_source_summary = HostProbeMetadata::build_summary(routes_readable, 0);
+    out
+}
+
+#[cfg(windows)]
+mod windows_probe {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceLuidToNameW, FreeMibTable, GetIpForwardTable2, GetUnicastIpAddressTable,
+        MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_TABLE,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
+
+    use super::{HostOccupiedRanges, WindowsRouteEntry, collect_windows_occupied_ranges};
+    use crate::settings::VpnSettings;
+
+    fn luid_to_name(luid: &NET_LUID_LH) -> String {
+        let mut buf = [0u16; 257];
+        let err = unsafe { ConvertInterfaceLuidToNameW(luid, buf.as_mut_ptr(), buf.len()) };
+        if err == NO_ERROR {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let name = String::from_utf16_lossy(&buf[..len]);
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        format!("luid-{}", unsafe { luid.Value })
+    }
+
+    fn decode_sockaddr_inet(sa: &SOCKADDR_INET) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+        let family = unsafe { sa.si_family };
+        if family == AF_INET {
+            let s_addr = unsafe { sa.Ipv4.sin_addr.S_un.S_addr };
+            (Some(Ipv4Addr::from(u32::from_be(s_addr))), None)
+        } else if family == AF_INET6 {
+            let bytes = unsafe { sa.Ipv6.sin6_addr.u.Byte };
+            (None, Some(Ipv6Addr::from(bytes)))
+        } else {
+            (None, None)
+        }
+    }
+
+    pub(super) fn probe_host_occupied_ranges_windows(
+        ignore_v4: &[Ipv4Addr],
+        ignore_v6: &[Ipv6Addr],
+        settings: &VpnSettings,
+    ) -> HostOccupiedRanges {
+        let max_ifaddrs = settings.limits().max_ifaddrs_walk();
+        let max_routes = settings.limits().max_route_entries();
+
+        let mut unicast_rows = Vec::new();
+        let mut unicast_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+        if unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut unicast_ptr) } == NO_ERROR
+            && !unicast_ptr.is_null()
+        {
+            let count = (unsafe { (*unicast_ptr).NumEntries } as usize).min(max_ifaddrs);
+            let rows = unsafe { std::slice::from_raw_parts((*unicast_ptr).Table.as_ptr(), count) };
+            for row in rows {
+                let (v4, v6) = decode_sockaddr_inet(&row.Address);
+                if v4.is_none() && v6.is_none() {
+                    continue;
+                }
+                unicast_rows.push(WindowsRouteEntry {
+                    iface_name: luid_to_name(&row.InterfaceLuid),
+                    iface_luid: unsafe { row.InterfaceLuid.Value },
+                    is_loopback: false,
+                    prefix_len: row.OnLinkPrefixLength,
+                    v4,
+                    v6,
+                });
+            }
+            unsafe { FreeMibTable(unicast_ptr.cast()) };
+        }
+
+        let mut route_rows = Vec::new();
+        let mut fwd_ptr: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        let routes_readable = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut fwd_ptr) } == NO_ERROR
+            && !fwd_ptr.is_null();
+        if routes_readable {
+            let count = (unsafe { (*fwd_ptr).NumEntries } as usize).min(max_routes);
+            let rows = unsafe { std::slice::from_raw_parts((*fwd_ptr).Table.as_ptr(), count) };
+            for row in rows {
+                let (v4, v6) = decode_sockaddr_inet(&row.DestinationPrefix.Prefix);
+                if v4.is_none() && v6.is_none() {
+                    continue;
+                }
+                route_rows.push(WindowsRouteEntry {
+                    iface_name: luid_to_name(&row.InterfaceLuid),
+                    iface_luid: unsafe { row.InterfaceLuid.Value },
+                    is_loopback: row.Loopback,
+                    prefix_len: row.DestinationPrefix.PrefixLength,
+                    v4,
+                    v6,
+                });
+            }
+            unsafe { FreeMibTable(fwd_ptr.cast()) };
+        }
+
+        collect_windows_occupied_ranges(
+            &unicast_rows,
+            &route_rows,
+            routes_readable,
+            ignore_v4,
+            ignore_v6,
+            settings,
+        )
     }
 }
 
@@ -2800,6 +3035,119 @@ mod tests {
             out.ipv6,
             vec![(
                 "wg0".to_string(),
+                Ipv6Cidr::parse_cidr("fd00::/16").unwrap()
+            )]
+        );
+    }
+
+    #[test]
+    fn windows_iphelper_probe_collects_routes_skips_defaults_and_excludes_self_luid() {
+        let settings = VpnSettings::default();
+        let self_v4 = Ipv4Addr::new(100, 64, 0, 1);
+        let self_v6: Ipv6Addr = "fd00::1".parse().unwrap();
+
+        let unicast = vec![
+            WindowsRouteEntry {
+                iface_name: "ncmesh0".to_string(),
+                iface_luid: 0x1001,
+                is_loopback: false,
+                prefix_len: 10,
+                v4: Some(self_v4),
+                v6: None,
+            },
+            WindowsRouteEntry {
+                iface_name: "ethernet_1".to_string(),
+                iface_luid: 0x2002,
+                is_loopback: false,
+                prefix_len: 24,
+                v4: Some(Ipv4Addr::new(192, 168, 1, 50)),
+                v6: None,
+            },
+        ];
+        let routes = vec![
+            // Default /0 route -> skipped.
+            WindowsRouteEntry {
+                iface_name: "ethernet_1".to_string(),
+                iface_luid: 0x2002,
+                is_loopback: false,
+                prefix_len: 0,
+                v4: Some(Ipv4Addr::UNSPECIFIED),
+                v6: None,
+            },
+            // Self LUID route -> skipped even with different CIDR.
+            WindowsRouteEntry {
+                iface_name: "ncmesh0".to_string(),
+                iface_luid: 0x1001,
+                is_loopback: false,
+                prefix_len: 16,
+                v4: Some(Ipv4Addr::new(172, 31, 0, 0)),
+                v6: None,
+            },
+            // Competing Tailscale CGNAT route -> kept.
+            WindowsRouteEntry {
+                iface_name: "tailscale".to_string(),
+                iface_luid: 0x3003,
+                is_loopback: false,
+                prefix_len: 10,
+                v4: Some(Ipv4Addr::new(100, 64, 0, 0)),
+                v6: None,
+            },
+            // Loopback route -> skipped.
+            WindowsRouteEntry {
+                iface_name: "loopback".to_string(),
+                iface_luid: 0x4004,
+                is_loopback: true,
+                prefix_len: 8,
+                v4: Some(Ipv4Addr::new(127, 0, 0, 0)),
+                v6: None,
+            },
+            // Competing ULA route -> kept.
+            WindowsRouteEntry {
+                iface_name: "wg_corp".to_string(),
+                iface_luid: 0x5005,
+                is_loopback: false,
+                prefix_len: 16,
+                v4: None,
+                v6: Some("fd00::".parse().unwrap()),
+            },
+            // Link-local fe80::/64 -> skipped.
+            WindowsRouteEntry {
+                iface_name: "ethernet_1".to_string(),
+                iface_luid: 0x2002,
+                is_loopback: false,
+                prefix_len: 64,
+                v4: None,
+                v6: Some("fe80::".parse().unwrap()),
+            },
+        ];
+
+        let out = collect_windows_occupied_ranges(
+            &unicast,
+            &routes,
+            true,
+            &[self_v4],
+            &[self_v6],
+            &settings,
+        );
+        assert!(out.sysctl_routes_readable);
+        assert_eq!(out.ignored_ifaces, vec!["ncmesh0".to_string()]);
+        assert_eq!(
+            out.ipv4,
+            vec![
+                (
+                    "ethernet_1".to_string(),
+                    Ipv4Cidr::parse_cidr("192.168.1.0/24").unwrap()
+                ),
+                (
+                    "tailscale".to_string(),
+                    Ipv4Cidr::parse_cidr("100.64.0.0/10").unwrap()
+                ),
+            ]
+        );
+        assert_eq!(
+            out.ipv6,
+            vec![(
+                "wg_corp".to_string(),
                 Ipv6Cidr::parse_cidr("fd00::/16").unwrap()
             )]
         );

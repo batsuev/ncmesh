@@ -18,8 +18,11 @@ from ._native import (
 )
 
 __all__ = [
+    "ALLOW",
     "CLOSE_REASON_SESSION_REPLACED",
+    "ConnectDecision",
     "DEFAULT_WAITING_AUTH_RETRY_MS",
+    "DENY",
     "MeshClient",
     "MeshListener",
     "MeshStream",
@@ -27,23 +30,56 @@ __all__ = [
     "PORT_NORMFS",
     "PORT_WEB",
     "WAITING_AUTH",
-    "WaitingAuth",
     "parse_address",
 ]
 
 
 @dataclass(frozen=True, slots=True)
-class WaitingAuth:
-    """Return from `allow_peer(mesh_id)` to defer admission (`WAITING_AUTH`).
+class ConnectDecision:
+    """Tri-state admission decision returned by `allow_peer(mesh_id)`.
 
-    `retry_after_ms` is the optional relative delay in milliseconds before the
-    next request. When `None`, the default retry interval (`2_000 ms`) is used.
+    Use `ALLOW`, `DENY`, `WAITING_AUTH`, `ConnectDecision.allow_if(ok)`, or
+    `ConnectDecision.waiting_auth(retry_after_ms=...)`.
     """
 
+    kind: Literal["allow", "deny", "waiting_auth"]
     retry_after_ms: int | None = None
 
+    def __post_init__(self) -> None:
+        if self.kind not in ("allow", "deny", "waiting_auth"):
+            raise ValueError(f"invalid ConnectDecision kind: {self.kind!r}")
+        if self.retry_after_ms is not None:
+            if self.kind != "waiting_auth":
+                raise ValueError("retry_after_ms is only valid for waiting_auth")
+            if (
+                not isinstance(self.retry_after_ms, int)
+                or isinstance(self.retry_after_ms, bool)
+                or self.retry_after_ms < 0
+            ):
+                raise ValueError("retry_after_ms must be a nonnegative integer")
 
-WAITING_AUTH = WaitingAuth()
+    @classmethod
+    def allow(cls) -> ConnectDecision:
+        return ALLOW
+
+    @classmethod
+    def deny(cls) -> ConnectDecision:
+        return DENY
+
+    @classmethod
+    def allow_if(cls, ok: bool) -> ConnectDecision:
+        return ALLOW if ok else DENY
+
+    @classmethod
+    def waiting_auth(cls, retry_after_ms: int | None = None) -> ConnectDecision:
+        if retry_after_ms is None:
+            return WAITING_AUTH
+        return cls("waiting_auth", retry_after_ms)
+
+
+ALLOW = ConnectDecision("allow")
+DENY = ConnectDecision("deny")
+WAITING_AUTH = ConnectDecision("waiting_auth")
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,7 +177,7 @@ class MeshClient:
         tcp_relays: Sequence[str] = (),
         relay_only: bool = False,
         allowed_peers: Sequence[str] = (),
-        allow_peer: Callable[[str], bool | WaitingAuth] | None = None,
+        allow_peer: Callable[[str], ConnectDecision] | None = None,
         community_relays: bool = False,
     ) -> MeshClient:
         """Open an identity directory. By default no relays or inbound peers are configured."""
@@ -185,7 +221,7 @@ class MeshClient:
             raise ConnectionError("Mesh client closed")
         return MeshStream(await self._endpoint.connect(address, port, direct_addrs, timeout))
 
-    def set_allow_peer(self, allow_peer: Callable[[str], bool | WaitingAuth] | None) -> None:
+    def set_allow_peer(self, allow_peer: Callable[[str], ConnectDecision] | None) -> None:
         """Install, replace, or clear (None) the tri-state peer connect hook."""
         if self._shutdown is not None:
             raise ConnectionError("Mesh client closed")

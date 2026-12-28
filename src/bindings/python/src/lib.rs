@@ -340,23 +340,35 @@ impl PeerPolicy {
             match cb.call1(py, (id_str,)) {
                 Ok(res) => {
                     let bound = res.bind(py);
-                    if let Ok(flag) = bound.extract::<bool>() {
-                        return ConnectDecision::from(flag);
+                    let Ok(decision_cls) = py
+                        .import(pyo3::intern!(py, "ncmesh"))
+                        .and_then(|m| m.getattr(pyo3::intern!(py, "ConnectDecision")))
+                    else {
+                        return ConnectDecision::Deny;
+                    };
+                    if !bound.is_instance(&decision_cls).unwrap_or(false) {
+                        return ConnectDecision::Deny;
                     }
-                    if let Ok(attr) = bound.getattr("retry_after_ms") {
-                        let retry_after = attr
-                            .extract::<Option<u64>>()
-                            .ok()
-                            .flatten()
-                            .map(Duration::from_millis);
-                        return ConnectDecision::WaitingAuth { retry_after };
+                    let Ok(kind) = bound
+                        .getattr(pyo3::intern!(py, "kind"))
+                        .and_then(|v| v.extract::<String>())
+                    else {
+                        return ConnectDecision::Deny;
+                    };
+                    match kind.as_str() {
+                        "allow" => ConnectDecision::Allow,
+                        "deny" => ConnectDecision::Deny,
+                        "waiting_auth" => {
+                            let retry_after = bound
+                                .getattr(pyo3::intern!(py, "retry_after_ms"))
+                                .ok()
+                                .and_then(|v| v.extract::<Option<u64>>().ok())
+                                .flatten()
+                                .map(Duration::from_millis);
+                            ConnectDecision::WaitingAuth { retry_after }
+                        }
+                        _ => ConnectDecision::Deny,
                     }
-                    if let Ok(text) = bound.extract::<String>()
-                        && text == "waiting_auth"
-                    {
-                        return ConnectDecision::waiting_auth();
-                    }
-                    ConnectDecision::from(bound.is_truthy().unwrap_or(false))
                 }
                 Err(_) => ConnectDecision::Deny,
             }

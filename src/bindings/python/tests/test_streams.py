@@ -5,7 +5,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ncmesh import WAITING_AUTH, MeshClient, PeerStatus, WaitingAuth, parse_address
+from ncmesh import (
+    ALLOW,
+    DENY,
+    WAITING_AUTH,
+    ConnectDecision,
+    MeshClient,
+    PeerStatus,
+    parse_address,
+)
 
 
 class Streams(unittest.IsolatedAsyncioTestCase):
@@ -136,8 +144,20 @@ class Streams(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.start("bad-hook", allow_peer="not-callable")
 
+        with self.assertRaises(ValueError):
+            ConnectDecision("invalid")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ConnectDecision("allow", retry_after_ms=500)
+        with self.assertRaises(ValueError):
+            ConnectDecision.waiting_auth(retry_after_ms=-1)
+        with self.assertRaises(ValueError):
+            ConnectDecision.waiting_auth(retry_after_ms=True)  # type: ignore[arg-type]
+
         allowed = set()
-        server = await self.start("hook-server", allow_peer=lambda pid: pid in allowed)
+        server = await self.start(
+            "hook-server",
+            allow_peer=lambda pid: ConnectDecision.allow_if(pid in allowed),
+        )
         peer = await self.start("hook-peer")
         contact = await server.private_address()
 
@@ -179,7 +199,7 @@ class Streams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(s1_in.readexactly(2), 2), b"ok")
 
         # Ban via hook and break all connections/streams with peer.
-        server.set_allow_peer(lambda pid: False)
+        server.set_allow_peer(lambda _pid: DENY)
         await server.disconnect_peer(peer.mesh_id, reason=7)
 
         status = await server.peer_status(peer.mesh_id)
@@ -198,11 +218,20 @@ class Streams(unittest.IsolatedAsyncioTestCase):
         status = await server.peer_status(peer.mesh_id)
         self.assertFalse(status.connected)
 
+        # Returning a raw bool is no longer accepted (fails closed to Deny).
+        server.set_allow_peer(lambda _pid: True)  # type: ignore[arg-type,return-value]
+        with self.assertRaises(TimeoutError):
+            await peer.open_stream(
+                server.address, 111, direct_addrs=[server.local_addr], timeout=0.35,
+            )
+        status = await server.peer_status(peer.mesh_id)
+        self.assertFalse(status.connected)
+
     async def test_waiting_auth_hook_and_immediate_wakeup(self):
         approved = False
         server = await self.start(
             "wait_server",
-            allow_peer=lambda _pid: True if approved else WAITING_AUTH,
+            allow_peer=lambda _pid: ALLOW if approved else WAITING_AUTH,
         )
         peer = await self.start("wait_peer")
         contact = await server.private_address()

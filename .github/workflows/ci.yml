@@ -487,15 +487,14 @@ jobs:
         run: cargo install --locked bindgen-cli
 
       - name: Build ncmesh-vpn-core staticlib for arm64-v8a
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
-        run: ./src/clients/mesh-mobile/android/scripts/build-rust-android.sh debug arm64-v8a
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          ./src/clients/mesh-mobile/android/scripts/build-rust-android.sh debug arm64-v8a
 
       - name: Run Android JVM unit tests and assemble debug APK
         working-directory: src/clients/mesh-mobile/android
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
           export PATH="$JAVA_HOME/bin:$PATH"
           java -version

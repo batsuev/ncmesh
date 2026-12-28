@@ -145,43 +145,45 @@ class NcmeshVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private suspend fun startTunnelInternal() = lifecycleMutex.withLock {
-        if (bridge != null && tunPfd != null) {
-            VpnServiceRegistry.setRunning(true, null)
-            return
-        }
-
-        try {
-            val stateDir = File(filesDir, settings.storage.stateDirName).apply { mkdirs() }
-            val hostRoutes = collectHostRoutesHandoff()
-            val nodeName = buildDefaultNodeName()
-
-            val created = VpnEngineBridge.create(
-                stateDir = stateDir.absolutePath,
-                seedDir = null,
-                nodeName = nodeName,
-                listenAddr = settings.tunnel.defaultListenAddr,
-                useDefaultRelays = settings.security.defaultUseDefaultRelays,
-                relayOnly = settings.security.defaultRelayOnly,
-                extraOccupiedCidrs = hostRoutes.ifBlank { null },
-            )
-            created.start()
-            bridge = created
-
-            val snap = created.snapshot("default")
-            reconcileTunInterfaceLocked(created, snap)
-            registerNetworkCallback()
-            VpnServiceRegistry.setRunning(true, null)
-            updateNotification(snap)
-
-            scope.launch {
-                monitorTunnelConfigLoop()
+    private suspend fun startTunnelInternal() {
+        lifecycleMutex.withLock {
+            if (bridge != null && tunPfd != null) {
+                VpnServiceRegistry.setRunning(true, null)
+                return
             }
-        } catch (t: Throwable) {
-            VpnServiceRegistry.setRunning(false, t.message ?: "Failed to start Android VPN tunnel")
-            stopTunnelLocked()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+
+            try {
+                val stateDir = File(filesDir, settings.storage.stateDirName).apply { mkdirs() }
+                val hostRoutes = collectHostRoutesHandoff()
+                val nodeName = buildDefaultNodeName()
+
+                val created = VpnEngineBridge.create(
+                    stateDir = stateDir.absolutePath,
+                    seedDir = null,
+                    nodeName = nodeName,
+                    listenAddr = settings.tunnel.defaultListenAddr,
+                    useDefaultRelays = settings.security.defaultUseDefaultRelays,
+                    relayOnly = settings.security.defaultRelayOnly,
+                    extraOccupiedCidrs = hostRoutes.ifBlank { null },
+                )
+                created.start()
+                bridge = created
+
+                val snap = created.snapshot("default")
+                reconcileTunInterfaceLocked(created, snap)
+                registerNetworkCallback()
+                VpnServiceRegistry.setRunning(true, null)
+                updateNotification(snap)
+
+                scope.launch {
+                    monitorTunnelConfigLoop()
+                }
+            } catch (t: Throwable) {
+                VpnServiceRegistry.setRunning(false, t.message ?: "Failed to start Android VPN tunnel")
+                stopTunnelLocked()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
     }
 
@@ -280,7 +282,7 @@ class NcmeshVpnService : VpnService() {
             for (route in lp.routes) {
                 val dst = route.destination ?: continue
                 val host = dst.address?.hostAddress?.substringBefore('%') ?: continue
-                entries.add(HostRouteEntry(route.interfaceName ?: iface, "$host/${dst.prefixLength}"))
+                entries.add(HostRouteEntry(route.`interface` ?: iface, "$host/${dst.prefixLength}"))
             }
         }
         return AndroidRoutePlan.formatHostRouteHandoff(entries, settings)

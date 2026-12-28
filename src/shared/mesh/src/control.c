@@ -19,6 +19,7 @@ uint32_t mesh_packet_kind(const uint8_t *d, uint32_t len) {
     if (p._has.enroll_probe) return packet_single(&p, p.enroll_probe, PACKET_ENROLL_PROBE) ? PACKET_ENROLL_PROBE : 0;
     if (p._has.enroll_cookie) return packet_single(&p, p.enroll_cookie, PACKET_ENROLL_COOKIE) ? PACKET_ENROLL_COOKIE : 0;
     if (p._has.enroll_push) return packet_single(&p, p.enroll_push, PACKET_ENROLL_PUSH) ? PACKET_ENROLL_PUSH : 0;
+    if (p._has.waiting_auth) return packet_single(&p, p.waiting_auth, PACKET_WAITING_AUTH) ? PACKET_WAITING_AUTH : 0;
     if (p._has.neighbor_hello) return packet_single(&p, p.neighbor_hello, PACKET_NEIGHBOR_HELLO) ? PACKET_NEIGHBOR_HELLO : 0;
     if (p._has.neighbor_cookie) return packet_single(&p, p.neighbor_cookie, PACKET_NEIGHBOR_COOKIE) ? PACKET_NEIGHBOR_COOKIE : 0;
     if (p._has.auth_init) return packet_single(&p, p.auth_init, PACKET_AUTH_INIT) ? PACKET_AUTH_INIT : 0;
@@ -665,6 +666,30 @@ bool mesh_pb_read_ContactKeys(struct RawContactKeys *dst,const uint8_t *src,size
     if(!PB_READ(ContactKeys,r,src,len)) return false;
     dst->verification_key=r.verification_key;
     dst->encapsulation_key=r.encapsulation_key;
+    return true;
+}
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
+size_t mesh_pb_write_WaitingAuth(struct RawWaitingAuth *src,uint8_t *dst,size_t cap) {
+    wire_WaitingAuth m={0};
+    m.nonce=src->nonce;
+    m.peer=src->peer;
+    m.retry_after_ms=src->retry_after_ms;
+    m.status=src->status;
+    wire_Packet p={.waiting_auth=&m};
+    size_t n=wire_Packet_size(&p);
+    if(dst==NULL || n>cap) return n;
+    return wire_Packet_encode_at(&p,dst,0);
+}
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
+bool mesh_pb_read_WaitingAuth(struct RawWaitingAuth *dst,const uint8_t *src,size_t len) {
+    wire_WaitingAuth_reader r;
+    if(!packet_read_WaitingAuth(&r,src,len)) return false;
+    dst->nonce=r.nonce;
+    dst->peer=r.peer;
+    dst->retry_after_ms=r.retry_after_ms;
+    dst->status=r.status;
     return true;
 }
 /*@ requires \valid_read(src);

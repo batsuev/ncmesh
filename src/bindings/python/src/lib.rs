@@ -1,7 +1,8 @@
 //! Asyncio bindings for ncmesh multiplexed streams.
 use ncmesh::dns::Hosts;
 use ncmesh::service::{
-    CLOSE_REASON_SESSION_REPLACED, MeshService, MeshServiceConfig, PeerConnectHook, TransportKind,
+    CLOSE_REASON_SESSION_REPLACED, ConnectDecision, DEFAULT_WAITING_AUTH_RETRY_MS, MeshService,
+    MeshServiceConfig, PeerConnectHook, TransportKind,
 };
 use ncmesh::stream::{MeshStream, MeshStreamListener, MeshStreamMux, PORT_NORMFS, PORT_WEB};
 use ncmesh::{MeshAddress, MeshError, NodeId};
@@ -295,7 +296,7 @@ impl PeerPolicy {
         self.set_callback(py, None);
     }
 
-    fn is_allowed_connect(&self, id: NodeId) -> bool {
+    fn connect_decision(&self, id: NodeId) -> ConnectDecision {
         let (has_cb, static_ok) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let has_cb = guard.callback.is_some();
@@ -303,7 +304,7 @@ impl PeerPolicy {
             (has_cb, static_ok)
         };
         if !has_cb {
-            return static_ok;
+            return ConnectDecision::from(static_ok);
         }
         self.eval_callback(id)
     }
@@ -323,10 +324,10 @@ impl PeerPolicy {
         if !allowed_empty && !in_allowed {
             return false;
         }
-        self.eval_callback(id)
+        matches!(self.eval_callback(id), ConnectDecision::Allow)
     }
 
-    fn eval_callback(&self, id: NodeId) -> bool {
+    fn eval_callback(&self, id: NodeId) -> ConnectDecision {
         let id_str = id.to_b64url();
         Python::attach(|py| {
             let cb = {
@@ -334,18 +335,49 @@ impl PeerPolicy {
                 guard.callback.as_ref().and_then(|c| c.clone_ref(py))
             };
             let Some(cb) = cb else {
-                return false;
+                return ConnectDecision::Deny;
             };
             match cb.call1(py, (id_str,)) {
-                Ok(res) => res.bind(py).is_truthy().unwrap_or(false),
-                Err(_) => false,
+                Ok(res) => {
+                    let bound = res.bind(py);
+                    let Ok(decision_cls) = py
+                        .import(pyo3::intern!(py, "ncmesh"))
+                        .and_then(|m| m.getattr(pyo3::intern!(py, "ConnectDecision")))
+                    else {
+                        return ConnectDecision::Deny;
+                    };
+                    if !bound.is_instance(&decision_cls).unwrap_or(false) {
+                        return ConnectDecision::Deny;
+                    }
+                    let Ok(kind) = bound
+                        .getattr(pyo3::intern!(py, "kind"))
+                        .and_then(|v| v.extract::<String>())
+                    else {
+                        return ConnectDecision::Deny;
+                    };
+                    match kind.as_str() {
+                        "allow" => ConnectDecision::Allow,
+                        "deny" => ConnectDecision::Deny,
+                        "waiting_auth" => {
+                            let retry_after = bound
+                                .getattr(pyo3::intern!(py, "retry_after_ms"))
+                                .ok()
+                                .and_then(|v| v.extract::<Option<u64>>().ok())
+                                .flatten()
+                                .map(Duration::from_millis);
+                            ConnectDecision::WaitingAuth { retry_after }
+                        }
+                        _ => ConnectDecision::Deny,
+                    }
+                }
+                Err(_) => ConnectDecision::Deny,
             }
         })
     }
 
     fn connect_hook(self: &Arc<Self>) -> PeerConnectHook {
         let policy = Arc::clone(self);
-        Arc::new(move |id| policy.is_allowed_connect(id))
+        Arc::new(move |id| policy.connect_decision(id))
     }
 }
 
@@ -453,6 +485,8 @@ impl Endpoint {
                         .collect::<Vec<_>>(),
                     status.rtt_ms,
                     status.loss_bp,
+                    status.state.as_str(),
+                    status.next_auth_retry_ms,
                 )
             }))
         })
@@ -520,6 +554,18 @@ impl Endpoint {
         let callback = PyCallback::from_opt(allow_peer)?;
         self.policy.set_callback(py, callback);
         Ok(())
+    }
+
+    fn notify_auth_updated<'py>(
+        &self,
+        py: Python<'py>,
+        mesh_id: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let id = peer_id(mesh_id)?;
+        let handle = self.mux.handle().clone();
+        future_into_py(py, async move {
+            handle.notify_auth_updated(id).await.map_err(mesh_error)
+        })
     }
 
     #[pyo3(signature = (mesh_id, reason=0))]
@@ -646,6 +692,10 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add(
         "CLOSE_REASON_SESSION_REPLACED",
         CLOSE_REASON_SESSION_REPLACED,
+    )?;
+    module.add(
+        "DEFAULT_WAITING_AUTH_RETRY_MS",
+        DEFAULT_WAITING_AUTH_RETRY_MS,
     )?;
     module.add_function(wrap_pyfunction!(start, module)?)?;
     module.add_function(wrap_pyfunction!(parse_address, module)?)?;

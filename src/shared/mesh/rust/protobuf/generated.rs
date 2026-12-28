@@ -14,6 +14,7 @@ pub const PACKET_RELAYS_REPLY: u32 = 18;
 pub const PACKET_ENROLL_PROBE: u32 = 21;
 pub const PACKET_ENROLL_COOKIE: u32 = 22;
 pub const PACKET_ENROLL_PUSH: u32 = 23;
+pub const PACKET_WAITING_AUTH: u32 = 25;
 pub const PACKET_NEIGHBOR_HELLO: u32 = 31;
 pub const PACKET_NEIGHBOR_COOKIE: u32 = 32;
 pub const PACKET_AUTH_INIT: u32 = 33;
@@ -64,6 +65,8 @@ pub const CONTROL_TRUNK: u32 = 8;
 pub const CONTROL_TRUNK_HEAD: u32 = 9;
 pub const CONTROL_TRUNK_TAIL: u32 = 10;
 pub const CONTROL_VOLUNTEERS: u32 = 11;
+pub const AUTH_WAIT_PENDING: u32 = 0;
+pub const AUTH_WAIT_READY: u32 = 1;
 #[derive(Debug, Default)]
 pub struct PathSample<'a> {
     pub channel: u32,
@@ -1088,6 +1091,48 @@ impl<'a> ContactKeys<'a> {
     }
 }
 #[derive(Debug, Default)]
+pub struct WaitingAuth<'a> {
+    pub nonce: &'a [u8],
+    pub peer: &'a [u8],
+    pub retry_after_ms: u32,
+    pub status: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct RawWaitingAuth {
+    nonce: Span,
+    peer: Span,
+    retry_after_ms: u32,
+    status: u32,
+}
+unsafe extern "C" {
+    fn mesh_pb_write_WaitingAuth(m: *mut RawWaitingAuth, dst: *mut u8, cap: usize) -> usize;
+    fn mesh_pb_read_WaitingAuth(m: *mut RawWaitingAuth, src: *const u8, len: usize) -> bool;
+}
+impl<'a> WaitingAuth<'a> {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut raw = RawWaitingAuth {
+            nonce: self.nonce.into(),
+            peer: self.peer.into(),
+            retry_after_ms: self.retry_after_ms,
+            status: self.status,
+        };
+        write_message(&mut raw, mesh_pb_write_WaitingAuth)
+    }
+    pub fn read(input: &'a [u8]) -> Option<Self> {
+        let mut raw = RawWaitingAuth::default();
+        if !unsafe { mesh_pb_read_WaitingAuth(&mut raw, input.as_ptr(), input.len()) } {
+            return None;
+        }
+        Some(Self {
+            nonce: raw.nonce.borrow(input)?,
+            peer: raw.peer.borrow(input)?,
+            retry_after_ms: raw.retry_after_ms,
+            status: raw.status,
+        })
+    }
+}
+#[derive(Debug, Default)]
 pub struct Probe<'a> {
     pub nonce: &'a [u8],
     pub commitment: &'a [u8],
@@ -1771,6 +1816,12 @@ fn check_control_layouts() {
         align_of::<RawContactKeys>(),
         offset_of!(RawContactKeys, verification_key),
         offset_of!(RawContactKeys, encapsulation_key),
+        size_of::<RawWaitingAuth>(),
+        align_of::<RawWaitingAuth>(),
+        offset_of!(RawWaitingAuth, nonce),
+        offset_of!(RawWaitingAuth, peer),
+        offset_of!(RawWaitingAuth, retry_after_ms),
+        offset_of!(RawWaitingAuth, status),
         size_of::<RawProbe>(),
         align_of::<RawProbe>(),
         offset_of!(RawProbe, nonce),

@@ -1287,7 +1287,7 @@ async fn relay_allowlist_and_unauthenticated_trunk_spoofing_rejected() {
     let r1 = SpawnedRelay::start(
         RelayConfig {
             listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            relay_connect_hook: Some(std::sync::Arc::new(move |id| id == r2_id)),
+            relay_connect_hook: Some(std::sync::Arc::new(move |id| (id == r2_id).into())),
             slots: 32,
             per_ip: 8,
             ..RelayConfig::default()
@@ -1302,7 +1302,7 @@ async fn relay_allowlist_and_unauthenticated_trunk_spoofing_rejected() {
         RelayConfig {
             listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
             peer_relays: vec![r1_udp],
-            relay_connect_hook: Some(std::sync::Arc::new(move |id| id == r1_id)),
+            relay_connect_hook: Some(std::sync::Arc::new(move |id| (id == r1_id).into())),
             slots: 32,
             per_ip: 8,
             ..RelayConfig::default()
@@ -2009,7 +2009,7 @@ async fn relay_handle_client_hook_and_disconnect_peer_breaks_tcp_and_udp_clients
     // Ban A via hook and tear down A's active connections by public NodeId.
     relay
         .handle
-        .set_client_connect_hook(Some(std::sync::Arc::new(move |id| id != id_a)))
+        .set_client_connect_hook(Some(std::sync::Arc::new(move |id| (id != id_a).into())))
         .await
         .unwrap();
     relay.handle.disconnect_peer(id_a).await.unwrap();
@@ -2073,7 +2073,7 @@ async fn relay_handle_disconnect_peer_breaks_federated_trunk_and_blocks_reauth()
 
     // Revoke R2 by public NodeId on R1 (exercises single-UDP fast-path loop!).
     r1.handle
-        .set_relay_connect_hook(Some(std::sync::Arc::new(move |id| id != r2_id)))
+        .set_relay_connect_hook(Some(std::sync::Arc::new(move |id| (id != r2_id).into())))
         .await
         .unwrap();
     r1.handle.disconnect_peer(r2_id).await.unwrap();
@@ -2287,7 +2287,7 @@ async fn duplicate_relay_id_across_live_relays_reports_conflict() {
     let host = SpawnedRelay::start(
         RelayConfig {
             listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            relay_connect_hook: Some(Arc::new(move |id| id == dup_id)),
+            relay_connect_hook: Some(Arc::new(move |id| (id == dup_id).into())),
             duplicate_observer: Some(Arc::new(move |ev| {
                 events_cb.lock().unwrap().push(ev);
             })),
@@ -2438,7 +2438,7 @@ async fn volunteer_relay_graduates_and_serves_peers_via_community_admission() {
     // 1. Start a Core relay with an empty allowlist hook + open volunteer edge pool enabled.
     let core = RelayServer::bind(RelayConfig {
         listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        relay_connect_hook: Some(Arc::new(|_| false)),
+        relay_connect_hook: Some(Arc::new(|_| mesh_relay::ConnectDecision::Deny)),
         allow_volunteer_relays: true,
         allow_non_global_volunteers: true,
         stats_interval: Duration::ZERO,
@@ -2592,7 +2592,7 @@ async fn pure_mesh_global_catalog_sync_and_automatic_peer_probe_and_pick() {
     let core2 = RelayServer::bind(RelayConfig {
         listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
         peer_relays: vec![core1_addr],
-        relay_connect_hook: Some(Arc::new(move |id| id == core1_id)),
+        relay_connect_hook: Some(Arc::new(move |id| (id == core1_id).into())),
         allow_volunteer_relays: true,
         allow_non_global_volunteers: true,
         stats_interval: Duration::ZERO,
@@ -2620,7 +2620,7 @@ async fn pure_mesh_global_catalog_sync_and_automatic_peer_probe_and_pick() {
             .await;
     });
     core1_handle
-        .set_relay_connect_hook(Some(Arc::new(move |id| id == core2_id)))
+        .set_relay_connect_hook(Some(Arc::new(move |id| (id == core2_id).into())))
         .await
         .unwrap();
 
@@ -2720,7 +2720,7 @@ async fn blackhole_volunteer_fails_live_canary_while_honest_webrtc_volunteer_gra
     // 1. Core relay with volunteer pool + live forwarding canary enabled automatically.
     let core = RelayServer::bind(RelayConfig {
         listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        relay_connect_hook: Some(Arc::new(|_| false)),
+        relay_connect_hook: Some(Arc::new(|_| mesh_relay::ConnectDecision::Deny)),
         allow_volunteer_relays: true,
         allow_non_global_volunteers: true,
         stats_interval: Duration::ZERO,
@@ -2745,7 +2745,7 @@ async fn blackhole_volunteer_fails_live_canary_while_honest_webrtc_volunteer_gra
     let blackhole = RelayServer::bind(RelayConfig {
         listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
         peer_relays: vec![core_addr],
-        client_connect_hook: Some(Arc::new(|_| false)),
+        client_connect_hook: Some(Arc::new(|_| mesh_relay::ConnectDecision::Deny)),
         enable_gossip: false,
         stats_interval: Duration::ZERO,
         ..RelayConfig::default()
@@ -2861,7 +2861,7 @@ async fn volunteer_wss_multi_dns_live_canary_verifies_working_tcp_and_rejects_de
     // 1. Core relay with volunteer pool + live real-TLS WSS canary enabled.
     let core = RelayServer::bind(RelayConfig {
         listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        relay_connect_hook: Some(Arc::new(|_| false)),
+        relay_connect_hook: Some(Arc::new(|_| mesh_relay::ConnectDecision::Deny)),
         allow_volunteer_relays: true,
         allow_non_global_volunteers: true,
         wss_canary_roots_pem: Some(cert_pem.clone()),

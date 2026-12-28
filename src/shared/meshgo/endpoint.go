@@ -1,6 +1,7 @@
 package ncmesh
 
 import (
+	"bytes"
 	"context"
 	"crypto/mlkem"
 	"encoding/binary"
@@ -46,11 +47,11 @@ type Config struct {
 
 	Timers        Timers
 	VerifyHorizon uint64 // Lifetime AEAD verification budget. Defaults to 2^50.
-	// AllowPeer is an optional synchronous connect hook evaluated with each
+	// AllowPeer is an optional synchronous tri-state connect hook evaluated with each
 	// peer's 48-byte public ID before accepting an inbound enrollment/handshake
-	// or initiating an outbound connection. Returning false forbids the peer.
-	// A nil hook allows all peers.
-	AllowPeer func(ID) bool
+	// or initiating an outbound connection. Supports AuthAllow, AuthDeny, and
+	// deferred AuthWaiting replies. A nil hook allows all peers.
+	AllowPeer func(ID) AuthDecision
 	// EnableCommunityRelays enables pure-mesh RelaysRequest/RelaysReply catalog
 	// polling and stateless HELLO/CHALLENGE RTT probe-and-pick of verified
 	// community/volunteer relays alongside pinned seed relays.
@@ -85,7 +86,9 @@ type Endpoint struct {
 	// application backpressure run outside the critical section.
 	mu                            sync.Mutex
 	closed                        bool
-	allowPeer                     func(ID) bool
+	allowPeer                     func(ID) AuthDecision
+	waitingAuth                   map[ID]*waitingAuthEntry
+	relayAuthWait                 map[route]time.Time
 	enableCommunityRelays         bool
 	allowNonGlobalCommunityRelays bool
 	communityUDP                  []netip.AddrPort
@@ -143,6 +146,7 @@ type peer struct {
 	unanswered                            int
 
 	hs                    *handshake
+	lastHSNonce           []byte
 	current, pending, old *session
 	grace, lastTry        time.Time
 	floor                 uint64
@@ -205,6 +209,8 @@ func Open(cfg Config) (*Endpoint, error) {
 		local:  local, store: store, socket: socket, cover: newCover(cfg.Timers), ctx: ctx, cancel: cancel,
 		changed: make(chan struct{}), cookieKey: random(48),
 		allowPeer:                     cfg.AllowPeer,
+		waitingAuth:                   make(map[ID]*waitingAuthEntry),
+		relayAuthWait:                 make(map[route]time.Time),
 		enableCommunityRelays:         cfg.EnableCommunityRelays,
 		allowNonGlobalCommunityRelays: cfg.AllowNonGlobalCommunityRelays,
 		communityCatalog:              make(map[communityKey]*communityCandidate),
@@ -230,8 +236,201 @@ func Open(cfg Config) (*Endpoint, error) {
 func (e *Endpoint) ID() ID          { return e.local.id }
 func (e *Endpoint) Address() string { return e.ID().Address() }
 
+type waitingAuthEntry struct {
+	nextRetryAt time.Time
+	retryAfter  time.Duration
+	lastReply   time.Time
+	replyPath   route
+	replyNonce  []byte
+	remote      bool
+}
+
+func (e *Endpoint) authDecision(id ID) AuthDecision {
+	if e.allowPeer != nil {
+		return e.allowPeer(id)
+	}
+	return AllowAuth()
+}
+
 func (e *Endpoint) allowed(id ID) bool {
-	return e.allowPeer == nil || e.allowPeer(id)
+	return e.authDecision(id).Kind == AuthAllow
+}
+
+func (e *Endpoint) isWaitingAuth(id ID, now time.Time) bool {
+	w := e.waitingAuth[id]
+	return w != nil && now.Before(w.nextRetryAt)
+}
+
+func (e *Endpoint) reapWaitingAuth(now time.Time) {
+	for id, w := range e.waitingAuth {
+		if !now.Before(w.nextRetryAt) {
+			delete(e.waitingAuth, id)
+		}
+	}
+	for r, until := range e.relayAuthWait {
+		if !now.Before(until) {
+			delete(e.relayAuthWait, r)
+		}
+	}
+}
+
+func (e *Endpoint) recordWaitingAuth(id ID, retry time.Duration, now time.Time, replyPath route, replyNonce []byte, remote bool) bool {
+	retry = e.timers.clampAuthWait(retry)
+	nextRetry := now.Add(retry)
+	var shouldEmit, canReply bool
+	if cur := e.waitingAuth[id]; cur != nil {
+		expired := !now.Before(cur.nextRetryAt)
+		canReply = cur.lastReply.IsZero() || now.Sub(cur.lastReply) >= e.timers.authWaitReplyCooldown()
+		if expired || cur.remote != remote {
+			cur.nextRetryAt = nextRetry
+			cur.retryAfter = retry
+			cur.remote = remote
+		}
+		if replyPath.addr.IsValid() {
+			cur.replyPath = replyPath
+		}
+		if len(replyNonce) > 0 {
+			cur.replyNonce = append([]byte(nil), replyNonce...)
+		}
+		if canReply {
+			cur.lastReply = now
+		}
+		shouldEmit = expired
+	} else {
+		if len(e.waitingAuth) >= e.timers.authWaitMaxTracked() {
+			e.reapWaitingAuth(now)
+		}
+		if len(e.waitingAuth) >= e.timers.authWaitMaxTracked() {
+			var oldestID ID
+			var oldestAt time.Time
+			for k, v := range e.waitingAuth {
+				if oldestAt.IsZero() || v.nextRetryAt.Before(oldestAt) {
+					oldestID, oldestAt = k, v.nextRetryAt
+				}
+			}
+			delete(e.waitingAuth, oldestID)
+		}
+		var nonceCopy []byte
+		if len(replyNonce) > 0 {
+			nonceCopy = append([]byte(nil), replyNonce...)
+		}
+		e.waitingAuth[id] = &waitingAuthEntry{
+			nextRetryAt: nextRetry,
+			retryAfter:  retry,
+			lastReply:   now,
+			replyPath:   replyPath,
+			replyNonce:  nonceCopy,
+			remote:      remote,
+		}
+		shouldEmit, canReply = true, true
+	}
+	if shouldEmit {
+		entry := e.waitingAuth[id]
+		e.emitWaitingAuth(id, entry.retryAfter)
+	}
+	return canReply
+}
+
+func (e *Endpoint) sendWaitingAuth(r route, nonce []byte, retry time.Duration, status w.AuthWaitStatus) {
+	retryMs := uint32(0)
+	if retry > 0 {
+		ms := retry.Milliseconds()
+		if ms > int64(^uint32(0)) {
+			retryMs = ^uint32(0)
+		} else {
+			retryMs = uint32(ms)
+		}
+	}
+	e.send(r, &w.Packet{WaitingAuth: &w.WaitingAuth{
+		Nonce:        nonce,
+		Peer:         e.local.id[:],
+		RetryAfterMs: retryMs,
+		Status:       status,
+	}})
+}
+
+func (e *Endpoint) deferInboundPeer(id ID, retry time.Duration, nonce []byte, r route, now time.Time) {
+	retry = e.timers.clampAuthWait(retry)
+	if e.recordWaitingAuth(id, retry, now, r, nonce, false) && len(nonce) > 0 {
+		entry := e.waitingAuth[id]
+		e.sendWaitingAuth(r, nonce, entry.retryAfter, w.AuthWaitStatus_AUTH_WAIT_PENDING)
+	}
+}
+
+func (e *Endpoint) handleWaitingAuth(path route, fromRelay *relay, msg *w.WaitingAuth) {
+	if msg == nil || len(msg.Peer) != 48 || (len(msg.Nonce) != 16 && len(msg.Nonce) != 32) {
+		return
+	}
+	sender := ID(msg.Peer)
+	if sender == (ID{}) || sender == e.local.id {
+		return
+	}
+	now := time.Now()
+
+	// Case 1: Bare WaitingAuth from a relay replying to our HELLO/BIND.
+	if fromRelay != nil {
+		if len(msg.Nonce) != 16 {
+			return
+		}
+		key := [16]byte(msg.Nonce)
+		_, matchesQuery := fromRelay.pending[key]
+		cur := e.waitingAuth[sender]
+		matchesWait := cur != nil && cur.remote && bytes.Equal(cur.replyNonce, msg.Nonce)
+		if !matchesQuery && !matchesWait {
+			return
+		}
+		if msg.Status == w.AuthWaitStatus_AUTH_WAIT_READY {
+			delete(e.relayAuthWait, fromRelay.route)
+			delete(e.waitingAuth, sender)
+			fromRelay.next = time.Time{}
+			fromRelay.retryRegistration = time.Time{}
+			clear(fromRelay.schedules)
+			e.refresh(fromRelay, now)
+			return
+		}
+		retry := e.timers.clampAuthWait(time.Duration(msg.RetryAfterMs) * time.Millisecond)
+		nextAt := now.Add(retry)
+		e.relayAuthWait[fromRelay.route] = nextAt
+		e.recordWaitingAuth(sender, retry, now, route{}, msg.Nonce, true)
+		return
+	}
+
+	// Case 2: Peer-to-peer WaitingAuth (direct UDP or relayed Forward.inner).
+	p := e.peers[sender]
+	if p != nil && p.current.valid() {
+		return
+	}
+	enrollMatch := len(msg.Nonce) == 16 && p != nil && len(p.nonce) == 16 && bytes.Equal(p.nonce, msg.Nonce)
+	hsMatch := len(msg.Nonce) == 32 && p != nil && ((p.hs != nil && bytes.Equal(p.hs.nonce, msg.Nonce)) || bytes.Equal(p.lastHSNonce, msg.Nonce))
+	cur := e.waitingAuth[sender]
+	wakeupMatch := msg.Status == w.AuthWaitStatus_AUTH_WAIT_READY && cur != nil && cur.remote && bytes.Equal(cur.replyNonce, msg.Nonce)
+	if !enrollMatch && !hsMatch && !wakeupMatch {
+		return
+	}
+	if msg.Status == w.AuthWaitStatus_AUTH_WAIT_READY {
+		delete(e.waitingAuth, sender)
+		if p != nil {
+			p.lastEnroll = time.Time{}
+			p.lastTry = time.Time{}
+			e.enroll(p)
+			if p.hs == nil && p.key != nil && initiator(e.ID(), p.id) {
+				e.startHandshake(p, p.primary)
+			}
+		}
+		return
+	}
+	retry := e.timers.clampAuthWait(time.Duration(msg.RetryAfterMs) * time.Millisecond)
+	nextAt := now.Add(retry)
+	e.recordWaitingAuth(sender, retry, now, route{}, msg.Nonce, true)
+	if p != nil && !p.current.valid() {
+		if p.hs != nil {
+			p.lastHSNonce = append([]byte(nil), p.hs.nonce...)
+			p.hs = nil
+			p.pending = nil
+		}
+		p.lastEnroll = nextAt
+		p.lastTry = nextAt
+	}
 }
 
 // listenUDP binds [::] for both families, or for IPv4 alone where IPv6 is
@@ -360,8 +559,12 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 	if e.closed {
 		return ID{}, net.ErrClosed
 	}
-	if !e.allowed(d.id) {
+	if dec := e.authDecision(d.id); dec.Kind == AuthDeny {
 		return ID{}, ErrPeerForbidden
+	} else if dec.Kind == AuthWaiting {
+		now := time.Now()
+		retry := e.timers.clampAuthWait(dec.RetryAfter)
+		e.recordWaitingAuth(d.id, retry, now, route{}, nil, false)
 	}
 	if d.contact == nil {
 		p := e.peers[d.id]
@@ -399,7 +602,7 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 		if e.closed {
 			return ID{}, net.ErrClosed
 		}
-		if !e.allowed(d.id) {
+		if e.authDecision(d.id).Kind == AuthDeny {
 			return ID{}, ErrPeerForbidden
 		}
 		if p.disconnects != startDisconnects {
@@ -542,6 +745,8 @@ func (e *Endpoint) ingest(path route, raw []byte) {
 		return
 	}
 	switch {
+	case pkt.WaitingAuth != nil:
+		e.handleWaitingAuth(path, nil, pkt.WaitingAuth)
 	case pkt.Record != nil:
 		e.receiveRecord(path, pkt.Record, raw, report)
 	case pkt.Probe != nil || pkt.Cookie != nil || pkt.Fragment != nil:
@@ -565,6 +770,7 @@ func (e *Endpoint) run() {
 				return
 			}
 			e.flushEvents()
+			e.reapWaitingAuth(now)
 			if now.Sub(e.refill) >= time.Second {
 				e.budget = 64
 				e.refill = now

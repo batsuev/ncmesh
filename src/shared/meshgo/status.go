@@ -40,15 +40,55 @@ type RelayHop struct {
 	Incoming RelayTransport
 }
 
+// PeerState describes a tracked peer's admission and session lifecycle.
+type PeerState string
+
+const (
+	StateDisconnected PeerState = "disconnected"
+	StateWaitingAuth  PeerState = "waiting_auth"
+	StateConnected    PeerState = "connected"
+)
+
+// AuthDecisionKind selects Allow, Deny, or deferred WaitingAuth admission.
+type AuthDecisionKind uint8
+
+const (
+	AuthAllow AuthDecisionKind = iota
+	AuthDeny
+	AuthWaiting
+)
+
+// AuthDecision is returned by Config.AuthPeer / Endpoint.SetAuthHook.
+type AuthDecision struct {
+	Kind AuthDecisionKind
+	// NextRequestAt is the optional clean timestamp for the next auth/connect
+	// request when Kind == AuthWaiting. Zero uses Timers.AuthWaitRetry (2s).
+	NextRequestAt time.Time
+}
+
+func AllowAuth() AuthDecision   { return AuthDecision{Kind: AuthAllow} }
+func DenyAuth() AuthDecision    { return AuthDecision{Kind: AuthDeny} }
+func WaitingAuth() AuthDecision { return AuthDecision{Kind: AuthWaiting} }
+func WaitingAuthUntil(at time.Time) AuthDecision {
+	return AuthDecision{Kind: AuthWaiting, NextRequestAt: at}
+}
+func WaitingAuthAfter(d time.Duration) AuthDecision {
+	return AuthDecision{Kind: AuthWaiting, NextRequestAt: time.Now().Add(d)}
+}
+
 type PeerStatus struct {
 	ID                   ID
 	Name                 string
 	Connected, Initiator bool
-	Floor                uint64
-	Transport            Transport
-	Endpoint             netip.AddrPort
-	Circuit              [16]byte
-	RTT                  time.Duration
+	State                PeerState
+	// NextAuthRequestAt is the clean timestamp of the next auth/connect request
+	// while State == StateWaitingAuth (zero otherwise).
+	NextAuthRequestAt time.Time
+	Floor             uint64
+	Transport         Transport
+	Endpoint          netip.AddrPort
+	Circuit           [16]byte
+	RTT               time.Duration
 	// RelayHops runs from the remote peer towards this endpoint. It is
 	// empty on a direct path or when any relay omitted its report.
 	RelayHops         []RelayHop
@@ -70,6 +110,7 @@ const (
 	MessageReceived
 	PeerClosed
 	PeerDuplicateDetected
+	PeerWaitingAuth
 )
 
 type Event struct {
@@ -78,6 +119,8 @@ type Event struct {
 	Payload           []byte
 	Reason            byte
 	DuplicateEndpoint netip.AddrPort
+	NextRequestAt     time.Time
+	RetryAfter        time.Duration
 }
 
 // Events delivers lifecycle changes and best-effort datagrams. A full buffer
@@ -92,7 +135,7 @@ func (e *Endpoint) emit(p *peer, kind EventKind, data []byte, reason byte) {
 	event := Event{Kind: kind, Peer: e.status(p), Payload: data, Reason: reason}
 	e.flushEvents()
 	// Nothing may overtake a waiting session boundary.
-	if len(e.unsent) == 0 && e.offer(event) || kind == MessageReceived || kind == PeerDuplicateDetected {
+	if len(e.unsent) == 0 && e.offer(event) || kind == MessageReceived || kind == PeerDuplicateDetected || kind == PeerWaitingAuth {
 		return
 	}
 	i := slices.IndexFunc(e.unsent, func(w unsentEvents) bool { return w.id == p.id })
@@ -144,6 +187,33 @@ func (e *Endpoint) emitDuplicate(p *peer, conflicting netip.AddrPort) {
 	}
 }
 
+func (e *Endpoint) emitWaitingAuth(id ID, nextAt time.Time, retryAfter time.Duration) {
+	if e.closed {
+		return
+	}
+	var st PeerStatus
+	if p := e.peers[id]; p != nil {
+		st = e.status(p)
+	} else {
+		st = PeerStatus{
+			ID:                id,
+			Initiator:         initiator(e.ID(), id),
+			State:             StateWaitingAuth,
+			NextAuthRequestAt: nextAt,
+			Floor:             1,
+		}
+	}
+	e.flushEvents()
+	if len(e.unsent) == 0 {
+		e.offer(Event{
+			Kind:          PeerWaitingAuth,
+			Peer:          st,
+			NextRequestAt: nextAt,
+			RetryAfter:    retryAfter,
+		})
+	}
+}
+
 func (e *Endpoint) offer(event Event) bool {
 	select {
 	case e.events <- event:
@@ -173,7 +243,24 @@ func (e *Endpoint) flushEvents() {
 }
 
 func (e *Endpoint) status(p *peer) PeerStatus {
-	s := PeerStatus{ID: p.id, Name: p.name, Connected: p.current.valid(), Initiator: initiator(e.ID(), p.id), Floor: p.floor}
+	connected := p.current.valid()
+	state := StateDisconnected
+	var nextAuth time.Time
+	if connected {
+		state = StateConnected
+	} else if w := e.waitingAuth[p.id]; w != nil && time.Now().Before(w.nextRetryAt) {
+		state = StateWaitingAuth
+		nextAuth = w.nextRequestAt
+	}
+	s := PeerStatus{
+		ID:                p.id,
+		Name:              p.name,
+		Connected:         connected,
+		State:             state,
+		NextAuthRequestAt: nextAuth,
+		Initiator:         initiator(e.ID(), p.id),
+		Floor:             p.floor,
+	}
 	if s.Connected && p.primary.addr.IsValid() {
 		s.Transport = Direct
 		if p.primary.relayed() {
@@ -198,8 +285,19 @@ func (e *Endpoint) status(p *peer) PeerStatus {
 func (e *Endpoint) PeerStatus(id ID) (PeerStatus, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	now := time.Now()
+	e.reapWaitingAuth(now)
 	if p := e.peers[id]; p != nil {
 		return e.status(p), true
+	}
+	if w := e.waitingAuth[id]; w != nil && now.Before(w.nextRetryAt) {
+		return PeerStatus{
+			ID:                id,
+			Initiator:         initiator(e.ID(), id),
+			State:             StateWaitingAuth,
+			NextAuthRequestAt: w.nextRequestAt,
+			Floor:             1,
+		}, true
 	}
 	return PeerStatus{}, false
 }
@@ -207,9 +305,22 @@ func (e *Endpoint) PeerStatus(id ID) (PeerStatus, bool) {
 func (e *Endpoint) AllStatuses() []PeerStatus {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	out := make([]PeerStatus, 0, len(e.peers))
+	now := time.Now()
+	e.reapWaitingAuth(now)
+	out := make([]PeerStatus, 0, len(e.peers)+len(e.waitingAuth))
 	for _, p := range e.peers {
 		out = append(out, e.status(p))
+	}
+	for id, w := range e.waitingAuth {
+		if e.peers[id] == nil && now.Before(w.nextRetryAt) {
+			out = append(out, PeerStatus{
+				ID:                id,
+				Initiator:         initiator(e.ID(), id),
+				State:             StateWaitingAuth,
+				NextAuthRequestAt: w.nextRequestAt,
+				Floor:             1,
+			})
+		}
 	}
 	return out
 }
@@ -221,6 +332,7 @@ func (e *Endpoint) RekeyPeer(id ID) error {
 	if e.closed {
 		return net.ErrClosed
 	}
+	delete(e.waitingAuth, id)
 	p := e.peers[id]
 	if p == nil || !p.current.valid() {
 		return ErrDisconnected
@@ -240,6 +352,7 @@ func (e *Endpoint) ClosePeer(id ID, reason byte) error {
 	if e.closed {
 		return net.ErrClosed
 	}
+	delete(e.waitingAuth, id)
 	p := e.peers[id]
 	if p == nil || !p.current.valid() {
 		return ErrDisconnected
@@ -257,6 +370,54 @@ func (e *Endpoint) SetAllowPeer(fn func(ID) bool) {
 	e.mu.Unlock()
 }
 
+// SetAuthHook installs, replaces, or clears (nil) the tri-state peer authorization hook.
+func (e *Endpoint) SetAuthHook(fn func(ID) AuthDecision) {
+	e.mu.Lock()
+	e.authPeer = fn
+	e.signal()
+	e.mu.Unlock()
+}
+
+// NotifyAuthUpdated immediately wakes id out of WAITING_AUTH after an external
+// asynchronous access service resolves authorization.
+func (e *Endpoint) NotifyAuthUpdated(id ID) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return
+	}
+	now := time.Now()
+	prev := e.waitingAuth[id]
+	delete(e.waitingAuth, id)
+	dec := e.authDecision(id)
+	switch dec.Kind {
+	case AuthAllow:
+		if prev != nil && !prev.remote && prev.replyPath.addr.IsValid() && len(prev.replyNonce) > 0 {
+			e.sendWaitingAuth(prev.replyPath, prev.replyNonce, 0, now, w.AuthWaitStatus_AUTH_WAIT_READY)
+		}
+		if p := e.peers[id]; p != nil && !p.current.valid() {
+			p.lastEnroll = time.Time{}
+			p.lastTry = time.Time{}
+			e.discover(p)
+			e.enroll(p)
+			if p.hs == nil && p.key != nil && initiator(e.ID(), p.id) {
+				e.startHandshake(p, p.primary)
+			}
+		}
+		e.signal()
+	case AuthWaiting:
+		retry, nextAt := e.resolveAuthWait(dec.NextRequestAt, now)
+		var rp route
+		var rn []byte
+		if prev != nil {
+			rp, rn = prev.replyPath, prev.replyNonce
+		}
+		e.recordWaitingAuth(id, retry, nextAt, now, rp, rn, false)
+	case AuthDeny:
+		e.signal()
+	}
+}
+
 // DisconnectPeer breaks every active session, in-flight handshake, pending enrollment,
 // and open or pending stream associated with id. Unlike ClosePeer, it is idempotent and
 // succeeds even when id is mid-handshake, enrolling, or unknown.
@@ -266,6 +427,7 @@ func (e *Endpoint) DisconnectPeer(id ID, reason byte) error {
 	if e.closed {
 		return net.ErrClosed
 	}
+	delete(e.waitingAuth, id)
 	p := e.peers[id]
 	if p == nil {
 		return nil

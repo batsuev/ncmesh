@@ -324,7 +324,8 @@ mesh_status mesh_relay_peers_encode(uint8_t *out, uint32_t *written,
     ensures \result != 0 ==> n >= 5; */
 static int valid_inner(const uint8_t *d, uint32_t n)
 {
-    return n >= 5 && (mesh_datagram_kind(d, n) || mesh_enroll_datagram_kind(d, n));
+    return n >= 5 && (mesh_datagram_kind(d, n) || mesh_enroll_datagram_kind(d, n) ||
+                      mesh_packet_kind(d, n) == PACKET_WAITING_AUTH);
 }
 
 /*@ assigns \nothing;

@@ -11,14 +11,16 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
 use ncmesh::cover;
 use ncmesh::dns::{Dns, Hosts, parse_wss_host_port};
 use ncmesh::protobuf::{self as pb, encode_endpoint};
-pub use ncmesh::service::PeerConnectHook;
+pub use ncmesh::service::{
+    ConnectDecision, DEFAULT_WAITING_AUTH_RETRY_MS, PeerAuthHook, PeerConnectHook,
+};
 use ncmesh::store::DurableStore;
 use ncmesh::{
     CircuitId, EncodedPath, MonotonicClock, NodeId, RELAY_BIND_SIZE, RELAY_HELLO_SIZE,
@@ -113,6 +115,17 @@ pub struct RelayConfig {
     /// gossip, LSAs, and presence from that relay. `None` uses the open `/24` & `/48`
     /// subnet-diversity mesh policy.
     pub relay_connect_hook: Option<PeerConnectHook>,
+    /// Optional tri-state client authorization hook supporting `Allow`, `Deny`, and
+    /// deferred `WaitingAuth` wire replies on client `HELLO` / `BIND`. Takes precedence
+    /// over `client_connect_hook` when set.
+    pub client_auth_hook: Option<PeerAuthHook>,
+    /// Optional tri-state federation relay authorization hook supporting `Allow`, `Deny`,
+    /// and deferred `WaitingAuth` wire replies on `NeighborHello` / `AuthInit`. Takes
+    /// precedence over `relay_connect_hook` when set.
+    pub relay_auth_hook: Option<PeerAuthHook>,
+    /// Default fallback retry interval advertised in `WAITING_AUTH` wire replies when
+    /// an auth hook omits an explicit timestamp. Defaults to `2 s`.
+    pub auth_wait_retry: Duration,
     /// Optional observer invoked when duplicate-identity conflicts are detected
     /// (multi-IP client binds without handover, duplicate relay endpoints, or
     /// relay LSA equivocation).
@@ -155,6 +168,9 @@ impl fmt::Debug for RelayConfig {
             .field("peer_tcp_relays", &self.peer_tcp_relays)
             .field("client_connect_hook", &self.client_connect_hook.is_some())
             .field("relay_connect_hook", &self.relay_connect_hook.is_some())
+            .field("client_auth_hook", &self.client_auth_hook.is_some())
+            .field("relay_auth_hook", &self.relay_auth_hook.is_some())
+            .field("auth_wait_retry", &self.auth_wait_retry)
             .field("duplicate_observer", &self.duplicate_observer.is_some())
             .field("enable_gossip", &self.enable_gossip)
             .field("allow_volunteer_relays", &self.allow_volunteer_relays)
@@ -194,6 +210,9 @@ impl Default for RelayConfig {
             peer_tcp_relays: Vec::new(),
             client_connect_hook: None,
             relay_connect_hook: None,
+            client_auth_hook: None,
+            relay_auth_hook: None,
+            auth_wait_retry: settings::AuthWait::default_retry(),
             duplicate_observer: None,
             enable_gossip: true,
             allow_volunteer_relays: false,
@@ -514,6 +533,22 @@ enum RelayCommand {
         hook: Option<PeerConnectHook>,
         done: oneshot::Sender<()>,
     },
+    SetClientAuthHook {
+        hook: Option<PeerAuthHook>,
+        done: oneshot::Sender<()>,
+    },
+    SetRelayAuthHook {
+        hook: Option<PeerAuthHook>,
+        done: oneshot::Sender<()>,
+    },
+    NotifyClientAuthUpdated {
+        peer_id: NodeId,
+        done: oneshot::Sender<()>,
+    },
+    NotifyRelayAuthUpdated {
+        relay_id: NodeId,
+        done: oneshot::Sender<()>,
+    },
     DisconnectPeer {
         peer_id: NodeId,
         done: oneshot::Sender<()>,
@@ -552,6 +587,52 @@ impl RelayHandle {
             .map_err(|_| anyhow::anyhow!("relay server stopped"))
     }
 
+    /// Installs or clears the tri-state client authorization hook (`Allow` / `Deny` / `WaitingAuth`).
+    pub async fn set_client_auth_hook(&self, hook: Option<PeerAuthHook>) -> Result<()> {
+        let (done, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RelayCommand::SetClientAuthHook { hook, done })
+            .await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))
+    }
+
+    /// Installs or clears the tri-state federation relay authorization hook (`Allow` / `Deny` / `WaitingAuth`).
+    pub async fn set_relay_auth_hook(&self, hook: Option<PeerAuthHook>) -> Result<()> {
+        let (done, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RelayCommand::SetRelayAuthHook { hook, done })
+            .await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))
+    }
+
+    /// Immediately wakes a client out of `WAITING_AUTH` (sending `AUTH_WAIT_READY` if
+    /// the client is now allowed and a return endpoint/nonce was recorded).
+    pub async fn notify_client_auth_updated(&self, peer_id: NodeId) -> Result<()> {
+        let (done, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RelayCommand::NotifyClientAuthUpdated { peer_id, done })
+            .await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))
+    }
+
+    /// Immediately wakes a federated peer relay out of `WAITING_AUTH` (sending
+    /// `AUTH_WAIT_READY` if the relay is now allowed and a return endpoint/nonce was recorded).
+    pub async fn notify_relay_auth_updated(&self, relay_id: NodeId) -> Result<()> {
+        let (done, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RelayCommand::NotifyRelayAuthUpdated { relay_id, done })
+            .await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("relay server stopped"))
+    }
+
     /// Idempotently breaks all active client circuits, client TCP/WebRTC sockets,
     /// pending bind lookups, and federated relay trunks/handshakes associated with
     /// `peer_id`.
@@ -578,6 +659,16 @@ impl RelayHandle {
     }
 }
 
+struct WaitingClientEntry {
+    listener: ListenerRef,
+    remote: SocketAddr,
+    nonce: [u8; 16],
+    next_retry_mono_ms: u64,
+    next_request_at_ms: u64,
+    retry_after_ms: u32,
+    last_reply_ms: u64,
+}
+
 struct ClientCircuitMeta {
     node_id: NodeId,
     addr: SocketAddr,
@@ -602,6 +693,8 @@ pub struct RelayServer {
     out_tcp_in_tx: mpsc::Sender<OutboundTcpFrame>,
     out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
     client_connect_hook: Option<PeerConnectHook>,
+    client_auth_hook: Option<PeerAuthHook>,
+    waiting_clients: HashMap<NodeId, WaitingClientEntry>,
     duplicate_observer: Option<DuplicateObserver>,
     /// O(1) index of active client `(slot_idx, ip)` per `NodeId` for detecting
     /// concurrent multi-IP binds without scanning the relay slot table.
@@ -1330,6 +1423,12 @@ impl RelayServer {
         .context("failed to initialize relay federation engine")?;
         federation.set_adv_webrtc(adv_webrtc);
         federation.set_adv_wss(config.advertise_wss.clone());
+        federation.set_relay_auth_hook(config.relay_auth_hook.clone());
+        let auth_wait_ms = settings::AuthWait::clamp_retry_ms(
+            u32::try_from(config.auth_wait_retry.as_millis()).unwrap_or(u32::MAX),
+            settings::AuthWait::default_retry_ms(),
+        );
+        federation.set_auth_wait_retry_ms(auth_wait_ms);
         federation.set_volunteer_policy(VolunteerPolicy {
             enabled: config.allow_volunteer_relays,
             allow_non_global: config.allow_non_global_volunteers,
@@ -1339,6 +1438,7 @@ impl RelayServer {
         let (out_tcp_in_tx, out_tcp_in_rx) = mpsc::channel(512);
         let (cmd_tx, cmd_rx) = mpsc::channel(settings::command_queue());
         let client_connect_hook = config.client_connect_hook.clone();
+        let client_auth_hook = config.client_auth_hook.clone();
         let duplicate_observer = config.duplicate_observer.clone();
 
         let mut dns = Dns::default();
@@ -1358,6 +1458,8 @@ impl RelayServer {
             out_tcp_in_tx,
             out_tcp_in_rx: Some(out_tcp_in_rx),
             client_connect_hook,
+            client_auth_hook,
+            waiting_clients: HashMap::new(),
             duplicate_observer,
             client_slots_by_node: HashMap::new(),
             cmd_tx,
@@ -1658,6 +1760,40 @@ impl RelayServer {
                 self.federation.set_relay_connect_hook(hook);
                 let _ = done.send(());
             }
+            RelayCommand::SetClientAuthHook { hook, done } => {
+                self.client_auth_hook = hook;
+                let _ = done.send(());
+            }
+            RelayCommand::SetRelayAuthHook { hook, done } => {
+                self.federation.set_relay_auth_hook(hook);
+                let _ = done.send(());
+            }
+            RelayCommand::NotifyClientAuthUpdated { peer_id, done } => {
+                let prev = self.waiting_clients.remove(&peer_id);
+                if matches!(self.client_auth_decision(peer_id), ConnectDecision::Allow)
+                    && let Some(entry) = prev
+                {
+                    let reply = pb::WaitingAuth {
+                        nonce: &entry.nonce,
+                        peer: self.federation.local_node_id().as_bytes(),
+                        retry_after_ms: 0,
+                        next_request_ms: Self::unix_now_ms(),
+                        status: pb::AUTH_WAIT_READY,
+                    }
+                    .encode();
+                    if !reply.is_empty() {
+                        self.send_to_listener_client(entry.listener, entry.remote, &reply, None)
+                            .await;
+                    }
+                }
+                let _ = done.send(());
+            }
+            RelayCommand::NotifyRelayAuthUpdated { relay_id, done } => {
+                let now = self.now_ms();
+                self.federation.notify_relay_auth_updated(relay_id, now);
+                self.flush_federation_io(now).await;
+                let _ = done.send(());
+            }
             RelayCommand::DisconnectPeer { peer_id, done } => {
                 self.disconnect_peer_now(peer_id).await;
                 let _ = done.send(());
@@ -1669,10 +1805,136 @@ impl RelayServer {
         }
     }
 
+    fn unix_now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0)
+    }
+
+    fn client_auth_decision(&self, id: NodeId) -> ConnectDecision {
+        if let Some(hook) = &self.client_auth_hook {
+            return hook(id);
+        }
+        match &self.client_connect_hook {
+            Some(hook) => ConnectDecision::from(hook(id)),
+            None => ConnectDecision::Allow,
+        }
+    }
+
+    fn resolve_client_auth_wait(&self, next_request_at_ms: Option<u64>) -> (u32, u64) {
+        let now_unix = Self::unix_now_ms();
+        let fallback = settings::AuthWait::clamp_retry_ms(
+            u32::try_from(self.config.auth_wait_retry.as_millis()).unwrap_or(u32::MAX),
+            settings::AuthWait::default_retry_ms(),
+        );
+        match next_request_at_ms {
+            Some(target_ms) => {
+                let raw_delta = target_ms.saturating_sub(now_unix);
+                let retry_after_ms = settings::AuthWait::clamp_retry_ms(
+                    u32::try_from(raw_delta).unwrap_or(u32::MAX),
+                    fallback,
+                );
+                let clean_ts = if raw_delta == u64::from(retry_after_ms) {
+                    target_ms
+                } else {
+                    now_unix.saturating_add(u64::from(retry_after_ms))
+                };
+                (retry_after_ms, clean_ts)
+            }
+            None => (fallback, now_unix.saturating_add(u64::from(fallback))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn defer_client(
+        &mut self,
+        src_listener: ListenerRef,
+        peer_addr: SocketAddr,
+        client_id: NodeId,
+        nonce: [u8; 16],
+        next_request_at_ms: Option<u64>,
+        req_len: usize,
+        now: u64,
+    ) {
+        let (retry_after_ms, clean_ts) = self.resolve_client_auth_wait(next_request_at_ms);
+        let next_mono = now.saturating_add(u64::from(retry_after_ms));
+        let can_reply = match self.waiting_clients.get_mut(&client_id) {
+            Some(entry) => {
+                let ok = entry.last_reply_ms == 0
+                    || now.saturating_sub(entry.last_reply_ms)
+                        >= settings::AuthWait::reply_cooldown_ms();
+                if now >= entry.next_retry_mono_ms {
+                    entry.next_retry_mono_ms = next_mono;
+                    entry.next_request_at_ms = clean_ts;
+                    entry.retry_after_ms = retry_after_ms;
+                }
+                entry.listener = src_listener;
+                entry.remote = peer_addr;
+                entry.nonce = nonce;
+                if ok {
+                    entry.last_reply_ms = now;
+                }
+                ok
+            }
+            None => {
+                if self.waiting_clients.len() >= settings::AuthWait::max_tracked_peers() {
+                    self.waiting_clients
+                        .retain(|_, e| now < e.next_retry_mono_ms);
+                }
+                if self.waiting_clients.len() >= settings::AuthWait::max_tracked_peers()
+                    && let Some(evict) = self
+                        .waiting_clients
+                        .iter()
+                        .min_by_key(|(_, e)| e.next_retry_mono_ms)
+                        .map(|(&id, _)| id)
+                {
+                    self.waiting_clients.remove(&evict);
+                }
+                self.waiting_clients.insert(
+                    client_id,
+                    WaitingClientEntry {
+                        listener: src_listener,
+                        remote: peer_addr,
+                        nonce,
+                        next_retry_mono_ms: next_mono,
+                        next_request_at_ms: clean_ts,
+                        retry_after_ms,
+                        last_reply_ms: now,
+                    },
+                );
+                true
+            }
+        };
+        if !can_reply {
+            return;
+        }
+        let (r_ms, r_ts) = self
+            .waiting_clients
+            .get(&client_id)
+            .map_or((retry_after_ms, clean_ts), |e| {
+                (e.retry_after_ms, e.next_request_at_ms)
+            });
+        let reply = pb::WaitingAuth {
+            nonce: &nonce,
+            peer: self.federation.local_node_id().as_bytes(),
+            retry_after_ms: r_ms,
+            next_request_ms: r_ts,
+            status: pb::AUTH_WAIT_PENDING,
+        }
+        .encode();
+        if !reply.is_empty() && reply.len() <= req_len {
+            self.send_to_listener_client(src_listener, peer_addr, &reply, None)
+                .await;
+        }
+    }
+
     async fn disconnect_peer_now(&mut self, peer_id: NodeId) {
         let now = self.now_ms();
 
         // 1. Tear down any local client circuits, TCP/WebRTC sessions, and pending binds.
+        self.waiting_clients.remove(&peer_id);
         let cleared_paths = self.state.release_node(&peer_id);
         self.client_slots_by_node.remove(&peer_id);
         for path in cleared_paths {
@@ -2312,17 +2574,43 @@ impl RelayServer {
         }
 
         // 4. Local C11 relay engine (`HELLO`, `BIND`, or 1-hop local `FORWARD`).
-        if let Some(hook) = &self.client_connect_hook {
-            let client_id = match in_kind {
-                Some(RelayDatagramKind::Hello) => relay_hello_node(datagram),
-                Some(RelayDatagramKind::Bind) => relay_bind_node(datagram),
+        if self.client_auth_hook.is_some() || self.client_connect_hook.is_some() {
+            let client_info: Option<(NodeId, Option<[u8; 16]>)> = match in_kind {
+                Some(RelayDatagramKind::Hello) => relay_hello_node(datagram).map(|id| {
+                    let nonce =
+                        pb::Hello::read(datagram).and_then(|h| <[u8; 16]>::try_from(h.nonce).ok());
+                    (id, nonce)
+                }),
+                Some(RelayDatagramKind::Bind) => {
+                    relay_bind_node(datagram).map(|id| (id, ncmesh::relay_bind_nonce(datagram)))
+                }
                 _ => None,
             };
-            if let Some(id) = client_id
-                && !hook(id)
-            {
-                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
-                return;
+            if let Some((id, nonce_opt)) = client_info {
+                match self.client_auth_decision(id) {
+                    ConnectDecision::Allow => {
+                        self.waiting_clients.remove(&id);
+                    }
+                    ConnectDecision::Deny => {
+                        self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    ConnectDecision::WaitingAuth { next_request_at_ms } => {
+                        if let Some(nonce) = nonce_opt {
+                            self.defer_client(
+                                src_listener,
+                                peer_addr,
+                                id,
+                                nonce,
+                                next_request_at_ms,
+                                datagram.len(),
+                                now,
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                }
             }
         }
         let bind_nonce_opt = if in_kind == Some(RelayDatagramKind::Bind) {
@@ -2579,6 +2867,8 @@ impl RelayServer {
             .retain(|id, _| self.federation.has_neighbor(id));
         self.live_client_circuits
             .retain(|_, meta| now < meta.expires_ms);
+        self.waiting_clients
+            .retain(|_, entry| now < entry.next_retry_mono_ms);
         self.schedule_volunteer_canaries(now);
         let state_ref = &self.state;
         self.client_slots_by_node.retain(|node_id, slots| {
@@ -3445,5 +3735,102 @@ mod tests {
         assert!(!validate_wss_resolved_ips(ep, &too_many, false));
         too_many.pop();
         assert!(validate_wss_resolved_ips(ep, &too_many, false));
+    }
+
+    #[tokio::test]
+    async fn client_auth_hook_waiting_auth_and_immediate_wakeup() {
+        let approved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let approved_hook = Arc::clone(&approved);
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_r = std::env::temp_dir().join(format!("ncmesh-relay-wait-r-{nonce}"));
+        let dir_a = std::env::temp_dir().join(format!("ncmesh-relay-wait-a-{nonce}"));
+        let dir_b = std::env::temp_dir().join(format!("ncmesh-relay-wait-b-{nonce}"));
+        let cfg = RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            state_dir: Some(dir_r.clone()),
+            client_auth_hook: Some(Arc::new(move |_| {
+                if approved_hook.load(Ordering::Acquire) {
+                    ConnectDecision::Allow
+                } else {
+                    ConnectDecision::waiting_auth()
+                }
+            })),
+            ..RelayConfig::default()
+        };
+        let server = RelayServer::bind(cfg).await.unwrap();
+        let relay_addr = server.local_addrs()[0];
+        let relay_id = server.federation.local_node_id();
+        let relay_handle = server.handle();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let relay_task = tokio::spawn(server.run(async move {
+            let _ = stop_rx.await;
+        }));
+
+        let mut cfg_b =
+            ncmesh::service::MeshServiceConfig::new(dir_b.clone(), "127.0.0.1:0".parse().unwrap());
+        cfg_b.relays = vec![relay_addr];
+        cfg_b.relay_only = true;
+        let (hb, _evb, tb) = ncmesh::service::MeshService::start(cfg_b).await.unwrap();
+
+        let mut cfg_a =
+            ncmesh::service::MeshServiceConfig::new(dir_a.clone(), "127.0.0.1:0".parse().unwrap());
+        cfg_a.relays = vec![relay_addr];
+        cfg_a.relay_only = true;
+        let (ha, mut eva, ta) = ncmesh::service::MeshService::start(cfg_a).await.unwrap();
+        let id_a = ha.local_node_id();
+        let id_b = hb.local_node_id();
+
+        // A sends HELLO to relay -> relay replies WaitingAuth(2000ms) -> A emits PeerWaitingAuth.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Some(ncmesh::service::MeshEvent::PeerWaitingAuth {
+                    peer_id,
+                    retry_after_ms,
+                    ..
+                }) = eva.recv().await
+                    && peer_id == relay_id
+                {
+                    assert_eq!(retry_after_ms, DEFAULT_WAITING_AUTH_RETRY_MS);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("client A should receive WaitingAuth from relay");
+
+        // Approve both clients and wake A & B immediately.
+        approved.store(true, Ordering::Release);
+        relay_handle.notify_client_auth_updated(id_a).await.unwrap();
+        relay_handle.notify_client_auth_updated(id_b).await.unwrap();
+
+        let share_b = hb.private_address(false).await.unwrap();
+        ha.connect_address(share_b).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(ncmesh::service::MeshEvent::PeerConnected { peer_id, .. }) =
+                    eva.recv().await
+                    && peer_id == id_b
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("clients should connect through relay immediately after wakeup");
+
+        ha.shutdown().await;
+        hb.shutdown().await;
+        ta.await.unwrap();
+        tb.await.unwrap();
+        let _ = stop_tx.send(());
+        let _ = relay_task.await;
+        let _ = std::fs::remove_dir_all(dir_r);
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }

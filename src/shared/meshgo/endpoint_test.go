@@ -808,3 +808,94 @@ func TestDuplicateIdentityLiveSessionProtectedAndSilentTakeover(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitingAuthWireAndImmediateWakeup(t *testing.T) {
+	var approved atomic.Bool
+	b := testPeer(t, Config{
+		AuthPeer: func(ID) AuthDecision {
+			if approved.Load() {
+				return AllowAuth()
+			}
+			return WaitingAuth()
+		},
+	})
+	a := testPeer(t, Config{})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+
+	shareB := testShare(t, b)
+	connectErr := make(chan error, 1)
+	go func() {
+		_, err := a.Connect(ctx, shareB, b.LocalAddr().String())
+		connectErr <- err
+	}()
+
+	// A should receive WaitingAuth over the wire with the default 2s retry interval.
+	deadline := time.After(4 * time.Second)
+	var gotWait Event
+	for {
+		select {
+		case ev := <-a.Events():
+			if ev.Kind == PeerWaitingAuth && ev.Peer.ID == b.ID() {
+				gotWait = ev
+				goto waited
+			}
+		case err := <-connectErr:
+			t.Fatalf("Connect returned before WaitingAuth: %v", err)
+		case <-deadline:
+			t.Fatal("timed out waiting for PeerWaitingAuth event on A")
+		}
+	}
+waited:
+	if gotWait.RetryAfter != 2*time.Second {
+		t.Fatalf("RetryAfter = %v, want 2s", gotWait.RetryAfter)
+	}
+	if gotWait.NextRequestAt.IsZero() {
+		t.Fatal("expected clean non-zero NextRequestAt timestamp")
+	}
+	stA, ok := a.PeerStatus(b.ID())
+	if !ok || stA.Connected || stA.State != StateWaitingAuth || stA.NextAuthRequestAt.IsZero() {
+		t.Fatalf("unexpected A PeerStatus while waiting: ok=%v st=%+v", ok, stA)
+	}
+	stB, ok := b.PeerStatus(a.ID())
+	if !ok || stB.Connected || stB.State != StateWaitingAuth || stB.NextAuthRequestAt.IsZero() {
+		t.Fatalf("unexpected B PeerStatus while waiting: ok=%v st=%+v", ok, stB)
+	}
+
+	// Approve on B and trigger immediate wakeup -> A connects well before 2s timer.
+	wakeStart := time.Now()
+	approved.Store(true)
+	b.NotifyAuthUpdated(a.ID())
+
+	select {
+	case err := <-connectErr:
+		if err != nil {
+			t.Fatalf("Connect failed after wakeup: %v", err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("expected immediate wakeup to complete well before 2s default fallback")
+	}
+	if elapsed := time.Since(wakeStart); elapsed >= 1500*time.Millisecond {
+		t.Fatalf("wakeup took %v, expected < 1.5s", elapsed)
+	}
+	stDone, ok := a.PeerStatus(b.ID())
+	if !ok || !stDone.Connected || stDone.State != StateConnected || !stDone.NextAuthRequestAt.IsZero() {
+		t.Fatalf("unexpected A PeerStatus after connect: ok=%v st=%+v", ok, stDone)
+	}
+
+	// Unauthenticated WaitingAuth injected while connected must be ignored.
+	bid := b.ID()
+	a.mu.Lock()
+	a.handleWaitingAuth(route{addr: b.LocalAddr()}, nil, &w.WaitingAuth{
+		Nonce:         make([]byte, 32),
+		Peer:          bid[:],
+		RetryAfterMs:  5000,
+		NextRequestMs: uint64(time.Now().Add(5 * time.Second).UnixMilli()),
+		Status:        w.AuthWaitStatus_AUTH_WAIT_PENDING,
+	})
+	a.mu.Unlock()
+	if stAfter, _ := a.PeerStatus(b.ID()); !stAfter.Connected || stAfter.State != StateConnected {
+		t.Fatalf("forged WaitingAuth disrupted connected peer: %+v", stAfter)
+	}
+}

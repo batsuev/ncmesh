@@ -1,6 +1,7 @@
 """Exercise the same message sizes and byte vectors as the C and Rust tests."""
 import unittest
 
+from control import AuthWaitStatus, WaitingAuth
 from packet import Packet, PacketReader
 from relay import EnrollPush, Forward, Hello, SealedPart, Trunk
 from session import Channel, Chunk
@@ -42,6 +43,25 @@ class WireTests(unittest.TestCase):
     def test_chunk(self):
         chunk = Chunk(channel=Channel.CHANNEL_CHUNK, base=5, total=6, payload=b"packet")
         self.assertEqual(chunk.encode(), bytes.fromhex("080111050000000000000018062a06") + b"packet")
+
+    def test_waiting_auth(self):
+        peer = bytes(range(48))
+        nonce = bytes(range(16))
+        msg = WaitingAuth(
+            nonce=nonce,
+            peer=peer,
+            retry_after_ms=2000,
+            next_request_ms=1_800_000_000_000,
+            status=AuthWaitStatus.AUTH_WAIT_PENDING,
+        )
+        raw = Packet(waiting_auth=msg).encode()
+        self.assertLess(len(raw), 131)
+        decoded = PacketReader(memoryview(raw)).get_waiting_auth()
+        self.assertEqual(decoded.get_nonce(), nonce)
+        self.assertEqual(decoded.get_peer(), peer)
+        self.assertEqual(decoded.get_retry_after_ms(), 2000)
+        self.assertEqual(decoded.get_next_request_ms(), 1_800_000_000_000)
+        self.assertEqual(decoded.get_status(), AuthWaitStatus.AUTH_WAIT_PENDING)
 
 
 if __name__ == "__main__":

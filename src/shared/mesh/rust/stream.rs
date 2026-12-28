@@ -1004,7 +1004,9 @@ impl MuxWorker {
                 }
                 let _ = self.pass_tx.try_send(ev);
             }
-            MeshEvent::PeerMigrated { .. } | MeshEvent::DuplicatePeerDetected { .. } => {
+            MeshEvent::PeerMigrated { .. }
+            | MeshEvent::DuplicatePeerDetected { .. }
+            | MeshEvent::PeerWaitingAuth { .. } => {
                 let _ = self.pass_tx.try_send(ev);
             }
             MeshEvent::PeerClosed { peer_id, .. } => {

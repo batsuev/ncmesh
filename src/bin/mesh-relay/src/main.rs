@@ -195,6 +195,7 @@ async fn main() -> Result<()> {
         allow_non_global_volunteers: false,
         tls,
         wss_canary_roots_pem: None,
+        ..RelayConfig::default()
     };
 
     let server = RelayServer::bind(config).await?;

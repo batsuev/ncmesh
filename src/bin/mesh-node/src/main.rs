@@ -544,6 +544,15 @@ async fn main() -> Result<()> {
                                     "DUPLICATE peer={peer_id} active={active_endpoint} conflicting={conflicting_endpoint}"
                                 );
                             }
+                            Some(PeerEvent::WaitingAuth {
+                                peer_id,
+                                next_request_at_ms,
+                                retry_after_ms,
+                            }) => {
+                                println!(
+                                    "PATH waiting_auth peer={peer_id} next_request_at_ms={next_request_at_ms} retry_after_ms={retry_after_ms}"
+                                );
+                            }
                             None => paths = None,
                         }
                     }
@@ -593,6 +602,16 @@ async fn main() -> Result<()> {
                                 warn!(
                                     "DUPLICATE peer={peer_id} active={active_endpoint} conflicting={conflicting_endpoint}"
                                 );
+                            }
+                            MeshEvent::PeerWaitingAuth {
+                                peer_id,
+                                next_request_at_ms,
+                                retry_after_ms,
+                            } => {
+                                println!(
+                                    "WAITING_AUTH peer={peer_id} next_request_at_ms={next_request_at_ms} retry_after_ms={retry_after_ms}"
+                                );
+                                let _ = io::stdout().flush();
                             }
                         }
                     }
@@ -755,6 +774,15 @@ async fn main() -> Result<()> {
                             } => {
                                 warn!(
                                     "duplicate M1 rejected for station {peer_id} from {conflicting_endpoint} (live on {active_endpoint})"
+                                );
+                            }
+                            MeshEvent::PeerWaitingAuth {
+                                peer_id,
+                                next_request_at_ms,
+                                retry_after_ms,
+                            } => {
+                                info!(
+                                    "station {peer_id} waiting auth (next_request_at_ms={next_request_at_ms}, retry_after_ms={retry_after_ms})"
                                 );
                             }
                             MeshEvent::MessageReceived { .. } => {}

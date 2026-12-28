@@ -15,6 +15,9 @@ type Timers struct {
 	// DuplicateGuard protects an active session from a fresh M1 handshake
 	// arriving on a different path (e.g. a cloned container or duplicate seed).
 	DuplicateGuard time.Duration
+	// AuthWaitRetry is the default retry interval advertised in WAITING_AUTH
+	// replies when an auth hook omits an explicit timestamp (defaults to 2s).
+	AuthWaitRetry time.Duration
 }
 
 func (t *Timers) defaults() error {
@@ -27,6 +30,7 @@ func (t *Timers) defaults() error {
 		&t.PeerTimeout:                10 * time.Second,
 		&t.DuplicateGuard:             2500 * time.Millisecond,
 		&t.UpgradeRetryInterval:       30 * time.Second,
+		&t.AuthWaitRetry:              2 * time.Second,
 	} {
 		if *field < 0 {
 			return errors.New("negative ncmesh timer")
@@ -78,6 +82,23 @@ func (Timers) communityProbeTimeout() time.Duration    { return 2 * time.Second 
 func (Timers) streamStallTimeout() time.Duration       { return 30 * time.Second }
 func (Timers) windowProbeInterval() time.Duration      { return 200 * time.Millisecond }
 func (Timers) maxWindowProbeInterval() time.Duration   { return 2 * time.Second }
+func (Timers) authWaitMinRetry() time.Duration         { return 200 * time.Millisecond }
+func (Timers) authWaitMaxRetry() time.Duration         { return 60 * time.Second }
+func (Timers) authWaitMaxTracked() int                 { return 1024 }
+func (Timers) authWaitReplyCooldown() time.Duration    { return 200 * time.Millisecond }
+
+func (t Timers) clampAuthWait(d time.Duration) time.Duration {
+	if d <= 0 {
+		d = t.AuthWaitRetry
+	}
+	if d < t.authWaitMinRetry() {
+		return t.authWaitMinRetry()
+	}
+	if d > t.authWaitMaxRetry() {
+		return t.authWaitMaxRetry()
+	}
+	return d
+}
 
 // At most eight fast intervals between retries, bounded by the ordinary
 // keepalive. Clamp before doubling to handle large custom durations.

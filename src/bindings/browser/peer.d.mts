@@ -38,6 +38,9 @@ export interface PeerOptions {
 export interface PeerStatus {
   id: string;
   connected: boolean;
+  state: 'connected' | 'waiting_auth' | 'disconnected';
+  /** Clean Unix epoch ms timestamp of next request when `state === 'waiting_auth'`. */
+  nextAuthRequestMs: number | null;
   relay: string | null;
   /**
    * The relays that packets from this peer crossed, nearest to it first, and
@@ -80,6 +83,11 @@ export interface DuplicatePeerInfo {
   conflicting: string;
 }
 
+export interface WaitingAuthInfo {
+  nextRequestAtMs: number;
+  retryAfterMs: number;
+}
+
 export declare class MeshPeer {
   private constructor();
   static open(options: PeerOptions): Promise<MeshPeer>;
@@ -87,6 +95,7 @@ export declare class MeshPeer {
   onconnect: ((peer: string) => void) | null;
   ondisconnect: ((peer: string, reason?: number) => void) | null;
   onduplicate: ((peer: string, info: DuplicatePeerInfo) => void) | null;
+  onwaitingauth: ((peer: string, info: WaitingAuthInfo) => void) | null;
   /** Messages may be lost. Use a stream for reliable data. */
   onmessage: ((peer: string, message: Uint8Array) => void) | null;
   /** Permanent. Anyone who has it can pair at any time. */

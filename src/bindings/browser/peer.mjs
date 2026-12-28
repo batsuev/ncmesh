@@ -129,6 +129,8 @@ export class MeshPeer {
   ondisconnect = null;
   /** Called with a peer ID and `{ active, conflicting }` when a live duplicate M1 is rejected. */
   onduplicate = null;
+  /** Called with a peer ID and `{ nextRequestAtMs, retryAfterMs }` when admission is deferred (`WAITING_AUTH`). */
+  onwaitingauth = null;
   /** Called with a peer ID and a Uint8Array. Messages may be lost. */
   onmessage = null;
   #core;
@@ -278,6 +280,9 @@ export class MeshPeer {
             active: this.#host.displayRelay(event.data.active),
             conflicting: this.#host.displayRelay(event.data.conflicting),
           });
+        }
+        if (event.type === 'waiting_auth') {
+          this.onwaitingauth?.(event.peer, event.data);
         }
         if (event.type === 'message') this.onmessage?.(event.peer, event.data);
       } catch (err) {

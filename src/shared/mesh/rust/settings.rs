@@ -737,8 +737,8 @@ impl Cover {
 pub(crate) struct AuthWait;
 
 impl AuthWait {
-    /// Default retry interval advertised when an auth hook defers admission
-    /// without specifying a custom timestamp.
+    /// Default retry interval advertised when a connect hook defers admission
+    /// without specifying a custom retry duration.
     pub(crate) const fn default_retry_ms() -> u32 {
         2_000
     }

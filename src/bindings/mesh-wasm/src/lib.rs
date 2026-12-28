@@ -241,15 +241,11 @@ impl Peer {
             }
             MeshEvent::PeerWaitingAuth {
                 peer_id,
-                next_request_at_ms,
                 retry_after_ms,
             } => (
                 "waiting_auth",
                 peer_id,
-                object([
-                    ("nextRequestAtMs", (next_request_at_ms as f64).into()),
-                    ("retryAfterMs", f64::from(retry_after_ms).into()),
-                ]),
+                object([("retryAfterMs", f64::from(retry_after_ms).into())]),
             ),
             MeshEvent::MessageReceived {
                 peer_id, payload, ..
@@ -301,9 +297,9 @@ fn status(s: &PeerStatus) -> JsValue {
         ("connected", s.connected.into()),
         ("state", s.state.as_str().into()),
         (
-            "nextAuthRequestMs",
-            s.next_auth_request_ms
-                .map_or(JsValue::NULL, |v| (v as f64).into()),
+            "nextAuthRetryMs",
+            s.next_auth_retry_ms
+                .map_or(JsValue::NULL, |v| f64::from(v).into()),
         ),
         ("relay", relay),
         ("relayHops", hops.into()),

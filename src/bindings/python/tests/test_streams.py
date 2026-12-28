@@ -214,7 +214,7 @@ class Streams(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        # Wait for both sides to enter WAITING_AUTH with a clean next_auth_request_ms.
+        # Wait for both sides to enter WAITING_AUTH with a clean next_auth_retry_ms.
         for _ in range(100):
             st_p = await peer.peer_status(server.mesh_id)
             st_s = await server.peer_status(peer.mesh_id)
@@ -228,10 +228,12 @@ class Streams(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.02)
         self.assertIsNotNone(st_p)
         self.assertEqual(st_p.state, "waiting_auth")
-        self.assertIsNotNone(st_p.next_auth_request_ms)
+        self.assertIsNotNone(st_p.next_auth_retry_ms)
+        self.assertGreater(st_p.next_auth_retry_ms, 0)
         self.assertIsNotNone(st_s)
         self.assertEqual(st_s.state, "waiting_auth")
-        self.assertIsNotNone(st_s.next_auth_request_ms)
+        self.assertIsNotNone(st_s.next_auth_retry_ms)
+        self.assertGreater(st_s.next_auth_retry_ms, 0)
 
         # Approve and trigger immediate wakeup -> completes well before 2s default fallback.
         approved = True
@@ -246,4 +248,4 @@ class Streams(unittest.IsolatedAsyncioTestCase):
 
         st_done = await peer.peer_status(server.mesh_id)
         self.assertEqual(st_done.state, "connected")
-        self.assertIsNone(st_done.next_auth_request_ms)
+        self.assertIsNone(st_done.next_auth_retry_ms)

@@ -851,15 +851,12 @@ waited:
 	if gotWait.RetryAfter != 2*time.Second {
 		t.Fatalf("RetryAfter = %v, want 2s", gotWait.RetryAfter)
 	}
-	if gotWait.NextRequestAt.IsZero() {
-		t.Fatal("expected clean non-zero NextRequestAt timestamp")
-	}
 	stA, ok := a.PeerStatus(b.ID())
-	if !ok || stA.Connected || stA.State != StateWaitingAuth || stA.NextAuthRequestAt.IsZero() {
+	if !ok || stA.Connected || stA.State != StateWaitingAuth || stA.NextAuthRetry <= 0 || stA.NextAuthRetry > 2*time.Second {
 		t.Fatalf("unexpected A PeerStatus while waiting: ok=%v st=%+v", ok, stA)
 	}
 	stB, ok := b.PeerStatus(a.ID())
-	if !ok || stB.Connected || stB.State != StateWaitingAuth || stB.NextAuthRequestAt.IsZero() {
+	if !ok || stB.Connected || stB.State != StateWaitingAuth || stB.NextAuthRetry <= 0 || stB.NextAuthRetry > 2*time.Second {
 		t.Fatalf("unexpected B PeerStatus while waiting: ok=%v st=%+v", ok, stB)
 	}
 
@@ -880,7 +877,7 @@ waited:
 		t.Fatalf("wakeup took %v, expected < 1.5s", elapsed)
 	}
 	stDone, ok := a.PeerStatus(b.ID())
-	if !ok || !stDone.Connected || stDone.State != StateConnected || !stDone.NextAuthRequestAt.IsZero() {
+	if !ok || !stDone.Connected || stDone.State != StateConnected || stDone.NextAuthRetry != 0 {
 		t.Fatalf("unexpected A PeerStatus after connect: ok=%v st=%+v", ok, stDone)
 	}
 
@@ -888,11 +885,10 @@ waited:
 	bid := b.ID()
 	a.mu.Lock()
 	a.handleWaitingAuth(route{addr: b.LocalAddr()}, nil, &w.WaitingAuth{
-		Nonce:         make([]byte, 32),
-		Peer:          bid[:],
-		RetryAfterMs:  5000,
-		NextRequestMs: uint64(time.Now().Add(5 * time.Second).UnixMilli()),
-		Status:        w.AuthWaitStatus_AUTH_WAIT_PENDING,
+		Nonce:        make([]byte, 32),
+		Peer:         bid[:],
+		RetryAfterMs: 5000,
+		Status:       w.AuthWaitStatus_AUTH_WAIT_PENDING,
 	})
 	a.mu.Unlock()
 	if stAfter, _ := a.PeerStatus(b.ID()); !stAfter.Connected || stAfter.State != StateConnected {

@@ -36,11 +36,11 @@ __all__ = [
 class WaitingAuth:
     """Return from `allow_peer(mesh_id)` to defer admission (`WAITING_AUTH`).
 
-    `next_request_at_ms` is the optional Unix epoch millisecond timestamp of the
+    `retry_after_ms` is the optional relative delay in milliseconds before the
     next request. When `None`, the default retry interval (`2_000 ms`) is used.
     """
 
-    next_request_at_ms: int | None = None
+    retry_after_ms: int | None = None
 
 
 WAITING_AUTH = WaitingAuth()
@@ -61,7 +61,7 @@ class PeerStatus:
     rtt_ms: int | None = None
     loss_bp: int | None = None
     state: Literal["connected", "waiting_auth", "disconnected"] = "disconnected"
-    next_auth_request_ms: int | None = None
+    next_auth_retry_ms: int | None = None
 
 
 class MeshStream:
@@ -169,8 +169,8 @@ class MeshClient:
         status = await self._endpoint.peer_status(mesh_id)
         if status is None:
             return None
-        *peer, hops, rtt, loss, state, next_auth_request_ms = status
-        return PeerStatus(*peer, tuple(hops), rtt, loss, state, next_auth_request_ms)
+        *peer, hops, rtt, loss, state, next_auth_retry_ms = status
+        return PeerStatus(*peer, tuple(hops), rtt, loss, state, next_auth_retry_ms)
 
     async def open_stream(
         self,

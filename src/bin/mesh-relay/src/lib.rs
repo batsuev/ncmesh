@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
@@ -114,7 +114,7 @@ pub struct RelayConfig {
     /// mesh policy.
     pub relay_connect_hook: Option<PeerConnectHook>,
     /// Default fallback retry interval advertised in `WAITING_AUTH` wire replies when
-    /// a connect hook omits an explicit timestamp. Defaults to `2 s`.
+    /// a connect hook omits an explicit retry duration. Defaults to `2 s`.
     pub auth_wait_retry: Duration,
     /// Optional observer invoked when duplicate-identity conflicts are detected
     /// (multi-IP client binds without handover, duplicate relay endpoints, or
@@ -620,7 +620,6 @@ struct WaitingClientEntry {
     remote: SocketAddr,
     nonce: [u8; 16],
     next_retry_mono_ms: u64,
-    next_request_at_ms: u64,
     retry_after_ms: u32,
     last_reply_ms: u64,
 }
@@ -1721,7 +1720,6 @@ impl RelayServer {
                         nonce: &entry.nonce,
                         peer: self.federation.local_node_id().as_bytes(),
                         retry_after_ms: 0,
-                        next_request_ms: Self::unix_now_ms(),
                         status: pb::AUTH_WAIT_READY,
                     }
                     .encode();
@@ -1749,14 +1747,6 @@ impl RelayServer {
         }
     }
 
-    fn unix_now_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or(0)
-    }
-
     fn client_auth_decision(&self, id: NodeId) -> ConnectDecision {
         match &self.client_connect_hook {
             Some(hook) => hook(id),
@@ -1764,27 +1754,17 @@ impl RelayServer {
         }
     }
 
-    fn resolve_client_auth_wait(&self, next_request_at_ms: Option<u64>) -> (u32, u64) {
-        let now_unix = Self::unix_now_ms();
+    fn resolve_client_auth_wait(&self, retry_after: Option<Duration>) -> u32 {
         let fallback = settings::AuthWait::clamp_retry_ms(
             u32::try_from(self.config.auth_wait_retry.as_millis()).unwrap_or(u32::MAX),
             settings::AuthWait::default_retry_ms(),
         );
-        match next_request_at_ms {
-            Some(target_ms) => {
-                let raw_delta = target_ms.saturating_sub(now_unix);
-                let retry_after_ms = settings::AuthWait::clamp_retry_ms(
-                    u32::try_from(raw_delta).unwrap_or(u32::MAX),
-                    fallback,
-                );
-                let clean_ts = if raw_delta == u64::from(retry_after_ms) {
-                    target_ms
-                } else {
-                    now_unix.saturating_add(u64::from(retry_after_ms))
-                };
-                (retry_after_ms, clean_ts)
+        match retry_after {
+            Some(delay) => {
+                let raw = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
+                settings::AuthWait::clamp_retry_ms(raw, fallback)
             }
-            None => (fallback, now_unix.saturating_add(u64::from(fallback))),
+            None => fallback,
         }
     }
 
@@ -1795,11 +1775,11 @@ impl RelayServer {
         peer_addr: SocketAddr,
         client_id: NodeId,
         nonce: [u8; 16],
-        next_request_at_ms: Option<u64>,
+        retry_after: Option<Duration>,
         req_len: usize,
         now: u64,
     ) {
-        let (retry_after_ms, clean_ts) = self.resolve_client_auth_wait(next_request_at_ms);
+        let retry_after_ms = self.resolve_client_auth_wait(retry_after);
         let next_mono = now.saturating_add(u64::from(retry_after_ms));
         let can_reply = match self.waiting_clients.get_mut(&client_id) {
             Some(entry) => {
@@ -1808,7 +1788,6 @@ impl RelayServer {
                         >= settings::AuthWait::reply_cooldown_ms();
                 if now >= entry.next_retry_mono_ms {
                     entry.next_retry_mono_ms = next_mono;
-                    entry.next_request_at_ms = clean_ts;
                     entry.retry_after_ms = retry_after_ms;
                 }
                 entry.listener = src_listener;
@@ -1840,7 +1819,6 @@ impl RelayServer {
                         remote: peer_addr,
                         nonce,
                         next_retry_mono_ms: next_mono,
-                        next_request_at_ms: clean_ts,
                         retry_after_ms,
                         last_reply_ms: now,
                     },
@@ -1851,17 +1829,14 @@ impl RelayServer {
         if !can_reply {
             return;
         }
-        let (r_ms, r_ts) = self
+        let r_ms = self
             .waiting_clients
             .get(&client_id)
-            .map_or((retry_after_ms, clean_ts), |e| {
-                (e.retry_after_ms, e.next_request_at_ms)
-            });
+            .map_or(retry_after_ms, |e| e.retry_after_ms);
         let reply = pb::WaitingAuth {
             nonce: &nonce,
             peer: self.federation.local_node_id().as_bytes(),
             retry_after_ms: r_ms,
-            next_request_ms: r_ts,
             status: pb::AUTH_WAIT_PENDING,
         }
         .encode();
@@ -2536,14 +2511,14 @@ impl RelayServer {
                         self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
-                    ConnectDecision::WaitingAuth { next_request_at_ms } => {
+                    ConnectDecision::WaitingAuth { retry_after } => {
                         if let Some(nonce) = nonce_opt {
                             self.defer_client(
                                 src_listener,
                                 peer_addr,
                                 id,
                                 nonce,
-                                next_request_at_ms,
+                                retry_after,
                                 datagram.len(),
                                 now,
                             )

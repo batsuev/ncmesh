@@ -143,7 +143,6 @@ struct RawWaitingAuth {
     struct gremlin_bytes nonce;
     struct gremlin_bytes peer;
     uint32_t retry_after_ms;
-    uint64_t next_request_ms;
     uint32_t status;
 };
 struct RawProbe {
@@ -356,7 +355,6 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawWaitingAuth, nonce),
     offsetof(struct RawWaitingAuth, peer),
     offsetof(struct RawWaitingAuth, retry_after_ms),
-    offsetof(struct RawWaitingAuth, next_request_ms),
     offsetof(struct RawWaitingAuth, status),
     sizeof(struct RawProbe), _Alignof(struct RawProbe),
     offsetof(struct RawProbe, nonce),

@@ -675,7 +675,6 @@ size_t mesh_pb_write_WaitingAuth(struct RawWaitingAuth *src,uint8_t *dst,size_t 
     m.nonce=src->nonce;
     m.peer=src->peer;
     m.retry_after_ms=src->retry_after_ms;
-    m.next_request_ms=src->next_request_ms;
     m.status=src->status;
     wire_Packet p={.waiting_auth=&m};
     size_t n=wire_Packet_size(&p);
@@ -690,7 +689,6 @@ bool mesh_pb_read_WaitingAuth(struct RawWaitingAuth *dst,const uint8_t *src,size
     dst->nonce=r.nonce;
     dst->peer=r.peer;
     dst->retry_after_ms=r.retry_after_ms;
-    dst->next_request_ms=r.next_request_ms;
     dst->status=r.status;
     return true;
 }

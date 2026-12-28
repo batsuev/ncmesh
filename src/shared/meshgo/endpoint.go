@@ -237,13 +237,12 @@ func (e *Endpoint) ID() ID          { return e.local.id }
 func (e *Endpoint) Address() string { return e.ID().Address() }
 
 type waitingAuthEntry struct {
-	nextRetryAt   time.Time
-	nextRequestAt time.Time
-	retryAfter    time.Duration
-	lastReply     time.Time
-	replyPath     route
-	replyNonce    []byte
-	remote        bool
+	nextRetryAt time.Time
+	retryAfter  time.Duration
+	lastReply   time.Time
+	replyPath   route
+	replyNonce  []byte
+	remote      bool
 }
 
 func (e *Endpoint) authDecision(id ID) AuthDecision {
@@ -275,20 +274,7 @@ func (e *Endpoint) reapWaitingAuth(now time.Time) {
 	}
 }
 
-func (e *Endpoint) resolveAuthWait(target time.Time, now time.Time) (time.Duration, time.Time) {
-	if target.IsZero() {
-		d := e.timers.clampAuthWait(0)
-		return d, now.Add(d)
-	}
-	raw := target.Sub(now)
-	d := e.timers.clampAuthWait(raw)
-	if raw == d {
-		return d, target
-	}
-	return d, now.Add(d)
-}
-
-func (e *Endpoint) recordWaitingAuth(id ID, retry time.Duration, nextAt time.Time, now time.Time, replyPath route, replyNonce []byte, remote bool) bool {
+func (e *Endpoint) recordWaitingAuth(id ID, retry time.Duration, now time.Time, replyPath route, replyNonce []byte, remote bool) bool {
 	retry = e.timers.clampAuthWait(retry)
 	nextRetry := now.Add(retry)
 	var shouldEmit, canReply bool
@@ -297,7 +283,6 @@ func (e *Endpoint) recordWaitingAuth(id ID, retry time.Duration, nextAt time.Tim
 		canReply = cur.lastReply.IsZero() || now.Sub(cur.lastReply) >= e.timers.authWaitReplyCooldown()
 		if expired || cur.remote != remote {
 			cur.nextRetryAt = nextRetry
-			cur.nextRequestAt = nextAt
 			cur.retryAfter = retry
 			cur.remote = remote
 		}
@@ -330,24 +315,23 @@ func (e *Endpoint) recordWaitingAuth(id ID, retry time.Duration, nextAt time.Tim
 			nonceCopy = append([]byte(nil), replyNonce...)
 		}
 		e.waitingAuth[id] = &waitingAuthEntry{
-			nextRetryAt:   nextRetry,
-			nextRequestAt: nextAt,
-			retryAfter:    retry,
-			lastReply:     now,
-			replyPath:     replyPath,
-			replyNonce:    nonceCopy,
-			remote:        remote,
+			nextRetryAt: nextRetry,
+			retryAfter:  retry,
+			lastReply:   now,
+			replyPath:   replyPath,
+			replyNonce:  nonceCopy,
+			remote:      remote,
 		}
 		shouldEmit, canReply = true, true
 	}
 	if shouldEmit {
 		entry := e.waitingAuth[id]
-		e.emitWaitingAuth(id, entry.nextRequestAt, entry.retryAfter)
+		e.emitWaitingAuth(id, entry.retryAfter)
 	}
 	return canReply
 }
 
-func (e *Endpoint) sendWaitingAuth(r route, nonce []byte, retry time.Duration, nextAt time.Time, status w.AuthWaitStatus) {
+func (e *Endpoint) sendWaitingAuth(r route, nonce []byte, retry time.Duration, status w.AuthWaitStatus) {
 	retryMs := uint32(0)
 	if retry > 0 {
 		ms := retry.Milliseconds()
@@ -357,24 +341,19 @@ func (e *Endpoint) sendWaitingAuth(r route, nonce []byte, retry time.Duration, n
 			retryMs = uint32(ms)
 		}
 	}
-	var nextMs uint64
-	if !nextAt.IsZero() && nextAt.UnixMilli() > 0 {
-		nextMs = uint64(nextAt.UnixMilli())
-	}
 	e.send(r, &w.Packet{WaitingAuth: &w.WaitingAuth{
-		Nonce:         nonce,
-		Peer:          e.local.id[:],
-		RetryAfterMs:  retryMs,
-		NextRequestMs: nextMs,
-		Status:        status,
+		Nonce:        nonce,
+		Peer:         e.local.id[:],
+		RetryAfterMs: retryMs,
+		Status:       status,
 	}})
 }
 
-func (e *Endpoint) deferInboundPeer(id ID, target time.Time, nonce []byte, r route, now time.Time) {
-	retry, nextAt := e.resolveAuthWait(target, now)
-	if e.recordWaitingAuth(id, retry, nextAt, now, r, nonce, false) && len(nonce) > 0 {
+func (e *Endpoint) deferInboundPeer(id ID, retry time.Duration, nonce []byte, r route, now time.Time) {
+	retry = e.timers.clampAuthWait(retry)
+	if e.recordWaitingAuth(id, retry, now, r, nonce, false) && len(nonce) > 0 {
 		entry := e.waitingAuth[id]
-		e.sendWaitingAuth(r, nonce, entry.retryAfter, entry.nextRequestAt, w.AuthWaitStatus_AUTH_WAIT_PENDING)
+		e.sendWaitingAuth(r, nonce, entry.retryAfter, w.AuthWaitStatus_AUTH_WAIT_PENDING)
 	}
 }
 
@@ -412,7 +391,7 @@ func (e *Endpoint) handleWaitingAuth(path route, fromRelay *relay, msg *w.Waitin
 		retry := e.timers.clampAuthWait(time.Duration(msg.RetryAfterMs) * time.Millisecond)
 		nextAt := now.Add(retry)
 		e.relayAuthWait[fromRelay.route] = nextAt
-		e.recordWaitingAuth(sender, retry, nextAt, now, route{}, msg.Nonce, true)
+		e.recordWaitingAuth(sender, retry, now, route{}, msg.Nonce, true)
 		return
 	}
 
@@ -442,7 +421,7 @@ func (e *Endpoint) handleWaitingAuth(path route, fromRelay *relay, msg *w.Waitin
 	}
 	retry := e.timers.clampAuthWait(time.Duration(msg.RetryAfterMs) * time.Millisecond)
 	nextAt := now.Add(retry)
-	e.recordWaitingAuth(sender, retry, nextAt, now, route{}, msg.Nonce, true)
+	e.recordWaitingAuth(sender, retry, now, route{}, msg.Nonce, true)
 	if p != nil && !p.current.valid() {
 		if p.hs != nil {
 			p.lastHSNonce = append([]byte(nil), p.hs.nonce...)
@@ -584,8 +563,8 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 		return ID{}, ErrPeerForbidden
 	} else if dec.Kind == AuthWaiting {
 		now := time.Now()
-		retry, nextAt := e.resolveAuthWait(dec.NextRequestAt, now)
-		e.recordWaitingAuth(d.id, retry, nextAt, now, route{}, nil, false)
+		retry := e.timers.clampAuthWait(dec.RetryAfter)
+		e.recordWaitingAuth(d.id, retry, now, route{}, nil, false)
 	}
 	if d.contact == nil {
 		p := e.peers[d.id]

@@ -39,8 +39,8 @@ export interface PeerStatus {
   id: string;
   connected: boolean;
   state: 'connected' | 'waiting_auth' | 'disconnected';
-  /** Clean Unix epoch ms timestamp of next request when `state === 'waiting_auth'`. */
-  nextAuthRequestMs: number | null;
+  /** Remaining milliseconds until the next retry when `state === 'waiting_auth'`. */
+  nextAuthRetryMs: number | null;
   relay: string | null;
   /**
    * The relays that packets from this peer crossed, nearest to it first, and
@@ -84,7 +84,6 @@ export interface DuplicatePeerInfo {
 }
 
 export interface WaitingAuthInfo {
-  nextRequestAtMs: number;
   retryAfterMs: number;
 }
 

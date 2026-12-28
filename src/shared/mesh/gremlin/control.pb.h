@@ -11928,7 +11928,6 @@ typedef struct wire_WaitingAuth {
 	struct gremlin_bytes	nonce;
 	struct gremlin_bytes	peer;
 	uint32_t	retry_after_ms;
-	uint64_t	next_request_ms;
 	wire_AuthWaitStatus	status;
 	size_t	_size;
 } wire_WaitingAuth;
@@ -11953,9 +11952,6 @@ wire_WaitingAuth_cached_size(const wire_WaitingAuth *m)
     logic integer wire_WaitingAuth_retry_after_ms_size{L}(wire_WaitingAuth *m) =
       m->retry_after_ms != 0 ? 1 + varint_size(m->retry_after_ms) : 0;
 
-    logic integer wire_WaitingAuth_next_request_ms_size{L}(wire_WaitingAuth *m) =
-      m->next_request_ms != 0 ? 1 + 8 : 0;
-
     logic integer wire_WaitingAuth_status_size{L}(wire_WaitingAuth *m) =
       m->status != 0 ? 1 + varint_size(enum_wire(m->status)) : 0;
 
@@ -11963,7 +11959,6 @@ wire_WaitingAuth_cached_size(const wire_WaitingAuth *m)
       wire_WaitingAuth_nonce_size(m) +
       wire_WaitingAuth_peer_size(m) +
       wire_WaitingAuth_retry_after_ms_size(m) +
-      wire_WaitingAuth_next_request_ms_size(m) +
       wire_WaitingAuth_status_size(m);
 
     predicate wire_WaitingAuth_own{L1,L2}(wire_WaitingAuth *m) =
@@ -11972,7 +11967,6 @@ wire_WaitingAuth_cached_size(const wire_WaitingAuth *m)
       \at(m->peer.len, L1) == \at(m->peer.len, L2) &&
       \at(m->peer.data, L1) == \at(m->peer.data, L2) &&
       \at(m->retry_after_ms, L1) == \at(m->retry_after_ms, L2) &&
-      \at(m->next_request_ms, L1) == \at(m->next_request_ms, L2) &&
       \at(m->status, L1) == \at(m->status, L2);
 
     predicate wire_WaitingAuth_nown{L1,L2}(wire_WaitingAuth *m) =
@@ -11981,7 +11975,6 @@ wire_WaitingAuth_cached_size(const wire_WaitingAuth *m)
       \at(m->peer.len, L1) == \at(m->peer.len, L2) &&
       \at(m->peer.data, L1) == \at(m->peer.data, L2) &&
       \at(m->retry_after_ms, L1) == \at(m->retry_after_ms, L2) &&
-      \at(m->next_request_ms, L1) == \at(m->next_request_ms, L2) &&
       \at(m->status, L1) == \at(m->status, L2);
 
     predicate wire_WaitingAuth_dsame{L1,L2}(wire_WaitingAuth *m) =
@@ -12012,9 +12005,6 @@ wire_WaitingAuth_cached_size(const wire_WaitingAuth *m)
     lemma wire_WaitingAuth_retry_after_ms_size_frame{L1,L2}: \forall wire_WaitingAuth *m;
       wire_WaitingAuth_dsame{L1,L2}(m) ==> \at(wire_WaitingAuth_retry_after_ms_size(m), L1) == \at(wire_WaitingAuth_retry_after_ms_size(m), L2);
 
-    lemma wire_WaitingAuth_next_request_ms_size_frame{L1,L2}: \forall wire_WaitingAuth *m;
-      wire_WaitingAuth_dsame{L1,L2}(m) ==> \at(wire_WaitingAuth_next_request_ms_size(m), L1) == \at(wire_WaitingAuth_next_request_ms_size(m), L2);
-
     lemma wire_WaitingAuth_status_size_frame{L1,L2}: \forall wire_WaitingAuth *m;
       wire_WaitingAuth_dsame{L1,L2}(m) ==> \at(wire_WaitingAuth_status_size(m), L1) == \at(wire_WaitingAuth_status_size(m), L2);
 
@@ -12038,7 +12028,6 @@ wire_WaitingAuth_cached_size(const wire_WaitingAuth *m)
      ensures wire_WaitingAuth_nonce_size(m) >= 0;
      ensures wire_WaitingAuth_peer_size(m) >= 0;
      ensures wire_WaitingAuth_retry_after_ms_size(m) >= 0;
-     ensures wire_WaitingAuth_next_request_ms_size(m) >= 0;
      ensures wire_WaitingAuth_status_size(m) >= 0;
      ensures wire_WaitingAuth_tsize(m) >= 0;
   @/
@@ -12047,7 +12036,6 @@ wire_WaitingAuth_cached_size(const wire_WaitingAuth *m)
     /@ assert wire_WaitingAuth_nonce_size(m) >= 0; @/
     /@ assert wire_WaitingAuth_peer_size(m) >= 0; @/
     /@ assert wire_WaitingAuth_retry_after_ms_size(m) >= 0; @/
-    /@ assert wire_WaitingAuth_next_request_ms_size(m) >= 0; @/
     /@ assert wire_WaitingAuth_status_size(m) >= 0; @/
   }
 */
@@ -12087,25 +12075,18 @@ wire_WaitingAuth_size(const wire_WaitingAuth *m)
 	}
 	/*@ assert s == \at(s, _A2) + \at(wire_WaitingAuth_retry_after_ms_size(m), Pre); */
 	/*@ ghost _A3: ; */
-	/*@ assert s + \at(wire_WaitingAuth_next_request_ms_size(m), Pre) <= \at(wire_WaitingAuth_tsize(m), Pre); */
-	if (m->next_request_ms != 0) {
-		s += 1 + 8;
-	}
-	/*@ assert s == \at(s, _A3) + \at(wire_WaitingAuth_next_request_ms_size(m), Pre); */
-	/*@ ghost _A4: ; */
 	/*@ assert s + \at(wire_WaitingAuth_status_size(m), Pre) <= \at(wire_WaitingAuth_tsize(m), Pre); */
 	if (m->status != 0) {
 		s += 1
 		   + gremlin_varint_size(gremlin_enum_wire(m->status));
 	}
-	/*@ assert s == \at(s, _A4) + \at(wire_WaitingAuth_status_size(m), Pre); */
+	/*@ assert s == \at(s, _A3) + \at(wire_WaitingAuth_status_size(m), Pre); */
 	/*@ assert s == \at(wire_WaitingAuth_tsize(m), Pre); */
 	/*@ assert wire_WaitingAuth_dsame{Pre,Here}(m); */
 	/*@ ghost _Aw: ; */
 	((wire_WaitingAuth *)m)->_size = s;
 	/*@ assert \at(m->nonce.len, _Aw) == m->nonce.len; */
 	/*@ assert \at(m->peer.len, _Aw) == m->peer.len; */
-	/*@ assert \at(m->next_request_ms, _Aw) == m->next_request_ms; */
 	/*@ assert wire_WaitingAuth_nown{_Aw,Here}((wire_WaitingAuth *)m); */
 	/*@ assert wire_WaitingAuth_own{_Aw,Here}((wire_WaitingAuth *)m); */
 	/*@ assert wire_WaitingAuth_dsame{_Aw,Here}(m); */
@@ -12174,25 +12155,6 @@ wire_WaitingAuth_encode_retry_after_ms_at(const wire_WaitingAuth *m, uint8_t * _
 }
 
 /*@ requires wire_WaitingAuth_valid(m) && wire_WaitingAuth_sized(m);
-    requires _off + wire_WaitingAuth_next_request_ms_size(m) <= 0x7fffffffffffffff;
-    requires wire_WaitingAuth_next_request_ms_size(m) == 0 || \valid(_buf + (_off .. _off + wire_WaitingAuth_next_request_ms_size(m) - 1));
-    requires wire_WaitingAuth_bufsep(m, _buf, _off, _off + wire_WaitingAuth_next_request_ms_size(m) - 1);
-    assigns _buf[_off .. _off + wire_WaitingAuth_next_request_ms_size(m) - 1];
-    ensures \result == \old(_off + wire_WaitingAuth_next_request_ms_size(m));
-*/
-static inline __attribute__((always_inline)) size_t
-wire_WaitingAuth_encode_next_request_ms_at(const wire_WaitingAuth *m, uint8_t * __restrict__ _buf, size_t _off)
-{
-	/*@ ghost wire_WaitingAuth_tsize_nonneg((wire_WaitingAuth *)m); */
-	/*@ ghost _A3: ; */
-	if (m->next_request_ms != 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 33u);
-		_off = gremlin_fixed64_encode_at(_buf, _off, m->next_request_ms);
-	}
-	return _off;
-}
-
-/*@ requires wire_WaitingAuth_valid(m) && wire_WaitingAuth_sized(m);
     requires _off + wire_WaitingAuth_status_size(m) <= 0x7fffffffffffffff;
     requires wire_WaitingAuth_status_size(m) == 0 || \valid(_buf + (_off .. _off + wire_WaitingAuth_status_size(m) - 1));
     requires wire_WaitingAuth_bufsep(m, _buf, _off, _off + wire_WaitingAuth_status_size(m) - 1);
@@ -12203,9 +12165,9 @@ static inline __attribute__((always_inline)) size_t
 wire_WaitingAuth_encode_status_at(const wire_WaitingAuth *m, uint8_t * __restrict__ _buf, size_t _off)
 {
 	/*@ ghost wire_WaitingAuth_tsize_nonneg((wire_WaitingAuth *)m); */
-	/*@ ghost _A4: ; */
+	/*@ ghost _A3: ; */
 	if (m->status != 0) {
-		_off = gremlin_varint32_encode_at(_buf, _off, 40u);
+		_off = gremlin_varint32_encode_at(_buf, _off, 32u);
 		_off = gremlin_varint_encode_at(_buf, _off, gremlin_enum_wire(m->status));
 	}
 	return _off;
@@ -12238,14 +12200,9 @@ wire_WaitingAuth_encode_at(const wire_WaitingAuth *m, uint8_t * __restrict__ _bu
 	/*@ assert _off == \at(_off, _A2) + \at(wire_WaitingAuth_retry_after_ms_size(m), Pre); */
 	/*@ ghost _A3: ; */
 	/*@ assert wire_WaitingAuth_own{Pre,Here}(m); */
-	/*@ assert _off + \at(wire_WaitingAuth_next_request_ms_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
-	_off = wire_WaitingAuth_encode_next_request_ms_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A3) + \at(wire_WaitingAuth_next_request_ms_size(m), Pre); */
-	/*@ ghost _A4: ; */
-	/*@ assert wire_WaitingAuth_own{Pre,Here}(m); */
 	/*@ assert _off + \at(wire_WaitingAuth_status_size(m), Pre) <= \at(_off, Pre) + \at(m->_size, Pre); */
 	_off = wire_WaitingAuth_encode_status_at(m, _buf, _off);
-	/*@ assert _off == \at(_off, _A4) + \at(wire_WaitingAuth_status_size(m), Pre); */
+	/*@ assert _off == \at(_off, _A3) + \at(wire_WaitingAuth_status_size(m), Pre); */
 	/*@ assert _off == \at(_off, Pre) + \at(wire_WaitingAuth_tsize(m), Pre); */
 	return _off;
 }
@@ -12272,13 +12229,11 @@ typedef struct wire_WaitingAuth_reader {
 		unsigned	nonce : 1;
 		unsigned	peer : 1;
 		unsigned	retry_after_ms : 1;
-		unsigned	next_request_ms : 1;
 		unsigned	status : 1;
 	} _has;
 	struct gremlin_bytes	nonce;
 	struct gremlin_bytes	peer;
 	uint32_t	retry_after_ms;
-	uint64_t	next_request_ms;
 	wire_AuthWaitStatus	status;
 } wire_WaitingAuth_reader;
 
@@ -12350,16 +12305,7 @@ wire_WaitingAuth_reader_init(wire_WaitingAuth_reader *r, const uint8_t *src, siz
 			r->_has.retry_after_ms = true;
 			continue;
 		}
-		if (t.value == 33u /* field 4, GREMLIN_WIRE_FIXED64 */) {
-			struct gremlin_fixed64_decode_result d =
-				gremlin_fixed64_decode(src + offset, len - offset);
-			if (d.error != GREMLIN_OK) return d.error;
-			offset += 8;
-			r->next_request_ms = d.value;
-			r->_has.next_request_ms = true;
-			continue;
-		}
-		if (t.value == 40u /* field 5, GREMLIN_WIRE_VARINT */) {
+		if (t.value == 32u /* field 4, GREMLIN_WIRE_VARINT */) {
 			struct gremlin_varint_decode_result d =
 				gremlin_varint_decode(src + offset, len - offset);
 			if (d.error != GREMLIN_OK) return d.error;
@@ -12414,18 +12360,6 @@ wire_WaitingAuth_reader_get_retry_after_ms(const wire_WaitingAuth_reader *r)
 {
 	if (r == NULL || !r->_has.retry_after_ms) return 0;
 	return r->retry_after_ms;
-}
-
-/*@ requires r == \null || \valid_read(r);
-    assigns \nothing;
-    ensures r != \null && r->_has.next_request_ms ==> \result == r->next_request_ms;
-    ensures !(r != \null && r->_has.next_request_ms) ==> \result == 0;
-*/
-static inline uint64_t
-wire_WaitingAuth_reader_get_next_request_ms(const wire_WaitingAuth_reader *r)
-{
-	if (r == NULL || !r->_has.next_request_ms) return 0;
-	return r->next_request_ms;
 }
 
 /*@ requires r == \null || \valid_read(r);

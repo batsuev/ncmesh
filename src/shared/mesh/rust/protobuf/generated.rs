@@ -1095,7 +1095,6 @@ pub struct WaitingAuth<'a> {
     pub nonce: &'a [u8],
     pub peer: &'a [u8],
     pub retry_after_ms: u32,
-    pub next_request_ms: u64,
     pub status: u32,
 }
 #[repr(C)]
@@ -1104,7 +1103,6 @@ struct RawWaitingAuth {
     nonce: Span,
     peer: Span,
     retry_after_ms: u32,
-    next_request_ms: u64,
     status: u32,
 }
 unsafe extern "C" {
@@ -1117,7 +1115,6 @@ impl<'a> WaitingAuth<'a> {
             nonce: self.nonce.into(),
             peer: self.peer.into(),
             retry_after_ms: self.retry_after_ms,
-            next_request_ms: self.next_request_ms,
             status: self.status,
         };
         write_message(&mut raw, mesh_pb_write_WaitingAuth)
@@ -1131,7 +1128,6 @@ impl<'a> WaitingAuth<'a> {
             nonce: raw.nonce.borrow(input)?,
             peer: raw.peer.borrow(input)?,
             retry_after_ms: raw.retry_after_ms,
-            next_request_ms: raw.next_request_ms,
             status: raw.status,
         })
     }
@@ -1825,7 +1821,6 @@ fn check_control_layouts() {
         offset_of!(RawWaitingAuth, nonce),
         offset_of!(RawWaitingAuth, peer),
         offset_of!(RawWaitingAuth, retry_after_ms),
-        offset_of!(RawWaitingAuth, next_request_ms),
         offset_of!(RawWaitingAuth, status),
         size_of::<RawProbe>(),
         align_of::<RawProbe>(),

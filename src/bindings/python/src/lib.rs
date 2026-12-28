@@ -343,11 +343,13 @@ impl PeerPolicy {
                     if let Ok(flag) = bound.extract::<bool>() {
                         return ConnectDecision::from(flag);
                     }
-                    if let Ok(attr) = bound.getattr("next_request_at_ms") {
-                        let ts = attr.extract::<Option<u64>>().ok().flatten();
-                        return ConnectDecision::WaitingAuth {
-                            next_request_at_ms: ts,
-                        };
+                    if let Ok(attr) = bound.getattr("retry_after_ms") {
+                        let retry_after = attr
+                            .extract::<Option<u64>>()
+                            .ok()
+                            .flatten()
+                            .map(Duration::from_millis);
+                        return ConnectDecision::WaitingAuth { retry_after };
                     }
                     if let Ok(text) = bound.extract::<String>()
                         && text == "waiting_auth"
@@ -472,7 +474,7 @@ impl Endpoint {
                     status.rtt_ms,
                     status.loss_bp,
                     status.state.as_str(),
-                    status.next_auth_request_ms,
+                    status.next_auth_retry_ms,
                 )
             }))
         })

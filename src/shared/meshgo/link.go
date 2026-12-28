@@ -61,8 +61,8 @@ func (e *Endpoint) tick(p *peer, now time.Time) {
 		case AuthDeny:
 			return
 		case AuthWaiting:
-			retry, nextAt := e.resolveAuthWait(dec.NextRequestAt, now)
-			e.recordWaitingAuth(p.id, retry, nextAt, now, route{}, nil, false)
+			retry := e.timers.clampAuthWait(dec.RetryAfter)
+			e.recordWaitingAuth(p.id, retry, now, route{}, nil, false)
 			return
 		}
 		if now.Sub(p.lastEnroll) > 700*time.Millisecond && (p.hs == nil || p.hs.outgoing == w.Flight_FLIGHT_M1) {
@@ -206,8 +206,8 @@ func (e *Endpoint) activate(p *peer, r route, report *w.Forward) {
 		p.pending = nil
 		if dec.Kind == AuthWaiting {
 			now := time.Now()
-			retry, nextAt := e.resolveAuthWait(dec.NextRequestAt, now)
-			e.recordWaitingAuth(p.id, retry, nextAt, now, r, nil, false)
+			retry := e.timers.clampAuthWait(dec.RetryAfter)
+			e.recordWaitingAuth(p.id, retry, now, r, nil, false)
 		}
 		return
 	}

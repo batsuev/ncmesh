@@ -38,8 +38,8 @@ func (e *Endpoint) beginHandshake(p *peer, r route, speculative bool) {
 	case AuthDeny:
 		return
 	case AuthWaiting:
-		retry, nextAt := e.resolveAuthWait(dec.NextRequestAt, now)
-		e.recordWaitingAuth(p.id, retry, nextAt, now, route{}, nil, false)
+		retry := e.timers.clampAuthWait(dec.RetryAfter)
+		e.recordWaitingAuth(p.id, retry, now, route{}, nil, false)
 		return
 	}
 	if !r.addr.IsValid() && len(p.routes) == 0 || p.hs != nil || p.key == nil || now.Sub(p.lastTry) < time.Second {
@@ -178,7 +178,7 @@ func (e *Endpoint) completeFlight(r route, f *w.Fragment, body []byte) {
 		case AuthDeny:
 			return
 		case AuthWaiting:
-			e.deferInboundPeer(p.id, dec.NextRequestAt, f.Nonce, r, time.Now())
+			e.deferInboundPeer(p.id, dec.RetryAfter, f.Nonce, r, time.Now())
 			return
 		case AuthAllow:
 			delete(e.waitingAuth, p.id)

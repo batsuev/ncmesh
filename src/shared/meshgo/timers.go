@@ -16,7 +16,7 @@ type Timers struct {
 	// arriving on a different path (e.g. a cloned container or duplicate seed).
 	DuplicateGuard time.Duration
 	// AuthWaitRetry is the default retry interval advertised in WAITING_AUTH
-	// replies when an auth hook omits an explicit timestamp (defaults to 2s).
+	// replies when AllowPeer omits an explicit retry duration (defaults to 2s).
 	AuthWaitRetry time.Duration
 }
 

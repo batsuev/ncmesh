@@ -82,8 +82,8 @@ impl PeerState {
     }
 }
 
-/// Default retry interval advertised in `WAITING_AUTH` replies when an auth hook
-/// does not supply a custom timestamp (`2_000 ms`).
+/// Default retry interval advertised in `WAITING_AUTH` replies when a connect hook
+/// does not supply a custom retry duration (`2_000 ms`).
 pub const DEFAULT_WAITING_AUTH_RETRY_MS: u32 = settings::AuthWait::default_retry_ms();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,9 +91,9 @@ pub struct PeerStatus {
     pub peer_id: NodeId,
     pub connected: bool,
     pub state: PeerState,
-    /// Clean Unix epoch millisecond timestamp of the next auth/connect request
+    /// Remaining milliseconds until the next scheduled auth/connect attempt
     /// while `state == PeerState::WaitingAuth` (`None` otherwise).
-    pub next_auth_request_ms: Option<u64>,
+    pub next_auth_retry_ms: Option<u32>,
     pub is_initiator: bool,
     pub floor: u64,
     pub transport: Option<TransportKind>,
@@ -134,11 +134,10 @@ pub enum PeerEvent {
         conflicting_endpoint: SocketAddr,
     },
     /// Admission for `peer_id` is deferred pending an asynchronous access-service
-    /// decision. Retries pause until `next_request_at_ms` (clean Unix epoch ms)
+    /// decision. Retries pause for `retry_after_ms` (relative monotonic duration)
     /// or until an early wakeup arrives.
     WaitingAuth {
         peer_id: NodeId,
-        next_request_at_ms: u64,
         retry_after_ms: u32,
     },
 }
@@ -174,11 +173,10 @@ pub enum MeshEvent {
         conflicting_endpoint: SocketAddr,
     },
     /// Admission for `peer_id` is deferred (`WAITING_AUTH`) pending an external
-    /// asynchronous access service. `next_request_at_ms` is the clean Unix epoch
-    /// millisecond timestamp of the next scheduled attempt (`retry_after_ms` from now).
+    /// asynchronous access service. `retry_after_ms` is the relative duration until
+    /// the next scheduled attempt.
     PeerWaitingAuth {
         peer_id: NodeId,
-        next_request_at_ms: u64,
         retry_after_ms: u32,
     },
 }
@@ -256,32 +254,22 @@ pub enum ConnectDecision {
     Deny,
     /// Defer admission pending an asynchronous access-service decision.
     ///
-    /// `next_request_at_ms` is the optional clean Unix epoch millisecond timestamp
-    /// for the next attempt. When `None`, the configured default retry interval
-    /// (`DEFAULT_WAITING_AUTH_RETRY_MS`, 2 s) is used.
-    WaitingAuth { next_request_at_ms: Option<u64> },
+    /// `retry_after` is the optional relative delay before the next attempt.
+    /// When `None`, the configured default retry interval (`DEFAULT_WAITING_AUTH_RETRY_MS`,
+    /// 2 s) is used.
+    WaitingAuth { retry_after: Option<Duration> },
 }
 
 impl ConnectDecision {
     /// Defer admission using the centralized default retry interval (`2_000 ms`).
     pub const fn waiting_auth() -> Self {
-        Self::WaitingAuth {
-            next_request_at_ms: None,
-        }
+        Self::WaitingAuth { retry_after: None }
     }
 
-    /// Defer admission until the specified Unix epoch millisecond timestamp.
-    pub const fn waiting_auth_until_ms(next_request_at_ms: u64) -> Self {
+    /// Defer admission for `delay` (clamped to centralized bounds).
+    pub const fn waiting_auth_after(delay: Duration) -> Self {
         Self::WaitingAuth {
-            next_request_at_ms: Some(next_request_at_ms),
-        }
-    }
-
-    /// Defer admission for `delay` from now, expressed as a clean Unix epoch ms timestamp.
-    pub fn waiting_auth_after(delay: Duration) -> Self {
-        let delta = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-        Self::WaitingAuth {
-            next_request_at_ms: Some(rt::unix_now_ms().saturating_add(delta)),
+            retry_after: Some(delay),
         }
     }
 }
@@ -358,7 +346,7 @@ pub struct MeshServiceConfig {
     /// access services. `None` allows all peers (default).
     pub connect_hook: Option<PeerConnectHook>,
     /// Default fallback retry interval advertised in `WAITING_AUTH` replies when
-    /// `connect_hook` returns `WaitingAuth` without an explicit timestamp. Defaults to `2 s`.
+    /// `connect_hook` returns `WaitingAuth` without an explicit retry duration. Defaults to `2 s`.
     pub auth_wait_retry: Duration,
     /// Enable automatic pure-mesh discovery (`RelaysRequest` / `RelaysReply`) and
     /// stateless RTT probe-and-pick of verified community/volunteer relays alongside
@@ -2522,8 +2510,6 @@ pub struct MeshService {
 struct WaitingAuthEntry {
     /// Monotonic `now_ms` deadline until which retries are paused / state is active.
     next_retry_mono_ms: u64,
-    /// Clean Unix epoch millisecond timestamp of the next auth/connect request.
-    next_request_at_ms: u64,
     /// Clamped relative retry delay in milliseconds.
     retry_after_ms: u32,
     /// Last monotonic timestamp when a wire `WaitingAuth` reply was emitted for this peer.
@@ -2533,7 +2519,7 @@ struct WaitingAuthEntry {
     reply_path: Option<EncodedPath>,
     reply_nonce: Option<Vec<u8>>,
     /// True when this state was triggered by a remote `WaitingAuth` packet rather than
-    /// our own local `auth_hook`.
+    /// our own local `connect_hook`.
     remote_deferred: bool,
 }
 
@@ -2978,24 +2964,14 @@ impl MeshService {
         settings::AuthWait::clamp_retry_ms(raw, settings::AuthWait::default_retry_ms())
     }
 
-    fn resolve_auth_wait(&self, next_request_at_ms: Option<u64>) -> (u32, u64) {
-        let unix_now = rt::unix_now_ms();
+    fn resolve_auth_wait(&self, retry_after: Option<Duration>) -> u32 {
         let fallback = self.default_auth_wait_retry_ms();
-        match next_request_at_ms {
-            Some(target_ms) => {
-                let raw_delta = target_ms.saturating_sub(unix_now);
-                let retry_after_ms = settings::AuthWait::clamp_retry_ms(
-                    u32::try_from(raw_delta).unwrap_or(u32::MAX),
-                    fallback,
-                );
-                let clean_ts = if raw_delta == u64::from(retry_after_ms) {
-                    target_ms
-                } else {
-                    unix_now.saturating_add(u64::from(retry_after_ms))
-                };
-                (retry_after_ms, clean_ts)
+        match retry_after {
+            Some(delay) => {
+                let raw = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
+                settings::AuthWait::clamp_retry_ms(raw, fallback)
             }
-            None => (fallback, unix_now.saturating_add(u64::from(fallback))),
+            None => fallback,
         }
     }
 
@@ -3013,12 +2989,10 @@ impl MeshService {
     /// Records `WAITING_AUTH` state for `peer_id` in the bounded table, emits
     /// `PeerWaitingAuth` / `PeerEvent::WaitingAuth` on transitions, and returns
     /// whether a wire `WaitingAuth` reply is permitted under the reply cooldown.
-    #[allow(clippy::too_many_arguments)]
     fn record_waiting_auth(
         &mut self,
         peer_id: NodeId,
         retry_after_ms: u32,
-        next_request_at_ms: u64,
         now: u64,
         reply_path: Option<EncodedPath>,
         reply_nonce: Option<Vec<u8>>,
@@ -3035,7 +3009,6 @@ impl MeshService {
                         >= settings::AuthWait::reply_cooldown_ms();
                 if expired || existing.remote_deferred != remote_deferred {
                     existing.next_retry_mono_ms = next_mono;
-                    existing.next_request_at_ms = next_request_at_ms;
                     existing.retry_after_ms = clamped;
                     existing.remote_deferred = remote_deferred;
                 }
@@ -3067,7 +3040,6 @@ impl MeshService {
                     peer_id,
                     WaitingAuthEntry {
                         next_retry_mono_ms: next_mono,
-                        next_request_at_ms,
                         retry_after_ms: clamped,
                         last_reply_mono_ms: now,
                         reply_path,
@@ -3079,20 +3051,16 @@ impl MeshService {
             }
         };
         if should_emit {
-            let (ts, retry) = self
+            let retry = self
                 .waiting_auth
                 .get(&peer_id)
-                .map_or((next_request_at_ms, clamped), |e| {
-                    (e.next_request_at_ms, e.retry_after_ms)
-                });
+                .map_or(clamped, |e| e.retry_after_ms);
             self.observe(PeerEvent::WaitingAuth {
                 peer_id,
-                next_request_at_ms: ts,
                 retry_after_ms: retry,
             });
             self.emit_event(MeshEvent::PeerWaitingAuth {
                 peer_id,
-                next_request_at_ms: ts,
                 retry_after_ms: retry,
             });
         }
@@ -3103,7 +3071,6 @@ impl MeshService {
         &mut self,
         nonce: &[u8],
         retry_after_ms: u32,
-        next_request_at_ms: u64,
         status: u32,
         path: &EncodedPath,
     ) {
@@ -3112,7 +3079,6 @@ impl MeshService {
             nonce,
             peer: local_id.as_bytes(),
             retry_after_ms,
-            next_request_ms: next_request_at_ms,
             status,
         }
         .encode();
@@ -3124,32 +3090,28 @@ impl MeshService {
     async fn defer_inbound_peer(
         &mut self,
         peer_id: NodeId,
-        next_request_at_ms: Option<u64>,
+        retry_after: Option<Duration>,
         nonce: Option<&[u8]>,
         in_path: &EncodedPath,
         now: u64,
     ) {
-        let (retry_after_ms, clean_ts) = self.resolve_auth_wait(next_request_at_ms);
+        let retry_after_ms = self.resolve_auth_wait(retry_after);
         let can_reply = self.record_waiting_auth(
             peer_id,
             retry_after_ms,
-            clean_ts,
             now,
             Some(*in_path),
             nonce.map(|n| n.to_vec()),
             false,
         );
         if can_reply && let Some(n) = nonce {
-            let (reply_retry, reply_ts) = self
+            let reply_retry = self
                 .waiting_auth
                 .get(&peer_id)
-                .map_or((retry_after_ms, clean_ts), |e| {
-                    (e.retry_after_ms, e.next_request_at_ms)
-                });
+                .map_or(retry_after_ms, |e| e.retry_after_ms);
             self.send_waiting_auth_packet(
                 n,
                 reply_retry,
-                reply_ts,
                 crate::protobuf::AUTH_WAIT_PENDING,
                 in_path,
             )
@@ -3210,12 +3172,10 @@ impl MeshService {
                 self.default_auth_wait_retry_ms(),
             );
             let next_mono = now.saturating_add(u64::from(retry_after_ms));
-            let next_ts = rt::unix_now_ms().saturating_add(u64::from(retry_after_ms));
             self.relay_auth_wait.insert(ep, next_mono);
             self.record_waiting_auth(
                 sender_id,
                 retry_after_ms,
-                next_ts,
                 now,
                 None,
                 Some(msg.nonce.to_vec()),
@@ -3275,11 +3235,9 @@ impl MeshService {
             self.default_auth_wait_retry_ms(),
         );
         let next_mono = now.saturating_add(u64::from(retry_after_ms));
-        let next_ts = rt::unix_now_ms().saturating_add(u64::from(retry_after_ms));
         self.record_waiting_auth(
             sender_id,
             retry_after_ms,
-            next_ts,
             now,
             None,
             Some(msg.nonce.to_vec()),
@@ -3305,7 +3263,6 @@ impl MeshService {
                     self.send_waiting_auth_packet(
                         &nonce,
                         0,
-                        rt::unix_now_ms(),
                         crate::protobuf::AUTH_WAIT_READY,
                         &path,
                     )
@@ -3321,15 +3278,14 @@ impl MeshService {
                 self.drive_connects_and_upgrades(now).await;
                 self.poll_all_peers(now).await;
             }
-            ConnectDecision::WaitingAuth { next_request_at_ms } => {
-                let (retry_after_ms, clean_ts) = self.resolve_auth_wait(next_request_at_ms);
+            ConnectDecision::WaitingAuth { retry_after } => {
+                let retry_after_ms = self.resolve_auth_wait(retry_after);
                 let (reply_path, reply_nonce) = prev
                     .map(|e| (e.reply_path, e.reply_nonce))
                     .unwrap_or((None, None));
                 self.record_waiting_auth(
                     peer_id,
                     retry_after_ms,
-                    clean_ts,
                     now,
                     reply_path,
                     reply_nonce,
@@ -4200,17 +4156,9 @@ impl MeshService {
         let target_id = addr.node_id;
         match self.raw_peer_auth_decision(target_id) {
             ConnectDecision::Deny => return Err(MeshError::Rejected),
-            ConnectDecision::WaitingAuth { next_request_at_ms } => {
-                let (retry_after_ms, clean_ts) = self.resolve_auth_wait(next_request_at_ms);
-                self.record_waiting_auth(
-                    target_id,
-                    retry_after_ms,
-                    clean_ts,
-                    now,
-                    None,
-                    None,
-                    false,
-                );
+            ConnectDecision::WaitingAuth { retry_after } => {
+                let retry_after_ms = self.resolve_auth_wait(retry_after);
+                self.record_waiting_auth(target_id, retry_after_ms, now, None, None, false);
             }
             ConnectDecision::Allow => {}
         }
@@ -4814,17 +4762,20 @@ impl MeshService {
         };
         #[cfg(not(target_family = "wasm"))]
         let relay_url = None;
-        let waiting_ts = if connected {
+        let now = self.now_ms();
+        let waiting_retry = if connected {
             None
         } else {
             self.waiting_auth
                 .get(&p.peer_id)
-                .filter(|e| self.now_ms() < e.next_retry_mono_ms)
-                .map(|e| e.next_request_at_ms)
+                .filter(|e| now < e.next_retry_mono_ms)
+                .map(|e| {
+                    u32::try_from(e.next_retry_mono_ms.saturating_sub(now)).unwrap_or(u32::MAX)
+                })
         };
         let state = if connected {
             PeerState::Connected
-        } else if waiting_ts.is_some() {
+        } else if waiting_retry.is_some() {
             PeerState::WaitingAuth
         } else {
             PeerState::Disconnected
@@ -4833,7 +4784,7 @@ impl MeshService {
             peer_id: p.peer_id,
             connected,
             state,
-            next_auth_request_ms: waiting_ts,
+            next_auth_retry_ms: waiting_retry,
             is_initiator: self.hub.link_is_a(idx).unwrap_or(false),
             floor: self.hub.link_floor(idx).unwrap_or(1),
             transport,
@@ -4849,11 +4800,13 @@ impl MeshService {
             .waiting_auth
             .get(&peer_id)
             .filter(|e| now < e.next_retry_mono_ms)?;
+        let remaining =
+            u32::try_from(entry.next_retry_mono_ms.saturating_sub(now)).unwrap_or(u32::MAX);
         Some(PeerStatus {
             peer_id,
             connected: false,
             state: PeerState::WaitingAuth,
-            next_auth_request_ms: Some(entry.next_request_at_ms),
+            next_auth_retry_ms: Some(remaining),
             is_initiator: self.hub.local_node_id() < peer_id,
             floor: 1,
             transport: None,
@@ -5536,7 +5489,7 @@ impl MeshService {
         let relay_rtts = &self.relay_rtt_ms;
         let mut to_send: Vec<(SocketAddr, Option<CircuitId>, bool, [u8; ENROLL_HELLO_SIZE])> =
             Vec::new();
-        let mut deferred_local: Vec<(NodeId, Option<u64>)> = Vec::new();
+        let mut deferred_local: Vec<(NodeId, Option<Duration>)> = Vec::new();
 
         let connect_hook = self.config.connect_hook.clone();
         for enroll in self.outbound_enrolls.values_mut() {
@@ -5553,8 +5506,8 @@ impl MeshService {
             };
             match decision {
                 ConnectDecision::Deny => continue,
-                ConnectDecision::WaitingAuth { next_request_at_ms } => {
-                    deferred_local.push((enroll.target_id, next_request_at_ms));
+                ConnectDecision::WaitingAuth { retry_after } => {
+                    deferred_local.push((enroll.target_id, retry_after));
                     continue;
                 }
                 ConnectDecision::Allow => {}
@@ -5599,9 +5552,9 @@ impl MeshService {
             to_send.push((addr, cid_opt, is_tcp, probe));
         }
 
-        for (peer_id, next_request_at_ms) in deferred_local {
-            let (retry_after_ms, clean_ts) = self.resolve_auth_wait(next_request_at_ms);
-            self.record_waiting_auth(peer_id, retry_after_ms, clean_ts, now, None, None, false);
+        for (peer_id, retry_after) in deferred_local {
+            let retry_after_ms = self.resolve_auth_wait(retry_after);
+            self.record_waiting_auth(peer_id, retry_after_ms, now, None, None, false);
         }
 
         for (addr, cid_opt, is_tcp, probe) in to_send {
@@ -5634,12 +5587,12 @@ impl MeshService {
                 };
                 match self.raw_peer_auth_decision(sender_id) {
                     ConnectDecision::Deny => return,
-                    ConnectDecision::WaitingAuth { next_request_at_ms } => {
+                    ConnectDecision::WaitingAuth { retry_after } => {
                         let nonce =
                             crate::protobuf::EnrollProbe::read(datagram).map(|p| p.nonce.to_vec());
                         self.defer_inbound_peer(
                             sender_id,
-                            next_request_at_ms,
+                            retry_after,
                             nonce.as_deref(),
                             in_path,
                             now,
@@ -5672,17 +5625,9 @@ impl MeshService {
                         self.outbound_enrolls.remove(&target_id);
                         return;
                     }
-                    ConnectDecision::WaitingAuth { next_request_at_ms } => {
-                        let (retry_after_ms, clean_ts) = self.resolve_auth_wait(next_request_at_ms);
-                        self.record_waiting_auth(
-                            target_id,
-                            retry_after_ms,
-                            clean_ts,
-                            now,
-                            None,
-                            None,
-                            false,
-                        );
+                    ConnectDecision::WaitingAuth { retry_after } => {
+                        let retry_after_ms = self.resolve_auth_wait(retry_after);
+                        self.record_waiting_auth(target_id, retry_after_ms, now, None, None, false);
                         return;
                     }
                     ConnectDecision::Allow => {}
@@ -5752,12 +5697,12 @@ impl MeshService {
                             .retain(|e| e.sender_id != verified.sender_id);
                         return;
                     }
-                    ConnectDecision::WaitingAuth { next_request_at_ms } => {
+                    ConnectDecision::WaitingAuth { retry_after } => {
                         self.inbound_enrolls
                             .retain(|e| e.sender_id != verified.sender_id);
                         self.defer_inbound_peer(
                             verified.sender_id,
-                            next_request_at_ms,
+                            retry_after,
                             Some(&verified.nonce),
                             in_path,
                             now,
@@ -6417,18 +6362,9 @@ impl MeshService {
                         ConnectDecision::Deny => {
                             should_connect = false;
                         }
-                        ConnectDecision::WaitingAuth { next_request_at_ms } => {
-                            let (retry_after_ms, clean_ts) =
-                                self.resolve_auth_wait(next_request_at_ms);
-                            self.record_waiting_auth(
-                                pid,
-                                retry_after_ms,
-                                clean_ts,
-                                now,
-                                None,
-                                None,
-                                false,
-                            );
+                        ConnectDecision::WaitingAuth { retry_after } => {
+                            let retry_after_ms = self.resolve_auth_wait(retry_after);
+                            self.record_waiting_auth(pid, retry_after_ms, now, None, None, false);
                             if !connected {
                                 self.peers[idx].redial_after_ms =
                                     now.saturating_add(u64::from(retry_after_ms));
@@ -6978,20 +6914,14 @@ impl MeshService {
                     let _ = self.hub.abort_pending_handshake(idx, prev);
                     return;
                 }
-                ConnectDecision::WaitingAuth { next_request_at_ms } => {
+                ConnectDecision::WaitingAuth { retry_after } => {
                     let prev = self.peers[idx].persisted_floor;
                     let _ = self.hub.abort_pending_handshake(idx, prev);
                     let nonce = crate::protobuf::Fragment::read(datagram)
                         .filter(|f| f.nonce.len() == 32)
                         .map(|f| f.nonce.to_vec());
-                    self.defer_inbound_peer(
-                        pid,
-                        next_request_at_ms,
-                        nonce.as_deref(),
-                        in_path,
-                        now,
-                    )
-                    .await;
+                    self.defer_inbound_peer(pid, retry_after, nonce.as_deref(), in_path, now)
+                        .await;
                     return;
                 }
                 ConnectDecision::Allow => {
@@ -7224,7 +7154,7 @@ impl MeshService {
                             }
                             return;
                         }
-                        ConnectDecision::WaitingAuth { next_request_at_ms } => {
+                        ConnectDecision::WaitingAuth { retry_after } => {
                             self.peers[idx].replaced_route = None;
                             let mut close_pkt = [0u8; UDP_CAP];
                             if let Ok(Some(route)) = self.hub.route(idx)
@@ -7238,12 +7168,10 @@ impl MeshService {
                             if !self.peers[idx].durable_committed {
                                 self.remove_peer_slot(idx);
                             }
-                            let (retry_after_ms, clean_ts) =
-                                self.resolve_auth_wait(next_request_at_ms);
+                            let retry_after_ms = self.resolve_auth_wait(retry_after);
                             self.record_waiting_auth(
                                 pid,
                                 retry_after_ms,
-                                clean_ts,
                                 now,
                                 Some(*in_path),
                                 None,
@@ -10882,13 +10810,11 @@ mod tests {
         let peer_id = NodeId([0x42; 48]);
         let nonce16 = [0x11u8; 16];
         let nonce32 = [0x22u8; 32];
-        let ts = 1_800_000_000_000u64;
 
         let pkt16 = crate::protobuf::WaitingAuth {
             nonce: &nonce16,
             peer: peer_id.as_bytes(),
             retry_after_ms: DEFAULT_WAITING_AUTH_RETRY_MS,
-            next_request_ms: ts,
             status: crate::protobuf::AUTH_WAIT_PENDING,
         }
         .encode();
@@ -10907,14 +10833,12 @@ mod tests {
         assert_eq!(decoded16.nonce, &nonce16);
         assert_eq!(decoded16.peer, peer_id.as_bytes());
         assert_eq!(decoded16.retry_after_ms, DEFAULT_WAITING_AUTH_RETRY_MS);
-        assert_eq!(decoded16.next_request_ms, ts);
         assert_eq!(decoded16.status, crate::protobuf::AUTH_WAIT_PENDING);
 
         let pkt32 = crate::protobuf::WaitingAuth {
             nonce: &nonce32,
             peer: peer_id.as_bytes(),
             retry_after_ms: 500,
-            next_request_ms: ts,
             status: crate::protobuf::AUTH_WAIT_READY,
         }
         .encode();
@@ -10964,35 +10888,31 @@ mod tests {
             .unwrap()
             .with_direct_addrs([hb.local_addr()]);
 
-        let before_unix = rt::unix_now_ms();
         ha.connect_address(share_b).await.unwrap();
 
-        // Both initiator A (via wire WaitingAuth reply) and responder B (via auth_hook)
-        // must enter WAITING_AUTH with the 2s default retry interval and a clean timestamp.
-        let (a_ts, a_retry) = tokio::time::timeout(RECV_WAIT, async {
+        // Both initiator A (via wire WaitingAuth reply) and responder B (via connect_hook)
+        // must enter WAITING_AUTH with the 2s default retry interval.
+        let a_retry = tokio::time::timeout(RECV_WAIT, async {
             loop {
                 if let Some(MeshEvent::PeerWaitingAuth {
                     peer_id,
-                    next_request_at_ms,
                     retry_after_ms,
                 }) = eva.recv().await
                     && peer_id == id_b
                 {
-                    break (next_request_at_ms, retry_after_ms);
+                    break retry_after_ms;
                 }
             }
         })
         .await
         .unwrap();
         assert_eq!(a_retry, DEFAULT_WAITING_AUTH_RETRY_MS);
-        assert!(a_ts >= before_unix);
 
         tokio::time::timeout(RECV_WAIT, async {
             loop {
                 if let Some(PeerEvent::WaitingAuth {
                     peer_id,
                     retry_after_ms,
-                    ..
                 }) = pa.recv().await
                     && peer_id == id_b
                 {
@@ -11009,7 +10929,6 @@ mod tests {
                 if let Some(MeshEvent::PeerWaitingAuth {
                     peer_id,
                     retry_after_ms,
-                    ..
                 }) = evb.recv().await
                     && peer_id == id_a
                 {
@@ -11025,12 +10944,18 @@ mod tests {
         let st_a = ha.peer_status(id_b).await.expect("A tracks waiting status");
         assert!(!st_a.connected);
         assert_eq!(st_a.state, PeerState::WaitingAuth);
-        assert_eq!(st_a.next_auth_request_ms, Some(a_ts));
+        assert!(
+            st_a.next_auth_retry_ms
+                .is_some_and(|ms| ms > 0 && ms <= DEFAULT_WAITING_AUTH_RETRY_MS)
+        );
 
         let st_b = hb.peer_status(id_a).await.expect("B tracks waiting status");
         assert!(!st_b.connected);
         assert_eq!(st_b.state, PeerState::WaitingAuth);
-        assert!(st_b.next_auth_request_ms.is_some());
+        assert!(
+            st_b.next_auth_retry_ms
+                .is_some_and(|ms| ms > 0 && ms <= DEFAULT_WAITING_AUTH_RETRY_MS)
+        );
 
         // Approve on B and call immediate wakeup API -> sends AUTH_WAIT_READY over wire so A
         // connects immediately without waiting for the 2s default fallback timer.
@@ -11054,7 +10979,7 @@ mod tests {
         let st_a_done = ha.peer_status(id_b).await.unwrap();
         assert!(st_a_done.connected);
         assert_eq!(st_a_done.state, PeerState::Connected);
-        assert_eq!(st_a_done.next_auth_request_ms, None);
+        assert_eq!(st_a_done.next_auth_retry_ms, None);
 
         ha.shutdown().await;
         hb.shutdown().await;
@@ -11155,7 +11080,6 @@ mod tests {
             nonce: &[0xaa; 32],
             peer: id_resp.as_bytes(),
             retry_after_ms: 5_000,
-            next_request_ms: rt::unix_now_ms() + 5_000,
             status: crate::protobuf::AUTH_WAIT_PENDING,
         }
         .encode();

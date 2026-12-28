@@ -51,7 +51,6 @@ class WireTests(unittest.TestCase):
             nonce=nonce,
             peer=peer,
             retry_after_ms=2000,
-            next_request_ms=1_800_000_000_000,
             status=AuthWaitStatus.AUTH_WAIT_PENDING,
         )
         raw = Packet(waiting_auth=msg).encode()
@@ -60,7 +59,6 @@ class WireTests(unittest.TestCase):
         self.assertEqual(decoded.get_nonce(), nonce)
         self.assertEqual(decoded.get_peer(), peer)
         self.assertEqual(decoded.get_retry_after_ms(), 2000)
-        self.assertEqual(decoded.get_next_request_ms(), 1_800_000_000_000)
         self.assertEqual(decoded.get_status(), AuthWaitStatus.AUTH_WAIT_PENDING)
 
 

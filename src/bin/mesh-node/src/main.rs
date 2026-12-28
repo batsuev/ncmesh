@@ -546,11 +546,10 @@ async fn main() -> Result<()> {
                             }
                             Some(PeerEvent::WaitingAuth {
                                 peer_id,
-                                next_request_at_ms,
                                 retry_after_ms,
                             }) => {
                                 println!(
-                                    "PATH waiting_auth peer={peer_id} next_request_at_ms={next_request_at_ms} retry_after_ms={retry_after_ms}"
+                                    "PATH waiting_auth peer={peer_id} retry_after_ms={retry_after_ms}"
                                 );
                             }
                             None => paths = None,
@@ -605,11 +604,10 @@ async fn main() -> Result<()> {
                             }
                             MeshEvent::PeerWaitingAuth {
                                 peer_id,
-                                next_request_at_ms,
                                 retry_after_ms,
                             } => {
                                 println!(
-                                    "WAITING_AUTH peer={peer_id} next_request_at_ms={next_request_at_ms} retry_after_ms={retry_after_ms}"
+                                    "WAITING_AUTH peer={peer_id} retry_after_ms={retry_after_ms}"
                                 );
                                 let _ = io::stdout().flush();
                             }
@@ -778,11 +776,10 @@ async fn main() -> Result<()> {
                             }
                             MeshEvent::PeerWaitingAuth {
                                 peer_id,
-                                next_request_at_ms,
                                 retry_after_ms,
                             } => {
                                 info!(
-                                    "station {peer_id} waiting auth (next_request_at_ms={next_request_at_ms}, retry_after_ms={retry_after_ms})"
+                                    "station {peer_id} waiting auth (retry_after_ms={retry_after_ms})"
                                 );
                             }
                             MeshEvent::MessageReceived { .. } => {}

@@ -61,9 +61,9 @@ const (
 // AuthDecision is returned by Config.AllowPeer / Endpoint.SetAllowPeer.
 type AuthDecision struct {
 	Kind AuthDecisionKind
-	// NextRequestAt is the optional clean timestamp for the next auth/connect
+	// RetryAfter is the optional relative duration before the next auth/connect
 	// request when Kind == AuthWaiting. Zero uses Timers.AuthWaitRetry (2s).
-	NextRequestAt time.Time
+	RetryAfter time.Duration
 }
 
 func AllowAuth() AuthDecision { return AuthDecision{Kind: AuthAllow} }
@@ -75,11 +75,8 @@ func AllowIf(ok bool) AuthDecision {
 	return DenyAuth()
 }
 func WaitingAuth() AuthDecision { return AuthDecision{Kind: AuthWaiting} }
-func WaitingAuthUntil(at time.Time) AuthDecision {
-	return AuthDecision{Kind: AuthWaiting, NextRequestAt: at}
-}
 func WaitingAuthAfter(d time.Duration) AuthDecision {
-	return AuthDecision{Kind: AuthWaiting, NextRequestAt: time.Now().Add(d)}
+	return AuthDecision{Kind: AuthWaiting, RetryAfter: d}
 }
 
 type PeerStatus struct {
@@ -87,14 +84,14 @@ type PeerStatus struct {
 	Name                 string
 	Connected, Initiator bool
 	State                PeerState
-	// NextAuthRequestAt is the clean timestamp of the next auth/connect request
-	// while State == StateWaitingAuth (zero otherwise).
-	NextAuthRequestAt time.Time
-	Floor             uint64
-	Transport         Transport
-	Endpoint          netip.AddrPort
-	Circuit           [16]byte
-	RTT               time.Duration
+	// NextAuthRetry is the remaining duration before the next auth/connect
+	// request while State == StateWaitingAuth (zero otherwise).
+	NextAuthRetry time.Duration
+	Floor         uint64
+	Transport     Transport
+	Endpoint      netip.AddrPort
+	Circuit       [16]byte
+	RTT           time.Duration
 	// RelayHops runs from the remote peer towards this endpoint. It is
 	// empty on a direct path or when any relay omitted its report.
 	RelayHops         []RelayHop
@@ -125,7 +122,6 @@ type Event struct {
 	Payload           []byte
 	Reason            byte
 	DuplicateEndpoint netip.AddrPort
-	NextRequestAt     time.Time
 	RetryAfter        time.Duration
 }
 
@@ -193,7 +189,7 @@ func (e *Endpoint) emitDuplicate(p *peer, conflicting netip.AddrPort) {
 	}
 }
 
-func (e *Endpoint) emitWaitingAuth(id ID, nextAt time.Time, retryAfter time.Duration) {
+func (e *Endpoint) emitWaitingAuth(id ID, retryAfter time.Duration) {
 	if e.closed {
 		return
 	}
@@ -202,20 +198,19 @@ func (e *Endpoint) emitWaitingAuth(id ID, nextAt time.Time, retryAfter time.Dura
 		st = e.status(p)
 	} else {
 		st = PeerStatus{
-			ID:                id,
-			Initiator:         initiator(e.ID(), id),
-			State:             StateWaitingAuth,
-			NextAuthRequestAt: nextAt,
-			Floor:             1,
+			ID:            id,
+			Initiator:     initiator(e.ID(), id),
+			State:         StateWaitingAuth,
+			NextAuthRetry: retryAfter,
+			Floor:         1,
 		}
 	}
 	e.flushEvents()
 	if len(e.unsent) == 0 {
 		e.offer(Event{
-			Kind:          PeerWaitingAuth,
-			Peer:          st,
-			NextRequestAt: nextAt,
-			RetryAfter:    retryAfter,
+			Kind:       PeerWaitingAuth,
+			Peer:       st,
+			RetryAfter: retryAfter,
 		})
 	}
 }
@@ -251,21 +246,23 @@ func (e *Endpoint) flushEvents() {
 func (e *Endpoint) status(p *peer) PeerStatus {
 	connected := p.current.valid()
 	state := StateDisconnected
-	var nextAuth time.Time
+	var nextRetry time.Duration
 	if connected {
 		state = StateConnected
-	} else if w := e.waitingAuth[p.id]; w != nil && time.Now().Before(w.nextRetryAt) {
-		state = StateWaitingAuth
-		nextAuth = w.nextRequestAt
+	} else if w := e.waitingAuth[p.id]; w != nil {
+		if rem := time.Until(w.nextRetryAt); rem > 0 {
+			state = StateWaitingAuth
+			nextRetry = rem
+		}
 	}
 	s := PeerStatus{
-		ID:                p.id,
-		Name:              p.name,
-		Connected:         connected,
-		State:             state,
-		NextAuthRequestAt: nextAuth,
-		Initiator:         initiator(e.ID(), p.id),
-		Floor:             p.floor,
+		ID:            p.id,
+		Name:          p.name,
+		Connected:     connected,
+		State:         state,
+		NextAuthRetry: nextRetry,
+		Initiator:     initiator(e.ID(), p.id),
+		Floor:         p.floor,
 	}
 	if s.Connected && p.primary.addr.IsValid() {
 		s.Transport = Direct
@@ -298,11 +295,11 @@ func (e *Endpoint) PeerStatus(id ID) (PeerStatus, bool) {
 	}
 	if w := e.waitingAuth[id]; w != nil && now.Before(w.nextRetryAt) {
 		return PeerStatus{
-			ID:                id,
-			Initiator:         initiator(e.ID(), id),
-			State:             StateWaitingAuth,
-			NextAuthRequestAt: w.nextRequestAt,
-			Floor:             1,
+			ID:            id,
+			Initiator:     initiator(e.ID(), id),
+			State:         StateWaitingAuth,
+			NextAuthRetry: w.nextRetryAt.Sub(now),
+			Floor:         1,
 		}, true
 	}
 	return PeerStatus{}, false
@@ -320,11 +317,11 @@ func (e *Endpoint) AllStatuses() []PeerStatus {
 	for id, w := range e.waitingAuth {
 		if e.peers[id] == nil && now.Before(w.nextRetryAt) {
 			out = append(out, PeerStatus{
-				ID:                id,
-				Initiator:         initiator(e.ID(), id),
-				State:             StateWaitingAuth,
-				NextAuthRequestAt: w.nextRequestAt,
-				Floor:             1,
+				ID:            id,
+				Initiator:     initiator(e.ID(), id),
+				State:         StateWaitingAuth,
+				NextAuthRetry: w.nextRetryAt.Sub(now),
+				Floor:         1,
 			})
 		}
 	}
@@ -391,7 +388,7 @@ func (e *Endpoint) NotifyAuthUpdated(id ID) {
 	switch dec.Kind {
 	case AuthAllow:
 		if prev != nil && !prev.remote && prev.replyPath.addr.IsValid() && len(prev.replyNonce) > 0 {
-			e.sendWaitingAuth(prev.replyPath, prev.replyNonce, 0, now, w.AuthWaitStatus_AUTH_WAIT_READY)
+			e.sendWaitingAuth(prev.replyPath, prev.replyNonce, 0, w.AuthWaitStatus_AUTH_WAIT_READY)
 		}
 		if p := e.peers[id]; p != nil && !p.current.valid() {
 			p.lastEnroll = time.Time{}
@@ -404,13 +401,13 @@ func (e *Endpoint) NotifyAuthUpdated(id ID) {
 		}
 		e.signal()
 	case AuthWaiting:
-		retry, nextAt := e.resolveAuthWait(dec.NextRequestAt, now)
+		retry := e.timers.clampAuthWait(dec.RetryAfter)
 		var rp route
 		var rn []byte
 		if prev != nil {
 			rp, rn = prev.replyPath, prev.replyNonce
 		}
-		e.recordWaitingAuth(id, retry, nextAt, now, rp, rn, false)
+		e.recordWaitingAuth(id, retry, now, rp, rn, false)
 	case AuthDeny:
 		e.signal()
 	}

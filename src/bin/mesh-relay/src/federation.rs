@@ -8,7 +8,7 @@ use ncmesh::{
     hmac_sha384, kem_decaps, kem_encaps, kem_keygen, random_bytes, sha384,
 };
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ncmesh::dns::parse_wss_host_port;
 use ncmesh::protobuf::{self as pb, decode_endpoint, encode_endpoint};
@@ -16,14 +16,6 @@ use ncmesh::quality::ProbeLoss;
 use ncmesh::service::{ConnectDecision, PeerConnectHook};
 
 use crate::settings::{AuthWait, Federation as Limits, Volunteer as VolunteerLimits};
-
-fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
 
 const COOKIE: &[u8] = b"mesh/auth/cookie";
 const TRUNK_KEYS: &[u8] = b"mesh/auth/trunk-keys";
@@ -972,7 +964,6 @@ struct WaitingInboundRelay {
     ep: TrunkEndpoint,
     nonce: [u8; 16],
     next_retry_mono_ms: u64,
-    next_request_at_ms: u64,
     retry_after_ms: u32,
     last_reply_ms: u64,
 }
@@ -1662,24 +1653,14 @@ impl FederationEngine {
         }
     }
 
-    fn resolve_auth_wait(&self, next_request_at_ms: Option<u64>) -> (u32, u64) {
-        let now_unix = unix_now_ms();
+    fn resolve_auth_wait(&self, retry_after: Option<Duration>) -> u32 {
         let fallback = self.auth_wait_retry_ms;
-        match next_request_at_ms {
-            Some(target_ms) => {
-                let raw_delta = target_ms.saturating_sub(now_unix);
-                let retry_after_ms = AuthWait::clamp_retry_ms(
-                    u32::try_from(raw_delta).unwrap_or(u32::MAX),
-                    fallback,
-                );
-                let clean_ts = if raw_delta == u64::from(retry_after_ms) {
-                    target_ms
-                } else {
-                    now_unix.saturating_add(u64::from(retry_after_ms))
-                };
-                (retry_after_ms, clean_ts)
+        match retry_after {
+            Some(delay) => {
+                let raw = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
+                AuthWait::clamp_retry_ms(raw, fallback)
             }
-            None => (fallback, now_unix.saturating_add(u64::from(fallback))),
+            None => fallback,
         }
     }
 
@@ -1688,11 +1669,11 @@ impl FederationEngine {
         ep: TrunkEndpoint,
         sender_id: NodeId,
         nonce: [u8; 16],
-        next_request_at_ms: Option<u64>,
+        retry_after: Option<Duration>,
         req_len: usize,
         now_ms: u64,
     ) {
-        let (retry_after_ms, clean_ts) = self.resolve_auth_wait(next_request_at_ms);
+        let retry_after_ms = self.resolve_auth_wait(retry_after);
         let next_mono = now_ms.saturating_add(u64::from(retry_after_ms));
         let can_reply = match self.waiting_inbound.get_mut(&sender_id) {
             Some(entry) => {
@@ -1700,7 +1681,6 @@ impl FederationEngine {
                     || now_ms.saturating_sub(entry.last_reply_ms) >= AuthWait::reply_cooldown_ms();
                 if now_ms >= entry.next_retry_mono_ms {
                     entry.next_retry_mono_ms = next_mono;
-                    entry.next_request_at_ms = clean_ts;
                     entry.retry_after_ms = retry_after_ms;
                 }
                 entry.ep = ep;
@@ -1730,7 +1710,6 @@ impl FederationEngine {
                         ep,
                         nonce,
                         next_retry_mono_ms: next_mono,
-                        next_request_at_ms: clean_ts,
                         retry_after_ms,
                         last_reply_ms: now_ms,
                     },
@@ -1741,17 +1720,14 @@ impl FederationEngine {
         if !can_reply {
             return;
         }
-        let (r_ms, r_ts) = self
+        let r_ms = self
             .waiting_inbound
             .get(&sender_id)
-            .map_or((retry_after_ms, clean_ts), |e| {
-                (e.retry_after_ms, e.next_request_at_ms)
-            });
+            .map_or(retry_after_ms, |e| e.retry_after_ms);
         let reply = pb::WaitingAuth {
             nonce: &nonce,
             peer: self.local_id.as_bytes(),
             retry_after_ms: r_ms,
-            next_request_ms: r_ts,
             status: pb::AUTH_WAIT_PENDING,
         }
         .encode();
@@ -1772,7 +1748,6 @@ impl FederationEngine {
                 nonce: &entry.nonce,
                 peer: self.local_id.as_bytes(),
                 retry_after_ms: 0,
-                next_request_ms: unix_now_ms(),
                 status: pb::AUTH_WAIT_READY,
             }
             .encode();
@@ -2541,10 +2516,8 @@ impl FederationEngine {
         let Ok(nonce) = <[u8; 16]>::try_from(hello.nonce) else {
             return;
         };
-        if let ConnectDecision::WaitingAuth { next_request_at_ms } =
-            self.relay_auth_decision(&sender_id)
-        {
-            self.defer_inbound_relay(ep, sender_id, nonce, next_request_at_ms, d.len(), now_ms);
+        if let ConnectDecision::WaitingAuth { retry_after } = self.relay_auth_decision(&sender_id) {
+            self.defer_inbound_relay(ep, sender_id, nonce, retry_after, d.len(), now_ms);
             return;
         }
         if self.classify_inbound_tier(&sender_id, ep).is_none() {
@@ -2667,17 +2640,8 @@ impl FederationEngine {
         let Ok(init_nonce) = <[u8; 16]>::try_from(frame.nonce) else {
             return;
         };
-        if let ConnectDecision::WaitingAuth { next_request_at_ms } =
-            self.relay_auth_decision(&sender_id)
-        {
-            self.defer_inbound_relay(
-                ep,
-                sender_id,
-                init_nonce,
-                next_request_at_ms,
-                d.len(),
-                now_ms,
-            );
+        if let ConnectDecision::WaitingAuth { retry_after } = self.relay_auth_decision(&sender_id) {
+            self.defer_inbound_relay(ep, sender_id, init_nonce, retry_after, d.len(), now_ms);
             return;
         }
         let Some(tier) = self.classify_inbound_tier(&sender_id, ep) else {

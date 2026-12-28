@@ -2240,7 +2240,6 @@ class WaitingAuth:
     nonce: typing.Optional[bytes] = None
     peer: typing.Optional[bytes] = None
     retry_after_ms: int = 0
-    next_request_ms: int = 0
     status: AuthWaitStatus = AuthWaitStatus(0)
 
     def calc_protobuf_size(self) -> int:
@@ -2255,8 +2254,6 @@ class WaitingAuth:
             res += 1 + bytes_len_size + bytes_len
         if self.retry_after_ms != 0:
             res += 1 + gremlin.sizes.size_varint(self.retry_after_ms)
-        if self.next_request_ms != 0:
-            res += 9
         if self.status != AuthWaitStatus(0):
             res += 1 + (((self.status.value | 1).bit_length() + 6) // 7)
         return res
@@ -2277,10 +2274,8 @@ class WaitingAuth:
             target.append_bytes(b'\x12', self.peer)
         if self.retry_after_ms != 0:
             target.append_uint32(b'\x18', self.retry_after_ms)
-        if self.next_request_ms != 0:
-            target.append_fixed64(b'!', self.next_request_ms)
         if self.status != AuthWaitStatus(0):
-            target.append_int32(b'(', self.status.value)
+            target.append_int32(b' ', self.status.value)
 
 
 class WaitingAuthReader:
@@ -2288,7 +2283,6 @@ class WaitingAuthReader:
         self._nonce: typing.Optional[memoryview] = None
         self._peer: typing.Optional[memoryview] = None
         self._retry_after_ms: int = 0
-        self._next_request_ms: int = 0
         self._status: AuthWaitStatus = AuthWaitStatus(0)
 
         if not src:
@@ -2312,10 +2306,6 @@ class WaitingAuthReader:
                     offset += result.size
                     self._retry_after_ms = result.value
                 case 4:
-                    result = self._buf.read_fixed64(offset)
-                    offset += result.size
-                    self._next_request_ms = result.value
-                case 5:
                     result = self._buf.read_int32(offset)
                     offset += result.size
                     self._status = AuthWaitStatus(result.value)
@@ -2330,9 +2320,6 @@ class WaitingAuthReader:
 
     def get_retry_after_ms(self) -> int:
         return self._retry_after_ms
-
-    def get_next_request_ms(self) -> int:
-        return self._next_request_ms
 
     def get_status(self) -> AuthWaitStatus:
         return self._status

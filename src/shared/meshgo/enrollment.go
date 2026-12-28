@@ -52,8 +52,8 @@ func (e *Endpoint) enroll(p *peer) {
 	case AuthDeny:
 		return
 	case AuthWaiting:
-		retry, nextAt := e.resolveAuthWait(dec.NextRequestAt, now)
-		e.recordWaitingAuth(p.id, retry, nextAt, now, route{}, nil, false)
+		retry := e.timers.clampAuthWait(dec.RetryAfter)
+		e.recordWaitingAuth(p.id, retry, now, route{}, nil, false)
 		return
 	}
 	p.lastEnroll = now
@@ -81,7 +81,7 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 		case AuthDeny:
 			return
 		case AuthWaiting:
-			e.deferInboundPeer(id, dec.NextRequestAt, v.Nonce, r, time.Now())
+			e.deferInboundPeer(id, dec.RetryAfter, v.Nonce, r, time.Now())
 			return
 		case AuthAllow:
 			delete(e.waitingAuth, id)
@@ -140,7 +140,7 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 			delete(e.waitingAuth, sender)
 			e.receiveSealed(r, v)
 		case AuthWaiting:
-			e.deferInboundPeer(sender, dec.NextRequestAt, v.Nonce, r, time.Now())
+			e.deferInboundPeer(sender, dec.RetryAfter, v.Nonce, r, time.Now())
 		}
 	}
 }

@@ -6115,33 +6115,29 @@ func (s *ContactKeys) XXX_PbContentSize() int {
 }
 
 const (
-	wireWaitingAuth_Nonce         gremlin.ProtoWireNumber = 1
-	wireWaitingAuth_Peer          gremlin.ProtoWireNumber = 2
-	wireWaitingAuth_RetryAfterMs  gremlin.ProtoWireNumber = 3
-	wireWaitingAuth_NextRequestMs gremlin.ProtoWireNumber = 4
-	wireWaitingAuth_Status        gremlin.ProtoWireNumber = 5
+	wireWaitingAuth_Nonce        gremlin.ProtoWireNumber = 1
+	wireWaitingAuth_Peer         gremlin.ProtoWireNumber = 2
+	wireWaitingAuth_RetryAfterMs gremlin.ProtoWireNumber = 3
+	wireWaitingAuth_Status       gremlin.ProtoWireNumber = 4
 )
 
 type WaitingAuthReader struct {
 	buf *gremlin.Reader
 
-	dataNonce         []byte
-	dataPeer          []byte
-	dataRetryAfterMs  uint32
-	dataNextRequestMs uint64
-	dataStatus        AuthWaitStatus
+	dataNonce        []byte
+	dataPeer         []byte
+	dataRetryAfterMs uint32
+	dataStatus       AuthWaitStatus
 
-	offsetNonce         int
-	offsetPeer          int
-	offsetRetryAfterMs  int
-	offsetNextRequestMs int
-	offsetStatus        int
+	offsetNonce        int
+	offsetPeer         int
+	offsetRetryAfterMs int
+	offsetStatus       int
 
-	parsedNonce         bool
-	parsedPeer          bool
-	parsedRetryAfterMs  bool
-	parsedNextRequestMs bool
-	parsedStatus        bool
+	parsedNonce        bool
+	parsedPeer         bool
+	parsedRetryAfterMs bool
+	parsedStatus       bool
 }
 
 func NewWaitingAuthReader() *WaitingAuthReader {
@@ -6217,29 +6213,6 @@ func (m *WaitingAuthReader) readRetryAfterMs() uint32 {
 	return entry
 }
 
-func (m *WaitingAuthReader) GetNextRequestMs() uint64 {
-	if m == nil {
-		return 0
-	}
-	return m.readNextRequestMs()
-}
-
-func (m *WaitingAuthReader) readNextRequestMs() uint64 {
-	if m.parsedNextRequestMs {
-		return m.dataNextRequestMs
-	}
-	wOffset := m.offsetNextRequestMs
-
-	var entry uint64
-	if wOffset > 0 {
-		entry = m.buf.ReadFixed64(wOffset)
-	}
-
-	m.dataNextRequestMs = entry
-	m.parsedNextRequestMs = true
-	return entry
-}
-
 func (m *WaitingAuthReader) GetStatus() AuthWaitStatus {
 	if m == nil {
 		return 0
@@ -6281,8 +6254,6 @@ func (m *WaitingAuthReader) Unmarshal(data []byte) error {
 			m.offsetPeer = offset
 		case wireWaitingAuth_RetryAfterMs:
 			m.offsetRetryAfterMs = offset
-		case wireWaitingAuth_NextRequestMs:
-			m.offsetNextRequestMs = offset
 		case wireWaitingAuth_Status:
 			m.offsetStatus = offset
 		}
@@ -6303,7 +6274,6 @@ func (m *WaitingAuthReader) ToStruct() *WaitingAuth {
 	res.Nonce = m.GetNonce()
 	res.Peer = m.GetPeer()
 	res.RetryAfterMs = m.GetRetryAfterMs()
-	res.NextRequestMs = m.GetNextRequestMs()
 	res.Status = m.GetStatus()
 
 	return res
@@ -6317,11 +6287,10 @@ func (s *WaitingAuthReader) SourceBytes() []byte {
 }
 
 type WaitingAuth struct {
-	Nonce         []byte         `json:"nonce,omitempty"`
-	Peer          []byte         `json:"peer,omitempty"`
-	RetryAfterMs  uint32         `json:"retry_after_ms,omitempty"`
-	NextRequestMs uint64         `json:"next_request_ms,omitempty"`
-	Status        AuthWaitStatus `json:"status,omitempty"`
+	Nonce        []byte         `json:"nonce,omitempty"`
+	Peer         []byte         `json:"peer,omitempty"`
+	RetryAfterMs uint32         `json:"retry_after_ms,omitempty"`
+	Status       AuthWaitStatus `json:"status,omitempty"`
 }
 
 func (s *WaitingAuth) Marshal() []byte {
@@ -6351,9 +6320,6 @@ func (s *WaitingAuth) MarshalTo(res *gremlin.Writer) {
 	if s.RetryAfterMs != 0 {
 		res.AppendUint32(wireWaitingAuth_RetryAfterMs, s.RetryAfterMs)
 	}
-	if s.NextRequestMs != 0 {
-		res.AppendFixed64(wireWaitingAuth_NextRequestMs, s.NextRequestMs)
-	}
 	if s.Status != 0 {
 		res.AppendInt32(wireWaitingAuth_Status, int32(s.Status))
 	}
@@ -6367,7 +6333,6 @@ func (s *WaitingAuth) Copy() *WaitingAuth {
 	res.Nonce = s.Nonce
 	res.Peer = s.Peer
 	res.RetryAfterMs = s.RetryAfterMs
-	res.NextRequestMs = s.NextRequestMs
 	res.Status = s.Status
 
 	return res
@@ -6396,12 +6361,6 @@ func (s *WaitingAuth) XXX_PbContentSize() int {
 	if s.RetryAfterMs != 0 {
 		var entrySize = 0
 		entrySize = gremlin.SizeTag(wireWaitingAuth_RetryAfterMs) + gremlin.SizeUint32(s.RetryAfterMs)
-		size += entrySize
-	}
-
-	if s.NextRequestMs != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeTag(wireWaitingAuth_NextRequestMs) + gremlin.SizeFixed64(s.NextRequestMs)
 		size += entrySize
 	}
 

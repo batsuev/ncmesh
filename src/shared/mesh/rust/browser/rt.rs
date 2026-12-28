@@ -29,15 +29,6 @@ thread_local! {
         Cell::new((performance_now(), js_sys::Date::now(), 0.0));
 }
 
-pub fn unix_now_ms() -> u64 {
-    let ms = js_sys::Date::now();
-    if ms.is_finite() && ms > 0.0 {
-        ms as u64
-    } else {
-        0
-    }
-}
-
 /// Milliseconds that never run backwards and include time asleep. Browsers
 /// may stop `performance.now()` while the machine sleeps, and the wall clock
 /// can be changed. Add the larger step of the two, so a wall clock set

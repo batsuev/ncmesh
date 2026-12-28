@@ -243,9 +243,8 @@ enum AuthWaitStatus {
 // asynchronous access-service decision. Smaller than any triggering request
 // (Hello, NeighborHello, EnrollProbe, Probe, M1) to prevent amplification.
 message WaitingAuth {
-    bytes          nonce           = 1; // echoed request nonce (16 or 32 bytes)
-    bytes          peer            = 2; // responder or relay 48-byte Node ID
-    uint32         retry_after_ms  = 3; // relative delay before next request (ms)
-    fixed64        next_request_ms = 4; // informational Unix epoch timestamp (ms)
-    AuthWaitStatus status          = 5; // PENDING (backoff) or READY (wakeup)
+    bytes          nonce          = 1; // echoed request nonce (16 or 32 bytes)
+    bytes          peer           = 2; // responder or relay 48-byte Node ID
+    uint32         retry_after_ms = 3; // relative delay before next request (ms)
+    AuthWaitStatus status         = 4; // PENDING (backoff) or READY (wakeup)
 }

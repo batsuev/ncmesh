@@ -129,7 +129,7 @@ export class MeshPeer {
   ondisconnect = null;
   /** Called with a peer ID and `{ active, conflicting }` when a live duplicate M1 is rejected. */
   onduplicate = null;
-  /** Called with a peer ID and `{ nextRequestAtMs, retryAfterMs }` when admission is deferred (`WAITING_AUTH`). */
+  /** Called with a peer ID and `{ retryAfterMs }` when admission is deferred (`WAITING_AUTH`). */
   onwaitingauth = null;
   /** Called with a peer ID and a Uint8Array. Messages may be lost. */
   onmessage = null;

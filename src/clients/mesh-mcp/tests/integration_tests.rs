@@ -787,6 +787,27 @@ async fn wait_peer_connected_in_status(
     false
 }
 
+async fn wait_peer_disconnected_in_status(
+    pool: &IdentityPool,
+    identity: &str,
+    peer_name: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(st) = pool.identity_status(identity).await
+            && let Some(peers) = st["peers"].as_array()
+            && peers
+                .iter()
+                .all(|p| p["name"] != peer_name || p["connected"] == false)
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
 #[tokio::test]
 async fn unpair_tears_down_forward_tunnel_and_session_blocks_reconnect_and_allows_repair() {
     // Spawn local loopback TCP echo server.
@@ -903,6 +924,11 @@ async fn unpair_tears_down_forward_tunnel_and_session_blocks_reconnect_and_allow
         pool.identity_status("alice").await.unwrap()["revoked_peer_count"],
         1
     );
+    // Wait for bob to process RECORD_CLOSE so the fresh handshake does not race the closing session.
+    assert!(
+        wait_peer_disconnected_in_status(&pool, "bob", "alice", Duration::from_secs(5)).await,
+        "bob should observe disconnect after alice unpairs"
+    );
     let bob_uri = share_direct_permanent_uri(&pool, "bob").await;
     let repaired_uri = pool.mesh_pair_uri("alice", &bob_uri).await.unwrap();
     assert_eq!(repaired_uri["ok"], true);
@@ -992,6 +1018,14 @@ async fn inbound_pairing_lock_blocks_unknown_peers_permits_paired_and_persists()
     assert_eq!(
         pool.identity_status("alice").await.unwrap()["revoked_peer_count"],
         0
+    );
+
+    // Wait for bob to process alice's RECORD_CLOSE before reconnecting; otherwise bob's
+    // connect_address can observe the still-open local session as a no-op right before
+    // RECORD_CLOSE tears it down.
+    assert!(
+        wait_peer_disconnected_in_status(&pool, "bob", "alice", Duration::from_secs(5)).await,
+        "bob should observe disconnect after alice calls mesh_disconnect_peer"
     );
 
     // Bob reconnects to locked alice (allowed because bob is already in paired_peers).

@@ -5,6 +5,7 @@
 //! `SERVICE_CONTROL_STOP`, `SERVICE_CONTROL_SHUTDOWN`, and `SERVICE_CONTROL_POWEREVENT`
 //! into clean async shutdown & `notify_wake()` notifications).
 
+#[cfg(not(windows))]
 use crate::settings::WindowsVpnSettings;
 
 /// Builds the SCM binary command line for `CreateServiceW`.

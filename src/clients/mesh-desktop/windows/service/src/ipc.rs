@@ -126,7 +126,6 @@ pub fn encode_dns_bindings_list(bindings: &[ncmesh_vpn_core::DnsBinding]) -> Str
 pub mod named_pipe {
     use std::future::Future;
     use std::io;
-    use std::os::windows::io::FromRawHandle;
     use std::sync::Arc;
 
     use log::{debug, warn};

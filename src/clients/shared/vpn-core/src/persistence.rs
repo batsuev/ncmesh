@@ -167,6 +167,8 @@ pub fn save_desktop_state(
 }
 
 fn ensure_private_dir(dir: &Path, settings: &VpnSettings) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = settings;
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {

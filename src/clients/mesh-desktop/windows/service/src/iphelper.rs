@@ -1,11 +1,15 @@
 //! Win32 IP Helper API wrappers for Wintun interface MTU, unicast IPv4/IPv6 addresses,
 //! overlay/exit/bypass routes, default gateway detection, and live route-change monitoring.
 
+#[cfg(not(windows))]
 use std::collections::HashSet;
+#[cfg(not(windows))]
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+#[cfg(not(windows))]
 use ncmesh_vpn_core::{Ipv4Cidr, Ipv6Cidr};
 
+#[cfg(not(windows))]
 use crate::route_plan::DefaultGateways;
 
 #[cfg(windows)]
@@ -287,9 +291,10 @@ mod imp {
         ctx_ptr: *mut mpsc::Sender<()>,
     }
 
-    // SAFETY: Notification handle and boxed channel sender are freed strictly on Drop after
-    // `CancelMibChangeNotify2` guarantees no further callbacks execute.
+    // SAFETY: Notification handle and boxed channel sender are never mutated through `&self`
+    // and are freed strictly on Drop after `CancelMibChangeNotify2` stops callbacks.
     unsafe impl Send for RouteChangeMonitor {}
+    unsafe impl Sync for RouteChangeMonitor {}
 
     unsafe extern "system" fn on_route_change(
         caller_context: *const c_void,

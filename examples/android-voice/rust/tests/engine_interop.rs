@@ -71,20 +71,24 @@ fn end_to_end_ring_accept_audio_exchange_and_decline_over_local_relay() {
     let alice_rx = Arc::new(Mutex::new(Vec::<(String, u8, Vec<u8>)>::new()));
 
     let bob_rx_c = Arc::clone(&bob_rx);
-    bob.set_audio_callback(Some(Arc::new(move |peer, codec, _flags, _seq, _lvl, payload| {
-        bob_rx_c
-            .lock()
-            .unwrap()
-            .push((peer.to_string(), codec, payload.to_vec()));
-    })));
+    bob.set_audio_callback(Some(Arc::new(
+        move |peer, codec, _flags, _seq, _lvl, payload| {
+            bob_rx_c
+                .lock()
+                .unwrap()
+                .push((peer.to_string(), codec, payload.to_vec()));
+        },
+    )));
 
     let alice_rx_c = Arc::clone(&alice_rx);
-    alice.set_audio_callback(Some(Arc::new(move |peer, codec, _flags, _seq, _lvl, payload| {
-        alice_rx_c
-            .lock()
-            .unwrap()
-            .push((peer.to_string(), codec, payload.to_vec()));
-    })));
+    alice.set_audio_callback(Some(Arc::new(
+        move |peer, codec, _flags, _seq, _lvl, payload| {
+            alice_rx_c
+                .lock()
+                .unwrap()
+                .push((peer.to_string(), codec, payload.to_vec()));
+        },
+    )));
 
     // 1. Alice places a 1-to-1 call directly to Bob's call card
     let bob_card = bob.status_snapshot().call_card;

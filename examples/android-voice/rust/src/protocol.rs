@@ -218,8 +218,12 @@ pub async fn read_control_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).await?;
-    let parsed = serde_json::from_slice(&body)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid control json: {e}")))?;
+    let parsed = serde_json::from_slice(&body).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid control json: {e}"),
+        )
+    })?;
     Ok(Some(parsed))
 }
 
@@ -296,7 +300,10 @@ fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
     pairs
 }
 
-pub fn encode_room_invite(invite: &RoomInvite, settings: &VoiceCoreSettings) -> Result<String, String> {
+pub fn encode_room_invite(
+    invite: &RoomInvite,
+    settings: &VoiceCoreSettings,
+) -> Result<String, String> {
     let name = sanitize_display_name(&invite.room_name, settings.max_display_name_chars());
     let host = invite.host_address.trim();
     let token = invite.room_token.trim();
@@ -379,10 +386,8 @@ pub fn decode_room_invite(raw: &str, settings: &VoiceCoreSettings) -> Result<Roo
         if room_token.len() < 16 || room_token.len() > 128 {
             return Err("invalid room token in invite".to_string());
         }
-        let relays = sanitize_relay_urls(
-            raw_relays.iter().map(String::as_str),
-            settings.max_relays(),
-        );
+        let relays =
+            sanitize_relay_urls(raw_relays.iter().map(String::as_str), settings.max_relays());
         if relays.is_empty() {
             return Err("invite contains no valid relay URLs".to_string());
         }
@@ -429,7 +434,9 @@ pub fn decode_room_invite(raw: &str, settings: &VoiceCoreSettings) -> Result<Roo
         return Err("invite contains no valid relay URLs".to_string());
     }
     let room_name = sanitize_display_name(
-        val.get("n").and_then(|v| v.as_str()).unwrap_or("Voice Room"),
+        val.get("n")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Voice Room"),
         settings.max_display_name_chars(),
     );
     Ok(RoomInvite {
@@ -518,10 +525,8 @@ pub fn decode_call_address(raw: &str, settings: &VoiceCoreSettings) -> Result<Ca
     if addr_body.is_empty() {
         return Err("invalid target address in call card".to_string());
     }
-    let parsed_relays = sanitize_relay_urls(
-        raw_relays.iter().map(String::as_str),
-        settings.max_relays(),
-    );
+    let parsed_relays =
+        sanitize_relay_urls(raw_relays.iter().map(String::as_str), settings.max_relays());
     let relays = if parsed_relays.is_empty() {
         settings.default_relays().to_vec()
     } else {

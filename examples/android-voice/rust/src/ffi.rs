@@ -30,7 +30,8 @@ pub type NcmeshVoiceAudioCb = Option<
     ),
 >;
 
-pub type NcmeshVoiceEventCb = Option<unsafe extern "C" fn(event_json: *const c_char, ctx: *mut c_void)>;
+pub type NcmeshVoiceEventCb =
+    Option<unsafe extern "C" fn(event_json: *const c_char, ctx: *mut c_void)>;
 
 struct SendPtr(*mut c_void);
 unsafe impl Send for SendPtr {}
@@ -390,7 +391,11 @@ pub extern "C" fn ncmesh_voice_accept_incoming_call(
             -1
         }
         Err(_) => {
-            write_err(err_buf, err_len, "panic in ncmesh_voice_accept_incoming_call");
+            write_err(
+                err_buf,
+                err_len,
+                "panic in ncmesh_voice_accept_incoming_call",
+            );
             -1
         }
     }

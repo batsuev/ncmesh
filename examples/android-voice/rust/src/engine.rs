@@ -108,11 +108,19 @@ struct ControlMsg {
     room_name: Option<String>,
     #[serde(default, rename = "hostId", skip_serializing_if = "Option::is_none")]
     host_id: Option<String>,
-    #[serde(default, rename = "hostAddress", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "hostAddress",
+        skip_serializing_if = "Option::is_none"
+    )]
     host_address: Option<String>,
     #[serde(default, rename = "yourSlot", skip_serializing_if = "Option::is_none")]
     your_slot: Option<u16>,
-    #[serde(default, rename = "yourJoinSeq", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "yourJoinSeq",
+        skip_serializing_if = "Option::is_none"
+    )]
     your_join_seq: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     roster: Option<Vec<WireRosterItem>>,
@@ -126,9 +134,17 @@ struct ControlMsg {
     reason: Option<String>,
     #[serde(default, rename = "newHostId", skip_serializing_if = "Option::is_none")]
     new_host_id: Option<String>,
-    #[serde(default, rename = "newHostAddress", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "newHostAddress",
+        skip_serializing_if = "Option::is_none"
+    )]
     new_host_address: Option<String>,
-    #[serde(default, rename = "newHostName", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "newHostName",
+        skip_serializing_if = "Option::is_none"
+    )]
     new_host_name: Option<String>,
 }
 
@@ -152,7 +168,11 @@ struct RingMsg {
     msg_type: String,
     #[serde(default, rename = "callId", skip_serializing_if = "Option::is_none")]
     call_id: Option<String>,
-    #[serde(default, rename = "callerName", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "callerName",
+        skip_serializing_if = "Option::is_none"
+    )]
     caller_name: Option<String>,
     #[serde(default, rename = "roomName", skip_serializing_if = "Option::is_none")]
     room_name: Option<String>,
@@ -407,7 +427,13 @@ impl VoiceEngine {
                 st.node_id = node_id;
                 st.private_address = private_addr;
             }
-            push_log(&shared, &event_cb, &settings, "info", "ncmesh voice engine ready");
+            push_log(
+                &shared,
+                &event_cb,
+                &settings,
+                "info",
+                "ncmesh voice engine ready",
+            );
 
             // Listen on control port 7400 (always on for room joins/redirects)
             let control_listener = mux
@@ -668,7 +694,11 @@ impl VoiceEngine {
         let event_cb = Arc::clone(&self.event_cb);
         let (display_name, local_addr, muted) = {
             let st = shared.lock().unwrap();
-            (st.display_name.clone(), st.private_address.clone(), st.muted)
+            (
+                st.display_name.clone(),
+                st.private_address.clone(),
+                st.muted,
+            )
         };
 
         self.rt.block_on(async move {
@@ -1155,83 +1185,83 @@ impl VoiceEngine {
             String::new()
         };
 
-        let (state_str, room_name, invite_token, is_host, participants) =
-            if let Some(room) = st.room.as_ref() {
-                let invite = if room.is_host {
-                    encode_room_invite(
-                        &RoomInvite {
-                            room_name: room.room_name.clone(),
-                            host_address: st.private_address.clone(),
-                            room_token: room.room_token.clone(),
-                            relays: room.relays.clone(),
-                        },
-                        &self.config.settings,
-                    )
-                    .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let mut list = Vec::with_capacity(1 + room.members_by_id.len());
-                list.push(ParticipantSnapshot {
-                    peer_id: st.node_id.clone(),
-                    name: st.display_name.clone(),
-                    is_self: true,
-                    is_host: room.is_host,
-                    muted: st.muted,
-                    slot: room.local_slot,
-                    join_seq: room.local_join_seq,
-                    speaking: false,
-                    level: 0,
-                });
-                for m in room.members_by_id.values() {
-                    list.push(ParticipantSnapshot {
-                        peer_id: m.peer_id_str.clone(),
-                        name: m.name.clone(),
-                        is_self: false,
-                        is_host: room.host_id == Some(m.node_id),
-                        muted: m.muted,
-                        slot: m.slot,
-                        join_seq: m.join_seq,
-                        speaking: m.speaking,
-                        level: m.level,
-                    });
-                }
-                list.sort_by_key(|p| p.join_seq);
-
-                let st_label = if !st.outgoing_ring_status.is_empty()
-                    && (st.outgoing_ring_status == "dialing"
-                        || st.outgoing_ring_status == "ringing")
-                {
-                    st.outgoing_ring_status.clone()
-                } else {
-                    "in_call".to_string()
-                };
-                (st_label, room.room_name.clone(), invite, room.is_host, list)
-            } else if st.incoming_ring.is_some() {
-                (
-                    "ringing".to_string(),
-                    String::new(),
-                    String::new(),
-                    false,
-                    Vec::new(),
+        let (state_str, room_name, invite_token, is_host, participants) = if let Some(room) =
+            st.room.as_ref()
+        {
+            let invite = if room.is_host {
+                encode_room_invite(
+                    &RoomInvite {
+                        room_name: room.room_name.clone(),
+                        host_address: st.private_address.clone(),
+                        room_token: room.room_token.clone(),
+                        relays: room.relays.clone(),
+                    },
+                    &self.config.settings,
                 )
-            } else if st.running {
-                (
-                    "ready".to_string(),
-                    String::new(),
-                    String::new(),
-                    false,
-                    Vec::new(),
-                )
+                .unwrap_or_default()
             } else {
-                (
-                    "offline".to_string(),
-                    String::new(),
-                    String::new(),
-                    false,
-                    Vec::new(),
-                )
+                String::new()
             };
+            let mut list = Vec::with_capacity(1 + room.members_by_id.len());
+            list.push(ParticipantSnapshot {
+                peer_id: st.node_id.clone(),
+                name: st.display_name.clone(),
+                is_self: true,
+                is_host: room.is_host,
+                muted: st.muted,
+                slot: room.local_slot,
+                join_seq: room.local_join_seq,
+                speaking: false,
+                level: 0,
+            });
+            for m in room.members_by_id.values() {
+                list.push(ParticipantSnapshot {
+                    peer_id: m.peer_id_str.clone(),
+                    name: m.name.clone(),
+                    is_self: false,
+                    is_host: room.host_id == Some(m.node_id),
+                    muted: m.muted,
+                    slot: m.slot,
+                    join_seq: m.join_seq,
+                    speaking: m.speaking,
+                    level: m.level,
+                });
+            }
+            list.sort_by_key(|p| p.join_seq);
+
+            let st_label = if !st.outgoing_ring_status.is_empty()
+                && (st.outgoing_ring_status == "dialing" || st.outgoing_ring_status == "ringing")
+            {
+                st.outgoing_ring_status.clone()
+            } else {
+                "in_call".to_string()
+            };
+            (st_label, room.room_name.clone(), invite, room.is_host, list)
+        } else if st.incoming_ring.is_some() {
+            (
+                "ringing".to_string(),
+                String::new(),
+                String::new(),
+                false,
+                Vec::new(),
+            )
+        } else if st.running {
+            (
+                "ready".to_string(),
+                String::new(),
+                String::new(),
+                false,
+                Vec::new(),
+            )
+        } else {
+            (
+                "offline".to_string(),
+                String::new(),
+                String::new(),
+                false,
+                Vec::new(),
+            )
+        };
 
         VoiceStatusSnapshot {
             state: state_str,
@@ -1828,7 +1858,13 @@ fn handle_member_control_msg(
                     );
                 }
                 if let Some(name) = joined_name {
-                    push_log(shared, event_cb, settings, "info", &format!("{name} joined"));
+                    push_log(
+                        shared,
+                        event_cb,
+                        settings,
+                        "info",
+                        &format!("{name} joined"),
+                    );
                     emit_state_changed(event_cb);
                 }
             }
@@ -2042,7 +2078,10 @@ async fn handle_incoming_ring_stream(
         settings.max_display_name_chars(),
     );
     let room_name = sanitize_display_name(
-        offer.room_name.as_deref().unwrap_or(&parsed_invite.room_name),
+        offer
+            .room_name
+            .as_deref()
+            .unwrap_or(&parsed_invite.room_name),
         settings.max_display_name_chars(),
     );
 
@@ -2253,11 +2292,7 @@ fn emit_incoming_call(
     emit_event_json(event_cb, &payload);
 }
 
-fn emit_call_cancelled(
-    event_cb: &Arc<Mutex<Option<EventCallback>>>,
-    call_id: &str,
-    reason: &str,
-) {
+fn emit_call_cancelled(event_cb: &Arc<Mutex<Option<EventCallback>>>, call_id: &str, reason: &str) {
     let payload = serde_json::json!({
         "type": "call_cancelled",
         "call_id": call_id,
@@ -2314,7 +2349,10 @@ fn normalize_relay_host_port(raw: &str, default_port: u16) -> String {
         }
         return format!("{authority}:{default_port}");
     }
-    if authority.rsplit_once(':').is_some_and(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())) {
+    if authority
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+    {
         return authority.to_string();
     }
     format!("{authority}:{default_port}")
@@ -2326,10 +2364,22 @@ mod tests {
 
     #[test]
     fn normalizes_browser_relay_authorities_with_default_port() {
-        assert_eq!(normalize_relay_host_port("mesh.normacore.dev", 443), "mesh.normacore.dev:443");
-        assert_eq!(normalize_relay_host_port("mesh.normacore.dev/ws", 443), "mesh.normacore.dev:443");
-        assert_eq!(normalize_relay_host_port("127.0.0.1:47620", 443), "127.0.0.1:47620");
+        assert_eq!(
+            normalize_relay_host_port("mesh.normacore.dev", 443),
+            "mesh.normacore.dev:443"
+        );
+        assert_eq!(
+            normalize_relay_host_port("mesh.normacore.dev/ws", 443),
+            "mesh.normacore.dev:443"
+        );
+        assert_eq!(
+            normalize_relay_host_port("127.0.0.1:47620", 443),
+            "127.0.0.1:47620"
+        );
         assert_eq!(normalize_relay_host_port("[::1]:443", 443), "[::1]:443");
-        assert_eq!(normalize_relay_host_port("[2001:db8::1]", 443), "[2001:db8::1]:443");
+        assert_eq!(
+            normalize_relay_host_port("[2001:db8::1]", 443),
+            "[2001:db8::1]:443"
+        );
     }
 }

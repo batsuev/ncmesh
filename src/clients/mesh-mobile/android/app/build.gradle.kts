@@ -21,6 +21,19 @@ android {
         ?: System.getenv("ANDROID_NDK_ROOT")
         ?: System.getenv("ANDROID_NDK_LATEST_HOME")
     if (!envNdkPath.isNullOrBlank()) {
+        val ndkDir = file(envNdkPath)
+        val sourceProps = ndkDir.resolve("source.properties")
+        val parsedRevision = if (sourceProps.isFile) {
+            sourceProps.readLines()
+                .firstOrNull { it.trimStart().startsWith("Pkg.Revision") }
+                ?.substringAfter('=')
+                ?.trim()
+        } else {
+            null
+        }
+        if (!parsedRevision.isNullOrBlank()) {
+            ndkVersion = parsedRevision
+        }
         ndkPath = envNdkPath
     }
 

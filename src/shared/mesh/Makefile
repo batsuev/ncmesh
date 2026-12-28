@@ -19,7 +19,7 @@ HDR := src/control.h src/pb.h src/packets.h $(wildcard gremlin/*.h) include/mesh
 # The backend needs AWS-LC. `make awslc` builds it
 # from the source that cargo already downloaded for aws-lc-sys; or point
 # CRYPTO_CFLAGS and CRYPTO_LIBS at another build.
-AWSLC_SRC ?= $(lastword $(sort $(wildcard $(or $(CARGO_HOME),$(HOME)/.cargo)/registry/src/*/aws-lc-sys-0.47.0/aws-lc)))
+AWSLC_SRC ?= $(lastword $(sort $(wildcard $(or $(CARGO_HOME),$(HOME)/.cargo)/registry/src/*/aws-lc-sys-0.48.0/aws-lc)))
 AWSLC := $(BUILD)/awslc
 CRYPTO_CFLAGS ?= -I$(AWSLC_SRC)/include
 CRYPTO_LIBS ?= $(AWSLC)/crypto/libcrypto.a -lpthread

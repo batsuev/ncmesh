@@ -67,7 +67,9 @@ data class VoiceStatusSnapshot(
     @SerialName("call_card") val callCard: String = "",
     @SerialName("room_name") val roomName: String = "",
     @SerialName("invite_token") val inviteToken: String = "",
+    @SerialName("short_call_url") val shortCallUrl: String = "",
     @SerialName("is_host") val isHost: Boolean = false,
+    val locked: Boolean = false,
     val muted: Boolean = false,
     @SerialName("outgoing_target_name") val outgoingTargetName: String = "",
     @SerialName("outgoing_ring_status") val outgoingRingStatus: String = "",
@@ -133,13 +135,27 @@ object VoiceAddressClassifier {
     private val VOICE_TOKEN_RE = Regex("""ncmesh-voice:\S+""")
     private val CALL_TOKEN_RE = Regex("""ncmesh-call:\S+""")
     private val MESH_URI_RE = Regex("""ncmesh://\S+""")
+    private val SHORT_URL_RE = Regex("""https?://[^\s#]+#call=[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}(?:&\S+)?""")
+    private val SHORT_FRAG_RE = Regex("""#call=[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}(?:&\S+)?""")
+    private val SHORT_BARE_RE = Regex("""(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])""")
+
+    private fun trimChatPunctuation(s: String): String =
+        s.trimEnd(')', ']', '>', '"', '\'', '.', ',', '!', ';')
 
     fun extractNormalizedToken(raw: String): String {
         val t = raw.trim()
-        VOICE_TOKEN_RE.find(t)?.value?.trimEnd(')', ']', '>', '"', '\'', '.', ',', '!', ';')?.let { return it }
-        CALL_TOKEN_RE.find(t)?.value?.trimEnd(')', ']', '>', '"', '\'', '.', ',', '!', ';')?.let { return it }
-        MESH_URI_RE.find(t)?.value?.trimEnd(')', ']', '>', '"', '\'', '.', ',', '!', ';')?.let { return it }
+        SHORT_URL_RE.find(t)?.value?.let { return trimChatPunctuation(it) }
+        SHORT_FRAG_RE.find(t)?.value?.let { return trimChatPunctuation(it) }
+        VOICE_TOKEN_RE.find(t)?.value?.let { return trimChatPunctuation(it) }
+        CALL_TOKEN_RE.find(t)?.value?.let { return trimChatPunctuation(it) }
+        MESH_URI_RE.find(t)?.value?.let { return trimChatPunctuation(it) }
+        SHORT_BARE_RE.find(t)?.value?.let { return it }
         return t
+    }
+
+    fun isShortCallLink(raw: String): Boolean {
+        val t = extractNormalizedToken(raw)
+        return SHORT_URL_RE.matches(t) || SHORT_FRAG_RE.matches(t) || SHORT_BARE_RE.matches(t)
     }
 
     fun isCallAddress(raw: String): Boolean {
@@ -149,7 +165,7 @@ object VoiceAddressClassifier {
 
     fun isRoomInvite(raw: String): Boolean {
         val t = extractNormalizedToken(raw)
-        return t.startsWith("ncmesh-voice:") || raw.contains("#room=ncmesh-voice")
+        return t.startsWith("ncmesh-voice:") || raw.contains("#room=ncmesh-voice") || isShortCallLink(t)
     }
 
     fun extractDisplayName(raw: String): String {
@@ -178,6 +194,9 @@ object VoiceAddressClassifier {
 
     fun extractRoomName(raw: String): String {
         val t = extractNormalizedToken(raw)
+        if (isShortCallLink(t)) {
+            return "Pinned Call"
+        }
         if (t.startsWith("ncmesh-voice:?")) {
             val query = t.removePrefix("ncmesh-voice:?")
             for (part in query.split('&')) {

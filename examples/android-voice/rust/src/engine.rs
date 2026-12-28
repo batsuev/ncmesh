@@ -22,6 +22,10 @@ use crate::protocol::{
     parse_media_packet, read_control_frame, sanitize_display_name, sanitize_relay_urls,
     timing_safe_eq, write_control_frame,
 };
+use crate::rendezvous::{
+    RendezvousHostHandle, compute_host_key_pin, generate_rendezvous_secret, parse_short_call_input,
+    resolve_short_call_invite, spawn_rendezvous_host,
+};
 use crate::settings::VoiceCoreSettings;
 
 pub type AudioCallback = Arc<dyn Fn(&str, u8, u8, u32, u8, &[u8]) + Send + Sync>;
@@ -77,7 +81,9 @@ pub struct VoiceStatusSnapshot {
     pub call_card: String,
     pub room_name: String,
     pub invite_token: String,
+    pub short_call_url: String,
     pub is_host: bool,
+    pub locked: bool,
     pub muted: bool,
     pub outgoing_target_name: String,
     pub outgoing_ring_status: String,
@@ -200,6 +206,9 @@ struct ActiveRoomState {
     room_token: String,
     relays: Vec<String>,
     is_host: bool,
+    locked: bool,
+    short_call_url: String,
+    rendezvous_handle: Option<RendezvousHostHandle>,
     host_id: Option<NodeId>,
     host_address: String,
     local_slot: u16,
@@ -650,6 +659,8 @@ impl VoiceEngine {
             self.config.settings.clone(),
         ));
 
+        let (short_call_url, rendezvous_handle) = self.start_room_rendezvous(&local_addr, &relays);
+
         {
             let mut st = self.shared.lock().unwrap();
             st.room = Some(ActiveRoomState {
@@ -657,6 +668,9 @@ impl VoiceEngine {
                 room_token: token,
                 relays,
                 is_host: true,
+                locked: false,
+                short_call_url,
+                rendezvous_handle,
                 host_id: Some(handle.local_node_id()),
                 host_address: local_addr,
                 local_slot: 0,
@@ -681,8 +695,128 @@ impl VoiceEngine {
     }
 
     pub fn join_room(&self, raw_invite: &str) -> Result<(), String> {
+        if let Some(parsed_short) = parse_short_call_input(raw_invite, &self.config.settings) {
+            let settings = self.config.settings.clone();
+            let (invite, _) = self
+                .rt
+                .block_on(resolve_short_call_invite(&parsed_short, &settings))?;
+            return self.join_parsed_invite(invite);
+        }
         let invite = decode_room_invite(raw_invite, &self.config.settings)?;
         self.join_parsed_invite(invite)
+    }
+
+    /// Locks or unlocks the active hosted room. Locking immediately stops the
+    /// short-link rendezvous listener and rejects new join attempts; unlocking
+    /// starts a fresh short-link rendezvous with a new 256-bit secret.
+    pub fn set_room_locked(&self, locked: bool) -> Result<(), String> {
+        let (local_addr, relays) = {
+            let mut st = self.shared.lock().unwrap();
+            let private_addr = st.private_address.clone();
+            let Some(room) = st.room.as_mut() else {
+                return Err("not in a room".to_string());
+            };
+            if !room.is_host {
+                return Err("only the room host can lock or unlock the room".to_string());
+            }
+            if room.locked == locked {
+                return Ok(());
+            }
+            room.locked = locked;
+            if locked {
+                if let Some(rv) = room.rendezvous_handle.take() {
+                    rv.stop();
+                }
+                room.short_call_url.clear();
+                (String::new(), Vec::new())
+            } else {
+                (private_addr, room.relays.clone())
+            }
+        };
+
+        if locked {
+            push_log(
+                &self.shared,
+                &self.event_cb,
+                &self.config.settings,
+                "info",
+                "Room locked — shared links disabled",
+            );
+        } else {
+            let (short_url, rv_handle) = self.start_room_rendezvous(&local_addr, &relays);
+            {
+                let mut st = self.shared.lock().unwrap();
+                if let Some(room) = st.room.as_mut()
+                    && room.is_host
+                    && !room.locked
+                {
+                    room.short_call_url = short_url;
+                    room.rendezvous_handle = rv_handle;
+                }
+            }
+            push_log(
+                &self.shared,
+                &self.event_cb,
+                &self.config.settings,
+                "info",
+                "Room unlocked — fresh call link ready",
+            );
+        }
+        emit_state_changed(&self.event_cb);
+        Ok(())
+    }
+
+    fn start_room_rendezvous(
+        &self,
+        local_addr: &str,
+        relays: &[String],
+    ) -> (String, Option<RendezvousHostHandle>) {
+        let Ok(secret) = generate_rendezvous_secret() else {
+            return (String::new(), None);
+        };
+        let pin = compute_host_key_pin(local_addr);
+        let shared_c = Arc::clone(&self.shared);
+        let settings_c = self.config.settings.clone();
+        let get_invite = Arc::new(move || -> Option<String> {
+            let st = shared_c.lock().ok()?;
+            let room = st.room.as_ref()?;
+            if !room.is_host || room.locked {
+                return None;
+            }
+            encode_room_invite(
+                &RoomInvite {
+                    room_name: room.room_name.clone(),
+                    host_address: st.private_address.clone(),
+                    room_token: room.room_token.clone(),
+                    relays: room.relays.clone(),
+                },
+                &settings_c,
+            )
+            .ok()
+        });
+        match spawn_rendezvous_host(
+            &self.rt,
+            secret,
+            pin,
+            relays.to_vec(),
+            get_invite,
+            self.config.settings.clone(),
+        ) {
+            Ok(handle) => {
+                let url = handle.short_url().to_string();
+                (url, Some(handle))
+            }
+            Err(err) => {
+                push_log(
+                    &self.shared,
+                    &self.event_cb,
+                    &self.config.settings,
+                    "warn",
+                    &format!("short-link listener unavailable: {err}"),
+                );
+                (String::new(), None)
+            }
+        }
     }
 
     fn join_parsed_invite(&self, invite: RoomInvite) -> Result<(), String> {
@@ -868,6 +1002,9 @@ impl VoiceEngine {
                         room_token: invite.room_token,
                         relays: invite.relays,
                         is_host: false,
+                        locked: false,
+                        short_call_url: String::new(),
+                        rendezvous_handle: None,
                         host_id: Some(host_id),
                         host_address: current_host_addr,
                         local_slot,
@@ -1144,7 +1281,10 @@ impl VoiceEngine {
             let mut st = self.shared.lock().unwrap();
             st.room.take()
         };
-        if let Some(room) = taken_room {
+        if let Some(mut room) = taken_room {
+            if let Some(rv) = room.rendezvous_handle.take() {
+                rv.stop();
+            }
             if let Some(hb) = room.heartbeat_task {
                 hb.abort();
             }
@@ -1185,83 +1325,102 @@ impl VoiceEngine {
             String::new()
         };
 
-        let (state_str, room_name, invite_token, is_host, participants) = if let Some(room) =
-            st.room.as_ref()
-        {
-            let invite = if room.is_host {
-                encode_room_invite(
-                    &RoomInvite {
-                        room_name: room.room_name.clone(),
-                        host_address: st.private_address.clone(),
-                        room_token: room.room_token.clone(),
-                        relays: room.relays.clone(),
-                    },
-                    &self.config.settings,
-                )
-                .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let mut list = Vec::with_capacity(1 + room.members_by_id.len());
-            list.push(ParticipantSnapshot {
-                peer_id: st.node_id.clone(),
-                name: st.display_name.clone(),
-                is_self: true,
-                is_host: room.is_host,
-                muted: st.muted,
-                slot: room.local_slot,
-                join_seq: room.local_join_seq,
-                speaking: false,
-                level: 0,
-            });
-            for m in room.members_by_id.values() {
+        let (state_str, room_name, invite_token, short_call_url, is_host, locked, participants) =
+            if let Some(room) = st.room.as_ref() {
+                let invite = if room.is_host && !room.locked {
+                    encode_room_invite(
+                        &RoomInvite {
+                            room_name: room.room_name.clone(),
+                            host_address: st.private_address.clone(),
+                            room_token: room.room_token.clone(),
+                            relays: room.relays.clone(),
+                        },
+                        &self.config.settings,
+                    )
+                    .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let short_url = if room.is_host && !room.locked {
+                    room.short_call_url.clone()
+                } else {
+                    String::new()
+                };
+                let mut list = Vec::with_capacity(1 + room.members_by_id.len());
                 list.push(ParticipantSnapshot {
-                    peer_id: m.peer_id_str.clone(),
-                    name: m.name.clone(),
-                    is_self: false,
-                    is_host: room.host_id == Some(m.node_id),
-                    muted: m.muted,
-                    slot: m.slot,
-                    join_seq: m.join_seq,
-                    speaking: m.speaking,
-                    level: m.level,
+                    peer_id: st.node_id.clone(),
+                    name: st.display_name.clone(),
+                    is_self: true,
+                    is_host: room.is_host,
+                    muted: st.muted,
+                    slot: room.local_slot,
+                    join_seq: room.local_join_seq,
+                    speaking: false,
+                    level: 0,
                 });
-            }
-            list.sort_by_key(|p| p.join_seq);
+                for m in room.members_by_id.values() {
+                    list.push(ParticipantSnapshot {
+                        peer_id: m.peer_id_str.clone(),
+                        name: m.name.clone(),
+                        is_self: false,
+                        is_host: room.host_id == Some(m.node_id),
+                        muted: m.muted,
+                        slot: m.slot,
+                        join_seq: m.join_seq,
+                        speaking: m.speaking,
+                        level: m.level,
+                    });
+                }
+                list.sort_by_key(|p| p.join_seq);
 
-            let st_label = if !st.outgoing_ring_status.is_empty()
-                && (st.outgoing_ring_status == "dialing" || st.outgoing_ring_status == "ringing")
-            {
-                st.outgoing_ring_status.clone()
+                let st_label = if !st.outgoing_ring_status.is_empty()
+                    && (st.outgoing_ring_status == "dialing"
+                        || st.outgoing_ring_status == "ringing")
+                {
+                    st.outgoing_ring_status.clone()
+                } else {
+                    "in_call".to_string()
+                };
+                (
+                    st_label,
+                    room.room_name.clone(),
+                    invite,
+                    short_url,
+                    room.is_host,
+                    room.locked,
+                    list,
+                )
+            } else if st.incoming_ring.is_some() {
+                (
+                    "ringing".to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    false,
+                    Vec::new(),
+                )
+            } else if st.running {
+                (
+                    "ready".to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    false,
+                    Vec::new(),
+                )
             } else {
-                "in_call".to_string()
+                (
+                    "offline".to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    false,
+                    Vec::new(),
+                )
             };
-            (st_label, room.room_name.clone(), invite, room.is_host, list)
-        } else if st.incoming_ring.is_some() {
-            (
-                "ringing".to_string(),
-                String::new(),
-                String::new(),
-                false,
-                Vec::new(),
-            )
-        } else if st.running {
-            (
-                "ready".to_string(),
-                String::new(),
-                String::new(),
-                false,
-                Vec::new(),
-            )
-        } else {
-            (
-                "offline".to_string(),
-                String::new(),
-                String::new(),
-                false,
-                Vec::new(),
-            )
-        };
 
         VoiceStatusSnapshot {
             state: state_str,
@@ -1272,7 +1431,9 @@ impl VoiceEngine {
             call_card,
             room_name,
             invite_token,
+            short_call_url,
             is_host,
+            locked,
             muted: st.muted,
             outgoing_target_name: st.outgoing_target_name.clone(),
             outgoing_ring_status: st.outgoing_ring_status.clone(),
@@ -1566,6 +1727,8 @@ async fn handle_incoming_control_stream(
                 } else {
                     JoinCheck::Reject("host temporarily unavailable")
                 }
+            } else if room.locked && !room.members_by_id.contains_key(&peer_id) {
+                JoinCheck::Reject("room is locked")
             } else if 1 + room.members_by_id.len() >= settings.max_participants()
                 && !room.members_by_id.contains_key(&peer_id)
             {

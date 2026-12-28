@@ -43,6 +43,7 @@ export async function buildSingleHtml({
     settingsJs,
     protocolJs,
     callJs,
+    rendezvousJs,
     roomJs,
     audioJs,
     workletJs,
@@ -59,6 +60,7 @@ export async function buildSingleHtml({
     fs.readFile(path.join(voiceDir, 'settings.mjs'), 'utf8'),
     fs.readFile(path.join(voiceDir, 'protocol.mjs'), 'utf8'),
     fs.readFile(path.join(voiceDir, 'call.mjs'), 'utf8'),
+    fs.readFile(path.join(voiceDir, 'rendezvous.mjs'), 'utf8'),
     fs.readFile(path.join(voiceDir, 'room.mjs'), 'utf8'),
     fs.readFile(path.join(voiceDir, 'audio.mjs'), 'utf8'),
     fs.readFile(path.join(voiceDir, 'worklet.js'), 'utf8'),
@@ -78,9 +80,12 @@ export async function buildSingleHtml({
 
   const voiceRewrites = {
     './mesh/peer.mjs': '@mesh/peer.mjs',
+    './mesh/ws-relay.mjs': '@mesh/ws-relay.mjs',
+    './mesh/webrtc-relay.mjs': '@mesh/webrtc-relay.mjs',
     './settings.mjs': '@voice/settings.mjs',
     './protocol.mjs': '@voice/protocol.mjs',
     './call.mjs': '@voice/call.mjs',
+    './rendezvous.mjs': '@voice/rendezvous.mjs',
     './room.mjs': '@voice/room.mjs',
     './audio.mjs': '@voice/audio.mjs',
   };
@@ -94,6 +99,7 @@ export async function buildSingleHtml({
       '@voice/settings.mjs': toDataModuleUrl(settingsJs),
       '@voice/protocol.mjs': toDataModuleUrl(protocolJs),
       '@voice/call.mjs': toDataModuleUrl(rewriteImports(callJs, voiceRewrites)),
+      '@voice/rendezvous.mjs': toDataModuleUrl(rewriteImports(rendezvousJs, voiceRewrites)),
       '@voice/room.mjs': toDataModuleUrl(rewriteImports(roomJs, voiceRewrites)),
       '@voice/audio.mjs': toDataModuleUrl(rewriteImports(audioJs, voiceRewrites)),
       '@voice/app.mjs': toDataModuleUrl(rewriteImports(appJs, voiceRewrites)),

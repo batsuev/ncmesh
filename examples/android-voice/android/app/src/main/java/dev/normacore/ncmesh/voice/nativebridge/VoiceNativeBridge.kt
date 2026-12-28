@@ -59,6 +59,7 @@ object VoiceNativeBridge {
     external fun nativeDeclineIncomingCall(handle: Long, callId: String, reason: String)
     external fun nativeLeaveCall(handle: Long)
     external fun nativeSetMuted(handle: Long, muted: Boolean)
+    external fun nativeSetRoomLocked(handle: Long, locked: Boolean)
     external fun nativeSetDisplayName(handle: Long, displayName: String)
     external fun nativeGetStatusJson(handle: Long): String
 }

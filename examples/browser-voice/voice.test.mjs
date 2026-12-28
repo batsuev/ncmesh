@@ -40,6 +40,20 @@ import {
   timingSafeEqualStr,
 } from './protocol.mjs';
 import { VoiceRoom } from './room.mjs';
+import {
+  RendezvousHost,
+  computeHostKeyPin,
+  decodeRelayChallenge,
+  decodeRelayForward,
+  decodeRelayPeers,
+  encodeRelayBind,
+  encodeRelayForward,
+  encodeRelayHello,
+  formatShortCallUrl,
+  generateRendezvousSecret,
+  parseShortCallInput,
+  resolveShortCallInvite,
+} from './rendezvous.mjs';
 import { createVoiceServer } from './serve.mjs';
 import { createSettings, defaultSettings } from './settings.mjs';
 
@@ -979,6 +993,7 @@ test('single-file HTML bundler embeds all CSS, JS, AudioWorklet, and WASM with z
     '@voice/settings.mjs',
     '@voice/protocol.mjs',
     '@voice/call.mjs',
+    '@voice/rendezvous.mjs',
     '@voice/room.mjs',
     '@voice/audio.mjs',
     '@voice/app.mjs',
@@ -1003,7 +1018,7 @@ test('multi-file PWA webapp builder emits standard .js modules and raw .wasm', a
     const html = await fs.readFile(path.join(tmpDir, 'index.html'), 'utf8');
     assert.ok(html.includes('src="./app.js"'));
     assert.ok(!html.includes('.mjs'));
-    for (const jsFile of ['app.js', 'audio.js', 'call.js', 'room.js', 'mesh/peer.js']) {
+    for (const jsFile of ['app.js', 'audio.js', 'call.js', 'rendezvous.js', 'room.js', 'mesh/peer.js']) {
       const code = await fs.readFile(path.join(tmpDir, jsFile), 'utf8');
       assert.doesNotMatch(code, /from\s+['"][^'"]+\.mjs['"]/, `unrewritten .mjs import in ${jsFile}`);
     }
@@ -1180,4 +1195,255 @@ test('1-to-1 ring signaling handles decline, busy concurrent ring, and caller ca
   assert.equal(res3.reason, 'declined');
 
   await listener.close();
+});
+
+test('room locking rejects new joins while keeping existing members connected', async () => {
+  const settings = createSettings({
+    room: { maxParticipants: 8, hostFailoverDelayMs: 0, heartbeatMs: 0 },
+  });
+  const net = new MockMeshNetwork();
+  const hostPeer = net.createPeer('lock-host');
+  const peerA = net.createPeer('lock-a');
+  const peerB = net.createPeer('lock-b');
+
+  const hostRoom = await VoiceRoom.createHost({
+    peer: hostPeer,
+    roomName: 'Private Standup',
+    displayName: 'Host',
+    relays: ['wss://mesh.normacore.dev'],
+    settings,
+  });
+  const invite = decodeRoomInvite(hostRoom.getInviteToken(), settings);
+
+  const roomA = await VoiceRoom.join({ peer: peerA, invite, displayName: 'Alice', settings });
+  assert.equal(hostRoom.locked, false);
+  hostRoom.setLocked(true);
+  assert.equal(hostRoom.locked, true);
+  assert.equal(hostRoom.getStats().locked, true);
+
+  await assert.rejects(
+    () => VoiceRoom.join({ peer: peerB, invite, displayName: 'Bob', settings }),
+    /room is locked/i,
+  );
+
+  // Unlocking allows Bob to join cleanly.
+  hostRoom.setLocked(false);
+  const roomB = await VoiceRoom.join({ peer: peerB, invite, displayName: 'Bob', settings });
+  assert.equal(hostRoom.getParticipants().length, 3);
+
+  await roomB.close();
+  await roomA.close();
+  await hostRoom.close();
+  peerB.close();
+  peerA.close();
+  hostPeer.close();
+});
+
+test('pinned short-link rendezvous resolves invite over mock relay and rejects pin mismatch', async () => {
+  const secretBytes = generateRendezvousSecret();
+  const hostAddress = 'ncmesh://CAESmockHostKeyForRendezvousPin1234567890#host';
+  const pinBytes = await computeHostKeyPin(hostAddress);
+  const inviteToken = encodeRoomInvite(
+    {
+      roomName: 'Pinned Call',
+      hostAddress,
+      roomToken: generateRoomToken(24),
+      relays: ['wss://mesh.normacore.dev'],
+    },
+    defaultSettings,
+  );
+
+  const defaultUrl = formatShortCallUrl({
+    secretBytes,
+    pinBytes,
+    relays: defaultSettings.relays().defaultUrls,
+    origin: 'null',
+  });
+  assert.ok(defaultUrl.startsWith('https://mymesh.dev/#call='), 'file:// null origin falls back to mymesh.dev');
+  const parsedDefault = parseShortCallInput(defaultUrl, defaultSettings);
+  assert.ok(parsedDefault);
+  assert.deepEqual(parsedDefault.secretBytes, secretBytes);
+  assert.deepEqual(parsedDefault.pinBytes, pinBytes);
+  assert.deepEqual(parsedDefault.relays, [...defaultSettings.relays().defaultUrls]);
+
+  // Minimal deterministic mock mesh-relay supporting HELLO -> CHALLENGE -> BIND -> PEERS -> FORWARD.
+  function pbVarint(v) {
+    const out = [];
+    let x = v >>> 0;
+    while (x >= 0x80) { out.push((x & 0x7f) | 0x80); x >>>= 7; }
+    out.push(x);
+    return out;
+  }
+  function pbBytes(fieldNum, bytes) {
+    const tag = pbVarint((fieldNum << 3) | 2);
+    const len = pbVarint(bytes.length);
+    const out = new Uint8Array(tag.length + len.length + bytes.length);
+    out.set(tag, 0);
+    out.set(len, tag.length);
+    out.set(bytes, tag.length + len.length);
+    return out;
+  }
+  function pbConcat(parts) {
+    const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  }
+  function readFields(buf) {
+    const out = [];
+    let off = 0;
+    while (off < buf.length) {
+      let tag = 0, shift = 0;
+      while (off < buf.length) {
+        const b = buf[off++];
+        tag |= (b & 0x7f) << shift;
+        if ((b & 0x80) === 0) break;
+        shift += 7;
+      }
+      const fieldNum = tag >>> 3;
+      const wireType = tag & 7;
+      if (wireType === 0) {
+        let v = 0, s = 0;
+        while (off < buf.length) {
+          const b = buf[off++];
+          v |= (b & 0x7f) << s;
+          if ((b & 0x80) === 0) break;
+          s += 7;
+        }
+        out.push({ fieldNum, wireType, value: v >>> 0 });
+      } else if (wireType === 2) {
+        let len = 0, s = 0;
+        while (off < buf.length) {
+          const b = buf[off++];
+          len |= (b & 0x7f) << s;
+          if ((b & 0x80) === 0) break;
+          s += 7;
+        }
+        out.push({ fieldNum, wireType, bytes: buf.subarray(off, off + len) });
+        off += len;
+      }
+    }
+    return out;
+  }
+
+  let nextCid = 1;
+  const byCircuit = new Map();
+  const byNode = new Map();
+
+  const mockConnectWs = async () => {
+    const cid = new Uint8Array(16);
+    cid[15] = nextCid++;
+    const cidHex = Buffer.from(cid).toString('hex');
+    const ch = {
+      closed: false,
+      ondatagram: null,
+      onclose: null,
+      send(pkt) {
+        if (this.closed) return;
+        const outer = readFields(pkt)[0];
+        if (!outer) return;
+        if (outer.fieldNum === 11) {
+          // HELLO -> CHALLENGE
+          const hf = readFields(outer.bytes);
+          const node = hf.find((f) => f.fieldNum === 1).bytes;
+          const nonce = hf.find((f) => f.fieldNum === 2).bytes;
+          const gen = new Uint8Array(8).fill(7);
+          const tag = new Uint8Array(48).fill(9);
+          const chal = pbBytes(12, pbConcat([pbBytes(1, node), pbBytes(2, nonce), pbBytes(3, gen), pbBytes(4, tag)]));
+          queueMicrotask(() => { if (!this.closed) this.ondatagram?.(chal); });
+        } else if (outer.fieldNum === 13) {
+          // BIND -> PEERS
+          const bf = readFields(outer.bytes);
+          const node = bf.find((f) => f.fieldNum === 1).bytes;
+          const nonce = bf.find((f) => f.fieldNum === 2).bytes;
+          const target = bf.find((f) => f.fieldNum === 5)?.bytes;
+          byNode.set(Buffer.from(node).toString('hex'), cid);
+          const parts = [pbBytes(1, nonce), pbBytes(2, cid)];
+          if (target && target.some((b) => b !== 0)) {
+            parts.push(pbBytes(5, target));
+            const targetCid = byNode.get(Buffer.from(target).toString('hex'));
+            if (targetCid) parts.push(pbBytes(6, pbBytes(1, targetCid)));
+          }
+          const peersPkt = pbBytes(14, pbConcat(parts));
+          queueMicrotask(() => { if (!this.closed) this.ondatagram?.(peersPkt); });
+        } else if (outer.fieldNum === 15) {
+          // FORWARD -> deliver to target with sender's circuit
+          const ff = readFields(outer.bytes);
+          const targetCid = ff.find((f) => f.fieldNum === 2).bytes;
+          const inner = ff.find((f) => f.fieldNum === 3).bytes;
+          const dest = byCircuit.get(Buffer.from(targetCid).toString('hex'));
+          if (dest && !dest.closed) {
+            const delivered = pbBytes(15, pbConcat([pbBytes(2, cid), pbBytes(3, inner)]));
+            queueMicrotask(() => { if (!dest.closed) dest.ondatagram?.(delivered); });
+          }
+        }
+      },
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        byCircuit.delete(cidHex);
+        this.onclose?.();
+      },
+    };
+    byCircuit.set(cidHex, ch);
+    return ch;
+  };
+
+  // Sanity-check wire codecs roundtrip.
+  const n48 = new Uint8Array(48).fill(3);
+  const nonce16 = new Uint8Array(16).fill(4);
+  assert.ok(encodeRelayHello(n48, nonce16).length > 100);
+  assert.ok(encodeRelayBind(n48, nonce16, new Uint8Array(8), new Uint8Array(48)).length > 100);
+  const fwd = encodeRelayForward(new Uint8Array(16).fill(5), new Uint8Array([1, 2, 3]));
+  const decodedFwd = decodeRelayForward(fwd);
+  assert.deepEqual(decodedFwd.payload, new Uint8Array([1, 2, 3]));
+  assert.equal(decodeRelayChallenge(new Uint8Array([0]), n48, nonce16), null);
+  assert.equal(decodeRelayPeers(new Uint8Array([0]), nonce16), null);
+
+  let servedToken = inviteToken;
+  const rvHost = new RendezvousHost({
+    secretBytes,
+    pinBytes,
+    relays: ['wss://relay.mock'],
+    getInviteToken: () => servedToken,
+    settings: defaultSettings,
+    connectWs: mockConnectWs,
+  });
+  await rvHost.start();
+  await waitUntil(() => byNode.size === 1, 'rendezvous host bound on mock relay');
+
+  const shortUrl = rvHost.formatUrl('https://mymesh.dev');
+  const parsed = parseShortCallInput(shortUrl, defaultSettings);
+  assert.ok(parsed);
+  assert.deepEqual(parsed.relays, ['wss://relay.mock']);
+
+  const resolved = await resolveShortCallInvite(parsed, {
+    settings: defaultSettings,
+    timeoutMs: 2_000,
+    connectWs: mockConnectWs,
+  });
+  assert.equal(resolved.invite.roomName, 'Pinned Call');
+  assert.equal(resolved.invite.hostAddress, hostAddress);
+
+  // Tampered host key (MITM or spoofed invite) MUST fail SHA-256 pin verification!
+  servedToken = encodeRoomInvite(
+    {
+      roomName: 'Pinned Call',
+      hostAddress: 'ncmesh://CAESattackerFakeHostKey999999999#evil',
+      roomToken: generateRoomToken(24),
+      relays: ['wss://mesh.normacore.dev'],
+    },
+    defaultSettings,
+  );
+  await assert.rejects(
+    () =>
+      resolveShortCallInvite(parsed, {
+        settings: defaultSettings,
+        timeoutMs: 2_000,
+        connectWs: mockConnectWs,
+      }),
+    /fingerprint mismatch/i,
+  );
+
+  rvHost.close();
 });

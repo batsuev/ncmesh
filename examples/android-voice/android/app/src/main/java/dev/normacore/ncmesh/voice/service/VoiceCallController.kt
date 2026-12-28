@@ -266,7 +266,7 @@ object VoiceCallController : VoiceNativeCallback {
                 scope.launch { executeOutgoingInternal(null, MODE_JOIN_ROOM, trimmed, roomLabel) }
             }
         } else {
-            showToast("Paste a valid Call Card or Room Invite")
+            showToast("Paste a valid Call Link, Room Key, or Call Card")
         }
     }
 
@@ -472,6 +472,29 @@ object VoiceCallController : VoiceNativeCallback {
                 runCatching { VoiceNativeBridge.nativeSetMuted(h, nextMuted) }
             }
             refreshStatusNow()
+        }
+    }
+
+    fun toggleRoomLocked() {
+        val status = _uiState.value.status
+        if (!status.isHost) return
+        val nextLocked = !status.locked
+        scope.launch {
+            val h = nativeHandle
+            if (h == 0L) return@launch
+            try {
+                VoiceNativeBridge.nativeSetRoomLocked(h, nextLocked)
+                refreshStatusNow()
+                showToast(
+                    if (nextLocked) {
+                        "Room locked — shared links disabled"
+                    } else {
+                        "Room unlocked — fresh call link ready"
+                    },
+                )
+            } catch (t: Throwable) {
+                showToast(t.message ?: "Failed to update room lock")
+            }
         }
     }
 

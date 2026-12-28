@@ -13,7 +13,7 @@ Zero-dependency browser web app for post-quantum encrypted group voice calls ove
 - **Audio Engine:**
   - `AudioWorklet` capture (20 ms frames, RMS level meter, hangover VAD, Mute & Push-to-Talk) and per-peer adaptive jitter-buffer mixer with `tanh` soft clipping.
   - Uses native **WebCodecs Opus 48 kHz** (DTX + in-band FEC, ~60–90 B/packet) with automatic fallback to pure-JS **G.711 µ-law 16 kHz** (320 B/packet), so every frame fits inside a single unfragmented `ncmesh` datagram (`<= 1,024 B`).
-- **Zero-URL-leak invites:** Invites are shared directly as bare `ncmesh-voice:?...` room addresses (never placed in browser URLs, history, or server logs).
+- **Pinned short links & Room Locking:** Hosts automatically publish a ~112-char pinned short link (`https://mymesh.dev/#call=<43-char-secret>.<43-char-host-key-pin>`) over unmodified `mesh-relay` nodes using AES-256-GCM + SHA-256 host-key pinning (compatible with `https://mymesh.dev` and `examples/android-voice/`), alongside the full self-contained `ncmesh-voice:?...` invite key. Clicking **Lock Room** stops short-link rendezvous and rejects new joins; unlocking mints a fresh call link.
 - **Native Android Phone API interop (`examples/android-voice/`):** Supports direct 1-to-1 calling over stream port `7401` (`ncmesh-call:?v=1...` call cards). Paste an Android device's call card to ring its native Android Telecom `ConnectionService`, or toggle **Accept incoming calls** in the browser lobby to receive calls directly from Android.
 
 ## Deployment

@@ -463,6 +463,25 @@ Java_dev_normacore_ncmesh_voice_nativebridge_VoiceNativeBridge_nativeSetMuted(
 }
 
 JNIEXPORT void JNICALL
+Java_dev_normacore_ncmesh_voice_nativebridge_VoiceNativeBridge_nativeSetRoomLocked(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle_ptr,
+    jboolean locked
+) {
+    engine_handle_t *h = (engine_handle_t *)(intptr_t)handle_ptr;
+    if (h == NULL || h->eng == NULL) {
+        throw_runtime(env, "null voice handle");
+        return;
+    }
+    char err[512] = {0};
+    int rc = ncmesh_voice_set_room_locked(h->eng, locked == JNI_TRUE ? 1 : 0, err, sizeof(err));
+    if (rc != 0) {
+        throw_runtime(env, err);
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_dev_normacore_ncmesh_voice_nativebridge_VoiceNativeBridge_nativeSetDisplayName(
     JNIEnv *env,
     jobject thiz,

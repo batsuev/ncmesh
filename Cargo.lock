@@ -2528,6 +2528,7 @@ dependencies = [
 name = "ncmesh-voice-core"
 version = "0.4.0"
 dependencies = [
+ "aws-lc-sys 0.48.0",
  "log",
  "mesh-relay",
  "ncmesh",

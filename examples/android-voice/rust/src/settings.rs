@@ -23,6 +23,12 @@ pub struct VoiceCoreSettings {
     pub member_timeout: Duration,
     pub connect_timeout: Duration,
     pub ring_timeout: Duration,
+    pub rendezvous_origin: String,
+    pub rendezvous_bind_refresh: Duration,
+    pub rendezvous_resolve_timeout: Duration,
+    pub rendezvous_poll_interval: Duration,
+    pub rendezvous_chunk_bytes: usize,
+    pub rendezvous_max_chunks: usize,
     pub default_relays: Vec<String>,
 }
 
@@ -46,6 +52,12 @@ impl Default for VoiceCoreSettings {
             member_timeout: Duration::from_millis(15_000),
             connect_timeout: Duration::from_millis(20_000),
             ring_timeout: Duration::from_millis(45_000),
+            rendezvous_origin: "https://mymesh.dev".to_string(),
+            rendezvous_bind_refresh: Duration::from_millis(15_000),
+            rendezvous_resolve_timeout: Duration::from_millis(8_000),
+            rendezvous_poll_interval: Duration::from_millis(900),
+            rendezvous_chunk_bytes: 768,
+            rendezvous_max_chunks: 16,
             default_relays: vec![
                 "webrtc://mesh.normacore.dev".to_string(),
                 "wss://mesh.normacore.dev".to_string(),
@@ -101,5 +113,29 @@ impl VoiceCoreSettings {
 
     pub fn default_relays(&self) -> &[String] {
         &self.default_relays
+    }
+
+    pub fn rendezvous_origin(&self) -> &str {
+        &self.rendezvous_origin
+    }
+
+    pub fn rendezvous_bind_refresh(&self) -> Duration {
+        self.rendezvous_bind_refresh
+    }
+
+    pub fn rendezvous_resolve_timeout(&self) -> Duration {
+        self.rendezvous_resolve_timeout
+    }
+
+    pub fn rendezvous_poll_interval(&self) -> Duration {
+        self.rendezvous_poll_interval
+    }
+
+    pub fn rendezvous_chunk_bytes(&self) -> usize {
+        self.rendezvous_chunk_bytes
+    }
+
+    pub fn rendezvous_max_chunks(&self) -> usize {
+        self.rendezvous_max_chunks
     }
 }

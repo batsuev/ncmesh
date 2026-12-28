@@ -15,6 +15,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
+import dev.normacore.ncmesh.voice.model.VoiceAddressClassifier
 import dev.normacore.ncmesh.voice.service.VoiceCallController
 import dev.normacore.ncmesh.voice.ui.NcmeshVoiceTheme
 import dev.normacore.ncmesh.voice.ui.VoiceRootScreen
@@ -61,7 +62,7 @@ class MainActivity : ComponentActivity() {
 
     private fun extractDeepLink(intent: Intent?) {
         val raw = intent?.dataString?.trim()
-        if (!raw.isNullOrEmpty() && (raw.startsWith("ncmesh-call:") || raw.startsWith("ncmesh-voice:"))) {
+        if (!raw.isNullOrEmpty() && (VoiceAddressClassifier.isCallAddress(raw) || VoiceAddressClassifier.isRoomInvite(raw))) {
             pendingDeepLink.value = raw
         }
     }

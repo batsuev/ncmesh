@@ -84,6 +84,21 @@ class VoiceCoreUnitTests {
         assertTrue(VoiceAddressClassifier.isRoomInvite(chatMessage))
         assertEquals(invite, VoiceAddressClassifier.extractNormalizedToken(chatMessage))
         assertEquals("Team", VoiceAddressClassifier.extractRoomName(chatMessage))
+
+        // Pinned short links from https://mymesh.dev/#call=<43>.<43>
+        val secret43 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789-"
+        val pin43 = "0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"
+        val shortUrl = "https://mymesh.dev/#call=$secret43.$pin43"
+        val shortChat = "Tap to join: ($shortUrl)!"
+        assertTrue(VoiceAddressClassifier.isShortCallLink(shortUrl))
+        assertTrue(VoiceAddressClassifier.isRoomInvite(shortChat))
+        assertFalse(VoiceAddressClassifier.isCallAddress(shortUrl))
+        assertEquals(shortUrl, VoiceAddressClassifier.extractNormalizedToken(shortChat))
+        assertEquals("Pinned Call", VoiceAddressClassifier.extractRoomName(shortUrl))
+
+        val bareCode = "$secret43.$pin43"
+        assertTrue(VoiceAddressClassifier.isShortCallLink(bareCode))
+        assertTrue(VoiceAddressClassifier.isRoomInvite(bareCode))
     }
 
     @Test
@@ -97,7 +112,9 @@ class VoiceCoreUnitTests {
               "call_card": "ncmesh-call:?v=1&n=Pixel&a=priv_1&r=wss%3A%2F%2Fmesh.normacore.dev",
               "room_name": "Browser Call",
               "invite_token": "ncmesh-voice:?v=2&n=Browser+Call&h=priv_1&t=1234567890123456&r=wss%3A%2F%2Fmesh.normacore.dev",
+              "short_call_url": "https://mymesh.dev/#call=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789-.0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
               "is_host": true,
+              "locked": true,
               "muted": false,
               "participants": [
                 {"peer_id":"node123","name":"Pixel","is_self":true,"is_host":true,"muted":false,"slot":0,"join_seq":0,"speaking":false,"level":0}
@@ -110,6 +127,8 @@ class VoiceCoreUnitTests {
         assertEquals("in_call", snap.state)
         assertEquals(1, snap.participants.size)
         assertEquals(42L, snap.txPackets)
+        assertTrue(snap.shortCallUrl.startsWith("https://mymesh.dev/#call="))
+        assertTrue(snap.locked)
 
         val evRaw = """{"type":"incoming_call","call_id":"c1","caller_name":"Alice","room_name":"Sync"}"""
         val ev = json.decodeFromString<NativeEventEnvelope>(evRaw)

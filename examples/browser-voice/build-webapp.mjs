@@ -46,7 +46,7 @@ export async function buildWebApp({
   await fs.writeFile(path.join(outDir, 'index.html'), indexHtml, 'utf8');
 
   // Voice ES modules (.mjs -> .js)
-  const voiceModules = ['settings.mjs', 'protocol.mjs', 'call.mjs', 'room.mjs', 'audio.mjs', 'app.mjs'];
+  const voiceModules = ['settings.mjs', 'protocol.mjs', 'call.mjs', 'rendezvous.mjs', 'room.mjs', 'audio.mjs', 'app.mjs'];
   await Promise.all(
     voiceModules.map(async (file) => {
       const src = await fs.readFile(path.join(voiceDir, file), 'utf8');
@@ -77,6 +77,7 @@ export async function buildWebApp({
     'settings.js',
     'protocol.js',
     'call.js',
+    'rendezvous.js',
     'room.js',
     'audio.js',
     'app.js',

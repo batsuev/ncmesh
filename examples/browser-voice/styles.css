@@ -828,3 +828,120 @@ select:focus {
   background: var(--green);
   color: #052e16;
 }
+
+/* Pinned Short-Link Incoming Card, E2E/Locked Pills & Invite Card */
+.incoming-call-card {
+  padding: 14px 14px 12px;
+  border-radius: 14px;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.incoming-call-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.incoming-call-head strong {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pin-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: #60a5fa;
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  white-space: nowrap;
+}
+
+.incoming-call-status {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.lobby-card.has-incoming #createForm,
+.lobby-card.has-incoming .or-divider,
+.lobby-card.has-incoming #joinForm {
+  display: none;
+}
+
+.incoming-call-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.e2e-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.16);
+  color: var(--green);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+}
+
+.locked-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+.invite-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 10px auto 0;
+  width: min(520px, calc(100% - 24px));
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+}
+
+.invite-card.is-locked {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.invite-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.invite-warning {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.45;
+}

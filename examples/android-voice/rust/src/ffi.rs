@@ -445,6 +445,33 @@ pub extern "C" fn ncmesh_voice_set_muted(eng: *mut ncmesh_voice_engine, muted: c
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ncmesh_voice_set_room_locked(
+    eng: *mut ncmesh_voice_engine,
+    locked: c_int,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> c_int {
+    if eng.is_null() {
+        write_err(err_buf, err_len, "null engine");
+        return -1;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        (*eng).inner.set_room_locked(locked != 0)
+    }));
+    match res {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            write_err(err_buf, err_len, &e);
+            -1
+        }
+        Err(_) => {
+            write_err(err_buf, err_len, "panic in ncmesh_voice_set_room_locked");
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ncmesh_voice_set_display_name(
     eng: *mut ncmesh_voice_engine,
     display_name: *const c_char,

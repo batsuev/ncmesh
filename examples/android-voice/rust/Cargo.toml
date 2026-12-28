@@ -10,6 +10,7 @@ name = "ncmesh_voice_core"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+aws-lc-sys = { workspace = true }
 log = { workspace = true }
 ncmesh = { workspace = true }
 serde = { version = "1", features = ["derive"] }

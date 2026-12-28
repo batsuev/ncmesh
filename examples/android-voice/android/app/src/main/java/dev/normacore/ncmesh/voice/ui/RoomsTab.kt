@@ -148,10 +148,10 @@ fun RoomsTab(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(18.dp)) {
-                    Text("Join with Invite Code", style = MaterialTheme.typography.titleMedium)
+                    Text("Join with Call Link or Invite Key", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Paste an invite code from a browser or friend to jump straight into their voice room.",
+                        text = "Paste a https://mymesh.dev/#call=... link or full invite key from a browser or friend.",
                         fontSize = 12.sp,
                         color = VoicePalette.TextMuted,
                     )
@@ -159,7 +159,7 @@ fun RoomsTab(
                     OutlinedTextField(
                         value = inviteInput,
                         onValueChange = { inviteInput = it },
-                        placeholder = { Text("ncmesh-voice:?...", fontSize = 14.sp) },
+                        placeholder = { Text("https://mymesh.dev/#call=... or ncmesh-voice:?...", fontSize = 14.sp) },
                         minLines = 2,
                         maxLines = 3,
                         shape = RoundedCornerShape(12.dp),

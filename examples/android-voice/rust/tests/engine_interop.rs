@@ -156,3 +156,69 @@ fn end_to_end_ring_accept_audio_exchange_and_decline_over_local_relay() {
     alice.stop();
     bob.stop();
 }
+
+#[test]
+fn end_to_end_pinned_short_link_rendezvous_and_room_locking_over_local_relay() {
+    let (_relay_rt, relay_addr) = spawn_local_relay();
+    let (_dir_a, alice) = make_relayed_engine("Alice", relay_addr);
+    let (_dir_b, bob) = make_relayed_engine("Bob", relay_addr);
+    let (_dir_c, charlie) = make_relayed_engine("Charlie", relay_addr);
+
+    // 1. Alice creates a room -> automatically starts QUIC-covered UDP short-link rendezvous.
+    let full_invite = alice.create_room("MyMesh Sync").unwrap();
+    assert!(full_invite.starts_with("ncmesh-voice:?"));
+    let snap = alice.status_snapshot();
+    assert!(
+        snap.short_call_url.starts_with("https://mymesh.dev/#call="),
+        "expected mymesh.dev short URL, got: {}",
+        snap.short_call_url
+    );
+    assert!(!snap.locked);
+    let first_short_url = snap.short_call_url.clone();
+
+    // 2. Bob joins directly via the short https://mymesh.dev/#call=... URL (resolving + pin-verifying over local mesh-relay!).
+    bob.join_room(&first_short_url).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            alice.status_snapshot().participants.len() == 2
+                && bob.status_snapshot().participants.len() == 2
+        }),
+        "Bob must join Alice's room via short rendezvous link"
+    );
+
+    // 3. Alice locks the room -> short link disabled, full key joins rejected with "room is locked".
+    alice.set_room_locked(true).unwrap();
+    let locked_snap = alice.status_snapshot();
+    assert!(locked_snap.locked);
+    assert!(locked_snap.short_call_url.is_empty());
+
+    let err = charlie.join_room(&full_invite).unwrap_err();
+    assert!(
+        err.to_lowercase().contains("locked"),
+        "expected room locked error, got: {err}"
+    );
+
+    // 4. Alice unlocks -> mints a brand-new short URL and Charlie can join with it!
+    alice.set_room_locked(false).unwrap();
+    let unlocked_snap = alice.status_snapshot();
+    assert!(!unlocked_snap.locked);
+    assert!(
+        unlocked_snap
+            .short_call_url
+            .starts_with("https://mymesh.dev/#call=")
+    );
+    assert_ne!(unlocked_snap.short_call_url, first_short_url);
+
+    charlie.join_room(&unlocked_snap.short_call_url).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            alice.status_snapshot().participants.len() == 3
+                && charlie.status_snapshot().participants.len() == 3
+        }),
+        "Charlie must join after room unlock using fresh short URL"
+    );
+
+    charlie.stop();
+    bob.stop();
+    alice.stop();
+}

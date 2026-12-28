@@ -3,6 +3,8 @@
 // fan-out with voluntary handover + auto-failover, and VoiceAudioEngine.
 
 import { MeshPeer } from './mesh/peer.mjs';
+import { connectRelay } from './mesh/webrtc-relay.mjs';
+import { connectWsRelay } from './mesh/ws-relay.mjs';
 import { VoiceAudioEngine } from './audio.mjs';
 import { CallRingListener, sendCallOffer } from './call.mjs';
 import {
@@ -17,6 +19,13 @@ import {
   sanitizeRelayUrls,
 } from './protocol.mjs';
 import { VoiceRoom } from './room.mjs';
+import {
+  RendezvousHost,
+  computeHostKeyPin,
+  generateRendezvousSecret,
+  parseShortCallInput,
+  resolveShortCallInvite,
+} from './rendezvous.mjs';
 import { defaultSettings } from './settings.mjs';
 
 const settings = defaultSettings;
@@ -45,6 +54,12 @@ const els = {
   resumeText: $('resumeText'),
   btnResumeCall: $('btnResumeCall'),
   btnDismissResume: $('btnDismissResume'),
+  incomingCallCard: $('incomingCallCard'),
+  incomingCallTitle: $('incomingCallTitle'),
+  incomingCallBadge: $('incomingCallBadge'),
+  incomingCallStatus: $('incomingCallStatus'),
+  btnJoinIncoming: $('btnJoinIncoming'),
+  btnCancelIncoming: $('btnCancelIncoming'),
   createForm: $('createForm'),
   btnCreate: $('btnCreate'),
   joinForm: $('joinForm'),
@@ -61,18 +76,25 @@ const els = {
 
   roomView: $('roomView'),
   brandTitle: $('brandTitle'),
+  lockedPill: $('lockedPill'),
   callTimer: $('callTimer'),
   hdrCountText: $('hdrCountText'),
   btnCopyInviteTop: $('btnCopyInviteTop'),
+  btnLockRoomTop: $('btnLockRoomTop'),
   ringingBanner: $('ringingBanner'),
   ringingText: $('ringingText'),
   btnCancelRing: $('btnCancelRing'),
   inviteBanner: $('inviteBanner'),
+  inviteCardTitle: $('inviteCardTitle'),
   inviteLinkInput: $('inviteLinkInput'),
+  btnCopyLink: $('btnCopyLink'),
+  btnCopyLinkLabel: $('btnCopyLinkLabel'),
   btnCopyInvite: $('btnCopyInvite'),
   btnCopyInviteLabel: $('btnCopyInviteLabel'),
   btnShareInvite: $('btnShareInvite'),
+  btnLockRoom: $('btnLockRoom'),
   btnHideInvite: $('btnHideInvite'),
+  inviteWarning: $('inviteWarning'),
   participantGrid: $('participantGrid'),
 
   moreSheet: $('moreSheet'),
@@ -107,14 +129,20 @@ const els = {
 let activePeer = null;
 let activeRoom = null;
 let activeAudio = null;
+let activeRendezvous = null;
+let activeShortUrl = '';
+let activeRelays = [];
 let activeCallOffer = null;
 let standbyPeer = null;
 let standbyRingListener = null;
 let pendingIncomingCall = null;
+let pendingIncomingInvite = null;
+let incomingResolveSeq = 0;
 let savedSessionCall = null;
 let wakeLockSentinel = null;
 let unlockHoldTimer = null;
 let copyResetTimer = null;
+let copyLinkResetTimer = null;
 let lastUnlockTapMs = 0;
 let statsTimer = null;
 let callStartedAt = 0;
@@ -141,6 +169,9 @@ function friendlyError(err) {
   }
   if (/room is full/i.test(msg)) {
     return 'Room is full (32 max).';
+  }
+  if (/room is locked/i.test(msg)) {
+    return 'This room is locked by the host.';
   }
   if (/mesh operation rejected/i.test(msg)) {
     return 'Host rejected the connection (call may have ended or changed host). Ask for a fresh invite code.';
@@ -261,6 +292,9 @@ function updateJoinButton() {
     if (raw) {
       if (isCallAddress(raw)) {
         decodeCallAddress(raw, settings);
+      } else if (parseShortCallInput(raw, settings)) {
+        els.btnJoin.classList.replace('btn-secondary', 'btn-primary');
+        return;
       } else {
         decodeRoomInvite(raw, settings);
       }
@@ -363,38 +397,217 @@ async function startStandbyRingListener() {
   }
 }
 
-function syncInviteBanner() {
-  if (!activeRoom?.isHost) {
-    els.inviteLinkInput.value = '';
+function stopRendezvousHost() {
+  if (activeRendezvous) {
+    activeRendezvous.close();
+    activeRendezvous = null;
+  }
+  activeShortUrl = '';
+}
+
+async function ensureRendezvousHost() {
+  if (!activeRoom?.isHost || activeRoom.locked) {
+    stopRendezvousHost();
+    syncInviteBanner();
+    return;
+  }
+  if (activeRendezvous && !activeRendezvous.closed) {
+    syncInviteBanner();
     return;
   }
   const token = activeRoom.getInviteToken();
   if (!token) return;
-  els.inviteLinkInput.value = formatShareableInvite(token);
+  try {
+    const inv = decodeRoomInvite(token, settings);
+    const pinBytes = await computeHostKeyPin(inv.hostAddress);
+    const secretBytes = generateRendezvousSecret();
+    const rv = new RendezvousHost({
+      secretBytes,
+      pinBytes,
+      relays: activeRelays.length ? activeRelays : inv.relays,
+      getInviteToken: () => (activeRoom && !activeRoom.locked ? activeRoom.getInviteToken() : null),
+      settings,
+      connectWs: connectWsRelay,
+      connectWebRtc: connectRelay,
+      onLog: appendLog,
+    });
+    activeRendezvous = rv;
+    const origin =
+      window.location.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : 'https://mymesh.dev';
+    activeShortUrl = rv.formatUrl(origin);
+    await rv.start();
+    syncInviteBanner();
+  } catch (err) {
+    appendLog('warn', `short-link listener unavailable: ${err?.message ?? err}`);
+  }
+}
+
+function syncInviteBanner() {
+  if (!activeRoom?.isHost) {
+    els.inviteLinkInput.value = '';
+    els.lockedPill.classList.add('hidden');
+    els.btnLockRoomTop.classList.add('hidden');
+    return;
+  }
+  const locked = Boolean(activeRoom.locked);
+  const token = activeRoom.getInviteToken();
+  els.inviteLinkInput.value = locked ? '' : (activeShortUrl || (token ? formatShareableInvite(token) : ''));
+
+  els.lockedPill.classList.toggle('hidden', !locked);
+  els.btnLockRoomTop.classList.remove('hidden');
+  els.btnLockRoomTop.textContent = locked ? 'Unlock' : 'Lock';
+  els.btnLockRoomTop.setAttribute('aria-pressed', String(locked));
+  els.btnLockRoomTop.classList.toggle('is-active', locked);
+
+  els.inviteBanner.classList.toggle('is-locked', locked);
+  els.inviteCardTitle.textContent = locked
+    ? 'Room locked — new joins blocked'
+    : 'Invite people to this call';
+  els.btnCopyLink.disabled = locked || !activeShortUrl;
+  els.btnCopyInvite.disabled = locked || !token;
+  els.btnShareInvite.disabled = locked || (!activeShortUrl && !token);
+  els.btnLockRoom.textContent = locked ? 'Unlock Room' : 'Lock Room';
+  els.btnLockRoom.setAttribute('aria-pressed', String(locked));
+  els.btnLockRoom.classList.toggle('is-active', locked);
+  if (locked) {
+    els.inviteWarning.innerHTML =
+      '<strong>Room locked:</strong> Previous shared links are disabled and new join attempts are rejected. Unlocking generates a fresh call link.';
+  } else {
+    els.inviteWarning.innerHTML =
+      '<strong>Shared link notice:</strong> Anyone with this link can join as a visible participant while the room is unlocked (it cannot decrypt past or other peers’ traffic). Share over a trusted chat and click <strong>Lock Room</strong> once everyone is in.';
+  }
+}
+
+async function copyCallLink(silentFail = false) {
+  if (!activeRoom?.isHost || activeRoom.locked) return false;
+  const val = activeShortUrl;
+  if (!val) return false;
+  try {
+    await navigator.clipboard.writeText(val);
+    els.btnCopyLinkLabel.textContent = 'Copied!';
+    clearTimeout(copyLinkResetTimer);
+    copyLinkResetTimer = setTimeout(() => {
+      els.btnCopyLinkLabel.textContent = 'Copy Link';
+    }, 1800);
+    showToast('Call link copied — share over a trusted chat');
+    return true;
+  } catch {
+    if (!silentFail) {
+      els.inviteBanner.classList.remove('hidden');
+      els.inviteLinkInput.value = val;
+      els.inviteLinkInput.classList.remove('hidden');
+      els.inviteLinkInput.focus();
+      els.inviteLinkInput.select();
+      showToast('Link selected — press Copy');
+    }
+    return false;
+  }
 }
 
 async function copyInviteCode(silentFail = false) {
-  if (!activeRoom?.isHost) return false;
-  const val = els.inviteLinkInput.value;
+  if (!activeRoom?.isHost || activeRoom.locked) return false;
+  const token = activeRoom.getInviteToken();
+  const val = token ? formatShareableInvite(token) : '';
   if (!val) return false;
   try {
     await navigator.clipboard.writeText(val);
     els.btnCopyInviteLabel.textContent = 'Copied!';
     clearTimeout(copyResetTimer);
     copyResetTimer = setTimeout(() => {
-      els.btnCopyInviteLabel.textContent = 'Copy Code';
+      els.btnCopyInviteLabel.textContent = 'Copy Key';
     }, 1800);
-    showToast('Invite code copied');
+    showToast('Full invite key copied');
     return true;
   } catch {
     if (!silentFail) {
       els.inviteBanner.classList.remove('hidden');
+      els.inviteLinkInput.value = val;
       els.inviteLinkInput.classList.remove('hidden');
       els.inviteLinkInput.focus();
       els.inviteLinkInput.select();
-      showToast('Code selected — press Copy');
+      showToast('Key selected — press Copy');
     }
     return false;
+  }
+}
+
+async function toggleRoomLock() {
+  if (!activeRoom?.isHost) return;
+  const nextLocked = !activeRoom.locked;
+  activeRoom.setLocked(nextLocked);
+  if (nextLocked) {
+    stopRendezvousHost();
+    syncInviteBanner();
+    showToast('Room locked — shared links disabled');
+  } else {
+    await ensureRendezvousHost();
+    syncInviteBanner();
+    showToast('Room unlocked — fresh call link ready');
+  }
+}
+
+function clearIncomingCallCard() {
+  incomingResolveSeq += 1;
+  pendingIncomingInvite = null;
+  els.incomingCallCard.classList.add('hidden');
+  els.incomingCallBadge.classList.add('hidden');
+  els.btnJoinIncoming.disabled = true;
+  els.lobbyView.querySelector('.lobby-card')?.classList.remove('has-incoming');
+}
+
+async function handleIncomingCallPayload(rawPayload) {
+  if (!rawPayload || activeRoom) return;
+  const seq = ++incomingResolveSeq;
+  pendingIncomingInvite = null;
+  setLobbyError('');
+  els.resumeBanner.classList.add('hidden');
+  els.lobbyView.querySelector('.lobby-card')?.classList.add('has-incoming');
+  els.incomingCallCard.classList.remove('hidden');
+  els.incomingCallBadge.classList.add('hidden');
+  els.btnJoinIncoming.disabled = true;
+
+  const shortParsed = parseShortCallInput(rawPayload, settings);
+  if (shortParsed) {
+    els.incomingCallTitle.textContent = 'Call invite';
+    els.incomingCallStatus.textContent = 'Verifying call link and host key…';
+    try {
+      const { invite } = await resolveShortCallInvite(shortParsed, {
+        settings,
+        connectWs: connectWsRelay,
+        connectWebRtc: connectRelay,
+      });
+      if (seq !== incomingResolveSeq || activeRoom) return;
+      pendingIncomingInvite = { invite, pinned: true };
+      els.incomingCallTitle.textContent = invite.roomName;
+      els.incomingCallBadge.textContent = 'Host key pinned';
+      els.incomingCallBadge.classList.remove('hidden');
+      els.incomingCallStatus.textContent =
+        'Verified post-quantum invite. Tap Join Call to connect microphone and enter.';
+      els.btnJoinIncoming.disabled = false;
+      els.btnJoinIncoming.focus();
+    } catch (err) {
+      if (seq !== incomingResolveSeq || activeRoom) return;
+      els.incomingCallTitle.textContent = 'Call unavailable';
+      els.incomingCallStatus.textContent = friendlyError(err);
+    }
+    return;
+  }
+
+  try {
+    const invite = decodeRoomInvite(rawPayload, settings);
+    pendingIncomingInvite = { invite, pinned: true };
+    els.incomingCallTitle.textContent = invite.roomName;
+    els.incomingCallBadge.textContent = 'Host key included';
+    els.incomingCallBadge.classList.remove('hidden');
+    els.incomingCallStatus.textContent =
+      'Self-contained post-quantum invite. Tap Join Call to connect microphone and enter.';
+    els.btnJoinIncoming.disabled = false;
+    els.btnJoinIncoming.focus();
+  } catch {
+    els.incomingCallTitle.textContent = 'Invalid call link';
+    els.incomingCallStatus.textContent = 'This call link could not be parsed. Ask the host for a fresh link.';
   }
 }
 
@@ -435,12 +648,18 @@ function renderParticipants(participants, stats) {
   els.brandTitle.textContent = activeRoom.roomName;
   els.hdrCountText.textContent = String(stats.participantCount);
   els.btnCopyInviteTop.classList.toggle('hidden', !stats.isHost);
+  els.btnLockRoomTop.classList.toggle('hidden', !stats.isHost);
   els.btnClaimHost.classList.toggle('hidden', stats.isHost);
   els.btnClaimHost.disabled = false;
 
-  // Non-hosts cannot share invites; auto-hide host's onboarding strip once others join.
+  // Non-hosts cannot share invites; auto-hide host's onboarding card once others join.
   if (!stats.isHost || (participants.length > 1 && !inviteManuallyHidden)) {
     els.inviteBanner.classList.add('hidden');
+  }
+  if (stats.isHost && !stats.locked && (!activeRendezvous || activeRendezvous.closed)) {
+    void ensureRendezvousHost();
+  } else if (!stats.isHost && activeRendezvous) {
+    stopRendezvousHost();
   }
   updateEarLockStatus();
 
@@ -706,8 +925,10 @@ function enterLobbyView() {
 }
 
 async function startSession({ mode, roomName, displayName, relays, invite, roomToken = null, callTarget = null }) {
+  clearIncomingCallCard();
   setLobbyError('');
   setBusy(true, callTarget ? 'Calling…' : mode === 'host' ? 'Starting…' : 'Joining…');
+  activeRelays = [...relays];
   await stopStandbyRingListener();
   els.chkReadyCalls.checked = false;
   localPeerMix.clear();
@@ -776,7 +997,10 @@ async function startSession({ mode, roomName, displayName, relays, invite, roomT
     };
 
     callStartedAt = Date.now();
-    enterRoomView(mode === 'host');
+    enterRoomView(mode === 'host' && !callTarget);
+    if (mode === 'host') {
+      await ensureRendezvousHost();
+    }
     renderParticipants(room.getParticipants(), room.getStats());
     syncInviteBanner();
     saveSessionCallState(room, relays);
@@ -818,8 +1042,8 @@ async function startSession({ mode, roomName, displayName, relays, invite, roomT
         },
       });
     } else if (mode === 'host') {
-      const copied = await copyInviteCode(true);
-      if (!copied) showToast('Call ready — tap Copy Code');
+      const copied = await copyCallLink(true);
+      if (!copied) showToast('Call ready — tap Copy Link');
     }
 
     lastTxBytes = 0;
@@ -875,6 +1099,9 @@ async function teardownSession() {
   clearInterval(statsTimer);
   statsTimer = null;
   clearTimeout(copyResetTimer);
+  clearTimeout(copyLinkResetTimer);
+  stopRendezvousHost();
+  activeRelays = [];
   localSpeaking = false;
 
   const offer = activeCallOffer;
@@ -917,7 +1144,8 @@ async function teardownSession() {
     }
   }
   setMuteVisual(false);
-  els.btnCopyInviteLabel.textContent = 'Copy Code';
+  els.btnCopyLinkLabel.textContent = 'Copy Link';
+  els.btnCopyInviteLabel.textContent = 'Copy Key';
   setEarLock(false);
   clearMediaSession();
   await releaseWakeLock();
@@ -967,12 +1195,29 @@ els.joinForm.addEventListener('submit', async (e) => {
     return;
   }
 
+  const shortParsed = parseShortCallInput(raw, settings);
   let invite;
-  try {
-    invite = decodeRoomInvite(raw, settings);
-  } catch {
-    setLobbyError('Invalid invite code or call card.');
-    return;
+  if (shortParsed) {
+    setLobbyError('');
+    setBusy(true, 'Verifying…');
+    try {
+      ({ invite } = await resolveShortCallInvite(shortParsed, {
+        settings,
+        connectWs: connectWsRelay,
+        connectWebRtc: connectRelay,
+      }));
+    } catch (err) {
+      setBusy(false);
+      setLobbyError(friendlyError(err));
+      return;
+    }
+  } else {
+    try {
+      invite = decodeRoomInvite(raw, settings);
+    } catch {
+      setLobbyError('Invalid call link, invite key, or call card.');
+      return;
+    }
   }
   await startSession({
     mode: 'member',
@@ -982,6 +1227,20 @@ els.joinForm.addEventListener('submit', async (e) => {
     invite,
   });
 });
+
+els.btnJoinIncoming.addEventListener('click', async () => {
+  const pending = pendingIncomingInvite;
+  if (!pending?.invite) return;
+  await startSession({
+    mode: 'member',
+    roomName: pending.invite.roomName,
+    displayName: els.inputDisplayName.value.trim() || 'Guest',
+    relays: pending.invite.relays,
+    invite: pending.invite,
+  });
+});
+
+els.btnCancelIncoming.addEventListener('click', clearIncomingCallCard);
 
 els.chkReadyCalls.addEventListener('change', () => {
   if (els.chkReadyCalls.checked) {
@@ -1035,16 +1294,37 @@ els.btnDeclineCall.addEventListener('click', async () => {
 
 els.inputInvite.addEventListener('input', updateJoinButton);
 
+els.btnCopyLink.addEventListener('click', () => void copyCallLink(false));
 els.btnCopyInvite.addEventListener('click', () => void copyInviteCode(false));
-els.btnCopyInviteTop.addEventListener('click', () => void copyInviteCode(false));
+els.btnLockRoom.addEventListener('click', () => void toggleRoomLock());
+els.btnLockRoomTop.addEventListener('click', () => void toggleRoomLock());
+
+els.btnCopyInviteTop.addEventListener('click', () => {
+  if (!activeRoom?.isHost) return;
+  const hidden = els.inviteBanner.classList.toggle('hidden');
+  inviteManuallyHidden = hidden;
+  els.btnCopyInviteTop.classList.toggle('is-active', !hidden);
+  if (!hidden) syncInviteBanner();
+});
 
 els.inviteLinkInput.addEventListener('focus', () => els.inviteLinkInput.select());
 
 els.btnShareInvite.addEventListener('click', async () => {
-  const val = els.inviteLinkInput.value;
-  if (!val || typeof navigator.share !== 'function') return;
+  if (!activeRoom?.isHost || activeRoom.locked || typeof navigator.share !== 'function') return;
+  const shareUrl = activeShortUrl;
+  const token = activeRoom.getInviteToken();
   try {
-    await navigator.share({ title: activeRoom?.roomName || 'ncmesh Voice', text: val });
+    if (shareUrl) {
+      await navigator.share({
+        title: activeRoom.roomName || 'ncmesh Voice',
+        url: shareUrl,
+      });
+    } else if (token) {
+      await navigator.share({
+        title: activeRoom.roomName || 'ncmesh Voice',
+        text: formatShareableInvite(token),
+      });
+    }
   } catch {
     // cancelled
   }
@@ -1053,6 +1333,7 @@ els.btnShareInvite.addEventListener('click', async () => {
 els.btnHideInvite.addEventListener('click', () => {
   inviteManuallyHidden = true;
   els.inviteBanner.classList.add('hidden');
+  els.btnCopyInviteTop.classList.remove('is-active');
 });
 
 els.btnLeave.addEventListener('click', async () => {
@@ -1218,17 +1499,45 @@ window.addEventListener('pagehide', () => {
   activePeer?.close();
 });
 
+function captureOwnHash() {
+  const hash = window.location.hash || '';
+  if (!/^#(call|room)=/.test(hash)) return false;
+  try {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+  } catch {
+    // ignore
+  }
+  void handleIncomingCallPayload(hash);
+  return true;
+}
+
+window.addEventListener('hashchange', captureOwnHash);
+
+window.addEventListener('message', (event) => {
+  if (event.origin !== window.location.origin || !event.data) return;
+  if (event.data.type === 'mymesh-incoming-call' && typeof event.data.payload === 'string') {
+    void handleIncomingCallPayload(event.data.payload);
+  }
+});
+
 // --- Bootstrap ---
 (function init() {
   const savedName = localStorage.getItem('ncmesh_voice_name');
   if (savedName) els.inputDisplayName.value = savedName;
   updateJoinButton();
 
-  const saved = loadSessionCallState();
-  if (saved) {
-    savedSessionCall = saved;
-    els.resumeText.textContent = saved.roomName;
-    els.btnResumeCall.textContent = saved.mode === 'host' ? 'Resume' : 'Rejoin';
-    els.resumeBanner.classList.remove('hidden');
+  const captured = captureOwnHash();
+  if (!captured) {
+    const saved = loadSessionCallState();
+    if (saved) {
+      savedSessionCall = saved;
+      els.resumeText.textContent = saved.roomName;
+      els.btnResumeCall.textContent = saved.mode === 'host' ? 'Resume' : 'Rejoin';
+      els.resumeBanner.classList.remove('hidden');
+    }
+  }
+
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage({ type: 'mymesh-voice-ready' }, window.location.origin);
   }
 })();

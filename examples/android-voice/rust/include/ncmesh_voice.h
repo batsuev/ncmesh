@@ -98,6 +98,12 @@ int ncmesh_voice_leave_call(ncmesh_voice_engine_t *eng);
 
 int ncmesh_voice_set_muted(ncmesh_voice_engine_t *eng, int muted);
 
+int ncmesh_voice_set_room_locked(
+    ncmesh_voice_engine_t *eng,
+    int locked,
+    char *err_buf,
+    size_t err_len);
+
 int ncmesh_voice_set_display_name(
     ncmesh_voice_engine_t *eng,
     const char *display_name);

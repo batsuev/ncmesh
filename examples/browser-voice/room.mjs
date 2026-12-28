@@ -30,6 +30,7 @@ export class VoiceRoom {
   #txSeq = 0;
 
   #isHost = false;
+  #locked = false;
   #hostId = null;
   #hostAddress = '';
   #nextJoinSeq = 1;
@@ -120,6 +121,25 @@ export class VoiceRoom {
     return this.#isHost;
   }
 
+  get locked() {
+    return this.#locked;
+  }
+
+  setLocked(locked) {
+    if (this.#closed || !this.#isHost) return false;
+    const next = Boolean(locked);
+    if (this.#locked === next) return true;
+    this.#locked = next;
+    this.#log(
+      'info',
+      next
+        ? 'Room locked — new invites and joins disabled'
+        : 'Room unlocked — new joins allowed',
+    );
+    this.#emitState();
+    return true;
+  }
+
   get hostId() {
     return this.#hostId;
   }
@@ -189,6 +209,7 @@ export class VoiceRoom {
       participantCount: 1 + this.#members.size,
       maxParticipants: this.#settings.room().maxParticipants,
       isHost: this.#isHost,
+      locked: this.#locked,
       localSlot: this.#localSlot,
       activeSpeakers: this.#activeSpeakers.size,
     };
@@ -431,6 +452,11 @@ export class VoiceRoom {
               } else {
                 await this.#writeControl(sink, { type: 'error', reason: 'host temporarily unavailable' });
               }
+              stream.close();
+              return;
+            }
+            if (this.#locked && !this.#members.has(peerId)) {
+              await this.#writeControl(sink, { type: 'error', reason: 'room is locked' });
               stream.close();
               return;
             }

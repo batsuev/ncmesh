@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
@@ -77,6 +78,8 @@ fun ActiveCallScreen(state: VoiceUiState) {
     val participants = state.status.participants
     val remotePeers = participants.filterNot { it.isSelf }
     val isRingingOut = state.status.outgoingRingStatus in setOf("dialing", "ringing")
+    val shareableInvite = state.status.shortCallUrl.ifBlank { state.status.inviteToken }
+    val hasShortLink = state.status.shortCallUrl.isNotBlank()
 
     Column(
         modifier = Modifier
@@ -90,43 +93,79 @@ fun ActiveCallScreen(state: VoiceUiState) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Surface(
-                color = VoicePalette.TealSoft,
-                shape = RoundedCornerShape(999.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                Surface(
+                    color = VoicePalette.TealSoft,
+                    shape = RoundedCornerShape(999.dp),
                 ) {
-                    Icon(
-                        Icons.Default.Lock,
-                        contentDescription = null,
-                        tint = VoicePalette.Teal,
-                        modifier = Modifier.size(13.dp),
-                    )
-                    Text(
-                        text = if (state.onHold) "On Hold" else "Encrypted",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (state.onHold) VoicePalette.Brass else VoicePalette.Teal,
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = VoicePalette.Teal,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = if (state.onHold) "On Hold" else "E2E",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (state.onHold) VoicePalette.Brass else VoicePalette.Teal,
+                        )
+                    }
+                }
+                if (state.status.locked) {
+                    Surface(
+                        color = VoicePalette.BrassSoft,
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
+                        Text(
+                            text = "Locked",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VoicePalette.Brass,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
                 }
             }
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (state.status.isHost && state.status.inviteToken.isNotEmpty()) {
+                if (state.status.isHost && !state.status.locked && shareableInvite.isNotEmpty()) {
                     OutlinedButton(
                         onClick = {
-                            copyText(context, "Voice Room Invite", state.status.inviteToken)
-                            VoiceCallController.showToast("Invite code copied")
+                            copyText(context, "Voice Room Link", shareableInvite)
+                            VoiceCallController.showToast(
+                                if (hasShortLink) "Call link copied" else "Invite key copied",
+                            )
                         },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         shape = RoundedCornerShape(999.dp),
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("Invite", fontSize = 12.sp)
+                        Text(if (hasShortLink) "Link" else "Invite", fontSize = 12.sp)
+                    }
+                }
+                if (state.status.isHost) {
+                    OutlinedButton(
+                        onClick = { VoiceCallController.toggleRoomLocked() },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
+                        Icon(
+                            if (state.status.locked) Icons.Default.LockOpen else Icons.Default.Lock,
+                            contentDescription = if (state.status.locked) "Unlock room" else "Lock room",
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (state.status.locked) "Unlock" else "Lock", fontSize = 12.sp)
                     }
                 }
                 IconButton(onClick = { showDiagnosticsSheet = true }) {
@@ -190,29 +229,44 @@ fun ActiveCallScreen(state: VoiceUiState) {
                         TextButton(onClick = { VoiceCallController.cancelOutgoingRing() }) {
                             Text("Cancel Ring", color = VoicePalette.Brass, fontSize = 14.sp)
                         }
-                    } else if (heroPeer == null && state.status.isHost && state.status.inviteToken.isNotEmpty()) {
+                    } else if (heroPeer == null && state.status.isHost) {
                         Spacer(Modifier.height(22.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(
-                                onClick = {
-                                    copyText(context, "Voice Room Invite", state.status.inviteToken)
-                                    VoiceCallController.showToast("Invite code copied")
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                            ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Copy Invite", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    shareText(context, "Join my ncmesh Voice Room", state.status.inviteToken)
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                            ) {
-                                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Share", fontSize = 13.sp)
+                        if (state.status.locked) {
+                            Text(
+                                text = "Room locked — tap Unlock for a fresh link",
+                                fontSize = 13.sp,
+                                color = VoicePalette.Brass,
+                                textAlign = TextAlign.Center,
+                            )
+                        } else if (shareableInvite.isNotEmpty()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = {
+                                        copyText(context, "Voice Room Link", shareableInvite)
+                                        VoiceCallController.showToast(
+                                            if (hasShortLink) "Call link copied" else "Invite key copied",
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (hasShortLink) "Copy Link" else "Copy Key",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        shareText(context, "Join my MyMesh Voice Room", shareableInvite)
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Share", fontSize = 13.sp)
+                                }
                             }
                         }
                     }
@@ -412,6 +466,33 @@ fun ActiveCallScreen(state: VoiceUiState) {
                     fontFamily = FontFamily.Monospace,
                     color = VoicePalette.TextMuted,
                 )
+                if (state.status.isHost && !state.status.locked) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (state.status.shortCallUrl.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    copyText(context, "Call Link", state.status.shortCallUrl)
+                                    VoiceCallController.showToast("Short call link copied")
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text("Copy Short Link", fontSize = 12.sp)
+                            }
+                        }
+                        if (state.status.inviteToken.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    copyText(context, "Full Invite Key", state.status.inviteToken)
+                                    VoiceCallController.showToast("Full invite key copied")
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text("Copy Full Key", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
                 if (state.status.events.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
                     state.status.events.takeLast(6).forEach { ev ->

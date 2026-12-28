@@ -403,7 +403,7 @@ class NcmeshVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         return NotificationCompat.Builder(this, settings.tunnel.notificationChannelId)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_stat_ncmesh)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
             .setOngoing(true)

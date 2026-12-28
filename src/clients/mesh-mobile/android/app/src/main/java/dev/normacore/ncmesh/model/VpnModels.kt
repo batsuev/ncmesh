@@ -10,17 +10,11 @@ val NcmeshJson: Json = Json {
     isLenient = true
 }
 
-enum class RuntimeMode(val label: String) {
-    ANDROID_VPN_SERVICE("Android VpnService"),
-    LOCAL_MESH("Local Mesh (In-Process)"),
-}
-
 enum class MainTab(val label: String) {
     PEERS("Peers"),
-    RELAYS("Relays"),
     PAIR_SHARE("Pair"),
-    IDENTITIES("IDs"),
-    EVENTS("Events"),
+    RELAYS("Relays"),
+    IDENTITIES("Identities"),
     TUNNEL_SECURITY("Tunnel"),
 }
 

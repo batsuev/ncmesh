@@ -1,5 +1,7 @@
 .gradle/
 .idea/
+.cxx/
+app/.cxx/
 build/
 app/build/
 app/src/main/jniLibsStatic/

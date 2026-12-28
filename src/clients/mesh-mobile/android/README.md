@@ -13,9 +13,8 @@ Native Kotlin / Jetpack Compose Material 3 Android VPN client powered by `ncmesh
   - Local `*.mesh` Split DNS (`fd00::53` / `100.64.0.53`) ordered ahead of active underlay DNS servers so non-`.mesh` `REFUSED` replies fall through immediately on Android `netd`.
   - `ConnectivityManager.getLinkProperties()` host-route handoff and `NetworkCallback` wake/re-probe on Wi-Fi/cellular handover.
   - Android Cloud Backup disabled (`android:allowBackup="false"`, `data_extraction_rules.xml`) so cryptographic seeds and anti-replay floors are never backed up unencrypted.
-- **Jetpack Compose Material 3 UI**:
-  - Supports both **Android VpnService** (full system TUN) and **Local Mesh (In-Process)** modes.
-  - 6 screens mirroring macOS and Windows clients: **Peers**, **Relays**, **Pair & Share**, **Identities** (simultaneous multi-identity + `.ncmesh-id` encrypted export/import), **Live Events**, and **Tunnel & Security**.
+- **Jetpack Compose Material 3 UI & Branding**:
+  - Dedicated **Android `VpnService`** tunnel client with official adaptive launcher icon, Material You monochrome icon, custom status-bar VPN icon, edge-to-edge system bars, and 5-tab Material 3 navigation (**Peers**, **Pair** with QR code for public NodeId URIs & one-tap Paste/Copy/Share, **Relays**, **Identities** with multi-identity derivation + `.ncmesh-id` encrypted export/import, and **Tunnel** with segmented **Tunnel & Security** / **Live Events** views).
 
 ## Building Locally
 

@@ -3,15 +3,17 @@ package dev.normacore.ncmesh.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import dev.normacore.ncmesh.model.MainTab
-import dev.normacore.ncmesh.model.RuntimeMode
 import dev.normacore.ncmesh.store.VpnStore
 import dev.normacore.ncmesh.ui.theme.NcmeshTheme
 
@@ -35,6 +37,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+        )
         super.onCreate(savedInstanceState)
         store = VpnStore(applicationContext)
         handleIncomingIntent(intent)
@@ -79,18 +85,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleConnectRequested() {
-        when (store.state.value.mode) {
-            RuntimeMode.LOCAL_MESH -> store.connectLocalMesh()
-            RuntimeMode.ANDROID_VPN_SERVICE -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-                    PackageManager.PERMISSION_GRANTED
-                ) {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    proceedWithAndroidVpnPrepare()
-                }
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            proceedWithAndroidVpnPrepare()
         }
     }
 

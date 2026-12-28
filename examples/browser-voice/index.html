@@ -45,12 +45,26 @@
           </button>
         </form>
 
-        <div class="or-divider"><span>or join</span></div>
+        <div class="or-divider"><span>or join / call</span></div>
 
         <form id="joinForm" class="join-row">
-          <input id="inputInvite" type="text" spellcheck="false" autocomplete="off" placeholder="Paste invite code" aria-label="Invite code" />
+          <input id="inputInvite" type="text" spellcheck="false" autocomplete="off" placeholder="Paste room invite or call card" aria-label="Invite or call card" />
           <button id="btnJoin" type="submit" class="btn btn-secondary" disabled>Join</button>
         </form>
+
+        <div class="ready-card">
+          <div class="ready-row">
+            <label class="ready-toggle">
+              <input id="chkReadyCalls" type="checkbox" />
+              <span>Accept incoming calls</span>
+            </label>
+            <span id="readyStatus" class="ready-status">Offline</span>
+          </div>
+          <div id="myCallCardRow" class="ready-card-actions hidden">
+            <input id="myCallCardInput" type="text" readonly class="mono" aria-label="Your call card" />
+            <button id="btnCopyCallCard" type="button" class="btn btn-secondary btn-sm">Copy Card</button>
+          </div>
+        </div>
 
         <p id="lobbyError" class="error-banner hidden" role="alert"></p>
 
@@ -80,6 +94,14 @@ wss://mesh.normacore.dev</textarea>
           <button id="btnToggleInfo" type="button" class="btn btn-ghost btn-sm" title="Call details" aria-label="Call details">Details</button>
         </div>
       </header>
+
+      <!-- Slim 1-line Outgoing Ring Strip (shown while ringing a direct peer) -->
+      <div id="ringingBanner" class="invite-strip hidden">
+        <span id="ringingText" class="invite-strip-text">Ringing…</span>
+        <div class="invite-strip-actions">
+          <button id="btnCancelRing" type="button" class="btn btn-ghost btn-sm">Cancel Ring</button>
+        </div>
+      </div>
 
       <!-- Slim 1-line Invite Strip (shown right after start, auto-hides when others join) -->
       <div id="inviteBanner" class="invite-strip">
@@ -173,6 +195,19 @@ wss://mesh.normacore.dev</textarea>
     </main>
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Incoming Call Modal -->
+    <div id="incomingCallModal" class="incoming-modal hidden" role="dialog" aria-modal="true" aria-label="Incoming call">
+      <div class="incoming-card">
+        <div class="incoming-badge">Encrypted ncmesh Call</div>
+        <h2 id="incomingCallerName" class="incoming-caller">Incoming Call</h2>
+        <div id="incomingRoomName" class="incoming-sub">Voice Room</div>
+        <div class="incoming-actions">
+          <button id="btnDeclineCall" type="button" class="btn btn-danger btn-lg">Decline</button>
+          <button id="btnAcceptCall" type="button" class="btn btn-accept btn-lg">Answer</button>
+        </div>
+      </div>
+    </div>
 
     <!-- OLED Ear Lock Overlay -->
     <div id="earLockOverlay" class="ear-lock-overlay hidden" role="dialog" aria-modal="true" aria-label="Screen dimmed for call">

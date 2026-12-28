@@ -18,19 +18,23 @@ import {
 } from './audio.mjs';
 import { buildSingleHtml } from './build-single.mjs';
 import { buildWebApp } from './build-webapp.mjs';
+import { CallRingListener, sendCallOffer } from './call.mjs';
 import {
   CODEC_OPUS_48K,
   CODEC_ULAW_16K,
   ControlFrameReader,
   MEDIA_HEADER_LEN,
   createSessionMeshStorage,
+  decodeCallAddress,
   decodeRoomInvite,
+  encodeCallAddress,
   encodeControlMessage,
   encodeMediaPacket,
   encodeRoomInvite,
   extractDohIps,
   formatShareableInvite,
   generateRoomToken,
+  isCallAddress,
   parseMediaPacket,
   resolveRelayHostname,
   timingSafeEqualStr,
@@ -974,6 +978,7 @@ test('single-file HTML bundler embeds all CSS, JS, AudioWorklet, and WASM with z
     '@mesh/peer.mjs',
     '@voice/settings.mjs',
     '@voice/protocol.mjs',
+    '@voice/call.mjs',
     '@voice/room.mjs',
     '@voice/audio.mjs',
     '@voice/app.mjs',
@@ -998,7 +1003,7 @@ test('multi-file PWA webapp builder emits standard .js modules and raw .wasm', a
     const html = await fs.readFile(path.join(tmpDir, 'index.html'), 'utf8');
     assert.ok(html.includes('src="./app.js"'));
     assert.ok(!html.includes('.mjs'));
-    for (const jsFile of ['app.js', 'audio.js', 'room.js', 'mesh/peer.js']) {
+    for (const jsFile of ['app.js', 'audio.js', 'call.js', 'room.js', 'mesh/peer.js']) {
       const code = await fs.readFile(path.join(tmpDir, jsFile), 'utf8');
       assert.doesNotMatch(code, /from\s+['"][^'"]+\.mjs['"]/, `unrewritten .mjs import in ${jsFile}`);
     }
@@ -1007,4 +1012,172 @@ test('multi-file PWA webapp builder emits standard .js modules and raw .wasm', a
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('direct call card encode/decode supports ncmesh-call and bare ncmesh:// URIs', () => {
+  const card = encodeCallAddress(
+    {
+      displayName: 'Pixel Phone',
+      address: 'ncmesh://priv_test_node_12345',
+      relays: ['webrtc://mesh.normacore.dev', 'wss://mesh.normacore.dev'],
+    },
+    defaultSettings,
+  );
+  assert.ok(card.startsWith('ncmesh-call:?'));
+  assert.equal(isCallAddress(card), true);
+  assert.equal(isCallAddress('ncmesh-voice:?v=2&t=1234567890123456'), false);
+
+  const decoded = decodeCallAddress(card, defaultSettings);
+  assert.equal(decoded.displayName, 'Pixel Phone');
+  assert.equal(decoded.address, 'ncmesh://priv_test_node_12345');
+  assert.deepEqual(decoded.relays, ['webrtc://mesh.normacore.dev', 'wss://mesh.normacore.dev']);
+
+  const bare = decodeCallAddress('ncmesh://priv_bare_abc#Alice%20Phone', defaultSettings);
+  assert.equal(bare.displayName, 'Alice Phone');
+  assert.equal(bare.address, 'ncmesh://priv_bare_abc#Alice%20Phone');
+  assert.deepEqual(bare.relays, [...defaultSettings.relays().defaultUrls]);
+});
+
+test('1-to-1 ring signaling: ring -> ringing -> accept -> join room & exchange audio', async () => {
+  const net = new MockMeshNetwork();
+  const callerPeer = net.createPeer('caller');
+  const calleePeer = net.createPeer('callee');
+  const relays = ['wss://mesh.normacore.dev'];
+
+  const listener = new CallRingListener({ peer: calleePeer, settings: defaultSettings });
+  let incoming = null;
+  const incomingReady = new Promise((resolve) => {
+    listener.onIncomingCall = (call) => {
+      incoming = call;
+      resolve(call);
+    };
+  });
+  await listener.start();
+
+  const hostRoom = await VoiceRoom.createHost({
+    peer: callerPeer,
+    roomName: 'Call with Callee',
+    displayName: 'Alice',
+    relays,
+    settings: defaultSettings,
+  });
+
+  const statuses = [];
+  const offer = sendCallOffer({
+    peer: callerPeer,
+    targetAddress: await calleePeer.privateAddress(),
+    callerName: 'Alice',
+    roomName: hostRoom.roomName,
+    invite: hostRoom.getInviteToken(),
+    settings: defaultSettings,
+    onStatus: (s) => statuses.push(s),
+  });
+
+  const received = await incomingReady;
+  assert.equal(received.callerName, 'Alice');
+  assert.equal(received.roomName, 'Call with Callee');
+  assert.equal(listener.hasActiveRing, true);
+
+  await received.accept();
+  const result = await offer.promise;
+  assert.equal(result.status, 'accepted');
+  assert.ok(statuses.includes('ringing'));
+  assert.ok(statuses.includes('accepted'));
+  assert.equal(listener.hasActiveRing, false);
+
+  const memberRoom = await VoiceRoom.join({
+    peer: calleePeer,
+    invite: received.invite,
+    displayName: 'Bob',
+    settings: defaultSettings,
+  });
+  assert.equal(hostRoom.getParticipants().length, 2);
+  assert.equal(memberRoom.getParticipants().length, 2);
+
+  await memberRoom.close();
+  await hostRoom.close();
+  await listener.close();
+});
+
+test('1-to-1 ring signaling handles decline, busy concurrent ring, and caller cancel', async () => {
+  const net = new MockMeshNetwork();
+  const caller1 = net.createPeer('caller1');
+  const caller2 = net.createPeer('caller2');
+  const callee = net.createPeer('callee');
+  const relays = ['wss://mesh.normacore.dev'];
+  const invite = encodeRoomInvite(
+    {
+      roomName: 'Ring Room',
+      hostAddress: await caller1.privateAddress(),
+      roomToken: generateRoomToken(24),
+      relays,
+    },
+    defaultSettings,
+  );
+
+  const listener = new CallRingListener({ peer: callee, settings: defaultSettings });
+  let firstCall = null;
+  let cancelledId = null;
+  const firstArrived = new Promise((resolve) => {
+    listener.onIncomingCall = (call) => {
+      firstCall = call;
+      resolve(call);
+    };
+  });
+  const cancelArrived = new Promise((resolve) => {
+    listener.onCallCancelled = (id) => {
+      cancelledId = id;
+      resolve(id);
+    };
+  });
+  await listener.start();
+
+  const offer1 = sendCallOffer({
+    peer: caller1,
+    targetAddress: await callee.privateAddress(),
+    callerName: 'Caller 1',
+    roomName: 'Ring Room',
+    invite,
+    settings: defaultSettings,
+  });
+  await firstArrived;
+
+  // Second concurrent caller must receive 'busy' immediately.
+  const offer2 = sendCallOffer({
+    peer: caller2,
+    targetAddress: await callee.privateAddress(),
+    callerName: 'Caller 2',
+    roomName: 'Ring Room',
+    invite,
+    settings: defaultSettings,
+  });
+  const res2 = await offer2.promise;
+  assert.equal(res2.status, 'declined');
+  assert.equal(res2.reason, 'busy');
+
+  // Caller 1 cancels before callee answers.
+  await offer1.cancel();
+  assert.equal(await cancelArrived, firstCall.callId);
+  assert.equal((await offer1.promise).status, 'cancelled');
+  assert.equal(listener.hasActiveRing, false);
+
+  // Subsequent ring can be declined cleanly.
+  const secondArrived = new Promise((resolve) => {
+    listener.onIncomingCall = (call) => resolve(call);
+  });
+  const offer3 = sendCallOffer({
+    peer: caller2,
+    targetAddress: await callee.privateAddress(),
+    callerName: 'Caller 2',
+    roomName: 'Ring Room',
+    invite,
+    settings: defaultSettings,
+  });
+  const call3 = await secondArrived;
+  await call3.decline('declined');
+  const res3 = await offer3.promise;
+  assert.equal(res3.status, 'declined');
+  assert.equal(res3.reason, 'declined');
+
+  await listener.close();
 });

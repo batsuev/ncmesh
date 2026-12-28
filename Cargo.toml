@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+  "examples/android-voice/rust",
   "src/bin/mesh-bench",
   "src/bin/mesh-node",
   "src/bin/mesh-relay",

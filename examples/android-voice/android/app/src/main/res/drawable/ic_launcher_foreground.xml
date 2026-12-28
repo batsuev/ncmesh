@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Twin chamfered ncmesh brackets + 45-degree direct wire + central handset/voice pin -->
+    <path
+        android:strokeColor="#14B8A6"
+        android:strokeWidth="5.5"
+        android:strokeLineCap="butt"
+        android:strokeLineJoin="miter"
+        android:pathData="M36,56 L30,62 L30,72 L36,78 L46,78 L52,72" />
+    <path
+        android:strokeColor="#2DD4BF"
+        android:strokeWidth="5.5"
+        android:strokeLineCap="butt"
+        android:strokeLineJoin="miter"
+        android:pathData="M72,52 L78,46 L78,36 L72,30 L62,30 L56,36" />
+    <path
+        android:strokeColor="#14B8A6"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M41,67 L67,41" />
+    <path
+        android:fillColor="#F5A623"
+        android:pathData="M41,61 A6,6 0 1,0 41,73 A6,6 0 1,0 41,61 Z" />
+    <path
+        android:fillColor="#F5A623"
+        android:pathData="M67,35 A6,6 0 1,0 67,47 A6,6 0 1,0 67,35 Z" />
+    <path
+        android:fillColor="#0A0F1A"
+        android:pathData="M41,65 A2,2 0 1,0 41,69 A2,2 0 1,0 41,65 Z" />
+    <path
+        android:fillColor="#0A0F1A"
+        android:pathData="M67,39 A2,2 0 1,0 67,43 A2,2 0 1,0 67,39 Z" />
+</vector>

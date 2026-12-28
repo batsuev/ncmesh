@@ -252,6 +252,88 @@ export function decodeRoomInvite(raw, settings) {
   };
 }
 
+// Direct 1-to-1 personal Call Card (`ncmesh-call:?v=1&n=<name>&a=<addrBody>&r=<relay>...`)
+// or bare `ncmesh://...` address so browsers and native Android phones can ring each other directly.
+export function isCallAddress(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  return trimmed.startsWith('ncmesh-call:') || trimmed.startsWith('ncmesh://');
+}
+
+export function encodeCallAddress({ displayName, address, relays }, settings) {
+  const roomCfg = settings.room();
+  const name = sanitizeDisplayName(displayName, roomCfg.maxDisplayNameChars);
+  const target = String(address ?? '').trim();
+  const cleanRelays = sanitizeRelayUrls(relays, settings.relays().maxRelays);
+
+  if (!target.startsWith('ncmesh://')) {
+    throw new Error('address must be an ncmesh:// private address');
+  }
+  if (cleanRelays.length === 0) {
+    throw new Error('call address requires at least one valid relay');
+  }
+
+  const params = new URLSearchParams();
+  params.set('v', '1');
+  params.set('n', name);
+  params.set('a', target.slice('ncmesh://'.length));
+  for (const r of cleanRelays) {
+    params.append('r', r);
+  }
+  const encoded = `ncmesh-call:?${params.toString()}`;
+  const maxLen = roomCfg.maxCallAddressLength ?? roomCfg.maxInviteLength;
+  if (encoded.length > maxLen) {
+    throw new Error('encoded call address exceeds maximum length');
+  }
+  return encoded;
+}
+
+export function decodeCallAddress(raw, settings) {
+  if (typeof raw !== 'string') throw new Error('call address must be a string');
+  const trimmed = raw.trim();
+  const roomCfg = settings.room();
+  const maxLen = roomCfg.maxCallAddressLength ?? roomCfg.maxInviteLength;
+  if (!trimmed || trimmed.length > maxLen) {
+    throw new Error('call address empty or too large');
+  }
+
+  if (trimmed.startsWith('ncmesh://')) {
+    const hashIdx = trimmed.indexOf('#');
+    const fragment = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
+    let label = fragment;
+    try {
+      label = decodeURIComponent(fragment);
+    } catch {
+      // keep raw
+    }
+    return {
+      displayName: sanitizeDisplayName(label || 'Peer', roomCfg.maxDisplayNameChars),
+      address: trimmed,
+      relays: [...settings.relays().defaultUrls],
+    };
+  }
+
+  if (!trimmed.startsWith('ncmesh-call:?')) {
+    throw new Error('unsupported call address scheme');
+  }
+
+  const params = new URLSearchParams(trimmed.slice('ncmesh-call:?'.length));
+  if (params.get('v') !== '1') {
+    throw new Error('unsupported call address version');
+  }
+  const addrBody = (params.get('a') ?? '').trim();
+  if (!addrBody) {
+    throw new Error('invalid target address in call card');
+  }
+  const parsedRelays = sanitizeRelayUrls(params.getAll('r'), settings.relays().maxRelays);
+  const relays = parsedRelays.length > 0 ? parsedRelays : [...settings.relays().defaultUrls];
+  return {
+    displayName: sanitizeDisplayName(params.get('n') || 'Peer', roomCfg.maxDisplayNameChars),
+    address: `ncmesh://${addrBody}`,
+    relays,
+  };
+}
+
 // Resolve a webrtc:// relay hostname in browser environments:
 // 1. Optional same-origin lookup endpoint (e.g. /api/resolve/:host from serve.mjs)
 // 2. Public CORS-enabled DNS-over-HTTPS (Cloudflare / Google) for pure static hosting

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ncmesh Voice</string>
+    <string name="phone_account_label">ncmesh Encrypted Voice</string>
+</resources>

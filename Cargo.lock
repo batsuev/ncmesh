@@ -2525,6 +2525,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ncmesh-voice-core"
+version = "0.4.0"
+dependencies = [
+ "log",
+ "mesh-relay",
+ "ncmesh",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ncmesh-vpn-core"
 version = "0.4.0"
 dependencies = [

@@ -4,10 +4,14 @@
 
 import { MeshPeer } from './mesh/peer.mjs';
 import { VoiceAudioEngine } from './audio.mjs';
+import { CallRingListener, sendCallOffer } from './call.mjs';
 import {
   createSessionMeshStorage,
+  decodeCallAddress,
   decodeRoomInvite,
+  encodeCallAddress,
   formatShareableInvite,
+  isCallAddress,
   resolveRelayHostname,
   sanitizeDisplayName,
   sanitizeRelayUrls,
@@ -46,6 +50,11 @@ const els = {
   joinForm: $('joinForm'),
   inputInvite: $('inputInvite'),
   btnJoin: $('btnJoin'),
+  chkReadyCalls: $('chkReadyCalls'),
+  readyStatus: $('readyStatus'),
+  myCallCardRow: $('myCallCardRow'),
+  myCallCardInput: $('myCallCardInput'),
+  btnCopyCallCard: $('btnCopyCallCard'),
   inputRoomName: $('inputRoomName'),
   inputRelays: $('inputRelays'),
   lobbyError: $('lobbyError'),
@@ -55,6 +64,9 @@ const els = {
   callTimer: $('callTimer'),
   hdrCountText: $('hdrCountText'),
   btnCopyInviteTop: $('btnCopyInviteTop'),
+  ringingBanner: $('ringingBanner'),
+  ringingText: $('ringingText'),
+  btnCancelRing: $('btnCancelRing'),
   inviteBanner: $('inviteBanner'),
   inviteLinkInput: $('inviteLinkInput'),
   btnCopyInvite: $('btnCopyInvite'),
@@ -82,6 +94,11 @@ const els = {
   btnMore: $('btnMore'),
   btnLeave: $('btnLeave'),
   toast: $('toast'),
+  incomingCallModal: $('incomingCallModal'),
+  incomingCallerName: $('incomingCallerName'),
+  incomingRoomName: $('incomingRoomName'),
+  btnAcceptCall: $('btnAcceptCall'),
+  btnDeclineCall: $('btnDeclineCall'),
   earLockOverlay: $('earLockOverlay'),
   earLockStatus: $('earLockStatus'),
   btnUnlockScreen: $('btnUnlockScreen'),
@@ -90,6 +107,10 @@ const els = {
 let activePeer = null;
 let activeRoom = null;
 let activeAudio = null;
+let activeCallOffer = null;
+let standbyPeer = null;
+let standbyRingListener = null;
+let pendingIncomingCall = null;
 let savedSessionCall = null;
 let wakeLockSentinel = null;
 let unlockHoldTimer = null;
@@ -235,9 +256,14 @@ function loadSessionCallState() {
 function updateJoinButton() {
   const raw = els.inputInvite.value.trim();
   els.btnJoin.disabled = raw.length === 0;
+  els.btnJoin.textContent = isCallAddress(raw) ? 'Call' : 'Join';
   try {
     if (raw) {
-      decodeRoomInvite(raw, settings);
+      if (isCallAddress(raw)) {
+        decodeCallAddress(raw, settings);
+      } else {
+        decodeRoomInvite(raw, settings);
+      }
       els.btnJoin.classList.replace('btn-secondary', 'btn-primary');
       return;
     }
@@ -245,6 +271,96 @@ function updateJoinButton() {
     // Keep neutral styling if still typing/invalid
   }
   els.btnJoin.classList.replace('btn-primary', 'btn-secondary');
+}
+
+function showIncomingModal(call) {
+  pendingIncomingCall = call;
+  els.incomingCallerName.textContent = call.callerName || 'Incoming Call';
+  els.incomingRoomName.textContent = call.roomName || 'ncmesh Voice Call';
+  els.incomingCallModal.classList.remove('hidden');
+}
+
+function hideIncomingModal() {
+  pendingIncomingCall = null;
+  els.incomingCallModal.classList.add('hidden');
+}
+
+async function stopStandbyRingListener() {
+  hideIncomingModal();
+  const listener = standbyRingListener;
+  const peer = standbyPeer;
+  standbyRingListener = null;
+  standbyPeer = null;
+  if (listener) {
+    try {
+      await listener.close();
+    } catch {
+      // ignore
+    }
+  }
+  if (peer) {
+    try {
+      peer.close();
+    } catch {
+      // ignore
+    }
+  }
+  els.readyStatus.textContent = 'Offline';
+  els.readyStatus.classList.remove('is-online');
+  els.myCallCardRow.classList.add('hidden');
+  els.myCallCardInput.value = '';
+}
+
+async function startStandbyRingListener() {
+  await stopStandbyRingListener();
+  const relays = parseRelayInput(els.inputRelays.value);
+  if (relays.length === 0) {
+    els.chkReadyCalls.checked = false;
+    setLobbyError('Enter a valid wss:// or webrtc:// relay in Options.');
+    return;
+  }
+  els.readyStatus.textContent = 'Connecting…';
+  try {
+    const name = sanitizeDisplayName(els.inputDisplayName.value.trim() || 'Browser', settings.room().maxDisplayNameChars);
+    const needsLookup = relays.some((r) => r.startsWith('webrtc://'));
+    if (cachedWasmBytes === undefined) {
+      cachedWasmBytes = decodeEmbeddedWasm() ?? null;
+    }
+    const peer = await MeshPeer.open({
+      relays,
+      lookup: needsLookup ? resolveRelayHost : undefined,
+      storage: createSessionMeshStorage(),
+      name,
+      module: cachedWasmBytes ?? undefined,
+    });
+    const ringListener = new CallRingListener({ peer, settings });
+    ringListener.onIncomingCall = (call) => {
+      if (activeRoom) {
+        void call.decline('busy');
+        return;
+      }
+      showIncomingModal(call);
+    };
+    ringListener.onCallCancelled = (callId, reason) => {
+      if (pendingIncomingCall?.callId === callId) {
+        hideIncomingModal();
+        showToast(reason === 'timeout' ? 'Missed call (timed out)' : 'Caller hung up');
+      }
+    };
+    await ringListener.start();
+    const myAddr = await peer.privateAddress();
+    const card = encodeCallAddress({ displayName: name, address: myAddr, relays }, settings);
+    standbyPeer = peer;
+    standbyRingListener = ringListener;
+    els.myCallCardInput.value = card;
+    els.myCallCardRow.classList.remove('hidden');
+    els.readyStatus.textContent = 'Ready';
+    els.readyStatus.classList.add('is-online');
+  } catch (err) {
+    await stopStandbyRingListener();
+    els.chkReadyCalls.checked = false;
+    setLobbyError(friendlyError(err));
+  }
 }
 
 function syncInviteBanner() {
@@ -589,9 +705,11 @@ function enterLobbyView() {
   expandedPeerId = null;
 }
 
-async function startSession({ mode, roomName, displayName, relays, invite, roomToken = null }) {
+async function startSession({ mode, roomName, displayName, relays, invite, roomToken = null, callTarget = null }) {
   setLobbyError('');
-  setBusy(true, mode === 'host' ? 'Starting…' : 'Joining…');
+  setBusy(true, callTarget ? 'Calling…' : mode === 'host' ? 'Starting…' : 'Joining…');
+  await stopStandbyRingListener();
+  els.chkReadyCalls.checked = false;
   localPeerMix.clear();
   expandedPeerId = null;
 
@@ -665,7 +783,41 @@ async function startSession({ mode, roomName, displayName, relays, invite, roomT
     setupMediaSession(room.roomName);
     void acquireWakeLock();
 
-    if (mode === 'host') {
+    if (callTarget) {
+      const inviteToken = room.getInviteToken();
+      els.ringingText.textContent = `Dialing ${callTarget.displayName}…`;
+      els.ringingBanner.classList.remove('hidden');
+      els.inviteBanner.classList.add('hidden');
+      activeCallOffer = sendCallOffer({
+        peer,
+        targetAddress: callTarget.address,
+        callerName: name,
+        roomName: room.roomName,
+        invite: inviteToken,
+        settings,
+        onStatus: (status, detail) => {
+          if (status === 'dialing') {
+            els.ringingText.textContent = `Dialing ${callTarget.displayName}…`;
+          } else if (status === 'ringing') {
+            els.ringingText.textContent = `Ringing ${callTarget.displayName}…`;
+          } else if (status === 'accepted') {
+            els.ringingBanner.classList.add('hidden');
+            showToast(`${callTarget.displayName} answered`);
+          } else if (status === 'declined') {
+            els.ringingBanner.classList.add('hidden');
+            showToast(`${callTarget.displayName} declined (${detail || 'declined'})`);
+          } else if (status === 'timeout') {
+            els.ringingBanner.classList.add('hidden');
+            showToast(`${callTarget.displayName} did not answer`);
+          } else if (status === 'cancelled') {
+            els.ringingBanner.classList.add('hidden');
+          } else if (status === 'error') {
+            els.ringingBanner.classList.add('hidden');
+            showToast(`Call failed: ${detail}`);
+          }
+        },
+      });
+    } else if (mode === 'host') {
       const copied = await copyInviteCode(true);
       if (!copied) showToast('Call ready — tap Copy Code');
     }
@@ -725,6 +877,17 @@ async function teardownSession() {
   clearTimeout(copyResetTimer);
   localSpeaking = false;
 
+  const offer = activeCallOffer;
+  activeCallOffer = null;
+  els.ringingBanner.classList.add('hidden');
+  if (offer) {
+    try {
+      await offer.cancel();
+    } catch {
+      // ignore
+    }
+  }
+
   const room = activeRoom;
   const audio = activeAudio;
   const peer = activePeer;
@@ -782,20 +945,92 @@ els.createForm.addEventListener('submit', async (e) => {
 
 els.joinForm.addEventListener('submit', async (e) => {
   e.preventDefault();
+  const raw = els.inputInvite.value.trim();
+  const myName = els.inputDisplayName.value.trim();
+
+  if (isCallAddress(raw)) {
+    let target;
+    try {
+      target = decodeCallAddress(raw, settings);
+    } catch {
+      setLobbyError('Invalid call card or ncmesh:// address.');
+      return;
+    }
+    const roomName = els.inputRoomName.value.trim() || `Call with ${target.displayName}`;
+    await startSession({
+      mode: 'host',
+      roomName,
+      displayName: myName || 'Browser',
+      relays: target.relays,
+      callTarget: target,
+    });
+    return;
+  }
+
   let invite;
   try {
-    invite = decodeRoomInvite(els.inputInvite.value, settings);
+    invite = decodeRoomInvite(raw, settings);
   } catch {
-    setLobbyError('Invalid invite code.');
+    setLobbyError('Invalid invite code or call card.');
     return;
   }
   await startSession({
     mode: 'member',
     roomName: invite.roomName,
-    displayName: els.inputDisplayName.value.trim() || 'Guest',
+    displayName: myName || 'Guest',
     relays: invite.relays,
     invite,
   });
+});
+
+els.chkReadyCalls.addEventListener('change', () => {
+  if (els.chkReadyCalls.checked) {
+    void startStandbyRingListener();
+  } else {
+    void stopStandbyRingListener();
+  }
+});
+
+els.btnCopyCallCard.addEventListener('click', async () => {
+  const val = els.myCallCardInput.value;
+  if (!val) return;
+  try {
+    await navigator.clipboard.writeText(val);
+    showToast('Call card copied');
+  } catch {
+    els.myCallCardInput.focus();
+    els.myCallCardInput.select();
+    showToast('Call card selected — press Copy');
+  }
+});
+
+els.btnCancelRing.addEventListener('click', async () => {
+  if (activeCallOffer) {
+    await activeCallOffer.cancel();
+    activeCallOffer = null;
+    els.ringingBanner.classList.add('hidden');
+  }
+});
+
+els.btnAcceptCall.addEventListener('click', async () => {
+  const incoming = pendingIncomingCall;
+  if (!incoming) return;
+  hideIncomingModal();
+  await incoming.accept();
+  await startSession({
+    mode: 'member',
+    roomName: incoming.roomName,
+    displayName: els.inputDisplayName.value.trim() || 'Browser',
+    relays: incoming.invite.relays,
+    invite: incoming.invite,
+  });
+});
+
+els.btnDeclineCall.addEventListener('click', async () => {
+  const incoming = pendingIncomingCall;
+  if (!incoming) return;
+  hideIncomingModal();
+  await incoming.decline('declined');
 });
 
 els.inputInvite.addEventListener('input', updateJoinButton);

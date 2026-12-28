@@ -502,6 +502,27 @@ jobs:
           gradle --no-daemon testDebugUnitTest assembleDebug -Pncmesh.abis=arm64-v8a -Pncmesh.rustProfile=debug
           ls -lh app/build/outputs/apk/debug/*.apk
 
+      - name: Test native Rust voice core (ncmesh-voice-core) and C header
+        run: |
+          rustup component add clippy
+          cargo test --locked -p ncmesh-voice-core
+          cargo clippy --locked -p ncmesh-voice-core --all-targets -- -D warnings
+          clang -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only examples/android-voice/rust/include/ncmesh_voice.h
+
+      - name: Build ncmesh-voice-core staticlib for arm64-v8a
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          ./examples/android-voice/android/scripts/build-rust-android.sh debug arm64-v8a
+
+      - name: Run Android Voice example unit tests and assemble debug APK
+        working-directory: examples/android-voice/android
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          gradle --no-daemon testDebugUnitTest assembleDebug -Pncmesh.abis=arm64-v8a -Pncmesh.rustProfile=debug
+          ls -lh app/build/outputs/apk/debug/*.apk
+
   mobile-targets:
     name: Mobile and 32-bit targets (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}

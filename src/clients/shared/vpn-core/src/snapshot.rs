@@ -1163,6 +1163,8 @@ mod tests {
         let mut status = PeerStatus {
             peer_id,
             connected: true,
+            state: ncmesh::service::PeerState::Connected,
+            next_auth_retry_ms: None,
             is_initiator: true,
             floor: 1,
             transport: Some(TransportKind::Direct("127.0.0.1:40000".parse().unwrap())),

@@ -452,6 +452,7 @@ impl IdentitySlot {
                 .read()
                 .map(|p| p.allows_peer(peer_id))
                 .unwrap_or(false)
+                .into()
         }));
 
         let (handle, mesh_events, mut peer_events, service_task) =
@@ -668,6 +669,26 @@ impl IdentitySlot {
                                 kind: "duplicate_peer_detected",
                                 detail: format!(
                                     "peer {} rejected duplicate M1 from {conflicting_endpoint} (live session on {active_endpoint})",
+                                    short_node_id(&peer_id, &vpn_settings_peer)
+                                ),
+                            });
+                        }
+                    }
+                    PeerEvent::WaitingAuth {
+                        peer_id,
+                        retry_after_ms,
+                    } => {
+                        let seq = event_seq_peer.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut log) = events_peer.lock() {
+                            while log.len() >= event_cap {
+                                log.pop_front();
+                            }
+                            log.push_back(IdentityEvent {
+                                seq,
+                                timestamp_ms: unix_now_ms(),
+                                kind: "waiting_auth",
+                                detail: format!(
+                                    "peer {} waiting for authorization (retry in {retry_after_ms} ms)",
                                     short_node_id(&peer_id, &vpn_settings_peer)
                                 ),
                             });

@@ -34,5 +34,5 @@ xcodebuild \
     -configuration "${CONFIG}" \
     -sdk "${SDK_NAME}" \
     -derivedDataPath build/DerivedData \
-    "${SIGN_ARGS[@]}" \
+    ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"} \
     build

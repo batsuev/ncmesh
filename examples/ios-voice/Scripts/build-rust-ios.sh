@@ -55,7 +55,7 @@ export "BINDGEN_EXTRA_CLANG_ARGS_${TARGET_ENV_KEY}=--sysroot=${IOS_SDK} --target
 
 (
     cd "${REPO_ROOT}"
-    cargo build --locked --target "${RUST_TARGET}" "${CARGO_PROFILE_ARGS[@]}" -p ncmesh-voice-core
+    cargo build --locked --target "${RUST_TARGET}" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} -p ncmesh-voice-core
 )
 
 SRC_LIB="${REPO_ROOT}/target/${RUST_TARGET}/${PROFILE}/libncmesh_voice_core.a"

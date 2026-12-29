@@ -24,8 +24,12 @@ cd "${IOS_DIR}"
 xcodegen generate
 
 SIGN_ARGS=()
+ARCH_ARGS=()
 if [[ "${SDK_NAME}" == "iphonesimulator" ]]; then
     SIGN_ARGS+=(CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO)
+    ARCH_ARGS+=(ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES)
+else
+    ARCH_ARGS+=(ARCHS=arm64)
 fi
 
 xcodebuild \
@@ -34,5 +38,6 @@ xcodebuild \
     -configuration "${CONFIG}" \
     -sdk "${SDK_NAME}" \
     -derivedDataPath build/DerivedData \
+    "${ARCH_ARGS[@]}" \
     ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"} \
     build

@@ -11,6 +11,8 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: ""
     ENABLE_USER_SCRIPT_SANDBOXING: NO
+    SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CNcmeshVpn"
+    HEADER_SEARCH_PATHS: "$(SRCROOT)/Sources/CNcmeshVpn"
 targets:
   NcmeshIosCore:
     type: framework
@@ -22,8 +24,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.normacore.ncmesh.ios.core
         DEFINES_MODULE: YES
         APPLICATION_EXTENSION_API_ONLY: YES
-        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CNcmeshVpn"
-        HEADER_SEARCH_PATHS: "$(SRCROOT)/Sources/CNcmeshVpn"
         LIBRARY_SEARCH_PATHS:
           - "$(SRCROOT)/Frameworks/$(PLATFORM_NAME)"
         OTHER_LDFLAGS:

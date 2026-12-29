@@ -198,7 +198,7 @@ final class VoiceAudioEngine: @unchecked Sendable {
                 let count = Int(buffer.frameLength)
                 guard count > 0 else { return }
 
-                let (muted, held, readyFrames) = lockRef.withLock { state -> (Bool, Bool, [[Float]]) in
+                let (muted, held, readyFrames) = lockRef.withLockUnchecked { state -> (Bool, Bool, [[Float]]) in
                     if state.muted || state.onHold {
                         state.captureAccumulator.removeAll(keepingCapacity: true)
                         return (state.muted, state.onHold, [])

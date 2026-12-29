@@ -58,7 +58,7 @@ public final class JitterMixer: @unchecked Sendable {
 
     public func removePeer(_ peerId: String) {
         lock.withLock { state in
-            state.peers.removeValue(forKey: peerId)
+            _ = state.peers.removeValue(forKey: peerId)
         }
     }
 
@@ -73,7 +73,7 @@ public final class JitterMixer: @unchecked Sendable {
         for i in 0..<count {
             output[i] = 0
         }
-        lock.withLock { state in
+        lock.withLockUnchecked { state in
             let master = state.masterGain
             for key in state.peers.keys {
                 guard var q = state.peers[key] else { continue }

@@ -1,5 +1,5 @@
 import Foundation
-import NetworkExtension
+@preconcurrency import NetworkExtension
 
 public struct IosCidrRoute: Sendable, Equatable, Hashable {
     public let address: String

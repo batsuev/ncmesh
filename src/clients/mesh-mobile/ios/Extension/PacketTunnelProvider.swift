@@ -1,7 +1,7 @@
 import Foundation
 import NcmeshIosCore
 import Network
-import NetworkExtension
+@preconcurrency import NetworkExtension
 import os
 
 private struct UncheckedSendable<Value>: @unchecked Sendable {

@@ -1,5 +1,5 @@
-import AVFoundation
-import CallKit
+@preconcurrency import AVFoundation
+@preconcurrency import CallKit
 import Foundation
 
 /// Native iOS CallKit (`CXProvider` + `CXCallController`) adapter.

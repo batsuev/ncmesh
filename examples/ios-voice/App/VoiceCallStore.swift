@@ -1,7 +1,8 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import Foundation
 import NcmeshVoiceCore
 import Observation
+import os
 import UIKit
 
 @MainActor
@@ -30,9 +31,9 @@ final class VoiceCallStore {
 
     private let seedStore: VoiceKeychainSeedStore
     private let callKit = CallKitManager()
+    private let audioEngineLock = OSAllocatedUnfairLock<VoiceAudioEngine?>(initialState: nil)
     private var bridge: VoiceFfiBridge?
     private var preparedSeed: PreparedVoiceSeedDir?
-    private var audioEngine: VoiceAudioEngine?
     private var pollTask: Task<Void, Never>?
     private var callStartedAt: Date?
     private var activeHistoryId: String?
@@ -142,8 +143,9 @@ final class VoiceCallStore {
                 seedCustodyLabel = sealed.displayLabel
             }
 
-            created.setAudioCallback { [weak self] peerId, codec, _, _, _, payload in
-                self?.audioEngine?.decodeAndEnqueue(peerId: peerId, codec: codec, payload: payload)
+            let audioBox = audioEngineLock
+            created.setAudioCallback { peerId, codec, _, _, _, payload in
+                audioBox.withLock { $0 }?.decodeAndEnqueue(peerId: peerId, codec: codec, payload: payload)
             }
             created.setEventCallback { [weak self] json in
                 Task { @MainActor in
@@ -340,7 +342,7 @@ final class VoiceCallStore {
 
     func toggleSpeaker() {
         speakerEnabled.toggle()
-        audioEngine?.setSpeakerEnabled(speakerEnabled)
+        audioEngineLock.withLock { $0 }?.setSpeakerEnabled(speakerEnabled)
     }
 
     func toggleRoomLocked() {
@@ -436,18 +438,18 @@ final class VoiceCallStore {
     }
 
     private func applyMute(_ muted: Bool) {
-        audioEngine?.setMuted(muted)
+        audioEngineLock.withLock { $0 }?.setMuted(muted)
         bridge?.setMuted(muted)
         refreshStatusNow()
     }
 
     private func applyHold(_ held: Bool) {
         onHold = held
-        audioEngine?.setOnHold(held)
+        audioEngineLock.withLock { $0 }?.setOnHold(held)
     }
 
     private func startAudioEngine() {
-        if audioEngine != nil { return }
+        if audioEngineLock.withLock({ $0 != nil }) { return }
         guard let b = bridge else { return }
         let eng = VoiceAudioEngine(
             settings: settings,
@@ -464,12 +466,16 @@ final class VoiceCallStore {
         eng.setMuted(status.muted)
         eng.setOnHold(onHold)
         eng.start(speaker: speakerEnabled)
-        audioEngine = eng
+        audioEngineLock.withLock { $0 = eng }
     }
 
     private func stopAudioEngine() {
-        audioEngine?.stop()
-        audioEngine = nil
+        let eng = audioEngineLock.withLock { current -> VoiceAudioEngine? in
+            let prev = current
+            current = nil
+            return prev
+        }
+        eng?.stop()
     }
 
     private func handleNativeEvent(_ json: String) {
@@ -514,7 +520,7 @@ final class VoiceCallStore {
             }
             refreshStatusNow()
         case "peer_left":
-            if let pid = ev.peerId { audioEngine?.removePeer(pid) }
+            if let pid = ev.peerId { audioEngineLock.withLock { $0 }?.removePeer(pid) }
             refreshStatusNow()
         case "state_changed":
             refreshStatusNow()
@@ -543,7 +549,7 @@ final class VoiceCallStore {
         } else {
             callDurationSec = 0
         }
-        if let label = audioEngine?.lastDecodedCodecLabel {
+        if let label = audioEngineLock.withLock({ $0 })?.lastDecodedCodecLabel {
             rxCodecLabel = label
         }
     }

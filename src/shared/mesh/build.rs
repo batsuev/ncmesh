@@ -33,7 +33,7 @@ const WASM_AWSLC: &[&str] = &[
     "crypto/chacha/chacha.c",
     "crypto/poly1305/poly1305.c",
 ];
-const AWSLC_RELEASE: &str = "aws-lc-sys-0.47.0";
+const AWSLC_RELEASE: &str = "aws-lc-sys-0.48.0";
 
 const HEADERS: &[&str] = &[
     "include/mesh/mesh.h",

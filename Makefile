@@ -17,7 +17,15 @@ fmt:
 	cargo fmt --all
 	clang-format -i protobufs/mesh/*.proto
 
-lint: check-protobuf
+.PHONY: check-awslc
+check-awslc:
+	@version="$$(sed -n 's/^aws-lc-sys *= *"=\([^"]*\)".*/\1/p' Cargo.toml)"; \
+		test -n "$$version" && \
+		grep -Fq "const AWSLC_RELEASE: &str = \"aws-lc-sys-$$version\";" $(CORE)/build.rs && \
+		grep '^AWSLC_SRC ' $(CORE)/Makefile | grep -Fq "/aws-lc-sys-$$version/aws-lc" || \
+		{ echo "Sync build.rs and $(CORE)/Makefile with the exact aws-lc-sys version in Cargo.toml"; exit 1; }
+
+lint: check-protobuf check-awslc
 	@files="$$(gofmt -l src)" && { test -z "$$files" || { echo "$$files"; exit 1; }; }
 	CGO_ENABLED=0 $(GO_MODULES) go vet ./...
 	$(GO_MODULES) env GOWORK=off go mod tidy -diff

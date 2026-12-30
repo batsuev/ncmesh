@@ -81,6 +81,8 @@ type Endpoint struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
+	closeDone         chan struct{}
+	closeErr          error
 
 	// Protocol state changes are serialized. Blocking DNS, TCP, reads and
 	// application backpressure run outside the critical section.
@@ -459,17 +461,22 @@ func reaches(local netip.AddrPort, ip netip.Addr) bool {
 func (e *Endpoint) LocalAddr() netip.AddrPort { return e.socket.LocalAddr().(*net.UDPAddr).AddrPort() }
 
 func (e *Endpoint) signal() { close(e.changed); e.changed = make(chan struct{}) }
+
+// Close stops the endpoint and releases the state directory. Concurrent
+// callers wait for the same shutdown and observe the same result.
 func (e *Endpoint) Close() error {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
-		return nil
+		<-e.closeDone
+		return e.closeErr
 	}
 	for _, p := range e.peers {
 		if p.current.valid() {
 			e.transmit(p.primary, p.current.seal(w.RecordType_RECORD_CLOSE, []byte{0}))
 		}
 	}
+	e.closeDone = make(chan struct{})
 	e.closed = true
 	close(e.events)
 	e.cancel()
@@ -484,7 +491,9 @@ func (e *Endpoint) Close() error {
 	e.signal()
 	e.mu.Unlock()
 	e.wg.Wait()
-	return e.store.lock.Close()
+	e.closeErr = e.store.lock.Close()
+	close(e.closeDone)
+	return e.closeErr
 }
 
 func (e *Endpoint) forgetPeer(id ID) {

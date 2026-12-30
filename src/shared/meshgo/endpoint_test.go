@@ -138,6 +138,34 @@ func TestIdentityAndShutdown(t *testing.T) {
 	}
 }
 
+func TestConcurrentCloseWaitsForStoreRelease(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		e := testPeer(t, Config{StateDir: dir})
+		// Hold one worker past cancellation so the store is still locked.
+		release := make(chan struct{})
+		e.wg.Go(func() { <-release })
+		results := make(chan error, 2)
+		go func() { results <- e.Close() }()
+		<-e.ctx.Done()
+		go func() { results <- e.Close() }()
+		synctest.Wait()
+		if len(results) != 0 {
+			t.Error("Close returned before all workers exited")
+		}
+		close(release)
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+		if reopened := testPeer(t, Config{StateDir: dir}); reopened.ID() != e.ID() {
+			t.Error("identity changed on reopen")
+		}
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestRejectStandaloneSeed(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "identity.seed"), make([]byte, 32), 0600); err != nil {

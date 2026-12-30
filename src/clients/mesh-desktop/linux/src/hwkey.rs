@@ -1908,10 +1908,12 @@ fn parse_envelope_json(
     val: &Value,
     settings: &LinuxVpnSettings,
 ) -> Result<HardwareKeyEnvelope, String> {
-    let version =
+    let version = u32::try_from(
         val.get("version")
             .and_then(Value::as_u64)
-            .ok_or_else(|| "missing hardware key envelope version".to_string())? as u32;
+            .ok_or_else(|| "missing hardware key envelope version".to_string())?,
+    )
+    .map_err(|_| "hardware key envelope version out of range".to_string())?;
     if version != settings.hwkey().envelope_version() {
         return Err(format!(
             "unsupported hardware key envelope version {version}"
@@ -1974,7 +1976,9 @@ fn parse_envelope_json(
         let chalresp_slot = item
             .get("chalresp_slot")
             .and_then(Value::as_u64)
-            .map(|n| n as u8);
+            .map(u8::try_from)
+            .transpose()
+            .map_err(|_| format!("chalresp_slot out of range for slot '{id}'"))?;
         if mode == HardwareKeyMode::Fido2HmacSecret && (rp_id.is_none() || cred_id_b64.is_none()) {
             return Err(format!("FIDO2 slot '{id}' is missing rp_id or cred_id_b64"));
         }
@@ -3215,6 +3219,44 @@ mod tests {
                 .unwrap_err()
                 .contains("authentication failed")
         );
+    }
+
+    #[test]
+    fn both_clients_reject_truncated_versions_and_challenge_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let linux = LinuxVpnSettings::default();
+        let core = ncmesh_vpn_core::VpnSettings::default();
+        let path = hwkey_envelope_path(dir.path(), None, &linux);
+        let enroll = |slot: u64| {
+            let meta = json!({
+                "mode": "chalresp", "label": "primary", "chalresp_slot": slot,
+                "challenge_hex": "01".repeat(CHALLENGE_LEN),
+            });
+            ncmesh_vpn_core::hwkey_enroll_json(
+                dir.path(),
+                None,
+                &meta.to_string(),
+                &[0x33; 20],
+                true,
+                false,
+                &core,
+            )
+        };
+        assert!(enroll(258).contains(r#""ok":false"#));
+        assert!(!path.exists());
+        assert!(enroll(2).contains(r#""ok":true"#));
+        let valid = serialize_envelope_json(&load_envelope(&path, &linux).unwrap());
+        ncmesh_vpn_core::hwkey::load_envelope(&path, &core).unwrap();
+
+        let mut bad_version = valid.clone();
+        bad_version["version"] = json!((1u64 << 32) + linux.hwkey().envelope_version() as u64);
+        let mut bad_slot = valid;
+        bad_slot["slots"][0]["chalresp_slot"] = json!(258);
+        for invalid in [bad_version, bad_slot] {
+            fs::write(&path, invalid.to_string()).unwrap();
+            assert!(load_envelope(&path, &linux).is_err());
+            assert!(ncmesh_vpn_core::hwkey::load_envelope(&path, &core).is_err());
+        }
     }
 
     #[test]

@@ -944,7 +944,7 @@ fn parse_slot_meta_json(raw: &str, settings: &VpnSettings) -> Result<HardwareKey
     let rp_id = opt_trimmed_str(obj, "rp_id");
     let cred_id_b64 = opt_trimmed_str(obj, "cred_id_b64");
     let pin_required = opt_bool(obj, "pin_required").unwrap_or(false);
-    let chalresp_slot = opt_u64(obj, "chalresp_slot").map(|v| v as u8);
+    let chalresp_slot = parse_chalresp_slot(obj)?;
     let challenge = decode_fixed_hex::<CHALLENGE_LEN>(req_str(obj, "challenge_hex")?)?;
 
     match mode {
@@ -984,7 +984,8 @@ fn parse_envelope_value(
     let obj = val
         .as_object()
         .ok_or_else(|| "hardware key envelope root must be a JSON object".to_string())?;
-    let version = req_u64(obj, "version")? as u32;
+    let version = u32::try_from(req_u64(obj, "version")?)
+        .map_err(|_| "hardware key envelope version out of range".to_string())?;
     if version != settings.hwkey().envelope_version() {
         return Err(format!(
             "unsupported hardware key envelope version {version} (expected {})",
@@ -1027,7 +1028,7 @@ fn parse_envelope_value(
         let rp_id = opt_trimmed_str(so, "rp_id");
         let cred_id_b64 = opt_trimmed_str(so, "cred_id_b64");
         let pin_required = opt_bool(so, "pin_required").unwrap_or(false);
-        let chalresp_slot = opt_u64(so, "chalresp_slot").map(|v| v as u8);
+        let chalresp_slot = parse_chalresp_slot(so)?;
         let challenge = decode_fixed_hex::<CHALLENGE_LEN>(req_str(so, "challenge_hex")?)?;
         let nonce = decode_fixed_hex::<NONCE_LEN>(req_str(so, "nonce_hex")?)?;
         let ciphertext = decode_fixed_hex::<SEED_LEN>(req_str(so, "ciphertext_hex")?)?;
@@ -1327,6 +1328,13 @@ fn opt_trimmed_str(obj: &BTreeMap<String, JsonValue>, key: &str) -> Option<Strin
 
 fn opt_bool(obj: &BTreeMap<String, JsonValue>, key: &str) -> Option<bool> {
     obj.get(key).and_then(JsonValue::as_bool)
+}
+
+fn parse_chalresp_slot(obj: &BTreeMap<String, JsonValue>) -> Result<Option<u8>, String> {
+    opt_u64(obj, "chalresp_slot")
+        .map(u8::try_from)
+        .transpose()
+        .map_err(|_| "chalresp_slot out of range".to_string())
 }
 
 fn opt_u64(obj: &BTreeMap<String, JsonValue>, key: &str) -> Option<u64> {

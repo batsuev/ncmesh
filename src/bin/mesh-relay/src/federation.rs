@@ -7648,6 +7648,114 @@ mod routing_tests {
     }
 
     #[test]
+    fn full_stream_segment_fits_in_single_inter_relay_trunk_frame() {
+        let ep = udp_endpoint("198.51.101.10:47620");
+        let mut a = test_relay();
+        let b = test_relay();
+        a.install_neighbor(
+            b.local_id,
+            RelayTier::Core,
+            b.local_pk,
+            ep,
+            None,
+            None,
+            None,
+            None,
+            Secret(Box::new([1; 32])),
+            Secret(Box::new([2; 32])),
+            1,
+            &[],
+            0,
+        );
+
+        // Worst-case encoded Stream DATA segment with max stream_id, max seq/ack,
+        // full 64-bit SACK, max 64-segment window, and 936 B payload,
+        // wrapped through real Chunk -> Record -> RelayTrunk -> wrap_trunk codecs.
+        let stream_payload = vec![0x5a; ncmesh::sys::MESH_STREAM_TRUNK_PAYLOAD];
+        let hdr = ncmesh::sys::mesh_stream_header {
+            flags: ncmesh::sys::MESH_STREAM_FLAG_DATA | ncmesh::sys::MESH_STREAM_FLAG_ACK,
+            port: 0,
+            stream_id: u64::MAX,
+            seq: ncmesh::sys::MESH_STREAM_MAX_SEGS - 1,
+            ack_next: ncmesh::sys::MESH_STREAM_MAX_SEGS,
+            sack_bits: u64::MAX,
+            rwnd_segs: ncmesh::sys::MESH_STREAM_MAX_WINDOW,
+            payload_len: stream_payload.len() as u32,
+        };
+        let mut stream_buf = [0u8; ncmesh::sys::MESH_CHUNK];
+        let stream_len = unsafe {
+            ncmesh::sys::mesh_stream_encode(stream_buf.as_mut_ptr(), &hdr, stream_payload.as_ptr())
+        } as usize;
+        assert!(stream_len > 0);
+
+        let chunk = pb::Chunk {
+            channel: 1,
+            base: u64::MAX,
+            total: stream_len as u32,
+            index: 0,
+            payload: &stream_buf[..stream_len],
+        }
+        .encode();
+        let sealed = vec![0xcc; chunk.len() + ncmesh::sys::MESH_AEAD_TAG_SIZE];
+        let record_pkt = pb::Record {
+            record_type: 3,
+            sender: 1,
+            session: &[0x11; 48],
+            number: u64::MAX,
+            sealed: &sealed,
+        }
+        .encode();
+
+        let trunk_hdr = ncmesh::RelayTrunkHeader {
+            hop_ttl: 3,
+            src_relay: [0xaa; 8],
+            dst_relay: [0xbb; 8],
+            src_slot: u16::MAX,
+            dst_slot: u16::MAX,
+        };
+        let mut trunk_buf = [0u8; UDP_CAP];
+        let trunk_len =
+            ncmesh::relay_trunk_encode(&trunk_hdr, &record_pkt, &mut trunk_buf).unwrap();
+        assert!(
+            trunk_len <= TRUNK_BODY,
+            "worst-case stream trunk packet ({trunk_len} B) must fit in TRUNK_BODY ({TRUNK_BODY} B)"
+        );
+
+        let mut admitted_count = 0;
+        let frames = a
+            .wrap_trunk(ep, &trunk_buf[..trunk_len], |count, _| {
+                admitted_count = count;
+                true
+            })
+            .unwrap();
+        assert_eq!(admitted_count, 1);
+        assert_eq!(
+            frames.len(),
+            1,
+            "full-size stream packet must never split across inter-relay trunks"
+        );
+        assert!(frames[0].payload.len() <= UDP_CAP);
+    }
+
+    #[test]
+    fn relay_rate_limit_pps_scales_with_mbps_and_honors_explicit_overrides() {
+        use crate::RateLimits;
+        assert_eq!(RateLimits::default_circuit_mbps(), 64);
+        assert_eq!(
+            RateLimits::resolve_pps(None, RateLimits::default_circuit_mbps()),
+            10_240
+        );
+        assert_eq!(RateLimits::resolve_pps(None, 16), 2_560);
+        assert_eq!(RateLimits::resolve_pps(None, 0), 0);
+        assert_eq!(RateLimits::resolve_pps(Some(5_000), 64), 5_000);
+        assert_eq!(RateLimits::resolve_pps(Some(0), 64), 0);
+        assert_eq!(
+            RateLimits::resolve_pps(None, RateLimits::default_total_mbps()),
+            80_000
+        );
+    }
+
+    #[test]
     fn community_relay_lookup_and_presence_cover_all_connected_cores() {
         let core_addrs: [SocketAddr; 4] = [
             "198.51.100.1:47620".parse().unwrap(),

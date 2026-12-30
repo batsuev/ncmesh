@@ -287,6 +287,38 @@ impl Volunteer {
     }
 }
 
+/// Open-relay default FORWARD rate limits (`0` = unlimited).
+pub struct RateLimits;
+
+impl RateLimits {
+    /// Default per-circuit FORWARD bandwidth limit in Mbps.
+    pub const fn default_circuit_mbps() -> u32 {
+        64
+    }
+
+    /// Default total FORWARD bandwidth limit across all circuits in Mbps.
+    pub const fn default_total_mbps() -> u32 {
+        500
+    }
+
+    /// Default packet-rate multiplier (pps per Mbps) when `--max-*-pps` is omitted.
+    /// At 936 B stream payload (~1,120 B wire), 1 Mbps is ~133.5 full-size packets/s;
+    /// 160 pps/Mbps adds ~20% headroom for ACKs and control/small packets.
+    pub const fn pps_per_mbps() -> u32 {
+        160
+    }
+
+    /// Resolves an optional `--max-*-pps` CLI flag against the paired Mbps limit.
+    /// An explicit value wins (`0` = unlimited); when omitted, `0` Mbps implies
+    /// unlimited PPS (`0`), otherwise `mbps * pps_per_mbps()`.
+    pub const fn resolve_pps(explicit_pps: Option<u32>, mbps: u32) -> u32 {
+        match explicit_pps {
+            Some(pps) => pps,
+            None => mbps.saturating_mul(Self::pps_per_mbps()),
+        }
+    }
+}
+
 /// TCP listener and outbound federation trunk socket settings.
 pub(crate) struct TcpServer;
 

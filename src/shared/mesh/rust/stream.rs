@@ -1496,6 +1496,10 @@ impl MuxWorker {
                 }
             }
             if rto_fired {
+                st.rto_ms = st
+                    .rto_ms
+                    .saturating_mul(2)
+                    .min(settings::Stream::max_rto_ms());
                 st.cwnd_segs = (st.cwnd_segs / 2).max(settings::Stream::min_cwnd_segs());
                 st.recovery_until = st.snd_nxt;
             }
@@ -1577,7 +1581,7 @@ impl MuxWorker {
                         ceiling_exceeded_keys.push(key);
                         break;
                     }
-                    let take = guard.tx_buf.len().min(MAX_SEG_PAYLOAD);
+                    let take = guard.tx_buf.len().min(settings::Stream::send_payload_cap());
                     let mut payload = Vec::with_capacity(take);
                     let (s1, s2) = guard.tx_buf.as_slices();
                     if take <= s1.len() {
@@ -2523,7 +2527,7 @@ mod tests {
                 16,
                 vec![0xaa],
             ),
-            // ACK with rwnd_segs == 65 (> MAX_WINDOW_SEGS)
+            // ACK with rwnd_segs == MAX_WINDOW_SEGS + 1 (> MAX_WINDOW_SEGS)
             (FLAG_ACK, 0, 1, 1, 1, 0, MAX_WINDOW_SEGS + 1, vec![]),
             // stream_id == 0
             (FLAG_SYN, 1, 0, 0, 0, 0, 16, vec![]),
@@ -2917,7 +2921,7 @@ mod tests {
         let (_dir, task, mut m, mut writer, mut ack) = connected_test_stream(MAX_WINDOW_SEGS).await;
         let key = (writer.peer_id, writer.stream_id);
         writer
-            .write_all(&vec![1; MAX_SEG_PAYLOAD * 6])
+            .write_all(&vec![1; settings::Stream::send_payload_cap() * 6])
             .await
             .unwrap();
         m.flush_all();
@@ -2953,7 +2957,7 @@ mod tests {
         assert!(m.peer_waiters.is_empty());
         let mut orders = (1..).map(|number| (1, number));
         writer
-            .write_all(&vec![1; MAX_SEG_PAYLOAD * 6])
+            .write_all(&vec![1; settings::Stream::send_payload_cap() * 6])
             .await
             .unwrap();
         m.flush_all();
@@ -2977,12 +2981,12 @@ mod tests {
         seg.ack_next = 3;
         seg.rwnd_segs = 0;
         m.on_wire_segment(peer_id, seg.clone(), orders.next());
-        assert_eq!(m.streams[&key].peer_rwnd_segs, 64);
+        assert_eq!(m.streams[&key].peer_rwnd_segs, MAX_WINDOW_SEGS);
         seg.ack_next = 7;
         m.on_wire_segment(peer_id, seg.clone(), orders.next());
         assert_eq!(m.streams[&key].peer_rwnd_segs, 0);
         seg.ack_next = 7;
-        seg.rwnd_segs = 64;
+        seg.rwnd_segs = MAX_WINDOW_SEGS;
         seg.flags = FLAG_DATA | FLAG_ACK;
         seg.seq = 4;
         seg.payload = vec![3];
@@ -3001,7 +3005,7 @@ mod tests {
         seg.payload = vec![1];
         m.on_wire_segment(peer_id, seg.clone(), orders.next());
         assert_eq!(writer.read(&mut [0; 1]).await.unwrap(), 0);
-        assert_eq!(m.streams[&key].peer_rwnd_segs, 64);
+        assert_eq!(m.streams[&key].peer_rwnd_segs, MAX_WINDOW_SEGS);
         // No await while filling the command queue on this single-thread runtime.
         h.all_statuses().await;
         for _ in 0..256 {
@@ -3199,5 +3203,53 @@ mod tests {
         h2.shutdown().await;
         t1.await.unwrap();
         t2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sends_trunk_sized_segments_and_backs_off_rto_on_timeout() {
+        let (_dir, task, mut m, mut writer, mut seg) = connected_test_stream(MAX_WINDOW_SEGS).await;
+        let peer_id = writer.peer_id;
+        let key = (peer_id, writer.stream_id);
+        let mut orders = (1..).map(|n| (1, n));
+
+        // 1. Outbound writes chunk at send_payload_cap() (936 B) so every segment fits in
+        //    one inter-relay trunk frame while the 64-segment window remains intact.
+        let seg_cap = settings::Stream::send_payload_cap();
+        assert_eq!(seg_cap, sys::MESH_STREAM_TRUNK_PAYLOAD);
+        assert_eq!(MAX_WINDOW_SEGS, 64);
+        writer
+            .write_all(&vec![0xab; seg_cap * 3 + 17])
+            .await
+            .unwrap();
+        while m.flush_all() {}
+        let st = &m.streams[&key];
+        assert_eq!(st.tx_inflight.len(), 4);
+        for seq in 1..=3 {
+            assert_eq!(st.tx_inflight[&seq].payload.len(), seg_cap);
+        }
+        assert_eq!(st.tx_inflight[&4].payload.len(), 17);
+
+        // 2. RTO doubles on timeout (RFC 6298 section 5) so slow routes settle cleanly.
+        let rto_before = st.rto_ms;
+        m.handle.clock().advance_by_ms(rto_before);
+        m.on_tick();
+        assert_eq!(
+            m.streams[&key].rto_ms,
+            (rto_before * 2).min(settings::Stream::max_rto_ms())
+        );
+
+        // 3. Fresh un-retransmitted ACK resets srtt/rto cleanly.
+        while m.flush_all() {}
+        seg.flags = FLAG_ACK;
+        seg.seq = 1;
+        seg.ack_next = 5;
+        seg.sack_bits = 0;
+        seg.rwnd_segs = MAX_WINDOW_SEGS;
+        seg.payload.clear();
+        m.on_wire_segment(peer_id, seg, orders.next());
+        assert!(m.streams[&key].tx_inflight.is_empty());
+
+        m.handle.shutdown().await;
+        task.await.unwrap();
     }
 }

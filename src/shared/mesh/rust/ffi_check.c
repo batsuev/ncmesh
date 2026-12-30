@@ -85,6 +85,10 @@ _Static_assert(MESH_DATA_HEADER_SIZE + MESH_CHUNK + MESH_RECORD_OVERHEAD <=
                    MESH_RELAY_TRUNK_MAX_INNER,
                "record trunk MTU");
 _Static_assert(MESH_STREAM_HEADER_SIZE + MESH_STREAM_MAX_PAYLOAD == MESH_CHUNK, "stream MTU");
+_Static_assert(MESH_STREAM_HEADER_SIZE + MESH_STREAM_TRUNK_PAYLOAD + MESH_DATA_HEADER_SIZE +
+                       MESH_RECORD_OVERHEAD + MESH_RELAY_TRUNK_HEADER_SIZE <=
+                   1120u,
+               "stream trunk payload fits in one inter-relay trunk frame");
 size_t mesh_ffi_data_payload_offset(void) { return offsetof(mesh_data, payload_offset); }
 size_t mesh_ffi_sizeof_data(void) { return sizeof(mesh_data); }
 size_t mesh_ffi_alignof_data(void) { return _Alignof(mesh_data); }

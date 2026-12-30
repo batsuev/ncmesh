@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
+import { createConnection, createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
@@ -710,31 +711,105 @@ test('browser auto-chooses webrtc over wss and fails over to wss mid-stream', op
     }
   };
 
+  const webrtcUrl = `webrtc://${relayWebRtc.udp}`;
+  const wssUrl = `wss://${relayWss.udp}`;
   const host = new Host(new MemoryStorage(), {
-    connect: (url) => dialUdp(url, 'webrtc://', (ch, bytes) => {
-      if (gateWebRtc) {
-        heldWebRtc.push([ch, bytes]);
-        return;
-      }
-      ch.ondatagram?.(bytes);
-      if (++webrtcIdle >= 2) markWebRtcRegistered();
-    }),
-    connectWs: (url) => dialUdp(url, 'wss://', (ch, bytes) => {
-      ch.ondatagram?.(bytes);
-      if (++wssIdle >= 2) markWssRegistered();
-      if (gateWebRtc && ++wssAfterConnect >= 2) flushWebRtc();
-    }),
+    connect: async (url) => {
+      if (url !== webrtcUrl) throw new Error(`unexpected webrtc relay ${url}`);
+      return dialUdp(url, 'webrtc://', (ch, bytes) => {
+        if (gateWebRtc) {
+          heldWebRtc.push([ch, bytes]);
+          return;
+        }
+        ch.ondatagram?.(bytes);
+        if (++webrtcIdle >= 2) markWebRtcRegistered();
+      });
+    },
+    connectWs: async (url) => {
+      if (url !== wssUrl) throw new Error(`unexpected wss relay ${url}`);
+      return dialUdp(url, 'wss://', (ch, bytes) => {
+        ch.ondatagram?.(bytes);
+        if (++wssIdle >= 2) markWssRegistered();
+        if (gateWebRtc && ++wssAfterConnect >= 2) flushWebRtc();
+      });
+    },
   });
   const peer = new MeshPeer(
-    await Peer.open(host, [`wss://${relayWss.udp}`, `webrtc://${relayWebRtc.udp}`], undefined),
+    await Peer.open(host, [wssUrl, webrtcUrl], undefined),
     host,
   );
   t.after(() => peer.close());
   await Promise.all([webrtcRegistered, wssRegistered]);
 
+  // Observe native's initial HELLO -> CHALLENGE -> BIND -> PEERS registration on
+  // both relays so peer.connect() never races native startup and receives an
+  // empty UDP PEERS reply from relayWebRtc (which would end dial_grace early).
+  const [webRtcHost, webRtcPortStr] = relayWebRtc.udp.split(':');
+  const webRtcPort = Number(webRtcPortStr);
+  const udpProxy = createSocket('udp4');
+  udpProxy.bind(0, '127.0.0.1');
+  await once(udpProxy, 'listening');
+  t.after(() => { try { udpProxy.close(); } catch {} });
+  let nativeUdpPeer = null;
+  let nativeWebRtcReplies = 0;
+  let markNativeWebRtcRegistered;
+  const nativeWebRtcRegistered = new Promise((resolve) => { markNativeWebRtcRegistered = resolve; });
+  udpProxy.on('message', (msg, rinfo) => {
+    if (rinfo.address === webRtcHost && rinfo.port === webRtcPort) {
+      if (nativeUdpPeer) {
+        udpProxy.send(msg, nativeUdpPeer.port, nativeUdpPeer.address);
+      }
+      if (covered(msg) && ++nativeWebRtcReplies >= 2) markNativeWebRtcRegistered();
+    } else {
+      nativeUdpPeer = { address: rinfo.address, port: rinfo.port };
+      udpProxy.send(msg, webRtcPort, webRtcHost);
+    }
+  });
+
+  const [wssHost, wssTcpPortStr] = relayWss.tcp.split(':');
+  const wssTcpPort = Number(wssTcpPortStr);
+  let nativeWssReplies = 0;
+  let markNativeWssRegistered;
+  const nativeWssRegistered = new Promise((resolve) => { markNativeWssRegistered = resolve; });
+  const tcpSockets = new Set();
+  const tcpProxy = createServer((client) => {
+    const upstream = createConnection({ host: wssHost, port: wssTcpPort });
+    tcpSockets.add(client);
+    tcpSockets.add(upstream);
+    client.on('close', () => { tcpSockets.delete(client); upstream.destroy(); });
+    upstream.on('close', () => { tcpSockets.delete(upstream); client.destroy(); });
+    client.on('error', () => upstream.destroy());
+    upstream.on('error', () => client.destroy());
+    client.pipe(upstream);
+    let buf = Buffer.alloc(0);
+    upstream.on('data', (chunk) => {
+      client.write(chunk);
+      if (nativeWssReplies >= 2) return;
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 5) {
+        const type = buf[0];
+        const len = buf.readUInt16BE(3);
+        if (buf.length < 5 + len) break;
+        if (type === 0x17 && ++nativeWssReplies >= 2) markNativeWssRegistered();
+        buf = buf.subarray(5 + len);
+      }
+    });
+  });
+  tcpProxy.listen(0, '127.0.0.1');
+  await once(tcpProxy, 'listening');
+  t.after(() => {
+    for (const s of tcpSockets) s.destroy();
+    tcpProxy.close();
+  });
+
   // Give the native peer relayWebRtc as Tier-2 UDP and relayWss as Tier-3 TCP so
   // both sides agree on tier ranking regardless of which random NodeId initiates M1.
-  const { address } = await openNative(t, relayWebRtc, relayWss);
+  const { address } = await openNative(
+    t,
+    { udp: `127.0.0.1:${udpProxy.address().port}` },
+    { tcp: `127.0.0.1:${tcpProxy.address().port}` },
+  );
+  await Promise.all([nativeWebRtcRegistered, nativeWssRegistered]);
   const lost = [];
   peer.ondisconnect = (id) => lost.push(id);
   gateWebRtc = true;

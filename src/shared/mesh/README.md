@@ -26,7 +26,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.4.0"
+ncmesh = "0.4.1"
 ```
 
 ```rust
@@ -328,7 +328,7 @@ The signing key is a 32-byte ML-DSA-65 seed. A link keeps its own copy until
 | Hub | Several peers on one socket: dispatch by session id, route and association, and a per-route pool of M1 reassemblies (`mesh_hub_receive`) |
 | Relay & multi-hop trunks | Cookie-gated bindings, rate limits and up to four relays. Base headers use at most 26 bytes for Forward and 37 for Trunk. Optional hop fields use at most 36 bytes on activation and path checks. DATA keeps the full payload budget. |
 | Decentralized enrollment | 182-byte Probe and Cookie, five authenticated 1,035-byte Push packets carrying one sealed introduction. |
-| Stream multiplex | Variable overhead up to 40 bytes, at most 984 payload bytes per segment and a 64-slot SACK window. |
+| Stream multiplex | Variable overhead up to 40 bytes, at most 984 payload bytes per segment (936 B sent to fit in one inter-relay trunk frame) and a 64-slot SACK window. |
 | Session | Current, candidate and previous sessions; READY activation; rekey with a grace period; deadlines and budgets |
 | Replay window | Accept each record number at most once within the last 1,024 |
 | Counters | Send-number allocation, failed-verification budgets |

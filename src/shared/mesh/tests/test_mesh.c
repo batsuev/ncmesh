@@ -3170,8 +3170,8 @@ static void test_stream(void)
 
     /* 4. Overflow-free receive window & 64-bit SACK bit translation. */
     CHECK(mesh_stream_rx_in_window(1, 1) == 1);
-    CHECK(mesh_stream_rx_in_window(1, 64) == 1);
-    CHECK(mesh_stream_rx_in_window(1, 65) == 0);
+    CHECK(mesh_stream_rx_in_window(1, MESH_STREAM_MAX_WINDOW) == 1);
+    CHECK(mesh_stream_rx_in_window(1, MESH_STREAM_MAX_WINDOW + 1u) == 0);
     CHECK(mesh_stream_rx_in_window(0, 1) == 0);
     CHECK(mesh_stream_rx_in_window(10, 9) == 0);
     CHECK(mesh_stream_rx_in_window(MESH_STREAM_MAX_SEGS, MESH_STREAM_MAX_SEGS) == 0);

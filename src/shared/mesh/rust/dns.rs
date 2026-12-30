@@ -102,19 +102,19 @@ pub fn parse_wss_host_port(raw: &[u8]) -> Option<String> {
     }) {
         return None;
     }
-    if let Ok(addr) = s.parse::<SocketAddr>() {
-        let canon = canonicalize_socket_addr(addr);
-        if canon.ip().is_unspecified() || canon.port() == 0 {
-            return None;
-        }
-        return Some(canon.to_string());
-    }
     let (name, port_str) = s.rsplit_once(':')?;
     if port_str.is_empty()
         || port_str.starts_with('0')
         || !port_str.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
+    }
+    if let Ok(addr) = s.parse::<SocketAddr>() {
+        let canon = canonicalize_socket_addr(addr);
+        if canon.ip().is_unspecified() || canon.port() == 0 {
+            return None;
+        }
+        return Some(canon.to_string());
     }
     let port = port_str.parse::<u16>().ok()?;
     if port == 0
@@ -457,6 +457,8 @@ mod tests {
             b"relay.example.com:443/ws",
             b"relay.example.com:0",
             b"relay.example.com:0443",
+            b"127.0.0.1:0443",
+            b"[2001:db8::1]:0443",
             b"relay.example.com.:443",
             b"relay.example.com",
             b"0.0.0.0:443",

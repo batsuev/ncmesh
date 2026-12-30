@@ -342,6 +342,14 @@ impl DaemonManager {
         };
 
         let engine = &tunnel.engine;
+        if tunnel.stopping.load(Ordering::Acquire)
+            && !matches!(
+                req.action.as_str(),
+                "get_snapshot" | "get_diagnostics" | "get_tunnel_info" | "list_dns_bindings"
+            )
+        {
+            return encode_error("Tunnel is stopped");
+        }
         match req.action.as_str() {
             "get_snapshot" => {
                 let _ = self.sync_tunnel_routes(&tunnel, false).await;
@@ -617,6 +625,40 @@ impl DaemonManager {
         }
     }
 
+    /// Returns true when the last active tunnel locked during this poll.
+    async fn apply_hwkey_presence(&self, attached: &[crate::hwkey::AttachedHardwareKey]) -> bool {
+        let mut any_newly_locked = false;
+        let mut active_remaining = 0usize;
+        for tunnel in &self.tunnels {
+            let mut guard_opt = tunnel.hwkey_presence.lock().await;
+            if let Some(guard) = guard_opt.as_mut() {
+                let newly_locked =
+                    guard.record_poll(attached, self.settings.hwkey().presence_miss_threshold());
+                let is_locked = guard.locked;
+                drop(guard_opt);
+                if newly_locked {
+                    any_newly_locked = true;
+                    warn!(
+                        "Hardware key removed for interface '{}' — stopping tunnel and wiping RAM seed immediately",
+                        tunnel.interface
+                    );
+                    teardown_single_tunnel(tunnel, &self.netlink, &self.settings).await;
+                }
+                if !is_locked {
+                    active_remaining += 1;
+                }
+            } else if !tunnel.stopping.load(Ordering::Acquire) {
+                active_remaining += 1;
+            }
+        }
+        if any_newly_locked && active_remaining == 0 {
+            // The daemon may subscribe after the supervisor has already stopped.
+            self.hwkey_detached_tx.send_replace(true);
+            return true;
+        }
+        false
+    }
+
     /// Triggers `notify_wake()` and underlay route re-sync across all managed tunnels.
     pub async fn handle_underlay_change(&self) {
         if self.is_shutdown.load(Ordering::Acquire) {
@@ -624,6 +666,9 @@ impl DaemonManager {
         }
         info!("Underlay network/route change detected — notifying vpn-core and syncing routes");
         for tunnel in &self.tunnels {
+            if tunnel.stopping.load(Ordering::Acquire) {
+                continue;
+            }
             if let Err(err) = tunnel.engine.notify_wake_async().await {
                 debug!("notify_wake on {} failed: {err}", tunnel.interface);
             }
@@ -637,6 +682,9 @@ impl DaemonManager {
                     detect_wan_interface(&self.netlink, &self.own_ifindexes, &tunnel.interface)
             {
                 let mut nat_guard = tunnel.exit_nat.lock().await;
+                if tunnel.stopping.load(Ordering::Acquire) {
+                    continue;
+                }
                 let changed = nat_guard
                     .as_ref()
                     .is_none_or(|h| h.wan_iface() != new_wan.as_str());
@@ -684,6 +732,10 @@ impl DaemonManager {
         let desired = build_route_plan(&snap, Some(&tunnel.dns_domain), &self.settings);
 
         let mut state = tunnel.applied.lock().await;
+        // A snapshot or underlay event can race detach while waiting for this lock.
+        if tunnel.stopping.load(Ordering::Acquire) {
+            return Err("Tunnel is stopped".to_string());
+        }
         if state.plan.as_ref() == Some(&desired) && !(force_gateway_check && desired.exit_active) {
             return Ok(());
         }
@@ -1239,16 +1291,15 @@ async fn teardown_single_tunnel(
         let _ = handle.await;
     }
 
-    if tunnel.spec.manage_dns {
-        let _ = revert_split_dns(&tunnel.interface, settings).await;
-    }
-
     if let Some(mut nat) = tunnel.exit_nat.lock().await.take() {
         nat.teardown().await;
     }
 
     {
         let mut state = tunnel.applied.lock().await;
+        if tunnel.spec.manage_dns {
+            let _ = revert_split_dns(&tunnel.interface, settings).await;
+        }
         let overlay_metric = settings.tunnel().overlay_route_metric();
         let exit_metric = settings.tunnel().exit_route_metric();
         let bypass_metric = settings.tunnel().underlay_bypass_metric();
@@ -1323,7 +1374,6 @@ async fn run_supervisor(mgr: Arc<DaemonManager>, mut shutdown_rx: watch::Receive
     let backoff = mgr.settings.timers().netlink_monitor_backoff();
     let has_hwkey = mgr.tunnels.iter().any(|t| t.hwkey_slot_label.is_some());
     let hk_poll_interval = mgr.settings.hwkey().presence_poll_interval();
-    let hk_miss_threshold = mgr.settings.hwkey().presence_miss_threshold();
 
     let mut monitor = match NetlinkPathMonitor::open(&mgr.settings) {
         Ok(m) => Some(m),
@@ -1363,31 +1413,7 @@ async fn run_supervisor(mgr: Arc<DaemonManager>, mut shutdown_rx: watch::Receive
                 .and_then(Result::ok)
                 .unwrap_or_default();
 
-                let mut any_newly_locked = false;
-                let mut active_remaining = 0usize;
-                for tunnel in &mgr.tunnels {
-                    let mut guard_opt = tunnel.hwkey_presence.lock().await;
-                    if let Some(guard) = guard_opt.as_mut() {
-                        let newly_locked = guard.record_poll(&attached, hk_miss_threshold);
-                        let is_locked = guard.locked;
-                        drop(guard_opt);
-                        if newly_locked {
-                            any_newly_locked = true;
-                            warn!(
-                                "Hardware key removed for interface '{}' — stopping tunnel and wiping RAM seed immediately",
-                                tunnel.interface
-                            );
-                            teardown_single_tunnel(tunnel, &mgr.netlink, &mgr.settings).await;
-                        }
-                        if !is_locked {
-                            active_remaining += 1;
-                        }
-                    } else if !tunnel.stopping.load(Ordering::Acquire) {
-                        active_remaining += 1;
-                    }
-                }
-                if any_newly_locked && active_remaining == 0 {
-                    let _ = mgr.hwkey_detached_tx.send(true);
+                if mgr.apply_hwkey_presence(&attached).await {
                     break;
                 }
             }
@@ -1436,4 +1462,81 @@ fn ensure_state_dir(dir: &PathBuf, settings: &LinuxVpnSettings) -> Result<(), St
             .map_err(|err| format!("failed to chmod state dir '{}': {err}", dir.display()))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::hwkey::{AttachedHardwareKey, HardwareKeyMode};
+
+    // Supply a stopped engine and no kernel state, so teardown requires no TUN or privileges.
+    #[tokio::test]
+    async fn detached_tunnel_rejects_commands_and_remembers_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = LinuxVpnSettings::default();
+        let mut spec = TunnelSpec::new("ncm0", dir.path().to_path_buf());
+        spec.manage_dns = false;
+        spec.hwkey = true;
+        let engine = VpnEngine::new(VpnConfig::new(dir.path(), spec.listen_addr)).unwrap();
+        let guard = HardwareKeyPresenceState {
+            slot_id: "key-1".into(),
+            label: "primary".into(),
+            mode: HardwareKeyMode::Fido2HmacSecret,
+            attached_key: AttachedHardwareKey {
+                usb_devpath: "1-1".into(),
+                vendor_id: "1050".into(),
+                product_id: "0406".into(),
+                serial: None,
+                product: None,
+                fido2_device: None,
+            },
+            consecutive_misses: 0,
+            locked: false,
+        };
+        let tunnel = Arc::new(ManagedTunnel {
+            interface: spec.interface.clone(),
+            active_state_dir: spec.state_dir.clone(),
+            spec,
+            ifindex: 0,
+            dns_domain: settings.tunnel().default_split_dns_domain().into(),
+            engine: Arc::new(engine),
+            stopping: Arc::default(),
+            applied: Mutex::default(),
+            reader_task: Mutex::default(),
+            exit_nat: Mutex::default(),
+            ephemeral_dir: Mutex::default(),
+            hwkey_ram_seed_dir: Mutex::default(),
+            hwkey_slot_label: Some(guard.label.clone()),
+            hwkey_presence: Mutex::new(Some(guard)),
+        });
+        let mgr = DaemonManager {
+            tunnels: vec![tunnel.clone()],
+            own_ifindexes: HashSet::new(),
+            netlink: Arc::new(NetlinkClient::open(settings.clone()).unwrap()),
+            settings,
+            hwkey_driver: Arc::new(LinuxHardwareKeyDriver),
+            shutdown_tx: watch::channel(false).0,
+            hwkey_detached_tx: watch::channel(false).0,
+            supervisor_task: Mutex::default(),
+            is_shutdown: AtomicBool::new(false),
+        };
+        for _ in 1..mgr.settings.hwkey().presence_miss_threshold() {
+            assert!(!mgr.apply_hwkey_presence(&[]).await);
+        }
+        assert!(mgr.apply_hwkey_presence(&[]).await);
+        assert!(tunnel.stopping.load(Ordering::Acquire));
+        let req = IpcRequest::parse(r#"{"action":"set_inbound_pairing_allowed","allowed":false}"#)
+            .unwrap();
+        let reply = mgr.handle_ipc(req).await;
+        assert!(reply.contains(r#""ok":false"#), "{reply}");
+        let info = IpcRequest::parse(r#"{"action":"get_tunnel_info"}"#).unwrap();
+        assert!(mgr.handle_ipc(info).await.contains(r#""ok":true"#));
+        assert!(*mgr.subscribe_hwkey_detach().borrow());
+        assert_eq!(
+            mgr.sync_tunnel_routes(&tunnel, true).await.unwrap_err(),
+            "Tunnel is stopped"
+        );
+        mgr.handle_underlay_change().await;
+        assert!(tunnel.applied.lock().await.plan.is_none());
+    }
 }

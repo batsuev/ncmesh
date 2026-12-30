@@ -63,6 +63,11 @@ func (e *Endpoint) enroll(p *peer) {
 }
 
 func (e *Endpoint) sendProbe(p *peer, r route) {
+	// DisconnectPeer discards the previous attempt. A redial by ID uses
+	// saved keys and has no new private address to initialize the nonce.
+	if p.nonce == nil {
+		p.nonce = random(16)
+	}
 	e.send(r, &w.Packet{EnrollProbe: &w.EnrollProbe{Nonce: p.nonce, Sender: e.local.id[:], Target: p.id[:], Padding: make([]byte, 58)}})
 }
 

@@ -309,6 +309,37 @@ func TestAllowPeerHookAndDisconnectPeer(t *testing.T) {
 	}
 }
 
+func TestResponderRedialsByIDAfterDisconnect(t *testing.T) {
+	a, b := testPeer(t, Config{}), testPeer(t, Config{})
+	if !initiator(a.ID(), b.ID()) {
+		a, b = b, a
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := b.Connect(ctx, testShare(t, a), a.LocalAddr().String()); err != nil {
+		t.Fatal(err)
+	}
+	// Both sides must have committed the pairing before disconnecting.
+	select {
+	case ev := <-a.Events():
+		if ev.Kind != PeerConnected {
+			t.Fatalf("unexpected event: %v", ev.Kind)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := b.DisconnectPeer(a.ID(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DisconnectPeer(b.ID(), 1); err != nil {
+		t.Fatal(err)
+	}
+	// Only the responder dials. Its enrollment probe must wake the initiator.
+	if _, err := b.Connect(ctx, a.Address(), a.LocalAddr().String()); err != nil {
+		t.Fatalf("redial with saved contact: %v", err)
+	}
+}
+
 func TestHalfCloseAndBackpressure(t *testing.T) {
 	a := testPeer(t, Config{})
 	b := testPeer(t, Config{})

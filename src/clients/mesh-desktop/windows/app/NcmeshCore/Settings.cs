@@ -25,7 +25,7 @@ public sealed class NcmeshSettings
 
     public sealed class RuntimeSettings
     {
-        public string VersionString { get; init; } = "0.4.0";
+        public string VersionString { get; init; } = "0.4.1";
         public string DefaultIdentityId { get; init; } = "default";
         public string DefaultListenAddr { get; init; } = "[::]:0";
         public TimeSpan ActivePollInterval { get; init; } = TimeSpan.FromSeconds(1);

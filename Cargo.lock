@@ -2485,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-desktop"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "clap",
  "eframe",
@@ -2502,7 +2502,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-mcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "clap",
  "env_logger",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-voice-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aws-lc-sys 0.48.0",
  "log",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-vpn-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "log",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-vpn-linux"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "clap",
  "env_logger",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-vpn-windows"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "clap",
  "env_logger",

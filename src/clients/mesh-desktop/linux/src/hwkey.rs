@@ -2613,7 +2613,7 @@ pub fn unseal_hardware_key_seed(
     let plain_path = plaintext_seed_path(state_dir, seed_dir);
     let envelope = load_envelope(&env_path, settings)?;
     let (seed, _slot, _dev) = unwrap_envelope_with_attached_key(&envelope, driver, settings)?;
-    atomic_write_0600(
+    ncmesh_vpn_core::hwkey::restore_unsealed_seed(
         &plain_path,
         seed.as_bytes(),
         settings.hwkey().envelope_file_mode(),
@@ -3174,6 +3174,32 @@ mod tests {
         assert_eq!(unsealed_id, expected_node_id);
         assert_eq!(fs::read(&restored_path).unwrap(), seed_bytes);
         assert!(!hwkey_envelope_path(state_dir.path(), None, &settings).exists());
+    }
+
+    #[test]
+    fn unseal_preserves_a_different_plaintext_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = LinuxVpnSettings::default();
+        let driver = MockHardwareKeyDriver::new(vec![mock_token(
+            "0483",
+            "a2ca",
+            None,
+            "1-3",
+            "Solo 2",
+            Some(0x33),
+            None,
+        )]);
+        let opts = EnrollSlotOptions::new(HardwareKeyMode::Fido2HmacSecret, &settings);
+        let plain = plaintext_seed_path(dir.path(), None);
+        let sealed = hwkey_envelope_path(dir.path(), None, &settings);
+        fs::write(&plain, [1; SEED_LEN]).unwrap();
+        enroll_hardware_key(dir.path(), None, &opts, &driver, &settings).unwrap();
+        let original = fs::read(&sealed).unwrap();
+        fs::write(&plain, [2; SEED_LEN]).unwrap();
+
+        assert!(unseal_hardware_key_seed(dir.path(), None, &driver, &settings).is_err());
+        assert_eq!(fs::read(&plain).unwrap(), [2; SEED_LEN]);
+        assert_eq!(fs::read(&sealed).unwrap(), original);
     }
 
     #[test]

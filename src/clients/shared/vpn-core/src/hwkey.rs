@@ -429,7 +429,7 @@ fn hwkey_enroll_inner(
     let meta = parse_slot_meta_json(slot_meta_json, settings)?;
     let plain_path = hwkey_plaintext_seed_path(state_dir, seed_dir);
     let seed = if path_exists_no_follow(&plain_path) {
-        read_plaintext_seed(&plain_path)?
+        read_plaintext_seed(&plain_path, OpenOptions::new().read(true))?.0
     } else if generate_if_missing {
         let mut raw = [0u8; SEED_LEN];
         random_bytes(&mut raw).map_err(|_| "CSPRNG failed generating .crypto_seed".to_string())?;
@@ -701,7 +701,7 @@ fn hwkey_unseal_inner(
         settings,
     )?;
     let plain_path = hwkey_plaintext_seed_path(state_dir, seed_dir);
-    atomic_write_0600(
+    restore_unsealed_seed(
         &plain_path,
         seed.as_bytes(),
         settings.hwkey().envelope_file_mode(),
@@ -709,7 +709,12 @@ fn hwkey_unseal_inner(
     )?;
     if !keep_sealed {
         let env_path = hwkey_envelope_path(state_dir, seed_dir, settings);
-        let _ = fs::remove_file(&env_path);
+        fs::remove_file(&env_path).map_err(|err| {
+            format!(
+                "restored .crypto_seed but failed to remove '{}': {err}",
+                env_path.display()
+            )
+        })?;
     }
     Ok(env.node_id)
 }
@@ -783,6 +788,7 @@ pub fn save_envelope(
         payload.as_bytes(),
         settings.hwkey().envelope_file_mode(),
         settings.hwkey().seed_dir_mode(),
+        |tmp, dest| fs::rename(tmp, dest),
     )
 }
 
@@ -1084,11 +1090,53 @@ fn path_exists_no_follow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// Restore a verified seed without replacing another identity. A matching seed
+/// can remain after an earlier unseal with keep_sealed or interrupted cleanup.
+pub fn restore_unsealed_seed(
+    path: &Path,
+    seed: &[u8; SEED_LEN],
+    file_mode: u32,
+    dir_mode: u32,
+) -> Result<(), String> {
+    if path_exists_no_follow(path) {
+        let (existing, file) =
+            read_plaintext_seed(path, OpenOptions::new().read(true).write(true))?;
+        if !constant_time_eq(existing.as_bytes(), seed) {
+            return Err(format!(
+                "refusing to overwrite a different seed at '{}'",
+                path.display()
+            ));
+        }
+        // A previous attempt may have stopped before syncing the directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(file_mode))
+                .map_err(|err| format!("failed to secure '{}': {err}", path.display()))?;
+        }
+        file.sync_all()
+            .map_err(|err| format!("failed to sync '{}': {err}", path.display()))?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            sync_directory(parent)?;
+        }
+        return Ok(());
+    }
+
+    // A second writer may create the seed while we stage it. Linking the
+    // synced file publishes it only if the destination is still absent.
+    atomic_write_0600(path, seed, file_mode, dir_mode, |tmp, dest| {
+        fs::hard_link(tmp, dest)?;
+        fs::remove_file(tmp)
+    })
+}
+
 fn atomic_write_0600(
     path: &Path,
     data: &[u8],
     file_mode: u32,
     dir_mode: u32,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
@@ -1136,7 +1184,7 @@ fn atomic_write_0600(
     }
     drop(file);
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = publish(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
             "failed to publish '{}' atomically: {err}",
@@ -1144,15 +1192,18 @@ fn atomic_write_0600(
         ));
     }
     #[cfg(unix)]
-    {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
+    sync_directory(parent)?;
     Ok(())
 }
 
-fn read_plaintext_seed(path: &Path) -> Result<ZeroizedSeed, String> {
+#[cfg(unix)]
+fn sync_directory(parent: &Path) -> Result<(), String> {
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|err| format!("failed to sync directory '{}': {err}", parent.display()))
+}
+
+fn read_plaintext_seed(path: &Path, options: &OpenOptions) -> Result<(ZeroizedSeed, File), String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|err| format!("failed to stat '{}': {err}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -1169,13 +1220,14 @@ fn read_plaintext_seed(path: &Path) -> Result<ZeroizedSeed, String> {
         ));
     }
     let mut buf = [0u8; SEED_LEN];
-    let mut f =
-        File::open(path).map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
+    let mut f = options
+        .open(path)
+        .map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
     f.read_exact(&mut buf)
         .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
     let seed = ZeroizedSeed::from_bytes(buf);
     wipe_bytes(&mut buf);
-    Ok(seed)
+    Ok((seed, f))
 }
 
 fn secure_wipe_and_remove_file(path: &Path) -> Result<(), String> {
@@ -1532,6 +1584,35 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unseal_preserves_a_different_seed_and_allows_retry_with_matching_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = VpnSettings::default();
+        let plain = hwkey_plaintext_seed_path(dir.path(), None);
+        let sealed = hwkey_envelope_path(dir.path(), None, &settings);
+        let meta = format!(
+            r#"{{"label":"primary","mode":"chalresp","chalresp_slot":2,"challenge_hex":"{}"}}"#,
+            hwkey_generate_challenge_hex().unwrap()
+        );
+        let secret = [0x33; 20];
+        fs::write(&plain, [1; SEED_LEN]).unwrap();
+        hwkey_enroll_inner(dir.path(), None, &meta, &secret, false, false, &settings).unwrap();
+        let original = fs::read(&sealed).unwrap();
+        let unseal = |keep| hwkey_unseal_inner(dir.path(), None, "key-1", &secret, keep, &settings);
+
+        fs::write(&plain, [2; SEED_LEN]).unwrap();
+        assert!(unseal(false).is_err());
+        assert_eq!(fs::read(&plain).unwrap(), [2; SEED_LEN]);
+        assert_eq!(fs::read(&sealed).unwrap(), original);
+
+        fs::remove_file(&plain).unwrap();
+        unseal(true).unwrap();
+        assert!(sealed.exists());
+        unseal(false).unwrap();
+        assert_eq!(fs::read(&plain).unwrap(), [1; SEED_LEN]);
+        assert!(!sealed.exists());
+    }
 
     #[test]
     fn multi_slot_enroll_add_verify_unwrap_remove_and_unseal_roundtrip() {

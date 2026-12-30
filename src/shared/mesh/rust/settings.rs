@@ -275,6 +275,12 @@ impl Stream {
         64
     }
 
+    /// Outbound DATA segment payload cap (fits in one 1,120 B inter-relay trunk
+    /// frame without splitting across multi-hop relay trunks).
+    pub(crate) const fn send_payload_cap() -> usize {
+        crate::sys::MESH_STREAM_TRUNK_PAYLOAD
+    }
+
     pub(crate) const fn initial_cwnd_segs() -> u32 {
         16
     }

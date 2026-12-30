@@ -38,6 +38,7 @@ use crate::federation::{
     TrunkEndpoint, is_federation_packet,
 };
 pub use crate::federation::{RelayTier, VerifiedVolunteer, VolunteerPolicy};
+pub use crate::settings::RateLimits;
 pub use crate::webrtc::WEBRTC_CERT_SHA256;
 use crate::webrtc::{BoundWebRtcListener, Outbound as WebRtcOutbound};
 pub use crate::ws::TlsConfig;

@@ -13,18 +13,19 @@ import (
 )
 
 const (
-	protocol    = 0x4e435301
-	syn         = 1
-	synACK      = 2
-	dataFlag    = 4
-	ack         = 8
-	fin         = 16
-	rst         = 32
-	probe       = 64
-	segmentSize = 984
-	window      = 64
-	maxSegments = 1 << 30
-	maxStreams  = 32
+	protocol        = 0x4e435301
+	syn             = 1
+	synACK          = 2
+	dataFlag        = 4
+	ack             = 8
+	fin             = 16
+	rst             = 32
+	probe           = 64
+	segmentSize     = 984
+	sendSegmentSize = 936
+	window          = 64
+	maxSegments     = 1 << 30
+	maxStreams      = 32
 )
 
 func readSegment(data []byte) *w.Stream {
@@ -286,7 +287,7 @@ func (s *Conn) Write(data []byte) (int, error) {
 			s.e.wait(s.writeDeadline)
 			continue
 		}
-		count := min(len(data)-n, segmentSize)
+		count := min(len(data)-n, sendSegmentSize)
 		s.queueSegment(dataFlag|ack, append([]byte(nil), data[n:n+count]...))
 		n += count
 	}
@@ -415,7 +416,9 @@ func (s *Conn) send(flags, seq uint32, data []byte) {
 	var sack uint64
 	for n := range s.reorder {
 		if n > s.recvNext {
-			sack |= 1 << (n - s.recvNext - 1)
+			if bit := n - s.recvNext - 1; bit < 64 {
+				sack |= 1 << bit
+			}
 		}
 	}
 	s.e.sendSegment(s.p, &w.Stream{StreamId: s.id, Flags: flags, Sequence: seq, AckNext: s.recvNext, Sack: sack, Window: s.window(), Payload: data})
@@ -459,18 +462,24 @@ func (s *Conn) tick(now time.Time) {
 		s.sendProbe(now)
 		return
 	}
-	timedOut := false
+	// Retransmit only the oldest expired segment per tick and double RTO
+	// (RFC 6298 section 5) so slow routes settle cleanly without Go-Back-N bursts.
+	var oldest uint32
 	for n, seg := range s.sent {
 		delay := min(2*time.Second, s.rto<<min(seg.attempts-1, 6))
 		if now.Sub(seg.sent) < delay {
 			continue
 		}
-		timedOut = true
+		if oldest == 0 || n < oldest {
+			oldest = n
+		}
+	}
+	if oldest != 0 {
+		seg := s.sent[oldest]
 		seg.sent = now
 		seg.attempts++
-		s.send(seg.flags, n, seg.data)
-	}
-	if timedOut {
+		s.send(seg.flags, oldest, seg.data)
+		s.rto = min(2*time.Second, 2*s.rto)
 		s.cwnd = max(4, s.cwnd/2)
 	}
 }
@@ -507,7 +516,7 @@ func (s *Conn) acknowledge(v *w.Stream, source *session, number uint64) {
 			}
 			s.cwnd = min(window, s.cwnd+1)
 			delete(s.sent, n)
-		} else if n > v.AckNext && v.Sack&(1<<(n-v.AckNext-1)) != 0 {
+		} else if n > v.AckNext && n-v.AckNext-1 < 64 && v.Sack&(1<<(n-v.AckNext-1)) != 0 {
 			highest = max(highest, n)
 			delete(s.sent, n)
 		}

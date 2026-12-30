@@ -2860,13 +2860,17 @@ mesh_status mesh_enroll_key_check(const uint8_t *pk, const uint8_t *expected_id,
 
 /* Single-chunk protobuf multiplexed reliable stream header & window guards.
    Every segment is at most `40 + payload_len <= 1,024 == MESH_CHUNK` bytes so each
-   segment occupies at most one R2 AEAD record chunk. Sequence numbers are
-   strictly bounded below `MESH_STREAM_MAX_SEGS` (2^30, ~1 TiB per stream) so
-   32-bit sequence and 64-bit SACK arithmetic never wraps or overflows. */
+   segment occupies at most one R2 AEAD record chunk. Senders cap DATA segments at
+   `MESH_STREAM_TRUNK_PAYLOAD` (936 B) so worst-case Stream + Chunk + Record +
+   RelayTrunk stays within one 1,120 B inter-relay trunk frame without splitting.
+   Sequence numbers are strictly bounded below `MESH_STREAM_MAX_SEGS` (2^30,
+   ~1 TiB per stream) so 32-bit sequence and 64-bit SACK arithmetic never wraps
+   or overflows. */
 
 #define MESH_STREAM_HEADER_SIZE 40u
-#define MESH_STREAM_MAX_PAYLOAD 984u /* 40 + 984 == 1024 == MESH_CHUNK */
-#define MESH_STREAM_MAX_WINDOW 64u   /* 1:1 coverage by 64-bit SACK bitmap */
+#define MESH_STREAM_MAX_PAYLOAD 984u   /* 40 + 984 == 1024 == MESH_CHUNK */
+#define MESH_STREAM_TRUNK_PAYLOAD 936u /* fits in one 1,120 B inter-relay trunk frame */
+#define MESH_STREAM_MAX_WINDOW 64u     /* 1:1 coverage by 64-bit SACK bitmap */
 #define MESH_STREAM_MAX_SEGS 1073741824u /* 2^30 segments */
 
 #define MESH_STREAM_FLAG_SYN 0x01u

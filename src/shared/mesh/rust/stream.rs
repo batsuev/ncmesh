@@ -2018,19 +2018,20 @@ mod tests {
             crate::PublicKey,
         ),
     ) {
-        // Keep the client's address so that the server can dial in its role too.
-        let client_addr = std::net::UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // The server may be the dialer. Keep the port bound even while the
+        // client's first service is gone so no concurrent test can take it.
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_addr = socket.local_addr().unwrap();
         let server_config = pinned_peer(&dir_b, pk_a, Some(client_addr));
         let (b, events, b_job) = MeshService::start(server_config).await.unwrap();
         let (server, mut raw) = MeshStreamMux::new(b.clone(), events);
         let mut listener = server.listen(PORT_NORMFS).await.unwrap();
         let mut config = pinned_peer(&dir_a, pk_b, Some(b.local_addr()));
         config.listen_addr = client_addr;
+        config.bound_socket = Some(socket);
         tokio::time::timeout(Duration::from_secs(8), async {
             let (a, events, job) = MeshService::start(config.clone()).await.unwrap();
+            assert_eq!(a.local_addr(), client_addr);
             let (mux, _) = MeshStreamMux::new(a, events);
             let mut first = mux.connect(b.local_node_id(), PORT_NORMFS).await.unwrap();
             let (_, mut old) = listener.accept().await.unwrap();
@@ -2045,6 +2046,7 @@ mod tests {
             assert!(job.await.unwrap_err().is_cancelled());
             mux.shutdown().await;
             let (a, events, job) = MeshService::start(config).await.unwrap();
+            assert_eq!(a.local_addr(), client_addr);
             let (mux, _) = MeshStreamMux::new(a.clone(), events);
             if b.local_node_id().as_bytes() < a.local_node_id().as_bytes() {
                 // Only this side can start a handshake. Do not wait for its

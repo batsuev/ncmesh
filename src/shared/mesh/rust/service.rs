@@ -305,6 +305,9 @@ pub struct MeshServiceConfig {
     /// Optional human label included as `#name` in shareable `ncmesh://` addresses.
     pub node_name: Option<String>,
     pub listen_addr: SocketAddr,
+    /// Keep a test endpoint bound across restarts of the service.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) bound_socket: Option<Arc<UdpSocket>>,
     /// Tier-2 relay open UDP relay server addresses.
     pub relays: Vec<SocketAddr>,
     /// Tier-3 relay-over-TCP fallback relay server addresses for UDP-blocked networks.
@@ -420,6 +423,8 @@ impl MeshServiceConfig {
             root_seed_dir: None,
             node_name: None,
             listen_addr,
+            #[cfg(all(test, not(target_family = "wasm")))]
+            bound_socket: None,
             relays: Vec::new(),
             tcp_relays: Vec::new(),
             use_default_relays: false,
@@ -2577,10 +2582,15 @@ impl MeshService {
         let local_id = local_pk.node_id();
         let saved_peers = store.load_saved_peers()?;
 
-        #[cfg(not(target_family = "wasm"))]
-        let socket = bind_udp(config.listen_addr)?;
+        #[cfg(all(not(test), not(target_family = "wasm")))]
+        let socket = Arc::new(bind_udp(config.listen_addr)?);
+        #[cfg(all(test, not(target_family = "wasm")))]
+        let socket = match config.bound_socket.take() {
+            Some(socket) => socket,
+            None => Arc::new(bind_udp(config.listen_addr)?),
+        };
         #[cfg(target_family = "wasm")]
-        let socket = UdpSocket::bind(config.listen_addr).await?;
+        let socket = Arc::new(UdpSocket::bind(config.listen_addr).await?);
         let local_addr = socket.local_addr()?;
         let mut socket_id = [0u8; 16];
         random_bytes(&mut socket_id).map_err(|e| io::Error::other(e.to_string()))?;
@@ -2864,7 +2874,7 @@ impl MeshService {
             peer_hosts: HashMap::new(),
             config,
             store,
-            socket: Arc::new(socket),
+            socket,
             #[cfg(not(target_family = "wasm"))]
             cover: std::sync::Mutex::new(Cover::new(settings::Cover::peer_flows())),
             local_addr,

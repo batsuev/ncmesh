@@ -107,7 +107,7 @@ pub fn classify(buf: &[u8]) -> Datagram<'_> {
 }
 
 fn short_header(cid: u64, inner: &[u8], out: &mut [u8]) -> usize {
-    let n = inner.len().min(UDP_CAP).min(out.len() - UDP_OVERHEAD);
+    let n = inner.len();
     // The low bits of a real first byte are encrypted, so they vary.
     let vary = inner.last().copied().unwrap_or(0) ^ inner.get(n / 2).copied().unwrap_or(0);
     let mut first = 0x40 | (vary & 0x3f);
@@ -149,6 +149,12 @@ impl Socket {
 
     /// Sends one mesh packet and returns its length.
     pub async fn send_to(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
+        if packet.is_empty() || packet.len() > UDP_CAP {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid mesh UDP packet length",
+            ));
+        }
         let mut out = [0u8; UDP_DATAGRAM_CAP];
         let n = short_header(0x6d65_7368_7465_7374, packet, &mut out);
         self.inner.send_to(&out[..n], target).await?;
@@ -264,6 +270,7 @@ struct Half {
 }
 
 /// What to put on the wire for one mesh packet.
+#[derive(Default)]
 pub struct Outgoing {
     /// Send this first when it is set.
     pub greeting: Option<Box<[u8; GREETING_LEN]>>,
@@ -600,6 +607,7 @@ impl Cover {
     }
 
     /// Writes the datagrams for one mesh packet to `dst` into `out`.
+    /// Empty packets and packets larger than `UDP_CAP` produce no datagrams.
     pub fn outgoing(
         &mut self,
         dst: SocketAddr,
@@ -607,6 +615,9 @@ impl Cover {
         now_ms: u64,
         out: &mut [u8; OUT_CAP],
     ) -> Outgoing {
+        if inner.is_empty() || inner.len() > UDP_CAP {
+            return Outgoing::default();
+        }
         let dst = canonicalize_socket_addr(dst);
         let idle = self.touch(dst, now_ms, true);
         let chosen = self.flows.map.get(&dst).and_then(|flow| flow.cid);
@@ -637,13 +648,9 @@ impl Cover {
         } else {
             None
         };
-        let inner = &inner[..inner.len().min(UDP_CAP)];
         let mut sent = Outgoing {
             greeting,
-            len: 0,
-            second: 0,
-            probe: None,
-            short_probe: None,
+            ..Outgoing::default()
         };
         let large = UDP_OVERHEAD + inner.len() > BASE_DATAGRAM;
         let flow = self.flows.map.get_mut(&dst);
@@ -1417,6 +1424,32 @@ mod tests {
         assert_eq!(n, UDP_DATAGRAM_CAP);
         assert_eq!(classify(&out[..n]), Datagram::Inner(&full));
         assert_eq!(classify(&out[..UDP_OVERHEAD]), Datagram::Invalid);
+    }
+
+    #[test]
+    fn invalid_packets_do_not_open_a_flow() {
+        let mut cover = Cover::new(1);
+        let mut out = [0; OUT_CAP];
+        for size in [UDP_CAP + 1, 0] {
+            let sent = cover.outgoing(addr(1), &vec![0x2a; size], 0, &mut out);
+            assert_eq!(sent.datagrams(&out).count(), 0);
+            assert!(cover.flow(&addr(1)).is_none());
+        }
+        let full = [0x2a; UDP_CAP];
+        let sent = cover.outgoing(addr(1), &full, 0, &mut out);
+        assert_eq!(classify(&out[..sent.len]), Datagram::Inner(&full));
+    }
+
+    #[tokio::test]
+    async fn socket_send_rejects_invalid_lengths_without_truncating() {
+        let socket = Socket::bind("127.0.0.1:0").await.unwrap();
+        let target = socket.local_addr().unwrap();
+        for size in [UDP_CAP + 1, 0] {
+            let result = socket.send_to(&vec![0x2a; size], target).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        let full = [0x2a; UDP_CAP];
+        assert_eq!(socket.send_to(&full, target).await.unwrap(), UDP_CAP);
     }
 
     #[test]

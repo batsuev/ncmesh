@@ -103,6 +103,22 @@ func TestShortHeaderRoundTrips(t *testing.T) {
 	}
 }
 
+func TestCoverRejectsInvalidLengths(t *testing.T) {
+	c := newCover(Timers{})
+	addr := netip.MustParseAddrPort("192.0.2.1:1")
+	now := time.Now()
+	for _, size := range []int{mtu + 1, 0} {
+		if greeting, packets := c.outgoing(addr, make([]byte, size), now); greeting != nil || len(packets) != 0 {
+			t.Fatalf("sent datagrams for size %d", size)
+		}
+	}
+	full := bytes.Repeat([]byte{0x2a}, mtu)
+	greeting, packets := c.outgoing(addr, full, now)
+	if greeting == nil || len(packets) == 0 || !bytes.Equal(packets[0][coverOverhead:], full) {
+		t.Fatal("expected a fresh flow and the complete packet")
+	}
+}
+
 func TestCoverFlows(t *testing.T) {
 	var timers Timers
 	c := newCover(timers)

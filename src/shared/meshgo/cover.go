@@ -428,7 +428,7 @@ func (c *cover) probeDue(flow *coverFlow, now time.Time) bool {
 // greeting when the flow is new or was idle, then the packet, whole or in
 // two parts, then a full and a short probe when a pair is due.
 func (c *cover) outgoing(dst netip.AddrPort, inner []byte, now time.Time) (greeting []byte, packets [][]byte) {
-	if len(inner) == 0 {
+	if len(inner) == 0 || len(inner) > mtu {
 		return nil, nil
 	}
 	cid := maphash.Comparable(c.seed, dst)

@@ -438,6 +438,8 @@ func (e *Endpoint) DisconnectPeer(id ID, reason byte) error {
 	p.intro = [introParts][]byte{}
 	p.nonce = nil
 	p.introNonce = nil
+	// A delayed WAITING_AUTH reply must not revive the cancelled handshake.
+	p.lastHSNonce = nil
 	p.disconnects++
 	if wasConnected {
 		e.disconnect(p, reason)

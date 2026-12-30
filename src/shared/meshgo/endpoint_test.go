@@ -809,6 +809,31 @@ func TestDuplicateIdentityLiveSessionProtectedAndSilentTakeover(t *testing.T) {
 	}
 }
 
+func TestDisconnectIgnoresDelayedHandshakeWait(t *testing.T) {
+	id := ID{1}
+	nonce := bytes.Repeat([]byte{1}, 32)
+	p := &peer{id: id, pinned: true, hs: &handshake{nonce: nonce}}
+	e := &Endpoint{
+		peers: map[ID]*peer{id: p}, changed: make(chan struct{}),
+		waitingAuth: make(map[ID]*waitingAuthEntry),
+	}
+	msg := &w.WaitingAuth{
+		Peer: id[:], Nonce: nonce, RetryAfterMs: 2000,
+		Status: w.AuthWaitStatus_AUTH_WAIT_PENDING,
+	}
+	e.handleWaitingAuth(route{}, nil, msg)
+	if st, _ := e.PeerStatus(id); st.State != StateWaitingAuth {
+		t.Fatal("live handshake did not enter the waiting state")
+	}
+	if err := e.DisconnectPeer(id, 1); err != nil {
+		t.Fatal(err)
+	}
+	e.handleWaitingAuth(route{}, nil, msg)
+	if st, ok := e.PeerStatus(id); !ok || st.State != StateDisconnected {
+		t.Fatal("delayed reply reinstated a cancelled authorization wait")
+	}
+}
+
 func TestWaitingAuthWireAndImmediateWakeup(t *testing.T) {
 	var approved atomic.Bool
 	b := testPeer(t, Config{

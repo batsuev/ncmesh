@@ -24,6 +24,11 @@ func (p *peer) addRoute(r route, expiry time.Time) {
 	}
 }
 
+// Enrollment requires a nonzero 16-byte nonce, as in the C peer.
+func validEnrollmentNonce(nonce []byte) bool {
+	return len(nonce) == 16 && [16]byte(nonce) != [16]byte{}
+}
+
 // Only the issuer interprets a cookie. Bind it to the transport and return
 // circuit as well as the request, so it cannot authorize a different path.
 func generation() uint64 { return uint64(time.Now().Unix() / 15) }
@@ -70,7 +75,7 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 	switch {
 	case m.EnrollProbe != nil:
 		v := m.EnrollProbe
-		if len(v.Nonce) != 16 || len(v.Sender) != 48 || !bytes.Equal(v.Target, e.local.id[:]) || !bytes.Equal(v.Padding, make([]byte, 58)) {
+		if !validEnrollmentNonce(v.Nonce) || len(v.Sender) != 48 || !bytes.Equal(v.Target, e.local.id[:]) || !bytes.Equal(v.Padding, make([]byte, 58)) {
 			return
 		}
 		id := ID(v.Sender)
@@ -90,7 +95,7 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 		e.send(r, &w.Packet{EnrollCookie: &w.EnrollCookie{Nonce: v.Nonce, Sender: v.Sender, Target: v.Target, Generation: gen, Cookie: e.tag(r, gen, v.Nonce, v.Sender)}})
 	case m.EnrollCookie != nil:
 		v := m.EnrollCookie
-		if len(v.Target) != 48 || len(v.Generation) != 8 || len(v.Cookie) != 48 || !bytes.Equal(v.Sender, e.local.id[:]) {
+		if !validEnrollmentNonce(v.Nonce) || len(v.Target) != 48 || len(v.Generation) != 8 || len(v.Cookie) != 48 || !bytes.Equal(v.Sender, e.local.id[:]) {
 			return
 		}
 		target := ID(v.Target)
@@ -128,7 +133,7 @@ func (e *Endpoint) enrollment(r route, m *w.Packet) {
 		}
 	case m.EnrollPush != nil:
 		v := m.EnrollPush
-		if len(v.Sender) != 48 || len(v.Nonce) != 16 || !e.validTag(r, v.Generation, v.Nonce, v.Sender, v.Cookie) {
+		if len(v.Sender) != 48 || !validEnrollmentNonce(v.Nonce) || !e.validTag(r, v.Generation, v.Nonce, v.Sender, v.Cookie) {
 			return
 		}
 		sender := ID(v.Sender)

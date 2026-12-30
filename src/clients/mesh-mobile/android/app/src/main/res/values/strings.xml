@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ncmesh</string>
+    <string name="vpn_notification_channel_name">ncmesh VPN Tunnel</string>
+    <string name="vpn_notification_channel_desc">Persistent status notification while the ncmesh overlay VPN tunnel is active.</string>
+</resources>

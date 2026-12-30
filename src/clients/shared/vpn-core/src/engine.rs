@@ -1055,7 +1055,11 @@ impl VpnEngine {
         cfg.use_default_relays = false; // Explicitly controlled via `state.relays` so user can remove defaults.
         let policy = Arc::clone(&self.access_policy);
         cfg.connect_hook = Some(Arc::new(move |pid| {
-            policy.read().map(|p| p.is_allowed(pid)).unwrap_or(false)
+            policy
+                .read()
+                .map(|p| p.is_allowed(pid))
+                .unwrap_or(false)
+                .into()
         }));
 
         if !udp_specs.is_empty() || !tcp_specs.is_empty() {

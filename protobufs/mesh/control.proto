@@ -230,3 +230,21 @@ message ContactKeys {
     bytes verification_key  = 1; // ML-DSA-65, 1952 bytes
     bytes encapsulation_key = 2; // ML-KEM-768, 1184 bytes
 }
+
+// State carried in WaitingAuth replies. PENDING asks the requester to back off
+// until retry_after_ms elapses; READY wakes a waiting requester immediately
+// after an asynchronous access service resolves authorization early.
+enum AuthWaitStatus {
+    AUTH_WAIT_PENDING = 0;
+    AUTH_WAIT_READY   = 1;
+}
+
+// Responder or relay -> requester. Admission is deferred pending an
+// asynchronous access-service decision. Smaller than any triggering request
+// (Hello, NeighborHello, EnrollProbe, Probe, M1) to prevent amplification.
+message WaitingAuth {
+    bytes          nonce          = 1; // echoed request nonce (16 or 32 bytes)
+    bytes          peer           = 2; // responder or relay 48-byte Node ID
+    uint32         retry_after_ms = 3; // relative delay before next request (ms)
+    AuthWaitStatus status         = 4; // PENDING (backoff) or READY (wakeup)
+}

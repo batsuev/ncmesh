@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use mesh_relay::{RelayConfig, RelayServer, TlsConfig};
+use mesh_relay::{RateLimits, RelayConfig, RelayServer, TlsConfig};
 use ncmesh::{NodeId, RelayRateLimits};
 
 /// Standalone Mesh UDP/TCP relay, reflexive endpoint discovery,
@@ -89,20 +89,20 @@ struct Cli {
     work_interval_ms: u64,
 
     /// Per-circuit FORWARD bandwidth limit in Mbps on this open relay (0 = unlimited).
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = RateLimits::default_circuit_mbps())]
     max_circuit_mbps: u32,
 
-    /// Per-circuit FORWARD packet-rate limit in packets/sec (0 = unlimited).
-    #[arg(long, default_value_t = 1250)]
-    max_circuit_pps: u32,
+    /// Per-circuit FORWARD packet-rate limit in packets/sec (0 = unlimited; defaults to 160 * --max-circuit-mbps).
+    #[arg(long)]
+    max_circuit_pps: Option<u32>,
 
     /// Total global FORWARD bandwidth limit across all circuits in Mbps (0 = unlimited).
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = RateLimits::default_total_mbps())]
     max_total_mbps: u32,
 
-    /// Total global FORWARD packet-rate limit across all circuits in packets/sec (0 = unlimited).
-    #[arg(long, default_value_t = 80000)]
-    max_total_pps: u32,
+    /// Total global FORWARD packet-rate limit across all circuits in packets/sec (0 = unlimited; defaults to 160 * --max-total-mbps).
+    #[arg(long)]
+    max_total_pps: Option<u32>,
 
     /// Interval in seconds between periodic stats log lines (0 to disable).
     #[arg(long, default_value_t = 60)]
@@ -154,7 +154,7 @@ async fn main() -> Result<()> {
         None
     } else {
         Some(std::sync::Arc::new(move |id| {
-            allowed_relay_ids.contains(&id)
+            allowed_relay_ids.contains(&id).into()
         }))
     };
 
@@ -174,9 +174,9 @@ async fn main() -> Result<()> {
         work_interval_ms: cli.work_interval_ms,
         rate_limits: RelayRateLimits::from_mbps_and_pps(
             cli.max_circuit_mbps,
-            cli.max_circuit_pps,
+            RateLimits::resolve_pps(cli.max_circuit_pps, cli.max_circuit_mbps),
             cli.max_total_mbps,
-            cli.max_total_pps,
+            RateLimits::resolve_pps(cli.max_total_pps, cli.max_total_mbps),
         ),
         stats_interval: Duration::from_secs(cli.stats_interval_secs),
         state_dir: cli.state_dir,
@@ -195,6 +195,7 @@ async fn main() -> Result<()> {
         allow_non_global_volunteers: false,
         tls,
         wss_canary_roots_pem: None,
+        ..RelayConfig::default()
     };
 
     let server = RelayServer::bind(config).await?;

@@ -702,6 +702,33 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                         );
                     }
                 }
+                MeshEvent::PeerWaitingAuth {
+                    peer_id,
+                    retry_after_ms,
+                } => {
+                    if let Ok(mut st) = state.write() {
+                        let fqdn = st
+                            .router
+                            .peer(&peer_id)
+                            .map(|p| p.fqdn(&settings))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{}.{}",
+                                    crate::router::short_node_id(&peer_id, &settings),
+                                    settings.dns().suffix()
+                                )
+                            });
+                        st.push_event(
+                            "security",
+                            "warn",
+                            format!("Waiting for authorization ({fqdn})"),
+                            format!(
+                                "Peer or relay deferred admission (WAITING_AUTH); next retry in {retry_after_ms} ms."
+                            ),
+                            &settings,
+                        );
+                    }
+                }
             }
         }
     })
@@ -842,9 +869,8 @@ pub(crate) fn spawn_peer_event_task(
                         st.push_event(kind, "warn", title, detail, &settings);
                     }
                 }
-                PeerEvent::DuplicateDetected { .. } => {
-                    // Already recorded with endpoint details and hot counter via
-                    // MeshEvent::DuplicatePeerDetected in spawn_mesh_event_task.
+                PeerEvent::DuplicateDetected { .. } | PeerEvent::WaitingAuth { .. } => {
+                    // Recorded with details via MeshEvent in spawn_mesh_event_task.
                 }
             }
         }

@@ -239,6 +239,14 @@ impl Peer {
                     ]),
                 )
             }
+            MeshEvent::PeerWaitingAuth {
+                peer_id,
+                retry_after_ms,
+            } => (
+                "waiting_auth",
+                peer_id,
+                object([("retryAfterMs", f64::from(retry_after_ms).into())]),
+            ),
             MeshEvent::MessageReceived {
                 peer_id, payload, ..
             } => (
@@ -287,6 +295,12 @@ fn status(s: &PeerStatus) -> JsValue {
     object([
         ("id", s.peer_id.to_b64url().into()),
         ("connected", s.connected.into()),
+        ("state", s.state.as_str().into()),
+        (
+            "nextAuthRetryMs",
+            s.next_auth_retry_ms
+                .map_or(JsValue::NULL, |v| f64::from(v).into()),
+        ),
         ("relay", relay),
         ("relayHops", hops.into()),
         (

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="NcmeshApp.Views.TunnelSecurityPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ScrollViewer>
+        <StackPanel Spacing="16">
+            <TextBlock Text="Tunnel &amp; Security" FontSize="22" FontWeight="SemiBold" />
+
+            <!-- Runtime Policy Toggles -->
+            <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="Transport &amp; Admission Policy" FontSize="16" FontWeight="SemiBold" />
+                    <ToggleSwitch x:Name="RelayOnlyToggle" Header="Relay-Only Privacy Mode (suppress direct UDP probes)" FontSize="13" Toggled="RelayOnlyToggle_Toggled" />
+                    <ToggleSwitch x:Name="CommunityRelaysToggle" Header="Community / Volunteer Edge Relays (opt-in pure-mesh discovery)" FontSize="13" Toggled="CommunityRelaysToggle_Toggled" />
+                    <ToggleSwitch x:Name="SplitDnsToggle" Header="Split DNS (*.mesh via NRPT / in-process responder)" FontSize="13" Toggled="SplitDnsToggle_Toggled" />
+                    <ToggleSwitch x:Name="CgnatIpv4Toggle" Header="CGNAT IPv4 Overlay Mapping (100.64.0.0/10 + dynamic shift)" FontSize="13" Toggled="CgnatIpv4Toggle_Toggled" />
+                    <ToggleSwitch x:Name="InboundPairingToggle" Header="Allow New Inbound Peer Enrollments" FontSize="13" Toggled="InboundPairingToggle_Toggled" />
+                </StackPanel>
+            </Border>
+
+            <!-- Address Space & Kernel Probe Provenance -->
+            <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="6">
+                    <TextBlock Text="Address Space &amp; Kernel Route Probe" FontSize="16" FontWeight="SemiBold" />
+                    <TextBlock x:Name="SeedCustodyText" FontSize="12" Opacity="0.9" />
+                    <TextBlock x:Name="OverlayPrefixText" FontSize="13" FontFamily="Consolas" />
+                    <TextBlock x:Name="ProbeSourceText" FontSize="12" Opacity="0.8" />
+                    <TextBlock x:Name="SecurityCountersText" FontSize="12" FontFamily="Consolas" Opacity="0.85" />
+                    <Button Content="Re-probe Network Paths (Wake)" FontSize="13" Click="WakeButton_Click" Margin="0,6,0,0" />
+                </StackPanel>
+            </Border>
+
+            <!-- Redacted Diagnostics -->
+            <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="Redacted Diagnostics Bundle" FontSize="16" FontWeight="SemiBold" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Content="Refresh Diagnostics" FontSize="13" Click="RefreshDiagButton_Click" />
+                        <Button Content="Copy Diagnostics" FontSize="13" Click="CopyDiagButton_Click" />
+                    </StackPanel>
+                    <TextBox x:Name="DiagnosticsBox"
+                             IsReadOnly="True"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             MinHeight="160"
+                             FontFamily="Consolas"
+                             FontSize="12" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

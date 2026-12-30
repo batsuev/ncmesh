@@ -35,6 +35,9 @@ message Packet {
     EnrollPush   enroll_push   = 23;
     reserved 24;
 
+    // Deferred asynchronous access-control reply (control.proto).
+    WaitingAuth waiting_auth = 25;
+
     // Relay authentication and routing updates (control.proto).
     NeighborHello  neighbor_hello  = 31;
     NeighborCookie neighbor_cookie = 32;

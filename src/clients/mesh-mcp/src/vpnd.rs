@@ -85,10 +85,51 @@ impl VpndClient {
                 .map(|s| s.trim_end_matches('\n').to_string())
                 .map_err(|_| "vpnd returned non-UTF-8 IPC response".to_string())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::windows::named_pipe::ClientOptions;
+
+            let timeout = self.settings.vpnd().ipc_timeout();
+            let max_resp = self.settings.vpnd().max_response_bytes();
+            let pipe_name = path.to_string_lossy().into_owned();
+
+            let mut pipe = ClientOptions::new().open(&pipe_name).map_err(|err| {
+                format!("failed to connect to vpnd named pipe '{pipe_name}': {err}")
+            })?;
+
+            let mut wire = serde_json::to_string(payload)
+                .map_err(|err| format!("failed to encode vpnd request: {err}"))?;
+            wire.push('\n');
+
+            tokio::time::timeout(timeout, async {
+                pipe.write_all(wire.as_bytes()).await?;
+                pipe.flush().await
+            })
+            .await
+            .map_err(|_| "vpnd IPC write timed out".to_string())?
+            .map_err(|err| format!("vpnd IPC write failed: {err}"))?;
+
+            let mut resp = Vec::new();
+            tokio::time::timeout(
+                timeout,
+                pipe.take((max_resp + 1) as u64).read_to_end(&mut resp),
+            )
+            .await
+            .map_err(|_| "vpnd IPC read timed out".to_string())?
+            .map_err(|err| format!("vpnd IPC read failed: {err}"))?;
+
+            if resp.len() > max_resp {
+                return Err("vpnd IPC response exceeds maximum byte cap".to_string());
+            }
+            String::from_utf8(resp)
+                .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+                .map_err(|_| "vpnd returned non-UTF-8 IPC response".to_string())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (path, payload);
-            Err("vpnd Unix socket passthrough is only supported on Unix platforms".to_string())
+            Err("vpnd IPC passthrough is only supported on Unix and Windows platforms".to_string())
         }
     }
 

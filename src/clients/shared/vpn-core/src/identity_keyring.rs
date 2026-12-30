@@ -1211,6 +1211,7 @@ impl IdentityRegistry {
     fn save_registry_tsv(&self) -> Result<(), KeyringError> {
         ensure_private_dir(&self.root_dir, &self.settings)?;
         let kcfg = self.settings.identity_keyring();
+        #[cfg(unix)]
         let pcfg = self.settings.persistence();
         let payload = serialize_registry_tsv(self.next_generation, &self.entries, &self.settings);
         if payload.len() > kcfg.max_registry_bytes() {
@@ -1364,6 +1365,7 @@ fn create_ephemeral_identity_dir(
     settings: &VpnSettings,
 ) -> Result<PathBuf, KeyringError> {
     let kcfg = settings.identity_keyring();
+    #[cfg(unix)]
     let pcfg = settings.persistence();
     let mut rnd = [0u8; 16];
     ncmesh::random_bytes(&mut rnd)
@@ -1373,6 +1375,7 @@ fn create_ephemeral_identity_dir(
         let _ = write!(hex, "{b:02x}");
     }
     let dir = std::env::temp_dir().join(format!("{}{id}-{hex}", kcfg.ephemeral_dir_prefix()));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

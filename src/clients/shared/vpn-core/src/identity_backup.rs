@@ -998,6 +998,8 @@ fn validate_passphrase(passphrase: &str, settings: &VpnSettings) -> Result<(), B
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path, settings: &VpnSettings) -> Result<(), BackupError> {
+    #[cfg(not(unix))]
+    let _ = settings;
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1135,7 +1137,10 @@ pub(crate) fn atomic_write_private_file(
     }
     let tmp_path = parent.join(format!(".ncmesh-id.{hex}.tmp"));
 
+    #[cfg(unix)]
     let pcfg = settings.persistence();
+    #[cfg(not(unix))]
+    let _ = settings;
     let write_res = (|| -> io::Result<()> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);

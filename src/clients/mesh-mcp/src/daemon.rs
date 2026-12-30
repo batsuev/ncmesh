@@ -4,6 +4,7 @@
 //! safely shared across multiple MCP clients and `ncmesh-mcp ctl` terminal commands.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ use crate::settings::McpSettings;
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
     socket_path: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
     settings: McpSettings,
 }
 

@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-bench"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "aws-lc-sys 0.48.0",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-napi"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "ncmesh",
  "serde",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-netlab"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-node"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-relay"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-test"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2373,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-wasm"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "js-sys",
  "ncmesh",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "aws-lc-sys 0.48.0",
  "cc",
@@ -2485,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-desktop"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "clap",
  "eframe",
@@ -2502,7 +2502,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-mcp"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "clap",
  "env_logger",
@@ -2517,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-python"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "ncmesh",
  "pyo3",
@@ -2525,19 +2525,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "ncmesh-voice-core"
+version = "0.4.1"
+dependencies = [
+ "aws-lc-sys 0.48.0",
+ "log",
+ "mesh-relay",
+ "ncmesh",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ncmesh-vpn-core"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "log",
  "ncmesh",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]
 name = "ncmesh-vpn-linux"
-version = "0.3.3"
+version = "0.4.1"
 dependencies = [
  "clap",
  "env_logger",
@@ -2548,6 +2563,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "ncmesh-vpn-windows"
+version = "0.4.1"
+dependencies = [
+ "clap",
+ "env_logger",
+ "log",
+ "ncmesh-vpn-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]

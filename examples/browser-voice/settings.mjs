@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   room: Object.freeze({
     maxParticipants: 32,
     controlPort: 7400,
+    ringPort: 7401,
     roomTokenBytes: 24,
     maxControlLineBytes: 65_536,
     failoverBackupCount: 2,
@@ -32,8 +33,10 @@ const DEFAULT_SETTINGS = Object.freeze({
     memberTimeoutMs: 15_000,
     maxDisplayNameChars: 32,
     maxInviteLength: 8_192,
+    maxCallAddressLength: 8_192,
     maxMediaPacketBytes: 1_024,
     connectTimeoutMs: 20_000,
+    ringTimeoutMs: 45_000,
     hostFailoverDelayMs: 600,
     statsIntervalMs: 1_000,
   }),

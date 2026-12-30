@@ -53,6 +53,24 @@ func (e ControlKind) String() string {
 	}
 }
 
+type AuthWaitStatus int32
+
+const (
+	AuthWaitStatus_AUTH_WAIT_PENDING AuthWaitStatus = 0
+	AuthWaitStatus_AUTH_WAIT_READY   AuthWaitStatus = 1
+)
+
+func (e AuthWaitStatus) String() string {
+	switch e {
+	case AuthWaitStatus_AUTH_WAIT_PENDING:
+		return "AUTH_WAIT_PENDING"
+	case AuthWaitStatus_AUTH_WAIT_READY:
+		return "AUTH_WAIT_READY"
+	default:
+		return ""
+	}
+}
+
 const (
 	wirePathSample_Channel gremlin.ProtoWireNumber = 1
 	wirePathSample_Nonce   gremlin.ProtoWireNumber = 2
@@ -6090,6 +6108,265 @@ func (s *ContactKeys) XXX_PbContentSize() int {
 		var entrySize = 0
 		entrySize = gremlin.SizeBytes(s.EncapsulationKey)
 		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireContactKeys_EncapsulationKey)
+		size += entrySize
+	}
+
+	return size
+}
+
+const (
+	wireWaitingAuth_Nonce        gremlin.ProtoWireNumber = 1
+	wireWaitingAuth_Peer         gremlin.ProtoWireNumber = 2
+	wireWaitingAuth_RetryAfterMs gremlin.ProtoWireNumber = 3
+	wireWaitingAuth_Status       gremlin.ProtoWireNumber = 4
+)
+
+type WaitingAuthReader struct {
+	buf *gremlin.Reader
+
+	dataNonce        []byte
+	dataPeer         []byte
+	dataRetryAfterMs uint32
+	dataStatus       AuthWaitStatus
+
+	offsetNonce        int
+	offsetPeer         int
+	offsetRetryAfterMs int
+	offsetStatus       int
+
+	parsedNonce        bool
+	parsedPeer         bool
+	parsedRetryAfterMs bool
+	parsedStatus       bool
+}
+
+func NewWaitingAuthReader() *WaitingAuthReader {
+	return &WaitingAuthReader{}
+}
+
+func (m *WaitingAuthReader) GetNonce() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readNonce()
+}
+
+func (m *WaitingAuthReader) readNonce() []byte {
+	if m.parsedNonce {
+		return m.dataNonce
+	}
+	wOffset := m.offsetNonce
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataNonce = entry
+	m.parsedNonce = true
+	return entry
+}
+
+func (m *WaitingAuthReader) GetPeer() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readPeer()
+}
+
+func (m *WaitingAuthReader) readPeer() []byte {
+	if m.parsedPeer {
+		return m.dataPeer
+	}
+	wOffset := m.offsetPeer
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataPeer = entry
+	m.parsedPeer = true
+	return entry
+}
+
+func (m *WaitingAuthReader) GetRetryAfterMs() uint32 {
+	if m == nil {
+		return 0
+	}
+	return m.readRetryAfterMs()
+}
+
+func (m *WaitingAuthReader) readRetryAfterMs() uint32 {
+	if m.parsedRetryAfterMs {
+		return m.dataRetryAfterMs
+	}
+	wOffset := m.offsetRetryAfterMs
+
+	var entry uint32
+	if wOffset > 0 {
+		entry = m.buf.ReadUint32(wOffset)
+	}
+
+	m.dataRetryAfterMs = entry
+	m.parsedRetryAfterMs = true
+	return entry
+}
+
+func (m *WaitingAuthReader) GetStatus() AuthWaitStatus {
+	if m == nil {
+		return 0
+	}
+	return m.readStatus()
+}
+
+func (m *WaitingAuthReader) readStatus() AuthWaitStatus {
+	if m.parsedStatus {
+		return m.dataStatus
+	}
+	wOffset := m.offsetStatus
+
+	var entry AuthWaitStatus
+	if wOffset > 0 {
+		rawEntry := m.buf.ReadInt32(wOffset)
+		entry = AuthWaitStatus(rawEntry)
+	}
+
+	m.dataStatus = entry
+	m.parsedStatus = true
+	return entry
+}
+
+func (m *WaitingAuthReader) Unmarshal(data []byte) error {
+	m.buf = gremlin.NewReader(data)
+	offset := 0
+	for m.buf.HasNext(offset, 0) {
+		tag, wire, tagSize, err := m.buf.ReadTagAt(offset)
+		if err != nil {
+			return err
+		}
+
+		offset += tagSize
+		switch tag {
+		case wireWaitingAuth_Nonce:
+			m.offsetNonce = offset
+		case wireWaitingAuth_Peer:
+			m.offsetPeer = offset
+		case wireWaitingAuth_RetryAfterMs:
+			m.offsetRetryAfterMs = offset
+		case wireWaitingAuth_Status:
+			m.offsetStatus = offset
+		}
+
+		offset, err = m.buf.SkipData(offset, wire)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *WaitingAuthReader) ToStruct() *WaitingAuth {
+	if m == nil {
+		return nil
+	}
+	res := &WaitingAuth{}
+	res.Nonce = m.GetNonce()
+	res.Peer = m.GetPeer()
+	res.RetryAfterMs = m.GetRetryAfterMs()
+	res.Status = m.GetStatus()
+
+	return res
+}
+
+func (s *WaitingAuthReader) SourceBytes() []byte {
+	if s == nil {
+		return nil
+	}
+	return s.buf.Bytes()
+}
+
+type WaitingAuth struct {
+	Nonce        []byte         `json:"nonce,omitempty"`
+	Peer         []byte         `json:"peer,omitempty"`
+	RetryAfterMs uint32         `json:"retry_after_ms,omitempty"`
+	Status       AuthWaitStatus `json:"status,omitempty"`
+}
+
+func (s *WaitingAuth) Marshal() []byte {
+	if s == nil {
+		return nil
+	}
+	size := s.XXX_PbContentSize()
+	if size == 0 {
+		return nil
+	}
+	res := gremlin.NewWriter(size)
+	s.MarshalTo(res)
+	return res.Bytes()
+}
+
+func (s *WaitingAuth) MarshalTo(res *gremlin.Writer) {
+	if s == nil {
+		return
+	}
+
+	if len(s.Nonce) != 0 {
+		res.AppendBytes(wireWaitingAuth_Nonce, s.Nonce)
+	}
+	if len(s.Peer) != 0 {
+		res.AppendBytes(wireWaitingAuth_Peer, s.Peer)
+	}
+	if s.RetryAfterMs != 0 {
+		res.AppendUint32(wireWaitingAuth_RetryAfterMs, s.RetryAfterMs)
+	}
+	if s.Status != 0 {
+		res.AppendInt32(wireWaitingAuth_Status, int32(s.Status))
+	}
+}
+
+func (s *WaitingAuth) Copy() *WaitingAuth {
+	if s == nil {
+		return nil
+	}
+	res := &WaitingAuth{}
+	res.Nonce = s.Nonce
+	res.Peer = s.Peer
+	res.RetryAfterMs = s.RetryAfterMs
+	res.Status = s.Status
+
+	return res
+}
+
+func (s *WaitingAuth) XXX_PbContentSize() int {
+	if s == nil {
+		return 0
+	}
+	var size = 0
+
+	if len(s.Nonce) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Nonce)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireWaitingAuth_Nonce)
+		size += entrySize
+	}
+
+	if len(s.Peer) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Peer)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireWaitingAuth_Peer)
+		size += entrySize
+	}
+
+	if s.RetryAfterMs != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeTag(wireWaitingAuth_RetryAfterMs) + gremlin.SizeUint32(s.RetryAfterMs)
+		size += entrySize
+	}
+
+	if s.Status != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeTag(wireWaitingAuth_Status) + gremlin.SizeInt32(int32(s.Status))
 		size += entrySize
 	}
 

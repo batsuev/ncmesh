@@ -2978,10 +2978,9 @@ async fn sandboxed_sysx_handoff_exports_probe_source_conflicts_and_route_event()
         snap.contains("\"cgnat_ipv4_prefix\":\"172.31.0.0/16\""),
         "{snap}"
     );
-    assert!(
-        snap.contains("\"address_space_probe_source\":\"getifaddrs + host handoff (1 route)\""),
-        "{snap}"
-    );
+    let probe_summary = ncmesh_vpn_core::HostProbeMetadata::build_summary(false, 1);
+    let expected_probe = format!("\"address_space_probe_source\":\"{probe_summary}\"");
+    assert!(snap.contains(&expected_probe), "{snap}");
     assert!(
         snap.contains("100.64.0.0/10 skipped — overlaps utun4 (100.64.0.6/32)"),
         "{snap}"
@@ -2994,14 +2993,11 @@ async fn sandboxed_sysx_handoff_exports_probe_source_conflicts_and_route_event()
         snap.contains("Address space: fd00::/16 · 172.31.0.0/16"),
         "{snap}"
     );
-    assert!(
-        snap.contains("Probe: getifaddrs + host handoff (1 route)"),
-        "{snap}"
-    );
+    assert!(snap.contains(&format!("Probe: {probe_summary}")), "{snap}");
 
     let diag = eng.diagnostics_text();
     assert!(
-        diag.contains("address_space_probe_source: getifaddrs + host handoff (1 route)"),
+        diag.contains(&format!("address_space_probe_source: {probe_summary}")),
         "{diag}"
     );
     assert!(
@@ -3045,7 +3041,7 @@ fn ffi_probe_host_occupied_cidrs_and_create_with_host_routes() {
     let settings = VpnSettings::default();
     assert!(probed.len() <= settings.addr_space().max_handoff_cidrs_bytes());
     let parsed = parse_occupied_cidrs(&probed, &settings);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(
         !parsed.ipv4.is_empty() || !parsed.ipv6.is_empty(),
         "expected non-empty host routes from live probe, got: {probed:?}"

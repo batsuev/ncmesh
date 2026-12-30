@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="NcmeshApp.Views.IdentitiesPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ScrollViewer>
+        <StackPanel Spacing="16">
+            <TextBlock Text="Identities" FontSize="22" FontWeight="SemiBold" />
+
+            <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="Derive Child Identity" FontSize="16" FontWeight="SemiBold" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBox x:Name="NewIdentityBox" PlaceholderText="work, prod, lab..." Width="220" FontSize="13" />
+                        <CheckBox x:Name="EphemeralCheck" Content="Ephemeral" FontSize="13" />
+                        <Button Content="Create &amp; Start" Style="{StaticResource AccentButtonStyle}" FontSize="13" Click="CreateIdentityButton_Click" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="Managed Hub Identities" FontSize="16" FontWeight="SemiBold" />
+                    <ListView x:Name="IdentitiesList" SelectionMode="Single" MinHeight="180">
+                        <ListView.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Padding="8,10" ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="2*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{Binding Id}" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="{Binding Kind}" FontSize="13" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="2" Text="{Binding OverlayIpv6}" FontSize="12" FontFamily="Consolas" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="3" Text="{Binding StatusLabel}" FontSize="13" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="4" Text="{Binding PeersSummary}" FontSize="13" VerticalAlignment="Center" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Content="Start" FontSize="13" Click="StartIdentityButton_Click" />
+                        <Button Content="Stop" FontSize="13" Click="StopIdentityButton_Click" />
+                        <Button Content="Delete" FontSize="13" Click="DeleteIdentityButton_Click" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Encrypted .ncmesh-id Backup Export / Import -->
+            <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="Encrypted Identity Backup (.ncmesh-id)" FontSize="16" FontWeight="SemiBold" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <PasswordBox x:Name="BackupPassphraseBox" PlaceholderText="Passphrase (>= 8 chars)" Width="260" FontSize="13" />
+                        <Button Content="Export Selected" FontSize="13" Click="ExportBackupButton_Click" />
+                        <Button Content="Import Into Selected" FontSize="13" Click="ImportBackupButton_Click" />
+                    </StackPanel>
+                    <TextBox x:Name="BackupArmoredBox"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             MinHeight="110"
+                             FontFamily="Consolas"
+                             FontSize="12"
+                             PlaceholderText="ASCII-armored -----BEGIN NCMESH ENCRYPTED IDENTITY----- block..." />
+                    <TextBlock x:Name="BackupStatusText" FontSize="12" Opacity="0.8" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

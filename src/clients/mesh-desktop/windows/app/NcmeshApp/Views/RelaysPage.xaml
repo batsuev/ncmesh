@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="NcmeshApp.Views.RelaysPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ScrollViewer>
+        <StackPanel Spacing="16">
+            <TextBlock Text="Relays" FontSize="22" FontWeight="SemiBold" />
+
+            <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="Add Relay Endpoint" FontSize="16" FontWeight="SemiBold" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBox x:Name="RelayEndpointBox" PlaceholderText="relay.example.org:443" Width="300" FontSize="13" />
+                        <ComboBox x:Name="RelayProtoBox" SelectedIndex="0" Width="110" FontSize="13">
+                            <ComboBoxItem Content="UDP" />
+                            <ComboBoxItem Content="TCP/443" />
+                        </ComboBox>
+                        <Button Content="Add Relay" Style="{StaticResource AccentButtonStyle}" FontSize="13" Click="AddRelayButton_Click" />
+                        <Button Content="Restore Defaults" FontSize="13" Click="RestoreDefaultsButton_Click" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="12">
+                    <TextBlock x:Name="RelaySummaryText" Text="Configured Relays" FontSize="16" FontWeight="SemiBold" />
+                    <ListView x:Name="RelaysList" SelectionMode="Single" MinHeight="220">
+                        <ListView.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Padding="8,10" ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="2*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{Binding Addr}" FontSize="13" FontFamily="Consolas" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="{Binding Proto}" FontSize="13" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="2" Text="{Binding Status}" FontSize="13" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="3" Text="{Binding RttDisplay}" FontSize="13" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="4" Text="{Binding LossDisplay}" FontSize="13" VerticalAlignment="Center" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                    <Button Content="Remove Selected Relay" FontSize="13" Click="RemoveRelayButton_Click" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

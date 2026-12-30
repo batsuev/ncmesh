@@ -41,6 +41,9 @@ type querySchedule struct {
 func (r *relay) serves(id ID) bool { return r.scope[ID{}] || r.scope[id] }
 
 func (e *Endpoint) query(r *relay, id ID, now time.Time) bool {
+	if until, ok := e.relayAuthWait[r.route]; ok && now.Before(until) {
+		return false
+	}
 	if !r.serves(id) || len(r.pending) >= e.timers.pendingQueries() {
 		return false
 	}
@@ -57,10 +60,10 @@ func (e *Endpoint) sendHello(r *relay, nonce [16]byte) bool {
 }
 
 func (e *Endpoint) discover(p *peer) {
-	if !p.current.valid() && !e.allowed(p.id) {
+	now := time.Now()
+	if !p.current.valid() && (!e.allowed(p.id) || e.isWaitingAuth(p.id, now)) {
 		return
 	}
-	now := time.Now()
 	for _, r := range e.relays {
 		if r.serves(p.id) && (!r.tcp || r.out != nil) {
 			r.retryRegistration = time.Time{}
@@ -133,7 +136,7 @@ func (e *Endpoint) refresh(r *relay, now time.Time) {
 	r.next = now.Add(regular)
 	active := false
 	for id, p := range e.peers {
-		if !r.serves(id) || (!p.current.valid() && !e.allowed(id)) || !p.auto && p.waiters == 0 && p.current == nil && p.hs == nil {
+		if !r.serves(id) || (!p.current.valid() && (!e.allowed(id) || e.isWaitingAuth(id, now))) || !p.auto && p.waiters == 0 && p.current == nil && p.hs == nil {
 			delete(r.schedules, id)
 			continue
 		}
@@ -155,6 +158,10 @@ func hostPort(ip []byte, port uint32) netip.AddrPort {
 }
 
 func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
+	if pkt.WaitingAuth != nil {
+		e.handleWaitingAuth(r.route, r, pkt.WaitingAuth)
+		return
+	}
 	if c := pkt.Challenge; c != nil {
 		if len(c.Nonce) != 16 || !bytes.Equal(c.Node, e.local.id[:]) || len(c.Generation) != 8 || len(c.Tag) != 48 {
 			return

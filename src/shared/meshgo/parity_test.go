@@ -149,7 +149,7 @@ func TestCStreamGrammar(t *testing.T) {
 	for flags := range 256 {
 		for _, port := range []uint32{0, 1, 65536} {
 			for _, seq := range []uint32{0, 1, maxSegments, maxSegments + 1} {
-				for _, n := range []int{0, 1, 984, 985} {
+				for _, n := range []int{0, 1, 936, 984, 985} {
 					for _, wsize := range []uint32{0, 64, 65} {
 						seg := w.Stream{Protocol: protocol, Flags: uint32(flags), StreamId: 17, Port: port, Sequence: seq, Window: wsize, Payload: make([]byte, n)}
 						if flags&ack != 0 {

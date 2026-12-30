@@ -11,6 +11,41 @@ import (
 	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
 )
 
+func TestResetBeforeAcceptReleasesBacklog(t *testing.T) {
+	e := &Endpoint{changed: make(chan struct{}), listeners: make(map[uint16]*listener)}
+	l, err := e.Listen(PortWeb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &peer{current: &session{sid: []byte{1}}, streams: make(map[uint64]*Conn), closed: make(map[uint64]closedStream)}
+	open := func(id uint64) *Conn {
+		s := e.newConn(p, id, PortWeb, false)
+		e.receiveSegment(p, &w.Stream{StreamId: id, Flags: ack, AckNext: 1, Window: window}, p.current, id)
+		if s.err != nil {
+			t.Fatalf("opening stream %d: %v", id, s.err)
+		}
+		return s
+	}
+	first := open(1)
+	for id := uint64(2); id <= uint64(e.timers.acceptBacklog())+1; id++ {
+		open(id)
+		e.receiveSegment(p, &w.Stream{StreamId: id, Flags: rst}, p.current, id)
+	}
+	second := open(uint64(e.timers.acceptBacklog()) + 2)
+	for _, want := range []*Conn{first, second} {
+		if got, err := l.Accept(); err != nil || got != want {
+			t.Fatalf("wrong accept order for stream %d: %v", want.id, err)
+		}
+	}
+	a, b := open(1000), open(1001)
+	if err := l.Close(); err != nil || a.err == nil || b.err == nil {
+		t.Fatalf("listener did not abort all pending streams: %v", err)
+	}
+	if first.err != nil || second.err != nil {
+		t.Fatal("listener close aborted an accepted stream")
+	}
+}
+
 func TestStreamWindowProgress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := &Endpoint{changed: make(chan struct{})}

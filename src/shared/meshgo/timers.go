@@ -79,6 +79,7 @@ func (Timers) communityDirectoryRetry() time.Duration {
 func (Timers) communityExploreInterval() time.Duration { return 30 * time.Second }
 func (Timers) communityProbeBatch() int                { return 16 }
 func (Timers) communityProbeTimeout() time.Duration    { return 2 * time.Second }
+func (Timers) acceptBacklog() int                      { return 64 }
 func (Timers) streamStallTimeout() time.Duration       { return 30 * time.Second }
 func (Timers) windowProbeInterval() time.Duration      { return 200 * time.Millisecond }
 func (Timers) maxWindowProbeInterval() time.Duration   { return 2 * time.Second }

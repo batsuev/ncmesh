@@ -2,6 +2,7 @@ package ncmesh
 
 import (
 	"bytes"
+	"container/list"
 	"errors"
 	"fmt"
 	"io"
@@ -75,7 +76,7 @@ func (a Addr) String() string  { return fmt.Sprintf("%s:%d", a.ID.Address(), a.P
 type listener struct {
 	e       *Endpoint
 	port    uint16
-	pending []*Conn
+	pending list.List // *Conn in handshake completion order
 	closed  bool
 }
 
@@ -104,8 +105,8 @@ func (l *listener) Close() error {
 	}
 	l.closed = true
 	delete(e.listeners, l.port)
-	for _, s := range l.pending {
-		s.abort(net.ErrClosed, true)
+	for l.pending.Len() != 0 {
+		l.dequeue().abort(net.ErrClosed, true)
 	}
 	for _, p := range e.peers {
 		for _, s := range p.streams {
@@ -114,9 +115,14 @@ func (l *listener) Close() error {
 			}
 		}
 	}
-	l.pending = nil
 	e.signal()
 	return nil
+}
+
+func (l *listener) dequeue() *Conn {
+	s := l.pending.Remove(l.pending.Front()).(*Conn)
+	s.pending = nil
+	return s
 }
 
 func (l *listener) Accept() (net.Conn, error) {
@@ -124,14 +130,8 @@ func (l *listener) Accept() (net.Conn, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for !l.closed && !e.closed {
-		if len(l.pending) > 0 {
-			s := l.pending[0]
-			l.pending[0] = nil
-			l.pending = l.pending[1:]
-			if s.err == nil {
-				return s, nil
-			}
-			continue
+		if l.pending.Len() != 0 {
+			return l.dequeue(), nil
 		}
 		e.wait(time.Time{})
 	}
@@ -159,6 +159,7 @@ type Conn struct {
 	id                                       uint64
 	port                                     uint16
 	listener                                 *listener
+	pending                                  *list.Element // non-nil only while queued for Accept
 	open, closed, writeClosed, eof           bool
 	err                                      error
 	sendNext, recvNext, peerACK, peerWindow  uint32
@@ -343,6 +344,10 @@ func (s *Conn) Close() error {
 func (s *Conn) abort(err error, reset bool) {
 	if s.err != nil {
 		return
+	}
+	if s.pending != nil {
+		s.listener.pending.Remove(s.pending)
+		s.pending = nil
 	}
 	if reset {
 		s.e.sendSegment(s.p, &w.Stream{StreamId: s.id, Flags: rst})
@@ -583,12 +588,12 @@ func (e *Endpoint) receiveSegment(p *peer, v *w.Stream, source *session, number 
 			if s.listener == nil || v.AckNext != 1 {
 				return
 			}
-			if len(s.listener.pending) >= 64 {
+			if s.listener.pending.Len() >= e.timers.acceptBacklog() {
 				s.abort(errors.New("accept backlog full"), true)
 				return
 			}
 			s.open = true
-			s.listener.pending = append(s.listener.pending, s)
+			s.pending = s.listener.pending.PushBack(s)
 			e.signal()
 		}
 	}

@@ -249,6 +249,12 @@ impl Volunteer {
         24
     }
 
+    /// Maximum direct non-LSA upstream Core relays queried or published to by a
+    /// community/volunteer leaf relay per lookup or presence update.
+    pub(crate) const fn max_upstream_fanout() -> usize {
+        Federation::max_graph_relays()
+    }
+
     /// Interval between active end-to-end forwarding canary probes per volunteer.
     pub(crate) const fn canary_interval_ms() -> u64 {
         60_000

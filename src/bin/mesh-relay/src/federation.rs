@@ -2342,13 +2342,15 @@ impl FederationEngine {
         }
         let key = (client_id, slot_idx);
         if self.publications_left == 0
-            || self.outbox.len() + Limits::hrw_replicas() * SIGNED_BLOB_CHUNKS
-                > Limits::bulk_limit()
             || self
                 .local_published_at
                 .get(&key)
                 .is_some_and(|&last| now_ms.saturating_sub(last) < Limits::presence_republish_ms())
         {
+            return;
+        }
+        let targets = self.select_directory_targets(&client_id);
+        if self.outbox.len() + targets.len() * SIGNED_BLOB_CHUNKS > Limits::bulk_limit() {
             return;
         }
         self.publications_left -= 1;
@@ -2359,11 +2361,7 @@ impl FederationEngine {
         let Some(blob) = self.sign_presence(client_id, slot_idx, seq) else {
             return;
         };
-        let shards = self.select_hrw_relays(&client_id, Limits::hrw_replicas());
-        for shard_id in shards {
-            if shard_id == self.local_id {
-                continue;
-            }
+        for shard_id in targets {
             let dst_short = shard_id.short_relay_id();
             self.send_routed_signed_blob(
                 INNER_PRESENCE_CHUNK,
@@ -2378,13 +2376,13 @@ impl FederationEngine {
         if target_client_id == NodeId::ZERO || self.directory.is_empty() {
             return false;
         }
-        let shards = self.select_hrw_relays(&target_client_id, Limits::hrw_replicas());
+        let targets = self.select_directory_targets(&target_client_id);
+        if targets.is_empty() {
+            return false;
+        }
         let mut sent_any = false;
         let query_id = self.alloc_msg_id();
-        for shard_id in shards {
-            if shard_id == self.local_id {
-                continue;
-            }
+        for shard_id in targets {
             let shard_short = shard_id.short_relay_id();
             let Some(hop) = self.directory.get(&shard_short) else {
                 continue;
@@ -2400,8 +2398,11 @@ impl FederationEngine {
                 target: target_client_id.as_bytes(),
             }
             .encode();
+            let before = self.outbox.len();
             self.send_mac_frame_to_neighbor(neighbor_id, INNER_ROUTE_QUERY, &body);
-            sent_any = true;
+            if self.outbox.len() > before {
+                sent_any = true;
+            }
         }
         sent_any
     }
@@ -4509,6 +4510,46 @@ impl FederationEngine {
         self.routes = bounded_routes(self.local_short, direct, &adj);
     }
 
+    /// Selects remote relays to query or publish presence to for `client_id`.
+    ///
+    /// - When participating in the Core LSA graph (`!self.lsas.is_empty()`), use
+    ///   subnet-diverse HRW sharding (`Limits::hrw_replicas()`) over the Core
+    ///   LSA ring, excluding `self.local_id` from outbound sends.
+    /// - Direct upstream neighbors that have not sent us a verified Core LSA
+    ///   (e.g., Core relays that admitted this community relay as a 1-hop
+    ///   volunteer stub leaf) do not include us in their Core HRW ring, do not
+    ///   forward our route queries, and only answer our queries for clients
+    ///   directly attached to that Core relay. Query/publish to every such
+    ///   direct upstream without counting `self.local_id` as a candidate and
+    ///   without capping at `Limits::hrw_replicas()`.
+    fn select_directory_targets(&self, client_id: &NodeId) -> Vec<NodeId> {
+        let mut targets = Vec::new();
+        if !self.lsas.is_empty() {
+            for shard_id in self.select_hrw_relays(client_id, Limits::hrw_replicas()) {
+                if shard_id != self.local_id {
+                    targets.push(shard_id);
+                }
+            }
+        }
+
+        let mut direct_upstreams: Vec<(u32, NodeId)> = self
+            .neighbors
+            .values()
+            .filter(|n| n.tier == RelayTier::Core && !self.lsas.contains_key(&n.relay_id))
+            .map(|n| (n.quality.cost_ms(), n.relay_id))
+            .collect();
+        direct_upstreams.sort_unstable();
+        for (_, rid) in direct_upstreams
+            .into_iter()
+            .take(VolunteerLimits::max_upstream_fanout())
+        {
+            if !targets.contains(&rid) {
+                targets.push(rid);
+            }
+        }
+        targets
+    }
+
     /// Selects up to `k` `/24` (IPv4) and `/48` (IPv6) subnet-diverse reachable relays
     /// ordered by Highest Random Weight (`SHA-384(HRW || target_id || relay_id)`).
     fn select_hrw_relays(&self, target_client_id: &NodeId, k: usize) -> Vec<NodeId> {
@@ -4529,6 +4570,9 @@ impl FederationEngine {
             let Some(&rid) = self.short_to_full.get(short) else {
                 continue;
             };
+            if !self.lsas.contains_key(&rid) {
+                continue;
+            }
             // All relays rank the same advertised subnet. The observed trunk
             // endpoint can differ across NATs and between UDP and TCP neighbors.
             let bucket = self
@@ -7601,5 +7645,249 @@ mod routing_tests {
         }
         assert_eq!(r1.active_neighbor_count(), 1);
         assert_eq!(r2.active_neighbor_count(), 1);
+    }
+
+    #[test]
+    fn community_relay_lookup_and_presence_cover_all_connected_cores() {
+        let core_addrs: [SocketAddr; 4] = [
+            "198.51.100.1:47620".parse().unwrap(),
+            "198.51.101.1:47620".parse().unwrap(),
+            "198.51.102.1:47620".parse().unwrap(),
+            "198.51.103.1:47620".parse().unwrap(),
+        ];
+        let core_seeds: Vec<SigningSeed> = (0u8..4)
+            .map(|i| SigningSeed::derive_from_root(&[0x70 + i; 32]))
+            .collect();
+        let core_ids: Vec<NodeId> = core_seeds
+            .iter()
+            .map(|s| s.public_key().unwrap().node_id())
+            .collect();
+        let allowed_cores = core_ids.clone();
+        let core_hook: PeerConnectHook =
+            std::sync::Arc::new(move |id| allowed_cores.contains(&id).into());
+
+        let mut cores: Vec<FederationEngine> = core_seeds
+            .into_iter()
+            .enumerate()
+            .map(|(i, seed)| {
+                let peers: Vec<SocketAddr> = core_addrs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, &a)| a)
+                    .collect();
+                let mut eng = FederationEngine::new(
+                    seed,
+                    Some(core_addrs[i]),
+                    None,
+                    &peers,
+                    &[],
+                    Some(core_hook.clone()),
+                    false,
+                )
+                .unwrap();
+                eng.set_volunteer_policy(VolunteerPolicy {
+                    enabled: true,
+                    allow_non_global: false,
+                    require_canary: false,
+                });
+                eng
+            })
+            .collect();
+
+        let vol_addr: SocketAddr = "203.0.113.50:47620".parse().unwrap();
+        let mut vol = FederationEngine::new(
+            SigningSeed::derive_from_root(&[0x88; 32]),
+            Some(vol_addr),
+            None,
+            &core_addrs[..3],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let vol_id = vol.local_id;
+
+        let deliver_all = |cores: &mut [FederationEngine],
+                           vol: &mut FederationEngine,
+                           core_clients: &[Vec<(NodeId, u16)>],
+                           now: u64| {
+            for _ in 0..128 {
+                let mut moved = false;
+                for i in 0..cores.len() {
+                    let src = TrunkEndpoint {
+                        addr: core_addrs[i],
+                        is_tcp: false,
+                    };
+                    for pkt in cores[i].drain_outbox() {
+                        if pkt.dst.addr == vol_addr {
+                            vol.on_packet(src, &pkt.payload, &[], now);
+                        } else if let Some(j) = core_addrs.iter().position(|&a| a == pkt.dst.addr) {
+                            cores[j].on_packet(src, &pkt.payload, &core_clients[j], now);
+                        }
+                        moved = true;
+                    }
+                }
+                let vol_src = TrunkEndpoint {
+                    addr: vol_addr,
+                    is_tcp: false,
+                };
+                for pkt in vol.drain_outbox() {
+                    if let Some(j) = core_addrs.iter().position(|&a| a == pkt.dst.addr) {
+                        cores[j].on_packet(vol_src, &pkt.payload, &core_clients[j], now);
+                    }
+                    moved = true;
+                }
+                if !moved {
+                    return;
+                }
+            }
+            panic!("federation traffic did not settle");
+        };
+
+        // Converge the 4-Core mesh and connect the community relay to the first 3 Cores.
+        let empty_clients = vec![Vec::new(); 4];
+        let mut now = 1_000;
+        while cores.iter().any(|c| c.known_graph_relays() < 4) || vol.active_neighbor_count() < 3 {
+            assert!(now < 30_000, "topology did not converge");
+            for c in &mut cores {
+                c.on_tick(&[], now);
+            }
+            vol.on_tick(&[], now);
+            deliver_all(&mut cores, &mut vol, &empty_clients, now);
+            now += Limits::ping_interval_ms();
+        }
+        assert!(
+            vol.lsas.is_empty(),
+            "community relay must not receive Core LSAs"
+        );
+        for c in &cores[..3] {
+            assert_eq!(c.active_volunteer_count(), 1);
+        }
+
+        // Case 1 (3 Cores): pick a client where `vol` ranks in the top 3 of
+        // `{vol, core0, core1, core2}` and `core2` ranks 4th (lowest HRW score).
+        // Counting `vol` as a candidate previously skipped `core2` — the only Core
+        // that holds the peer and can answer a volunteer's 1-hop query.
+        let target_on_core2 = (0u32..4096)
+            .find_map(|i| {
+                let mut raw = [0x41; 48];
+                raw[..4].copy_from_slice(&i.to_be_bytes());
+                let cid = NodeId(raw);
+                let mut ranked = [vol_id, core_ids[0], core_ids[1], core_ids[2]];
+                ranked.sort_by_key(|r| (Reverse(hrw_score(&cid, r)), *r));
+                (ranked[..3].contains(&vol_id) && ranked[3] == core_ids[2]).then_some(cid)
+            })
+            .unwrap();
+
+        let mut core_clients = vec![Vec::new(); 4];
+        core_clients[2].push((target_on_core2, 11));
+        // Publish `target_on_core2` across the Core mesh so `core0`/`core1` have it cached,
+        // confirming they still refuse remote-presence replies to a volunteer and that
+        // resolution genuinely depends on querying `core2`.
+        cores[2].publish_local_client_presence(target_on_core2, 11, now);
+        deliver_all(&mut cores, &mut vol, &core_clients, now);
+        assert!(vol.cached_presence(&target_on_core2, now).is_empty());
+
+        vol.drain_outbox();
+        assert!(vol.initiate_route_query(target_on_core2));
+        let queried_addrs: HashSet<SocketAddr> = vol.outbox.iter().map(|p| p.dst.addr).collect();
+        assert_eq!(
+            queried_addrs,
+            core_addrs[..3].iter().copied().collect(),
+            "community relay must query all 3 connected Cores without counting itself"
+        );
+        deliver_all(&mut cores, &mut vol, &core_clients, now);
+        let found = vol.cached_presence(&target_on_core2, now);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].home_relay_id, core_ids[2]);
+        assert_eq!(found[0].slot_idx, 11);
+
+        // Case 2 (4 Cores): add `core3` to the community relay and pick a peer on
+        // `core3` where `core3` has the lowest HRW score among all 4 Cores.
+        vol.replace_seeds(&core_addrs, &[], now);
+        while vol.active_neighbor_count() < 4 {
+            assert!(now < 60_000, "community relay did not connect to 4th Core");
+            for (i, c) in cores.iter_mut().enumerate() {
+                c.on_tick(&core_clients[i], now);
+            }
+            vol.on_tick(&[], now);
+            deliver_all(&mut cores, &mut vol, &core_clients, now);
+            now += Limits::ping_interval_ms();
+        }
+        assert!(vol.lsas.is_empty());
+        assert_eq!(cores[3].active_volunteer_count(), 1);
+
+        let target_on_core3 = (0u32..4096)
+            .find_map(|i| {
+                let mut raw = [0x42; 48];
+                raw[..4].copy_from_slice(&i.to_be_bytes());
+                let cid = NodeId(raw);
+                let mut ranked = core_ids.clone();
+                ranked.sort_by_key(|r| (Reverse(hrw_score(&cid, r)), *r));
+                (ranked[3] == core_ids[3]).then_some(cid)
+            })
+            .unwrap();
+        core_clients[3].push((target_on_core3, 23));
+        cores[3].publish_local_client_presence(target_on_core3, 23, now);
+        deliver_all(&mut cores, &mut vol, &core_clients, now);
+
+        vol.drain_outbox();
+        assert!(vol.initiate_route_query(target_on_core3));
+        let queried_addrs: HashSet<SocketAddr> = vol.outbox.iter().map(|p| p.dst.addr).collect();
+        assert_eq!(
+            queried_addrs,
+            core_addrs.iter().copied().collect(),
+            "community relay must query all 4 connected Cores rather than stopping at 3"
+        );
+        deliver_all(&mut cores, &mut vol, &core_clients, now);
+        let found3 = vol.cached_presence(&target_on_core3, now);
+        assert_eq!(found3.len(), 1);
+        assert_eq!(found3[0].home_relay_id, core_ids[3]);
+        assert_eq!(found3[0].slot_idx, 23);
+
+        // Case 3: community relay publishes its own client's presence to ALL 4 connected Cores
+        // (including `core3` even when `core3` ranks last by HRW) so clients on any Core can find it.
+        let vol_client = (0u32..4096)
+            .find_map(|i| {
+                let mut raw = [0x43; 48];
+                raw[..4].copy_from_slice(&i.to_be_bytes());
+                let cid = NodeId(raw);
+                let mut ranked = [vol_id, core_ids[0], core_ids[1], core_ids[2], core_ids[3]];
+                ranked.sort_by_key(|r| (Reverse(hrw_score(&cid, r)), *r));
+                (ranked[4] == core_ids[3]).then_some(cid)
+            })
+            .unwrap();
+        vol.publish_local_client_presence(vol_client, 19, now);
+        deliver_all(&mut cores, &mut vol, &core_clients, now);
+        for (i, c) in cores.iter().enumerate() {
+            let cached = c.cached_presence(&vol_client, now);
+            assert_eq!(
+                cached.len(),
+                1,
+                "Core {i} must receive presence published by connected community relay"
+            );
+            assert_eq!(cached[0].home_relay_id, vol_id);
+            assert_eq!(cached[0].slot_idx, 19);
+        }
+
+        // Case 4: Core relays still use 3-replica HRW sharding and never flood
+        // non-shard Cores or Volunteers.
+        let core_client = (0u32..4096)
+            .find_map(|i| {
+                let mut raw = [0x44; 48];
+                raw[..4].copy_from_slice(&i.to_be_bytes());
+                let cid = NodeId(raw);
+                let mut ranked = core_ids.clone();
+                ranked.sort_by_key(|r| (Reverse(hrw_score(&cid, r)), *r));
+                (ranked[3] == core_ids[3]).then_some(cid)
+            })
+            .unwrap();
+        cores[0].publish_local_client_presence(core_client, 31, now);
+        deliver_all(&mut cores, &mut vol, &core_clients, now);
+        assert_eq!(cores[1].cached_presence(&core_client, now).len(), 1);
+        assert_eq!(cores[2].cached_presence(&core_client, now).len(), 1);
+        assert!(cores[3].cached_presence(&core_client, now).is_empty());
+        assert!(vol.cached_presence(&core_client, now).is_empty());
     }
 }

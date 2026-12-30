@@ -300,10 +300,14 @@ Java_dev_normacore_ncmesh_voice_nativebridge_VoiceNativeBridge_nativeSendAudioFr
         return JNI_FALSE;
     }
     uint8_t stack_buf[1024];
-    if (payload_len > (jint)sizeof(stack_buf)) {
+    if (payload_len > (jint)sizeof(stack_buf) ||
+        payload_len > (*env)->GetArrayLength(env, j_payload)) {
         return JNI_FALSE;
     }
     (*env)->GetByteArrayRegion(env, j_payload, 0, payload_len, (jbyte *)stack_buf);
+    if ((*env)->ExceptionCheck(env)) {
+        return JNI_FALSE;
+    }
     int rc = ncmesh_voice_send_audio_frame(
         h->eng,
         (uint8_t)(codec & 0xff),

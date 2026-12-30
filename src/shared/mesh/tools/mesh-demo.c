@@ -31,6 +31,7 @@
 #define MAX_PEERS 8u
 #define POOL_SIZE 16u
 #define RELAY_SLOTS 32u
+#define COVER_SIZE 9u
 
 typedef struct {
     char label[64];
@@ -165,6 +166,36 @@ static int bind_udp(uint16_t port, struct sockaddr_in *local_out)
     return fd;
 }
 
+/* Whole packets on loopback, like rust/cover.rs Socket::send_to. */
+static void send_packet(int fd, const uint8_t *data, size_t len,
+                        const struct sockaddr_in *to)
+{
+    uint8_t wire[COVER_SIZE + MESH_UDP_CAP];
+    if (!len || len > MESH_UDP_CAP)
+        die("invalid datagram size");
+    wire[0] = (uint8_t)(0x40 | ((data[len - 1] ^ data[len / 2]) & 0x3f));
+    if ((wire[0] & 7) == 0 || (wire[0] & 7) == 2)
+        wire[0] |= 1;
+    memcpy(wire + 1, "meshtest", COVER_SIZE - 1);
+    memcpy(wire + COVER_SIZE, data, len);
+    (void)sendto(fd, wire, COVER_SIZE + len, 0,
+                 (const struct sockaddr *)to, sizeof *to);
+}
+
+static ssize_t receive_packet(int fd, uint8_t data[MESH_UDP_CAP],
+                              struct sockaddr_in *src)
+{
+    uint8_t wire[COVER_SIZE + MESH_UDP_CAP + 1];
+    socklen_t src_len = sizeof *src;
+    ssize_t n = recvfrom(fd, wire, sizeof wire, 0,
+                         (struct sockaddr *)src, &src_len);
+    if (n <= COVER_SIZE || (size_t)n >= sizeof wire ||
+        (wire[0] & 0xc0) != 0x40 || (wire[0] & 7) == 0 || (wire[0] & 7) == 2)
+        return 0;
+    memcpy(data, wire + COVER_SIZE, (size_t)n - COVER_SIZE);
+    return n - COVER_SIZE;
+}
+
 static void parse_host_port(const char *spec, struct sockaddr_in *out)
 {
     char copy[256];
@@ -232,10 +263,9 @@ static void send_on_path(int fd, const uint8_t *d, uint32_t len,
                                     len) != MESH_OK) {
             die("cannot wrap relayed datagram");
         }
-        (void)sendto(fd, wire, wire_len, 0, (const struct sockaddr *)&to,
-                     sizeof to);
+        send_packet(fd, wire, wire_len, &to);
     } else {
-        (void)sendto(fd, d, len, 0, (const struct sockaddr *)&to, sizeof to);
+        send_packet(fd, d, len, &to);
     }
 }
 
@@ -279,7 +309,7 @@ static int run_relay(uint16_t port, uint64_t seconds)
     static mesh_relay relay;
     static mesh_relay_slot slots[RELAY_SLOTS];
     uint8_t boot[MESH_BOOT_ID_SIZE], socket_id[16];
-    uint8_t in[2048], out[MESH_UDP_CAP];
+    uint8_t in[MESH_UDP_CAP], out[MESH_UDP_CAP];
     uint8_t path[MESH_PATH_MAX_SIZE], dst_path[MESH_PATH_MAX_SIZE];
     uint32_t path_len = 0, out_len = 0, dst_len = 0;
     struct sockaddr_in local = {0};
@@ -298,9 +328,7 @@ static int run_relay(uint16_t port, uint64_t seconds)
         struct pollfd pfd = {fd, POLLIN, 0};
         if (poll(&pfd, 1, 25) > 0) {
             struct sockaddr_in src = {0};
-            socklen_t src_len = sizeof src;
-            ssize_t got = recvfrom(fd, in, sizeof in, 0,
-                                   (struct sockaddr *)&src, &src_len);
+            ssize_t got = receive_packet(fd, in, &src);
             now = clock_ms();
             if (got > 0 && src.sin_family == AF_INET && src.sin_port != 0) {
                 encode_v4_path(path, &path_len, socket_id, &local, &src);
@@ -385,7 +413,7 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                    const struct sockaddr_in *relay_addr, uint64_t seconds)
 {
     uint8_t seed[MESH_SEED_SIZE], boot[MESH_BOOT_ID_SIZE], socket_id[16];
-    uint8_t path[MESH_PATH_MAX_SIZE], in[2048], out[MESH_UDP_CAP];
+    uint8_t path[MESH_PATH_MAX_SIZE], in[MESH_UDP_CAP], out[MESH_UDP_CAP];
     uint8_t pt[MESH_RECORD_MAX_PLAINTEXT], reply[160], event = 0;
     uint32_t path_len = 0, n = 0, pt_len = 0, reply_len = 0, which = 0;
     char file[512], message[64];
@@ -427,7 +455,7 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
 
         if (use_relay) {
             for (uint32_t i = 0; i < count; i++) {
-                if ((!peers[i].has_relay_cand || !peers[i].has_direct) &&
+                if (!peers[i].has_relay_cand &&
                     (peers[i].last_hello == 0 ||
                      now - peers[i].last_hello >= 150u)) {
                     uint8_t hello[MESH_RELAY_HELLO_SIZE];
@@ -436,9 +464,7 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                         die("crypto backend failed");
                     }
                     mesh_relay_hello_encode(hello, own_id, peers[i].bind_nonce);
-                    (void)sendto(fd, hello, sizeof hello, 0,
-                                 (const struct sockaddr *)relay_addr,
-                                 sizeof *relay_addr);
+                    send_packet(fd, hello, sizeof hello, relay_addr);
                     peers[i].last_hello = now;
                 }
             }
@@ -518,9 +544,7 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
 
         if (poll(&pfd, 1, 20) > 0) {
             struct sockaddr_in src = {0};
-            socklen_t src_len = sizeof src;
-            ssize_t got = recvfrom(fd, in, sizeof in, 0,
-                                   (struct sockaddr *)&src, &src_len);
+            ssize_t got = receive_packet(fd, in, &src);
             now = clock_ms();
             if (got > 0 && src.sin_family == AF_INET && src.sin_port != 0) {
                 uint8_t rkind = mesh_relay_datagram_kind(in, (uint32_t)got);
@@ -531,9 +555,7 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                                                    own_id, peers[i].bind_nonce,
                                                    peers[i].peer_id) ==
                             MESH_OK) {
-                            (void)sendto(fd, bind_pkt, sizeof bind_pkt, 0,
-                                         (const struct sockaddr *)relay_addr,
-                                         sizeof *relay_addr);
+                            send_packet(fd, bind_pkt, sizeof bind_pkt, relay_addr);
                         }
                     }
                 } else if (use_relay && rkind == MESH_RELAY_KIND_PEERS) {
@@ -543,17 +565,11 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                                                     peers[i].bind_nonce,
                                                     &rp) == MESH_OK &&
                             rp.count > 0 &&
-                            rp.candidates[0].family == 4) {
+                            mesh_equal(rp.peer_id, peers[i].peer_id, MESH_ID_SIZE)) {
                             memcpy(peers[i].relay_circuit,
                                    rp.candidates[0].circuit_id,
                                    MESH_RELAY_CIRCUIT_SIZE);
                             peers[i].has_relay_cand = 1;
-                            peers[i].direct_addr.sin_family = AF_INET;
-                            memcpy(&peers[i].direct_addr.sin_addr,
-                                   rp.candidates[0].ip, 4);
-                            peers[i].direct_addr.sin_port =
-                                htons(rp.candidates[0].port);
-                            peers[i].has_direct = 1;
                         }
                     }
                 } else {
@@ -605,9 +621,22 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
                                 mesh_data chunk;
                                 if (mesh_single_chunk(pt, pt_len, &chunk) != MESH_OK)
                                     continue;
+                                const uint8_t *body = pt + chunk.payload_offset;
+                                uint32_t len = chunk.payload_len;
+                                if (use_relay && !peers[which].heard) {
+                                    /* The encrypted hello carries the loopback port.
+                                     * Relay candidates only identify circuits. */
+                                    if (len < 2 || !mesh_get_u16(body))
+                                        continue;
+                                    peers[which].direct_addr = local;
+                                    peers[which].direct_addr.sin_port = htons(mesh_get_u16(body));
+                                    peers[which].has_direct = 1;
+                                    body += 2;
+                                    len -= 2;
+                                }
                                 printf("%s: received from %s: \"%.*s\"\n", name,
-                                       peers[which].label, (int)chunk.payload_len,
-                                       (const char *)pt + chunk.payload_offset);
+                                       peers[which].label, (int)len,
+                                       (const char *)body);
                                 if (!peers[which].heard) {
                                     peers[which].heard = 1;
                                 } else {
@@ -625,10 +654,13 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
             if (!peers[i].said &&
                 (!links[i].local_is_a || links[i].session.confirmed) &&
                 mesh_link_route(&links[i], path, &path_len) == MESH_OK) {
-                snprintf(message, sizeof message, "hello from %s, over mesh",
-                         name);
+                size_t prefix = use_relay ? 2u : 0u;
+                if (use_relay)
+                    mesh_put_u16((uint8_t *)message, ntohs(local.sin_port));
+                snprintf(message + prefix, sizeof message - prefix,
+                         "hello from %s, over mesh", name);
                 if (send_message(&links[i], out, sizeof out, &n, (const uint8_t *)message,
-                                 (uint32_t)strlen(message), now) == MESH_OK) {
+                                 (uint32_t)(prefix + strlen(message + prefix)), now) == MESH_OK) {
                     send_on_path(fd, out, n, path, path_len);
                     peers[i].said = 1;
                 }
@@ -671,9 +703,7 @@ static int run_hub(const char *name, uint16_t port, uint32_t count, int roam,
         struct pollfd pfd = {fd, POLLIN, 0};
         if (poll(&pfd, 1, 15) > 0) {
             struct sockaddr_in src = {0};
-            socklen_t src_len = sizeof src;
-            ssize_t got = recvfrom(fd, in, sizeof in, 0,
-                                   (struct sockaddr *)&src, &src_len);
+            ssize_t got = receive_packet(fd, in, &src);
             now = clock_ms();
             if (got > 0 && src.sin_family == AF_INET && src.sin_port != 0) {
                 uint8_t rkind = mesh_relay_datagram_kind(in, (uint32_t)got);

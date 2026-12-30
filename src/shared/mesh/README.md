@@ -406,9 +406,9 @@ generate keys, connect all three pairs over unconnected UDP sockets via
 ephemeral port mid-session, validate the new route with `PATH_CHALLENGE` /
 `PATH_RESPONSE`, and exchange messages on the new route. Second, two processes
 with no initial peer addresses discover each other and bootstrap a session
-through an untrusted relay process, then probe the discovered direct
-UDP route and migrate off the relay onto direct peer-to-peer UDP. They run
-against AWS-LC 0.47.
+through an untrusted relay process. They exchange loopback ports in encrypted
+hello messages, probe the direct route and migrate off the relay onto direct
+peer-to-peer UDP. All demo datagrams use the QUIC short header.
 
 **Symbolic models (`make symbolic`).** The pairing and session proofs use
 three complementary models.

@@ -80,7 +80,7 @@ test-python:
 
 test-c:
 	cargo build --locked -p ncmesh
-	$(MAKE) -C $(CORE) test-asan CC=clang
+	$(MAKE) -C $(CORE) build/mesh-demo test-asan CC=clang
 
 test-go: build test-python
 	$(GO_LIVE) CGO_ENABLED=0 $(GO_MODULES) go test -count=1 ./...

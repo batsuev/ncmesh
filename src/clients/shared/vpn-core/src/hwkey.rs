@@ -519,18 +519,7 @@ fn hwkey_add_slot_inner(
     let seed = unwrap_seed_from_slot(env.version, env.node_id, unlock_slot, unlock_secret)?;
 
     let meta = parse_slot_meta_json(new_slot_meta_json, settings)?;
-    if env
-        .slots
-        .iter()
-        .any(|s| s.label.eq_ignore_ascii_case(&meta.label))
-    {
-        return Err(format!(
-            "a hardware key slot labeled '{}' already exists",
-            meta.label
-        ));
-    }
-
-    let slot_id = next_slot_id(&env.slots);
+    let slot_id = next_slot_id(slot_names(&env), &meta.label)?;
     let new_slot = wrap_seed_for_slot(env.version, env.node_id, slot_id, meta, new_secret, &seed)?;
     env.slots.push(new_slot);
     save_envelope(&env_path, &env, settings)?;
@@ -635,12 +624,7 @@ fn hwkey_remove_slot_inner(
 ) -> Result<HardwareKeyEnvelope, String> {
     let env_path = hwkey_envelope_path(state_dir, seed_dir, settings);
     let mut env = load_envelope(&env_path, settings)?;
-    let needle = slot_selector.trim();
-    let idx = env
-        .slots
-        .iter()
-        .position(|s| s.id == needle || s.label.eq_ignore_ascii_case(needle))
-        .ok_or_else(|| format!("hardware key slot '{needle}' not found"))?;
+    let idx = resolve_slot_index(slot_names(&env), slot_selector)?;
     if env.slots.len() <= 1 {
         return Err(
             "refusing to remove the last remaining hardware key slot (use unseal or add a backup key first)"
@@ -882,15 +866,40 @@ fn validate_secret_len(secret: &[u8], settings: &VpnSettings) -> Result<(), Stri
     Ok(())
 }
 
+fn slot_names(env: &HardwareKeyEnvelope) -> impl ExactSizeIterator<Item = (&str, &str)> + Clone {
+    env.slots.iter().map(|s| (s.id.as_str(), s.label.as_str()))
+}
+
 fn find_slot<'a>(
     env: &'a HardwareKeyEnvelope,
     selector: &str,
 ) -> Result<&'a HardwareKeySlot, String> {
+    let index = resolve_slot_index(slot_names(env), selector)?;
+    Ok(&env.slots[index])
+}
+
+/// Exact IDs are authoritative, including in older envelopes where a label
+/// can shadow another slot's ID. Never guess between ambiguous labels.
+pub fn resolve_slot_index<'a>(
+    slots: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    selector: &str,
+) -> Result<usize, String> {
     let needle = selector.trim();
-    env.slots
-        .iter()
-        .find(|s| s.id == needle || s.label.eq_ignore_ascii_case(needle))
-        .ok_or_else(|| format!("hardware key slot '{needle}' not found"))
+    let by_id = slots.clone().any(|(id, _)| id == needle);
+    let mut matches = slots.enumerate().filter(|(_, (id, label))| {
+        if by_id {
+            *id == needle
+        } else {
+            label.eq_ignore_ascii_case(needle)
+        }
+    });
+    let (index, _) = matches
+        .next()
+        .ok_or_else(|| format!("hardware key slot '{needle}' not found"))?;
+    if matches.next().is_some() {
+        return Err(format!("ambiguous hardware key slot '{needle}'"));
+    }
+    Ok(index)
 }
 
 fn sanitize_label(raw: &str, settings: &VpnSettings) -> Result<String, String> {
@@ -916,15 +925,26 @@ fn sanitize_label(raw: &str, settings: &VpnSettings) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn next_slot_id(existing: &[HardwareKeySlot]) -> String {
-    let mut n: usize = 1;
-    loop {
-        let candidate = format!("key-{n}");
-        if existing.iter().all(|s| s.id != candidate) {
-            return candidate;
-        }
-        n = n.saturating_add(1);
+/// Allocate an ID without shadowing another slot's ID or label.
+pub fn next_slot_id<'a>(
+    slots: impl ExactSizeIterator<Item = (&'a str, &'a str)> + Clone,
+    new_label: &str,
+) -> Result<String, String> {
+    let taken = |name: &str| {
+        slots
+            .clone()
+            .any(|(id, label)| id.eq_ignore_ascii_case(name) || label.eq_ignore_ascii_case(name))
+    };
+    if taken(new_label) {
+        return Err(format!(
+            "hardware key slot ID or label '{new_label}' already exists"
+        ));
     }
+    // Each existing slot can reserve at most two names.
+    (1..=2 * slots.len() + 1)
+        .map(|n| format!("key-{n}"))
+        .find(|id| !taken(id))
+        .ok_or_else(|| "no available hardware key slot ID".to_string())
 }
 
 fn parse_slot_meta_json(raw: &str, settings: &VpnSettings) -> Result<HardwareKeySlotMeta, String> {
@@ -1610,5 +1630,13 @@ mod tests {
         assert!(!hwkey_envelope_path(dir.path(), None, &settings).exists());
         let restored = fs::read(hwkey_plaintext_seed_path(dir.path(), None)).unwrap();
         assert_eq!(restored.as_slice(), seed1.as_bytes());
+    }
+
+    #[test]
+    fn legacy_duplicate_labels_require_an_explicit_id() {
+        let slots = [("key-1", "Backup"), ("key-2", "backup")];
+        assert!(resolve_slot_index(slots.into_iter(), "backup").is_err());
+        assert_eq!(resolve_slot_index(slots.into_iter(), "key-2").unwrap(), 1);
+        assert!(next_slot_id(slots.into_iter(), "BACKUP").is_err());
     }
 }

@@ -2197,14 +2197,8 @@ fn sanitize_label(
     Ok(text.to_string())
 }
 
-fn next_slot_id(existing: &[HardwareKeySlot]) -> String {
-    for n in 1..=9999 {
-        let candidate = format!("key-{n}");
-        if !existing.iter().any(|s| s.id == candidate) {
-            return candidate;
-        }
-    }
-    "key-slot".to_string()
+fn slot_names(env: &HardwareKeyEnvelope) -> impl ExactSizeIterator<Item = (&str, &str)> + Clone {
+    env.slots.iter().map(|s| (s.id.as_str(), s.label.as_str()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2490,15 +2484,13 @@ pub fn add_hardware_key_slot(
         ));
     }
 
-    let (seed, unlocked_slot, _) = unwrap_envelope_with_attached_key(&envelope, driver, settings)?;
-    let slot_id = next_slot_id(&envelope.slots);
-    let default_label = format!("backup-{}", envelope.slots.len());
+    let default_label = (1..=envelope.slots.len() + 1)
+        .map(|n| format!("backup-{n}"))
+        .find(|name| !slot_names(&envelope).any(|(_, label)| label.eq_ignore_ascii_case(name)))
+        .ok_or_else(|| "no available backup label".to_string())?;
     let label = sanitize_label(opts.label.as_deref(), &default_label, settings)?;
-    if envelope.slots.iter().any(|s| s.label == label) {
-        return Err(format!(
-            "a hardware key slot with label '{label}' already exists"
-        ));
-    }
+    let slot_id = ncmesh_vpn_core::hwkey::next_slot_id(slot_names(&envelope), &label)?;
+    let (seed, unlocked_slot, _) = unwrap_envelope_with_attached_key(&envelope, driver, settings)?;
     if let Some(ref want_serial) = opts.target_serial
         && unlocked_slot.serial.as_deref() == Some(want_serial.as_str())
     {
@@ -2532,12 +2524,7 @@ pub fn remove_hardware_key_slot(
 ) -> Result<(HardwareKeyEnvelope, HardwareKeySlot), String> {
     let env_path = hwkey_envelope_path(state_dir, seed_dir, settings);
     let mut envelope = load_envelope(&env_path, settings)?;
-    let needle = id_or_label.trim();
-    let pos = envelope
-        .slots
-        .iter()
-        .position(|s| s.id == needle || s.label == needle)
-        .ok_or_else(|| format!("hardware key slot '{needle}' not found"))?;
+    let pos = ncmesh_vpn_core::hwkey::resolve_slot_index(slot_names(&envelope), id_or_label)?;
     if envelope.slots.len() <= 1 {
         return Err(
             "refusing to remove the last remaining hardware key slot (use `ncmesh-vpnctl hwkey unseal` to decrypt back to disk)"
@@ -3264,6 +3251,60 @@ mod tests {
             parse_fido2_verified_cred_id(cred_stdout.as_bytes()).unwrap(),
             b64_std_encode(&[0x77u8; 24])
         );
+    }
+
+    #[test]
+    fn slot_ids_take_priority_over_legacy_labels_on_both_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = LinuxVpnSettings::default();
+        let core = ncmesh_vpn_core::VpnSettings::default();
+        let driver = MockHardwareKeyDriver::new(vec![mock_token(
+            "0483",
+            "a2ca",
+            None,
+            "1-3",
+            "Solo 2",
+            Some(0x33),
+            None,
+        )]);
+        let mut opts = EnrollSlotOptions::new(HardwareKeyMode::Fido2HmacSecret, &settings);
+        opts.generate_if_missing = true;
+        opts.label = Some("key-2".into());
+        enroll_hardware_key(dir.path(), None, &opts, &driver, &settings).unwrap();
+        opts.label = Some("backup".into());
+        let (mut env, backup) =
+            add_hardware_key_slot(dir.path(), None, &opts, &driver, &settings).unwrap();
+
+        // Older versions allowed the first label to shadow the second ID.
+        let path = hwkey_envelope_path(dir.path(), None, &settings);
+        env.slots[0].label = backup.id.clone();
+        save_envelope(&path, &env, &settings).unwrap();
+        let (_, removed) =
+            remove_hardware_key_slot(dir.path(), None, &backup.id, &settings).unwrap();
+        assert_eq!(removed.id, backup.id);
+
+        save_envelope(&path, &env, &settings).unwrap();
+        let result = ncmesh_vpn_core::hwkey_remove_slot_json(dir.path(), None, &backup.id, &core);
+        assert!(result.contains(r#""ok":true"#), "{result}");
+        let remaining = load_envelope(&path, &settings).unwrap();
+        assert_eq!(remaining.slots[0].id, "key-1");
+
+        assert_ne!(backup.id, "key-2");
+        opts.label = Some("KEY-1".into());
+        assert!(add_hardware_key_slot(dir.path(), None, &opts, &driver, &settings).is_err());
+
+        // Removing the first anonymous backup leaves backup-2 in use.
+        opts.label = None;
+        let add = || {
+            add_hardware_key_slot(dir.path(), None, &opts, &driver, &settings)
+                .unwrap()
+                .1
+        };
+        let first = add();
+        let second = add();
+        remove_hardware_key_slot(dir.path(), None, &first.id, &settings).unwrap();
+        let replacement = add();
+        assert_ne!(replacement.label, second.label);
     }
 
     #[test]
